@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:38:53 +0000
+Subject: [PATCH] Reuse dominating pixel-center interpolations
+
+The emitter may see a read-only fragment input more than once in one
+block. Reuse the raw zero-offset InterpolateAtOffset result only where
+the existing invariant cache proves that its definition dominates.
+Leave the first read in place and convert at each use. Explicit pixel
+centers, sample-rate shading, centroid, sample and nonzero-offset paths
+keep their existing semantics.
+
+Port the change to metal2vulkan 13d88d6 and the current iDroid patch
+series. Advance SEMANTICS_VERSION from 2481 to 2482 for the changed
+SPIR-V. Cover repeated reads, disjoint sibling branches and an entry
+read that dominates both branches with synthetic AIR regressions.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/lower/emit.rs         | 22 +++++
+ crates/metal2vulkan/src/lower/stage_io/mod.rs |  2 +-
+ .../src/tests/engine_multisample.rs           | 89 +++++++++++++++++++
+ 4 files changed, 113 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9e9fd34c1139e516fe1267dd0de0df30a0806bb6..a03c6cff29337b65ce2c8e6c9db29b350b5e74bb 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2481;
++pub const SEMANTICS_VERSION: u32 = 2482;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 6e1287418b1b55faaaf0d21c925116be18686b77..7e29b1222ec661addf0b368ba2a00a937e80f013 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -233,6 +233,8 @@ pub struct EmitCx<'a> {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Invariant {
+     Push(PushField),
++    /// A read-only fragment varying interpolated at the pixel center, keyed by its input pointer.
++    CenterVarying(SValue),
+     /// A fragment function's tile's first word in the pass's tile memory buffer
+     /// (`access::tile_memory::base`), computed at entry (`access::tile_memory::emit_entry`).
+     TileBase,
+@@ -407,6 +409,26 @@ impl<'a> EmitCx<'a> {
+         Ok(v)
+     }
+ 
++    /// Reuse a center read only where its definition dominates. Do not hoist a conditional
++    /// interpolation into paths that never read the varying.
++    pub(crate) fn center_varying(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        input: SValue,
++        zero: SValue,
++    ) -> BResult<SValue> {
++        let key = Invariant::CenterVarying(input);
++        if let Some(v) = self.recall(fb, key) {
++            return Ok(v);
++        }
++        let v = fb.glsl(
++            crate::spirv::ir::GlslOp::InterpolateAtOffset,
++            &[input, zero],
++        )?;
++        self.remember(fb, key, v);
++        Ok(v)
++    }
++
+     /// The first word of a fragment function's tile memory in the pass's buffer, the tile that
+     /// `tile` places (`access::tile_memory::base`), computed once where it dominates:
+     /// `access::tile_memory::emit_entry` computes it in the function's first block.
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index f2de40dfa11fbd97c1532984d5781a6b9de45714..d5164f8ddf070f90061a1d1375e407715be610eb 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -1436,7 +1436,7 @@ fn pixel_center(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link)
+             ..
+         }) => {
+             let zero = ops::splat(fb, f32_lanes(2), 0)?;
+-            fb.glsl(GlslOp::InterpolateAtOffset, &[p, zero])?
++            cx.center_varying(fb, p, zero)?
+         }
+         _ => {
+             return Err(cx.fail(format!(
+diff --git a/crates/metal2vulkan/src/tests/engine_multisample.rs b/crates/metal2vulkan/src/tests/engine_multisample.rs
+index 8898889f4b4a34abedb78e136c8b019366a05fe3..484d83868748c9292c15eb531b61875d7a08af94 100644
+--- a/crates/metal2vulkan/src/tests/engine_multisample.rs
++++ b/crates/metal2vulkan/src/tests/engine_multisample.rs
+@@ -383,6 +383,95 @@ fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
+     );
+ }
+ 
++/// A sample-rate function still reads its center input at the pixel, but repeated uses in
++/// one block share the same interpolation. The sample-qualified input remains per sample.
++#[test]
++fn repeated_center_reads_share_one_interpolation() {
++    use crate::pipeline::testing::llvm_assemble_text;
++    let source = std::fs::read_to_string(engine_dir().join("multisample.ll")).expect("fixture");
++    let read = "%7 = shufflevector <2 x float> %1,";
++    let repeated = "%twice = fmul <2 x float> %1, %1\n  %7 = shufflevector <2 x float> %twice,";
++    let text = source.replacen(read, repeated, 1);
++    assert_ne!(text, source);
++    let bytes = match llvm_assemble_text(&text) {
++        Ok(bytes) => bytes,
++        Err(AssembleError::Missing(why)) => return eprintln!("SKIPPED: {why}"),
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as: {why}"),
++    };
++    let lib = Library::from_air(&bytes).expect("library");
++    let dev = Device::from_queries(description("lavapipe")).expect("device");
++    let pipeline = dev
++        .compile_render_pipeline(&render(&lib, SAMPLED, 4), &Budget::standard())
++        .expect("pipeline");
++    let ops = ext_insts(fragment_words(&pipeline));
++    assert_eq!(
++        ops.iter()
++            .filter(|&&op| op == INTERPOLATE_AT_OFFSET)
++            .count(),
++        1
++    );
++    validate(&pipeline, &dev, SAMPLED);
++}
++
++/// Reads in sibling branches cannot reuse one another's interpolation. An entry read,
++/// in contrast, dominates both branches. Keep explicit centers under sample shading.
++#[test]
++fn center_reads_are_shared_only_where_they_dominate() {
++    use crate::pipeline::testing::llvm_assemble_text;
++    for (entry_read, expected) in [(false, 2), (true, 1)] {
++        let mut source =
++            std::fs::read_to_string(engine_dir().join("multisample.ll")).expect("fixture");
++        let function = source
++            .find("define <4 x float> @multisample_sampled_varying(")
++            .expect("function");
++        let begin = function + source[function..].find('{').expect("body") + 1;
++        let end = begin + source[begin..].find("\n}").expect("end");
++        let predicate = if entry_read {
++            "%probe = extractelement <2 x float> %1, i64 0"
++        } else {
++            "%probe = extractelement <4 x float> %4, i64 0"
++        };
++        let body = format!(
++            r#"
++entry:
++  {predicate}
++  %condition = fcmp ogt float %probe, 0.000000e+00
++  br i1 %condition, label %left, label %right
++left:
++  %lhs = fadd <2 x float> %1, %1
++  br label %merge
++right:
++  %rhs = fmul <2 x float> %1, %1
++  br label %merge
++merge:
++  %chosen = phi <2 x float> [ %lhs, %left ], [ %rhs, %right ]
++  %wide = shufflevector <2 x float> %chosen, <2 x float> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
++  %result = fadd <4 x float> %wide, %4
++  ret <4 x float> %result"#
++        );
++        source.replace_range(begin..end, &body);
++        let bytes = match llvm_assemble_text(&source) {
++            Ok(bytes) => bytes,
++            Err(AssembleError::Missing(why)) => return eprintln!("SKIPPED: {why}"),
++            Err(AssembleError::Rejected(why)) => panic!("llvm-as: {why}"),
++        };
++        let lib = Library::from_air(&bytes).expect("library");
++        let dev = Device::from_queries(description("lavapipe")).expect("device");
++        let pipeline = dev
++            .compile_render_pipeline(&render(&lib, SAMPLED, 4), &Budget::standard())
++            .expect("pipeline");
++        assert_eq!(
++            ext_insts(fragment_words(&pipeline))
++                .iter()
++                .filter(|&&op| op == INTERPOLATE_AT_OFFSET)
++                .count(),
++            expected,
++            "entry_read={entry_read}"
++        );
++        validate(&pipeline, &dev, SAMPLED);
++    }
++}
++
+ /// A pixel-rate function of a multisampled pipeline reads its center varyings at the pixel center
+ /// too, where the device has the pixel form: Vulkan evaluates an undecorated input at an
+ /// implementation-defined position in the pixel, Metal at its center. `stage_io_fragment` at four
