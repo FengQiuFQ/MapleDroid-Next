@@ -688,15 +688,21 @@ public final class SetupActivity extends Activity {
 
     /**
      * The step before the start, where this device is below what iDroid recommends: less
-     * memory than the guide asks for, or iOS drawing on the CPU. Said once, before the first
-     * start, so that stutter and screens that do not draw right read as what to expect on
-     * this device rather than as bugs.
+     * memory than the guide asks for, or iOS drawing on the CPU. One framed card, its head
+     * the warning and its rows what to expect, so that stutter and screens that do not draw
+     * right read as this device's behaviour rather than as bugs.
      */
     private void notice() {
         title.setText(words(getText(R.string.notice_title)));
-        text(body, getText(R.string.notice_body), 16, WHITE);
-        if (memoryBelowRecommended()) item(R.string.device_memory, memoryText(), AMBER);
         Boolean cpu = cpuRendering();
+        LinearLayout card = ui.card(body, null, AMBER);
+        noticeHead(card);
+        if (Boolean.TRUE.equals(cpu))
+            ui.noteRow(card, getString(R.string.gpu_title), getString(R.string.notice_cpu));
+        if (memoryBelowRecommended())
+            ui.noteRow(card, getString(R.string.device_memory),
+                    getString(R.string.notice_memory, soldMemory() + " GB"));
+        ui.footer(card, getText(R.string.notice_expected));
         if (cpu == null) {
             // The GPU step was not gone through (a guide reopened with the firmware installed):
             // asked for here, a moment, then the step says all it has to or goes on.
@@ -706,11 +712,39 @@ public final class SetupActivity extends Activity {
             body.addView(spinner, wrap(dp(16)));
             text(body, getString(R.string.gpu_checking), 15, GREY);
             next.setEnabled(false);
-        } else {
-            if (cpu) item(R.string.gpu_title, getString(R.string.notice_cpu), AMBER);
-            text(body, getText(R.string.notice_expected), 15, AMBER);
         }
         next.setText(getString(R.string.notice_continue));
+    }
+
+    /** The notice card's head: the mark, what the device is below, and what that means. */
+    private void noticeHead(LinearLayout card) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.TOP);
+        row.setPadding(dp(16), dp(16), dp(16), dp(12));
+        TextView mark = new TextView(this);
+        mark.setText("!");
+        mark.setTextColor(AMBER);
+        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        mark.setTypeface(Typeface.DEFAULT_BOLD);
+        mark.setMinWidth(dp(28));
+        row.addView(mark);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(words(getText(R.string.notice_banner_title)));
+        t.setTextColor(WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        texts.addView(t);
+        TextView b = new TextView(this);
+        b.setText(words(getText(R.string.notice_banner_body)));
+        b.setTextColor(GREY);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setLineSpacing(0, 1.2f);
+        b.setPadding(0, dp(2), 0, 0);
+        texts.addView(b);
+        row.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        card.addView(row);
     }
 
     private void firstBoot() {

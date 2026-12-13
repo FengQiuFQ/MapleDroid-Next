@@ -112,9 +112,11 @@
     <string name="notification_title_install">Preparing the iOS firmware</string>
     <string name="firmware_delete">Delete the download</string>
 
-    <string name="notice_title">Before iOS starts</string>
-    <string name="notice_body">This device is below what iDroid recommends for iOS. iOS will start, but expect the following:</string>
-    <string name="notice_cpu">iOS draws on the processor instead of the GPU. Animations and scrolling will be slow or stutter, and some screens or apps may not draw correctly.</string>
+    <string name="notice_title">Expect a slow iPhone</string>
+    <string name="notice_banner_title">This device is below what iDroid recommends</string>
+    <string name="notice_banner_body">iOS will start and can be used, but it will be slow in places. That is expected on this device.</string>
+    <string name="notice_cpu">iOS draws on the processor instead of the GPU: animations and scrolling will stutter, and some screens or apps may not draw correctly.</string>
+    <string name="notice_memory">%1$s. 8 GB is recommended: apps may close when several are open, and Android may stop iOS when memory runs low.</string>
     <string name="notice_expected">These are expected on this device, not bugs. If you report a problem, mention the device\'s model and memory, so that a real bug can be told apart from them.</string>
     <string name="notice_continue">I understand</string>
 
