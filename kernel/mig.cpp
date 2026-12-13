@@ -865,7 +865,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         snprintf(maps_path, sizeof maps_path, "/proc/%d/maps", hp);
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          memobj::MapsReader reader(want, vm::kGuestLo, vm::kGuestHi);
+          memobj::MapsReader reader(want, vm::kGuestLo, vm::guest_hi());
           static thread_local char text[1 << 16];
           for (;;) {
             ssize_t got = read(fd, text, sizeof text);

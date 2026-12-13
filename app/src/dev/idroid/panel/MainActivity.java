@@ -40,6 +40,7 @@ public final class MainActivity extends Activity {
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
+    private MacExternalDisplay macExternal;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -58,6 +59,9 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
+        macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
+                macControls::handleKeyEvent);
+        macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
     }
@@ -562,6 +566,8 @@ public final class MainActivity extends Activity {
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
+            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
+            else BackgroundService.stop();
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
@@ -573,6 +579,7 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
+        if (macExternal != null) macExternal.start();
     }
 
     /**
@@ -604,6 +611,7 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (!Kernel.ended()) continue;
+                Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> panel.showFailure(  // unless a later boot took over
                         Device.current(app).words(app.getString(R.string.status_failed)).toString(),
@@ -679,6 +687,7 @@ public final class MainActivity extends Activity {
         if (sound != null) sound.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
+        if (macExternal != null) macExternal.stop();
         link = new PanelLink(panel, this);
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         panel.setLink(link);

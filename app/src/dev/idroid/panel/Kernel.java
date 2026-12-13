@@ -250,6 +250,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
+        BackgroundService.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -327,6 +328,7 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        BackgroundService.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
