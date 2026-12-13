@@ -32,7 +32,8 @@
     <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
     <string name="device_kernel_bad_pac">A kernel with the required PAC features was not found.</string>
     <string name="device_memory">Memory</string>
-    <string name="device_memory_ok">%1$s</string>
+    <string name="device_memory_supported">%1$s is supported. We recommend 8 GB.</string>
+    <string name="device_memory_experimental">Support for %1$s is experimental. Enable memory expansion if available. Android may stop iOS when memory runs low.</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>

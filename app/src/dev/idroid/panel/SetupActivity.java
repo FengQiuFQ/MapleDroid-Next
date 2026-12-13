@@ -294,14 +294,7 @@ public final class SetupActivity extends Activity {
                     Setup.kernelMinVersion(cpu.pauth));
         item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
-        long mem = Setup.totalMemory(this);
-        double gib = mem / (double) (1L << 30);
-        int sold = 32;  // as sold: the size the device's memory is sold as, above what the system reports
-        for (int g : new int[] {2, 3, 4, 6, 8, 10, 12, 16, 18, 20, 24}) if (g >= gib) { sold = g; break; }
-        String memText = sold + " GB";
-        boolean memOk = mem >= Setup.MEMORY_RECOMMENDED;
-        item(R.string.device_memory, getString(memOk ? R.string.device_memory_ok : R.string.device_memory_low, memText),
-                memOk ? GREEN : AMBER);
+        memory();
 
         // Enough for a download, or only for an IPSW already on the phone (amber), or neither.
         boolean storage = Setup.storageOk(this), storageLocal = Setup.storageOkLocal(this);
@@ -324,6 +317,29 @@ public final class SetupActivity extends Activity {
                 button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
         next.setEnabled(ok);
+    }
+
+    /** Memory is advisory. Android reports less than the capacity sold, so use the same
+     * rounded size for the check and its label. Only the iPhone has been tested at 6 GB. */
+    private void memory() {
+        long total = Setup.totalMemory(this);
+        int sold = 32;
+        for (int gb : new int[] {2, 3, 4, 6, 8, 10, 12, 16, 18, 20, 24}) {
+            if (total <= ((long) gb << 30)) {
+                sold = gb;
+                break;
+            }
+        }
+        String size = sold + " GB";
+        boolean phone = Device.current(this) == Device.PHONE;
+        if (sold >= 8) {
+            item(R.string.device_memory, size, GREEN);
+        } else if (phone && sold == 6) {
+            item(R.string.device_memory, getString(R.string.device_memory_supported, size), GREEN);
+        } else {
+            int warning = phone && sold == 4 ? R.string.device_memory_experimental : R.string.device_memory_low;
+            item(R.string.device_memory, getString(warning, size), AMBER);
+        }
     }
 
     private void gpu() {

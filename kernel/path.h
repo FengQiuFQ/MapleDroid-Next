@@ -5,10 +5,16 @@
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
 #include <cstddef>
+#include <cstring>
 
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
+
+// True when a guest path carries Darwin's "/.nofollow/" prefix (XNU CN_NOFOLLOW_ANY).
+inline bool has_nofollow_prefix(const char* guest) {
+  return guest && strncmp(guest, "/.nofollow/", 11) == 0;
+}
 
 void set_root(const char* host_root);
 const char* root();
@@ -33,18 +39,17 @@ void fork_child();
 // Resolves a guest path (relative to cwd or dirfd_guest_path if not null) to a host path.
 // follow_last: resolve a symbolic link in the last component. Returns 0 or a Darwin
 // errno (ELOOP, ENAMETOOLONG). A missing component is not an error here: the host call
-// on the result reports it. A path that begins "/.nofollow/" loses that prefix, and a
-// symbolic link anywhere on what is left is ELOOP, as XNU answers the same prefix
-// (RESOLVE_NOFOLLOW_ANY, vfs_lookup.c). nofollow, when given, says whether that happened,
-// so that the host call does not follow a link in the last component either - open(2)
-// with O_NOFOLLOW, stat(2)'s lstat - instead of resolving it.
-// no_link_anywhere, when true, is a lookup that may not pass through a symbolic link at
-// all (FSOPT_NOFOLLOW_ANY): one in the middle of the path is ELOOP, as XNU's namei answers.
+// on the result reports it. A path that begins "/.nofollow/" loses that prefix and forbids
+// traversing any symbolic link (ELOOP for intermediate links, and for the last component
+// when follow_last is true), matching XNU's lookup_check_for_resolve_prefix / CN_NOFOLLOW_ANY.
+// no_link_anywhere, when true, applies the same restriction for explicit flags such as
+// FSOPT_NOFOLLOW_ANY.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
-            const char* base_guest = nullptr, bool* nofollow = nullptr, bool no_link_anywhere = false);
+            const char* base_guest = nullptr, bool no_link_anywhere = false);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
-// a shared NetworkCache body. unlink_file follows unlink(2)'s return convention.
+// a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).
+// unlink_file follows unlink(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
 

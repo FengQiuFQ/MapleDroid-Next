@@ -99,33 +99,24 @@ void fork_child() {
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base, bool* nofollow, bool no_link_anywhere) {
+            const char* base, bool no_link_anywhere) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
-  if (nofollow) *nofollow = false;
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
-  // "/.nofollow/" is how the guest's own libraries ask for a path to be taken without
-  // passing through a symbolic link at all: the Files app hands the file it deletes to lstat
-  // and rename this way, and ArchiveService opens the folder it compresses this way. It is
-  // not a directory - the guest has none - and the firmware's libc passes the string to the
-  // system call as it stands, so on a device the kernel is what takes it off. Walking it as
-  // a component makes every such path ENOENT, which is just what the deletion and the
-  // compression failed with. XNU's lookup_check_for_resolve_prefix (vfs_lookup.c) reads it
-  // the same way and sets RESOLVE_NOFOLLOW_ANY, so a link anywhere on the path is ELOOP
-  // there and here; the calls that use the prefix do not follow a last component anyway
-  // (lstat, rename, unlink), and open(2) is told, so that it does not follow one either.
+  // "/.nofollow/" (XNU vfs_lookup.c lookup_check_for_resolve_prefix) strips the prefix
+  // and sets CN_NOFOLLOW_ANY: any symlink encountered during traversal fails with ELOOP
+  // (including the final component when follow_last is true), while calls that do not
+  // follow the final component (lstat, unlink, rename, open(O_SYMLINK), ...) still
+  // address a final symlink itself. Bare "/.nofollow/" resolves to "/".
   static constexpr char kNoFollow[] = "/.nofollow/";
   bool prefixed = false;
-  // The prefix is "/.nofollow/" of itself as well, which XNU takes too (it asks for len
-  // >= sizeof "/.nofollow/" and leaves the path after it, "/", to resolve: the root).
   if (plen >= sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
     memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
     pending[0] = '/';
     prefixed = true;
-    if (nofollow) *nofollow = true;
   }
   size_t olen;
   if (guest[0] == '/') {
@@ -194,8 +185,13 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 
 namespace {
 
+const char* webkit_cache_dir(const char* guest) {
+  if (const char* c = strstr(guest, "/NetworkCache/")) return c;
+  return strstr(guest, "/WebKitCache/");
+}
+
 bool network_cache_link(const char* src, const char* dst) {
-  const char* cache = strstr(src, "/NetworkCache/");
+  const char* cache = webkit_cache_dir(src + g_root_len);
   const char* blobs = cache ? strstr(cache, "/Blobs/") : nullptr;
   if (!blobs || strncmp(src, dst, blobs - src)) return false;
   std::string_view record(dst + (blobs - src));
@@ -241,7 +237,8 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || !network_cache_link(src, dst)) return error;
+  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/' || !network_cache_link(src, dst))
+    return error;
   struct stat st;
   if (!lstat(dst, &st)) return EEXIST;
   int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
@@ -252,8 +249,9 @@ int link_fallback(const char* src, const char* dst, int error) {
 }
 
 int unlink_file(const char* name) {
-  if (!strstr(name, "/NetworkCache/") || strncmp(name, g_root, g_root_len) ||
-      (!strstr(name, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
+  if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' ||
+      !webkit_cache_dir(name + g_root_len) ||
+      (!strstr(name + g_root_len, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
     return unlink(name);
   char body[kMax];
   if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);

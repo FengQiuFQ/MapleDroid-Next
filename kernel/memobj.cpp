@@ -887,7 +887,7 @@ namespace {
 bool host_region(uint64_t at, Region* out) {
   const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  MapsReader reader(at, vm::kGuestLo, vm::kGuestHi);
+  MapsReader reader(at, vm::kGuestLo, vm::guest_hi());
   bool found = false;
   for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
     found = reader.take(g_maps_chunk, static_cast<size_t>(got));

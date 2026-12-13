@@ -139,17 +139,15 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_blksize = 4096;
 }
 
-// Resolves (dirfd, path) to a host path. nofollow, when given, says the path carried the
-// guest's "/.nofollow/" prefix: its last component is not to be followed, and the host
-// call has to be told that itself, not only the resolver.
-int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, bool* nofollow = nullptr) {
+// Resolves (dirfd, path) to a host path.
+int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
   if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(gpth, follow, host_out, nullptr, nullptr, nofollow);
+    return path::resolve(gpth, follow, host_out);
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
-  return path::resolve(gpth, follow, host_out, nullptr, base, nofollow);
+  return path::resolve(gpth, follow, host_out, nullptr, base);
 }
 
 Sys open_camera(int flags, uint8_t stream) {
@@ -219,14 +217,15 @@ Sys open_haptic(int flags) {
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+  const char* gpth = gstr(p);
+  if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  bool nofollow = false;
-  if (int e = at_path(dirfd, p, follow, host_path, &nofollow)) return Sys::fail(e);
+  if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
-  // "/.nofollow/" asks for the last component not to be followed. Leaving it to the
-  // resolver is not enough: open(2) would look at the link itself and follow it.
-  if (nofollow) lflags |= O_NOFOLLOW;
+  // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
+  // final component to a symlink after path::resolve() cannot open or truncate its target.
+  if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
   if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
       d::is_macos_sealed_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
@@ -300,16 +299,25 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   return host(fd);
 }
 
-// Whether the caller may reach a file as it is, by the guest's owner and mode of it. The
-// symlink-oriented calls use it where the host call cannot be told not to follow the link,
-// as Android's faccessat cannot. Returns 0 or a Darwin errno.
-int access_guest(const char* host_path, int mode) {
+// Checks access against the guest's virtualized owner and mode (set_guest_mode widens host
+// owner bits while keeping the narrower guest mode in an xattr). Returns 0 or a Darwin errno.
+int access_guest(const char* host_path, int mode, bool use_effective) {
   struct stat st;
-  if (lstat(host_path, &st) != 0) return d::err(errno);
-  d::apply_guest_mode(st, host_path, -1, false);
+  if (stat(host_path, &st) != 0) return d::err(errno);
+  if (mode == F_OK) return 0;
+  if (access(host_path, mode) != 0) {
+    int e = d::err(errno);
+    if (e != d::EACCES_) return e;
+  }
+  d::apply_guest_mode(st, host_path, -1, true);
   const proc::Cred& cr = proc::cred();
-  if (cr.euid == 0) return 0;
-  const int shift = st.st_uid == cr.euid ? 6 : st.st_gid == cr.egid ? 3 : 0;
+  const uint32_t uid = use_effective ? cr.euid : cr.ruid;
+  const uint32_t gid = use_effective ? cr.egid : cr.rgid;
+  if (uid == 0) {
+    if ((mode & X_OK) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) return d::EACCES_;
+    return 0;
+  }
+  const int shift = st.st_uid == uid ? 6 : st.st_gid == gid ? 3 : 0;
   const uint32_t bits = (static_cast<uint32_t>(st.st_mode) >> shift) & 7;
   if ((mode & R_OK) && !(bits & 4)) return d::EACCES_;
   if ((mode & W_OK) && !(bits & 2)) return d::EACCES_;
@@ -369,7 +377,11 @@ Sys do_mmap(const uint64_t* a) {
   bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
-  if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
+  // Only large sparse anonymous reservations (e.g. WebKit's 128 GiB Gigacage) need
+  // MAP_NORESERVE to bypass Linux overcommit; setting it on small stacks/heaps lets
+  // mprotect(PROT_NONE) guard pages merge their anon_vma into reserve_all()'s giant
+  // PROT_NONE|MAP_NORESERVE VMA, which slows down fork().
+  if ((flags & d::MAP_NORESERVE_) || (anon && !shared && len >= (256ull << 20))) lflags |= MAP_NORESERVE;
   memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
   // cache or the executable, which the loader rewrites) gets the loader's rewrite too: its inline
@@ -1375,10 +1387,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      bool nofollow = false;
-      if (int e = path::resolve(gstr(a[0]), follow, hp, nullptr, nullptr, &nofollow)) return Sys::fail(e);
-      // The prefix asks for the link itself; stat(2) is the call that does not follow one.
-      if (nofollow) follow = false;
+      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
       Sys r = do_stat(hp, follow, a[1]);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
@@ -1392,16 +1401,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
-      bool nofollow = false;
-      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp, &nofollow)) return Sys::fail(e);
-      if (nofollow) follow = false;  // the prefix asks for the link itself
+      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp)) return Sys::fail(e);
       return do_stat(hp, follow, a[2]);
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
-      bool nofollow = false;
-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp, nullptr, nullptr, &nofollow)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp, &nofollow);
+      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
+                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
       if (e) return Sys::fail(e);
       bool raw;
       uint32_t rdev;
@@ -1411,12 +1417,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
-      // "/.nofollow/" asks about the link itself: access(2) would answer for its target.
-      // faccessat with AT_SYMLINK_NOFOLLOW is not the way there: Android's C library refuses
-      // that combination with EINVAL, which would fail every such call. The link's own owner
-      // and mode are read instead, and the question answered from them.
-      if (nofollow) return Sys::fail(access_guest(hp, amode));
-      return host(access(hp, amode));
+      const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
+      int r = access_guest(hp, amode, use_eff);
+      return r ? Sys::fail(r) : Sys::ok();
     }
     case B_access_extended: {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -1436,15 +1439,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (off) name = reinterpret_cast<const char*>(base + off);
         int32_t res = d::EINVAL_;
         char hp[path::kMax];
-        bool nofollow = false;
-        if (name && !(res = path::resolve(name, true, hp, nullptr, nullptr, &nofollow))) {
+        if (name && !(res = path::resolve(name, true, hp))) {
           int mode = 0;
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
           if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
-          else if (nofollow) res = access_guest(hp, mode);
-          else res = access(hp, mode) == 0 ? 0 : d::err(errno);
+          else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
       }
