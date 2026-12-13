@@ -32,6 +32,7 @@
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "scaler.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -3054,6 +3055,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
         }
+      } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
+        out.ret = scaler::method(selector, inband);
+        if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
         // Notification registrations (surface events for this client): accepted, never
         // fired.
