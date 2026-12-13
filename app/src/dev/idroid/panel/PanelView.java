@@ -941,8 +941,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- touches ----
 
+    // Android 12 and 13 keep the last MOVE's velocity on UP. Apply the tracker's
+    // stopped-pointer timeout at lift, too.
+    private static final long POINTER_STOPPED_MS = 40;
     private VelocityTracker velocity;
     private float startX, startY;
+    private long lastMoveAt;
 
     private void endFling() {
         DisplayLink.fling(this, false);
@@ -960,16 +964,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             velocity = VelocityTracker.obtain();
             startX = e.getX();
             startY = e.getY();
+            lastMoveAt = -1;
         } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
             endFling();
         }
         if (velocity == null) return;
         velocity.addMovement(e);
-        if (action == MotionEvent.ACTION_UP) {
+        if (action == MotionEvent.ACTION_MOVE) {
+            lastMoveAt = e.getEventTime();
+        } else if (action == MotionEvent.ACTION_UP) {
             ViewConfiguration config = ViewConfiguration.get(getContext());
             velocity.computeCurrentVelocity(1000);
             double speed = Math.hypot(velocity.getXVelocity(), velocity.getYVelocity());
-            if (speed >= config.getScaledMinimumFlingVelocity()
+            if (lastMoveAt >= 0 && e.getEventTime() - lastMoveAt <= POINTER_STOPPED_MS
+                    && speed >= config.getScaledMinimumFlingVelocity()
                     && Math.hypot(e.getX() - startX, e.getY() - startY) > config.getScaledTouchSlop())
                 DisplayLink.fling(this, true);
             velocity.recycle();
