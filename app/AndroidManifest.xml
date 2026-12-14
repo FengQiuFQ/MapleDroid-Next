@@ -61,6 +61,11 @@
             android:exported="false"
             android:theme="@style/Theme.Idroid"
             android:screenOrientation="portrait" />
+        <provider
+            android:name=".ClipShareProvider"
+            android:authorities="dev.idroid.panel.documents"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

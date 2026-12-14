@@ -4,4 +4,12 @@
     <string name="bt_audio_detail">仅连接一个 A2DP 或 LE 媒体设备时优先使用。其他情况跟随 Android，可能从扬声器播放。</string>
     <string name="bt_pair">前往 Android 设置配对蓝牙设备</string>
     <string name="bt_unavailable">无法打开蓝牙设置</string>
+    <string name="clip_files">共享 iPhone 文件</string>
+    <string name="clip_files_detail">更新并打开一次 iDroid Clip，在“文件”中使用它的文件夹。兼容设备可通过快速分享发送到隔空投送，也可选系统提供的蓝牙。单个文件限 64 MiB。</string>
+    <string name="clip_out">从 iDroid Clip 共享文件</string>
+    <string name="clip_in">从 Android 导入文件到 iDroid Clip</string>
+    <string name="clip_busy">正在传输文件</string>
+    <string name="clip_empty">请先在 iDroid Clip 文件夹中存入文件</string>
+    <string name="clip_received">已复制到 iDroid Clip</string>
+    <string name="clip_file_failed">请先打开新版 iDroid Clip，检查文件名、大小和剩余空间。同名文件不会覆盖。</string>
 </resources>

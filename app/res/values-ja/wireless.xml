@@ -4,4 +4,12 @@
     <string name="bt_audio_detail">A2DP または LE のメディア出力が 1 台のとき優先します。それ以外は Android に従い、スピーカーから再生されることがあります。</string>
     <string name="bt_pair">Android の設定で Bluetooth デバイスをペアリング</string>
     <string name="bt_unavailable">Bluetooth 設定を開けません</string>
+    <string name="clip_files">iPhone のファイル共有</string>
+    <string name="clip_files_detail">更新後の iDroid Clip を一度開き、ファイル内の同名フォルダを使います。対応端末ではクイック共有で AirDrop に送信できます。Bluetooth は表示される場合のみ選択できます。1 ファイル 64 MiB まで。</string>
+    <string name="clip_out">iDroid Clip から共有</string>
+    <string name="clip_in">Android のファイルを iDroid Clip にコピー</string>
+    <string name="clip_busy">転送中です</string>
+    <string name="clip_empty">iDroid Clip フォルダにファイルを保存してください</string>
+    <string name="clip_received">iDroid Clip にコピーしました</string>
+    <string name="clip_file_failed">最新版の iDroid Clip を開き、名前、サイズ、空き容量を確認してください。同名のファイルは上書きしません。</string>
 </resources>

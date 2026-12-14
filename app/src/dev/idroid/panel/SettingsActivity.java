@@ -60,6 +60,7 @@ public final class SettingsActivity extends Activity {
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
+        ClipShare.picked(this, request, result, data);
     }
 
     @Override
@@ -296,6 +297,7 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            row(guest, getString(R.string.clip_files), getString(R.string.clip_files_detail), v -> ClipShare.menu(this));
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);
