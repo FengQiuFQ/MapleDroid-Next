@@ -12,9 +12,9 @@ runtime, hardware requirements, implementation status and same-device results.
 | --- | --- | --- |
 | Fling pacing | [#1315](https://github.com/tiann/iDroid/pull/1315) | Already upstream |
 | Drag to fling | [#1616](https://github.com/tiann/iDroid/pull/1616) | Preserve the pending commit for a live, matched-rate drag |
-| Collection | [#1663](https://github.com/tiann/iDroid/pull/1663) | Stream mapping names and abandon an incomplete scan |
-| Fragment interpolation | [#1465](https://github.com/tiann/iDroid/pull/1465) | Reuse repeated centered interpolations, patch 0045 |
-| Attachment reads | [Marne404, #1613](https://github.com/tiann/iDroid/pull/1613/commits/47687637b280054d3b12d20c7c49cc20f8fb0c67) | Restrict rasterization order and keep the barriers, renumbered to 0046 |
+| Collection | [#1663](https://github.com/tiann/iDroid/pull/1663) | Merged upstream as `1c8ddef`; no remaining Next diff in `kernel/memobj.cpp` |
+| Fragment interpolation | [#1465](https://github.com/tiann/iDroid/pull/1465) | Reuse repeated centered interpolations, now patch 0046 |
+| Attachment reads | [Marne404, #1613](https://github.com/tiann/iDroid/pull/1613/commits/47687637b280054d3b12d20c7c49cc20f8fb0c67) | Restrict rasterization order and keep the barriers, now patch 0047 |
 | IPA diagnostics | `3c49ee3` | Localized explanations for incomplete, incompatible and encrypted packages |
 | Location | [ash-iir and wwrrj, #888](https://github.com/tiann/iDroid/pull/888) | Preserve the upstream CPU sysctl number and check IDs for collisions |
 | Guest refresh | `b67ece8` | Offer an explicit 120 Hz cap while preserving Auto |
@@ -22,28 +22,38 @@ runtime, hardware requirements, implementation status and same-device results.
 
 ## Verified builds
 
-`0ac1f3a8` (upstream `6f9b268`) and `8a012c82` (upstream `4f79795`) both booted
-an existing iOS installation on the vivo V2505A. The second in-place update
-retained the Android UID, guest data and 120 Hz preference. The test package
+`0ac1f3a8` (upstream `6f9b268`), `8a012c82` (`4f79795`) and `4b2f6114`
+(`8141997`) booted an existing iOS installation on the vivo V2505A. In-place
+updates retained the Android UID, guest data and 120 Hz preference. The test package
 uses an isolated app ID and display socket. The Android app, kernel, display,
 GPU host, Vulkan runtime and fwprep were built locally. Guest components and
 bundled driver assets came from the `7b0bd28` CI package, with the location
-helper from the `3f99823` build of #888. Test APK SHA-256 values follow.
+helper from the `3f99823` build of #888. These are Snapdragon test packages, not general release
+artifacts. In particular, the last one uses the existing driver assets, not a
+new build of the optional PanVK stack. Test APK SHA-256 values follow.
 
 ```text
 0ac1f3a8  abbaf1f2b310abbaa43b7d932a1729ca661b87e86c9fdf1143fc4af77f7ed8d4
 8a012c82  f4523b12b20314c2bdcb9cd247740d10e5fd6b3c5c4a961bdf7b1ce4491816e7
+4b2f6114  d170a68323c6265466f1614fa40efb542203af357c932c0d5e31581737bd80cc
 ```
 
-- Replayed 46 metal2vulkan and 25 reims-vgpu patches. Checked APK signatures,
+- Replayed 46 metal2vulkan patches (47 after #1650) and 25 reims-vgpu patches. Checked APK signatures,
   ZIP integrity and 16 KiB ELF load alignment with NDK r29. Ten interpolation
   and pull-model tests and 14 desktop GPU rendering checks passed. Khronos
   validation layers and the native macOS Metal checks were unavailable here.
 - The initial device checks passed `memobjtest` (64), `regiontest`, `plainformtest`,
   `torchtest`, `sensorstest` (7) and nine selected fwprep tests. After #235,
   `wifitest`, `socktest`, `iokittest`, `torchtest`, `sensorstest`, 12 selected
-  fwprep tests and eight Java test programs passed. The previous and new APKs
+  fwprep tests and eight Java test programs passed. The first two APKs
   have identical display and GPU binaries.
+- `4b2f6114` includes upstream #1650 as 0045. Replaying 0047 preserved both
+  `in_place_unflagged` and the new `bind_graphics(&self.core, pipeline)` call.
+  Rebuilt the host, release runtime, helper, kernel and APK. Repeated the 10 + 14
+  GPU checks and eight Java tests. All ten Android host suites passed: `msgtest`,
+  `regiontest`, `iokittest`, `iosurfacetest`, `memobjtest` (64), `sensorstest`,
+  `wifitest`, `torchtest`, `socktest` and `plainformtest`. The root shell skipped
+  one permission case. All 15 selected fwprep tests passed as the app UID.
 - A real location fix reached ikernel. With Android Wi-Fi off, the guest bridge
   reported off and idle with an effective IPv4 address. Check location in a guest
   app, permission withdrawal, live Wi-Fi handover, Music and the Store separately.
@@ -88,7 +98,7 @@ three inertia metrics from the repository root with Python 3, run
 ```sh
 cd docs/maple-next/cadence
 python3 -B -m unittest test_cadence
-python3 -B cadence.py next-144-steps.csv next-120-steps.csv
+python3 -B cadence.py next-144-steps.csv next-120-steps.csv next-4b2f6114-steps.csv
 ```
 
 At `0ac1f3a8`, five fixed-rate swipes had zero jumps in 250 centers, two holds
@@ -97,6 +107,21 @@ excluded. At `8a012c82`, six swipes without video showed 355 unique presentation
 timestamps over six 500 ms windows. Content repeats require video to detect.
 Outside this window a return to the top at 120 Hz on `b67ece8` had a 92 ms
 video gap and a matching 91.35 ms panel gap near release +644 ms.
+
+The `4b2f6114` recording passed the fixed-rate check on all six swipes. It had
+0/300 jumps, 4/360 held slots, 1.767% error and estimated onset of 53.35 ms
+median (63.7 ms P90). On one return toward the title, both streams still show
+a gap of about 42 ms. Check individual tails even when aggregate cadence looks
+good. Thermal status was 2, compared with 1 for the preceding recordings.
+
+For rapid reversals on `4b2f6114`, the 12-swipe sequence below at thermal
+status 1 produced 11 direction changes on a fixed 120 Hz panel. Estimated
+DOWN to first opposite movement was 56.8 ms median and 62.9 ms P90. The gap
+from last old to first new motion was 34.1 ms median and 42.4 ms P90. All
+22 endpoints were within 1 ms of a panel timestamp after clock alignment.
+Exclude idle recorder lead-in and tail when checking the clock: across the
+562 samples from first command start to last command end +100 ms the median
+and P95 distances to the nearest presentation were 0.22 and 0.98 ms.
 
 ### App launch and switching
 
@@ -111,6 +136,7 @@ cold vs warm process residency still need independent confirmation.
 | --- | --- | ---: |
 | `0ac1f3a8` | 453.9, 408.4, 406.2 | 408.4 |
 | `8a012c82` | 439.8, 417.4, 449.0 | 439.8 |
+| `4b2f6114` | 439.1, 447.8, 410.4 | 439.1 |
 
 The first attempt after #235 ran at 60 Hz and the page detector missed the
 changed row layout. Exclude it. The new detector checks the shifted General
@@ -120,19 +146,20 @@ small samples use separate sessions. The difference cannot isolate #235.
 For each gesture, deduplicate panel timestamps and take the largest adjacent
 interval from command start through 150 ms after command completion. The longer
 window ends 1200 ms after completion and may include idle time. A dash means
-fewer than two presentations. Both runs were at thermal status 1.
+fewer than two presentations. The first two builds ran at thermal status 1, the third at 2.
 
-| Action | `0ac1f3a8` short / long (ms) | `8a012c82` short / long (ms) |
-| --- | ---: | ---: |
-| Enter switcher | 58.15 / 58.15 | 91.34 / 91.34 |
-| Swipe left | 8.31 / 33.22 | 16.61 / 49.83 |
-| Swipe right | 16.61 / 33.22 | 16.61 / 49.83 |
-| Tap Settings card | 24.92 / 24.92 | — / 41.53 |
-| First shade pull in the sequence | 174.34 / 273.88 | 174.35 / 174.35 |
-| First close | 91.33 / 91.33 | 33.20 / 41.50 |
+| Action | `0ac1f3a8` short / long (ms) | `8a012c82` short / long (ms) | `4b2f6114` short / long (ms) |
+| --- | ---: | ---: | ---: |
+| Enter switcher | 58.15 / 58.15 | 91.34 / 91.34 | 74.73 / 74.73 |
+| Swipe left | 8.31 / 33.22 | 16.61 / 49.83 | 16.60 / 33.21 |
+| Swipe right | 16.61 / 33.22 | 16.61 / 49.83 | 8.31 / 33.22 |
+| Tap Settings card | 24.92 / 24.92 | — / 41.53 | 24.92 / 24.92 |
+| First shade pull in the sequence | 174.34 / 273.88 | 174.35 / 174.35 | 182.64 / 182.64 |
+| First close | 91.33 / 91.33 | 33.20 / 41.50 | 24.90 / 41.50 |
 
 At `8a012c82`, card selection took 120.2 ms to the first presentation and
-153.5 ms to start a sequence of ten with gaps ≤20 ms. Recheck this with actual
+153.5 ms to start a sequence of ten with gaps ≤20 ms. At `4b2f6114` the same
+proxies were 124.7 and 149.6 ms. Recheck this with actual
 input events and visible content before comparing against the 80 ms target.
 
 ### Notification shade
@@ -140,7 +167,9 @@ input events and visible content before comparing against the 80 ms target.
 The three `8a012c82` pulls without GPU tracing had short-window maxima of
 174.35, 41.52 and 149.49 ms. Closes measured 33.20, 24.90 and 24.91 ms. On
 `0ac1f3a8` two further untraced pulls at thermal status 0 reached 116.19 and
-107.96 ms. No notification images were recorded.
+107.96 ms. On `4b2f6114`, short-window pulls reached 182.64, 132.85 and 58.11 ms,
+with 3, 2 and 1 gaps above 50 ms respectively. The three closes peaked at
+24.90, 41.50 and 33.22 ms. No notification images were recorded.
 
 For attribution only, restart `0ac1f3a8` with [draw summaries and trip logging](../../gpu/README.md#finding-out-what-happens)
 and a short `REIMS_VGPU_TRACE` capture. Align the RAW and MONOTONIC clocks with
@@ -159,6 +188,30 @@ The input command can start before actual contact. Measure true DOWN, guest
 submission and CPU waits before assigning this time. Check the head of the
 animation separately from steady-state wallpaper cost. The latter already
 consumes most of the 8.33 ms budget. Diagnostic logging can add overhead.
+
+### Native interpolation experiment (not enabled)
+
+One experimental APK based on `8a012c82` replaced only the Vulkan runtime.
+An opt-in switch allowed native interpolation on the measured Qualcomm driver
+for eligible 2× MSAA fragment shaders, with a separate cache. Explicit sample,
+centroid and mixed interfaces kept the normal path. Use the same wallpaper,
+`--trace`, a restart before each block and three pull/close pairs per block.
+A uses explicit center reads with reuse. B permits native interpolation.
+
+| Block | Thermal status on repeats | Median Mercury GPU ms per repeat pull | Median panel gap ms per pull | Maximum panel gap ms per pull |
+| --- | ---: | --- | --- | --- |
+| A1 | 1 | 7.00, 6.95 | 16.60, 16.60 | 166.12, 224.24 |
+| B1 | 2 | 1.50, 1.50 | 8.30, 8.30 | 149.50, 74.75 |
+| B2 | 2 | 2.00, 1.90 | 12.45, 8.30 | 224.19, 190.99 |
+| A2 | 1 | 6.90, 7.00 | 16.60, 16.60 | 58.12, 132.88 |
+
+Each first pull crossed 60 → 120 Hz and was excluded from repeat measurements. A cooling
+limit interrupted the series after B2. The same experimental APK was reinstalled
+after cooling for A2. Across repeats, the median full-size wallpaper command
+fell from 7.0 ms (270 commands) to 1.8 ms (338). The number of short-window
+panel gaps over 50 ms was 4 vs 8. The thermal imbalance prevents an end-to-end
+claim. Retain the default pending a matched-temperature comparison, precision
+checks at edges, and first-pull profiling. The shipped APK excludes the switch.
 
 ### Earlier FrameLab experiments
 
@@ -235,6 +288,17 @@ for test in ScrollPacingTest InstallHistoryTest PhoneDisplayTest NetworkReportTe
 done
 ```
 
+## Next tests
+
+1. Separate input dispatch, first guest composition and texture creation during
+   the initial shade gap. Profile subsequent GPU work under matched heat.
+2. Measure warm and cold Settings separately with a verified process lifetime,
+   first interactive content, and the 13-request pipeline burst. Recheck rapid
+   reversals and the title transition against the same build without recording.
+3. Compare the first and last windows of a 30-minute run. Repeat with official
+   iDroid and a compatible reference at matched quality before claiming parity.
+   Check guest location, Music and Store functionality as separate end-to-end tasks.
+
 ## Reference implementations
 
 ASoftware documents [72–76 FPS at native size and 92–96 FPS with reduced rendering](https://github.com/alpersamur3/asoft-hosted/blob/1fdda34971a6e85e234e20c5048365165d9d9fed/engine/runtime/xnuhost/src/config.c#L611-L623)
@@ -245,7 +309,7 @@ needs a matched-duration comparison. Keep the AHardwareBuffer path for the Andro
 app and measure the queue, GPU, fence and panel stages separately.
 
 The [ASoftware app documentation](https://github.com/FengQiuFQ/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L174-L182)
-records catalog browsing and lists sign-in, downloads and purchases as unavailable.
+records catalog browsing. The [limitations](https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L108-L109) include sign-in, downloads and purchases.
 For Next, check DNS, HTTPS, anonymous catalog access, normal download, installation
 and first launch as separate steps. Test local IPA import with a developer-provided
 build. A local import gives no evidence about a store download.
