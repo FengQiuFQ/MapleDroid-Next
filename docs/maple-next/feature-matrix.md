@@ -43,17 +43,46 @@ pending result means there is no same-phone end-to-end pass in this run.
 
 | Priority and feature | Reference and requirements | Next path and gap | V2505A observation and next check |
 | --- | --- | --- | --- |
-| P1 · Wi-Fi and Bonjour | [Overlay][overlay] uses a virtual network. OneiOS [Wi-Fi][wifi] can use supported real hardware. | [WifiLink](../../app/src/dev/idroid/panel/WifiLink.java) reports state to [en0](../../kernel/wifi.cpp). The [DNS daemon](../../guest/dns/idroid-dns.c) resolves names. | `8a012c82` observed Android Wi-Fi off and idle with an effective IPv4 address. The bridge tests passed. Verify association, handover and Bonjour discovery separately. |
-| P1 · Bluetooth and AirDrop | OneiOS [S24 Ultra report][one] and [AWDL][awdl] require BLE, compatible Wi-Fi and peer support. [ASoftware overlay][overlay] excludes direct Bluetooth HAL access. Its [Wi-Fi driver][awdl-settings] rejects AWDL settings. | Guest sharing UI, Android sharing and peer-to-peer guest transfers have separate acceptance criteria. | Pending. Test discovery, consent and file checksum in both directions with a compatible peer. Record which system performed the transfer. |
+| P1 · Wi-Fi and Bonjour | [Overlay][overlay] uses a virtual network. OneiOS [Wi-Fi][wifi] can use supported real hardware. | [WifiLink](../../app/src/dev/idroid/panel/WifiLink.java) reports state to [en0](../../kernel/wifi.cpp). The [DNS daemon](../../guest/dns/idroid-dns.c) resolves names. [IPv4 socket options](../../kernel/bsd_net.cpp) now translate multicast interface, TTL, loop, join and leave. Android Wi-Fi filtering and guest discovery still require a handset. | `8a012c82` observed Android Wi-Fi off and idle with an effective IPv4 address. The bridge tests passed. Verify association, handover and Bonjour discovery separately. |
+| P1 · Bluetooth and AirDrop | OneiOS [S24 Ultra report][one] and [AWDL][awdl] require BLE, compatible Wi-Fi and peer support. [ASoftware overlay][overlay] excludes direct Bluetooth HAL access. Its [Wi-Fi driver][awdl-settings] rejects AWDL settings. | [Clip documents](#clip-documents-and-bluetooth) use Android sharing. Bluetooth pairing remains in Android. Guest HCI, BLE discovery and AWDL are open. | Pending. Test discovery, consent and file checksum in both directions with a compatible peer. Record which system performed the transfer. |
 | P1 · AirPlay | [OneiOS][one] reports TV mirroring. Requires discovery, negotiation, video encoding and a receiver. | Confirm a usable local service path and encoder. | Pending. Check video, audio, disconnect and reconnect on a test TV. |
-| P1 · Local files and clipboard | [ASoftware][ipa] imports packages. Track [file selection][files] and [share extensions][share] upstream. | [Text clipboard](../../app/src/dev/idroid/panel/GuestClipboard.java), IPA input and log export exist. | Pending. Round-trip test text, a small document and a canceled transfer independently. |
+| P1 · Local files and clipboard | [ASoftware][ipa] imports packages. Track [file selection][files] and [share extensions][share] upstream. | [Text clipboard](../../app/src/dev/idroid/panel/GuestClipboard.java), IPA input, log export and single-document exchange through iDroid Clip exist. | Pending. Round-trip test text, a small document and a canceled transfer independently. |
 | P1 · HEVC | OneiOS [encoder][encode] and [decoder][decode] use MediaCodec. Playback still has [reported limitations][limits]. | Check format negotiation, hardware path, timestamps and frame loss separately for encode and decode. | Pending. Use a local clip and verify decoded frames, audio sync and seek behavior. |
-| P1 · Audio and haptics | [Overlay bridge set][bridges] includes both. | [Audio](../../app/src/dev/idroid/panel/AudioLink.java) and [haptics](../../app/src/dev/idroid/panel/HapticLink.java) are present. | Speaker initialization observed. Verify playback, route changes, vibration cancellation and duplicate pulses. |
-| P1 · Battery and brightness | Overlay exposes battery and window brightness. OneiOS [light sensor][light] can drive automatic brightness. | [BatteryLink](../../app/src/dev/idroid/panel/BatteryLink.java) and [window policy](../../app/src/dev/idroid/panel/WindowBrightness.java). | Pending. Compare charging state, manual brightness, ambient response and background restoration. |
+| P1 · Audio and haptics | [Overlay bridge set][bridges] includes both. | [Audio](../../app/src/dev/idroid/panel/AudioLink.java) and [haptics](../../app/src/dev/idroid/panel/HapticLink.java) and optional Bluetooth media routing. Verify the actual sink after reconnect. | Speaker initialization observed. Verify playback, route changes, vibration cancellation and duplicate pulses. |
+| P1 · Battery and brightness | Overlay exposes battery and window brightness. OneiOS [light sensor][light] can drive automatic brightness. | [BatteryLink](../../app/src/dev/idroid/panel/BatteryLink.java) and [window policy](../../app/src/dev/idroid/panel/WindowBrightness.java) with an optional foreground ambient light listener. No global setting changes. | Pending. Compare charging state, manual brightness, ambient response and background restoration. |
 | P1 · Camera, torch and motion | [OneiOS camera][camera] reports preview issues. Android app access requires camera permission and available hardware. | [Camera2 provider](../../guest/camera/README.md), [torch](../../app/src/dev/idroid/panel/TorchLink.java) and [motion](../../app/src/dev/idroid/panel/MotionSensors.java). | Torch host test passed. Verify real toggles, preview, capture, rotation, sensor axes and resource release. |
-| P2 · Pen, keyboard and buttons | OneiOS [pen path][pen] requires a pressure-sensitive digitizer. [Input][input] also handles keys. | Check pressure and hover independently of finger events. Preserve Android navigation. | Pending. Test the onscreen keyboard and volume keys. Mark absent hardware separately. |
+| P2 · Pen, keyboard and buttons | OneiOS [pen path][pen] requires a pressure-sensitive digitizer. [Input][input] also handles keys. | Optional [iPad stylus pressure](../../app/src/dev/idroid/panel/PenContact.java) uses the existing touch child with a tip value. Check UIKit separately. No hover, barrel buttons or Pencil pairing. | Pending. Test the onscreen keyboard and volume keys. Mark absent hardware separately. |
 | P2 · Cellular, calls, SMS and hotspot | [OneiOS cellular][cell] is experimental, board and firmware specific. [Hotspot][hotspot] is incomplete. | Android-provided connectivity is distinct from direct modem control. No native telephony parity established. | Pending. Separate data, voice, messages and tethering. Record unavailable hardware and permissions explicitly. |
 | P1 · Return to Android | [OneiOS recovery][return] restores services after takeover. | Next runs within an Android app. Exercise background, resume and clean shutdown. | Returned to the launcher between test builds. Check audio focus, screen brightness and a subsequent boot. |
+
+### Clip documents and Bluetooth
+
+Use matching panel, kernel and Clip builds. In phone settings open the file
+sharing row, install the updated iDroid Clip (1.1) and launch it once. Use a
+disposable test document. The guest Files app should expose the Clip folder.
+
+1. Put one file at the top level of Clip in Files. Choose it in the panel,
+   then pick a target on the [Android sharesheet](https://developer.android.com/training/sharing/send).
+   A read-only snapshot can be opened for ten minutes. Cancel once and verify
+   the original remains unchanged. No guest directory is granted to a recipient.
+2. If the host supports [Quick Share with AirDrop](https://support.google.com/android/answer/9286773?hl=en),
+   test an Apple peer with both users present. Also test a Bluetooth transfer
+   if the system offers it. Confirm receipt and compare hashes at the destination.
+   Opening the chooser does not establish a successful transfer.
+3. In reverse, accept a file in Android, pick it for import and open it in
+   Clip's folder in Files. Verify the hash, a name collision and cancellation.
+   Limit one regular file to 64 MiB. No automatic import or overwrite.
+4. Pair a headset in Android. Enable the media preference and test play,
+   unplug, reconnect and two simultaneous outputs. Only a single available
+   A2DP or LE media sink is requested. Android may choose a different route,
+   including the speaker. No call audio is requested.
+
+These paths require no root or direct controller access. They leave guest
+Bluetooth pairing and native AirDrop unresolved. Neither a Wi-Fi association
+nor a multicast socket establishes an AWDL link. The [OneiOS Bluetooth driver](https://github.com/akshaynexus/OneiOS/tree/c801314e0f97ca7f1fbd4cc4446667c5462ecf19/drivers/bluetooth)
+and [AWDL stack](https://github.com/akshaynexus/OneiOS/tree/c801314e0f97ca7f1fbd4cc4446667c5462ecf19/drivers/net/awdl)
+are hardware references. No same-device end-to-end results are available yet.
+
 
 [android]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L237-L254
 [service]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedService.java#L443-L482
