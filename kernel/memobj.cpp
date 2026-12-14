@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "entry_maps.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "log.h"
@@ -306,8 +307,6 @@ void collect() {
   memset(mapped, 0, sizeof mapped);
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
-  static thread_local char chunk[64 << 10];
-  static thread_local char line[1024];
   bool complete = true;
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
@@ -318,29 +317,7 @@ void collect() {
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    size_t ll = 0;
-    ssize_t got;
-    while ((got = read(fd, chunk, sizeof chunk)) > 0) {
-      for (ssize_t j = 0; j < got; ++j) {
-        if (chunk[j] != '\n') {
-          if (ll < sizeof line - 1) line[ll++] = chunk[j];
-          continue;
-        }
-        line[ll] = 0;
-        ll = 0;
-        if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-          int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-          if (id > 0 && id < kEntries) mapped[id] = true;
-        }
-      }
-    }
-    if (ll > 0) {
-      line[ll] = 0;
-      if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-        int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-        if (id > 0 && id < kEntries) mapped[id] = true;
-      }
-    }
+    complete = mark_mapped_entries(mapped, [fd](char* buf, size_t n) { return read(fd, buf, n); });
     close(fd);
   }
   int freed = 0;
