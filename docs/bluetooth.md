@@ -15,12 +15,24 @@ Panel settings control access only. A listener is not a peripheral connection.
   clears opt-in. Power loss or guest exit ends the session. Enabling again needs
   a full guest restart. Stopping does not hot-remove the boot-time IOKit nodes.
 * Uses Android's BLE scanner and GATT client only. No classic inquiry, physical
-  controller access, adapter power, explicit pairing, audio routing or USB.
+  controller access, adapter power, explicit pairing or USB.
   Native Settings may filter BLE peripherals. Verify discovery in CoreBluetooth,
   not by the presence of a panel permission row or a Settings list.
 * One BLE central GATT client, virtual ATT handles local to the connection, ATT
   MTU up to 185 and sequential long writes to one characteristic up to 512 bytes.
-  No advertising, classic data profiles, Bluetooth audio, AWDL or AirDrop.
+  No advertising, classic data profiles, guest A2DP, AWDL or AirDrop.
+  The controller reports LE establishment separately from GATT discovery.
+  An unsupported SMP Pairing Request receives Pairing Failed, not a simulated bond.
+
+## Headphones
+
+The iOS media stream plays on Android's current media output, independently of
+the BLE bridge. On Android 14+, choose **Audio output** from Next quick actions
+while playing, or from the bridge dialog. Android displays its own output picker;
+availability depends on the system and headset. A saved pairing does not imply
+the headset is connected or selected. This is not pairing in iOS Settings.
+Keep the headset at a comfortable level before playback. Changing available
+outputs no longer copies the previous iOS speaker setting onto a new headset.
 
 ## Implementation and checks
 
@@ -41,7 +53,12 @@ Offline: run `python3 tests/android/test_bluetooth_link.py` and
 `python3 tests/android/test_gatt_link.py`, the AttRead, AttWrite and BluetoothReports
 JVM tests and the C++20 compile-time checks in `tests/host/bluetooth_acl_test.cpp`.
 
-Device checks pending: fresh install, refusal, grant, Bluetooth off, stop,
-revocation, two full boots, native Settings behavior, CoreBluetooth discovery,
-controlled GATT read/write/notification and Android headset continuity. Check
-guest speaker, Wi-Fi and location separately. Do not record peer identifiers.
+Link `tests/host/bluetooth_controller_test.cpp` with `kernel/bluetooth.cpp` for a
+standalone arm64 Android socket test with assertions enabled and no radio.
+Exercise canceled connects, late results, unsupported pairing and link loss.
+
+On V2505A with d8770621, opting in, the guest switch and discovery worked;
+selecting an input peripheral reportedly stalled and the switch cycled. Retest
+cancel, disconnect, retry and actual input separately. Check headphone playback
+and return to speaker with BLE off and on. Controlled GATT read/write/notification,
+revocation and two full boots still need device checks. Do not record peer identifiers.

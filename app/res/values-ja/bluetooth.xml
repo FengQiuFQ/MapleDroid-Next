@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="bt_output">音声出力</string>
+    <string name="bt_output_unavailable">Android の音声出力を選択できません。</string>
     <string name="bt_title">iOS Bluetooth ブリッジ</string>
     <string name="bt_detail">ゲストの Bluetooth LE アクセスを管理</string>
     <string name="bt_unsupported">Android 12 以降と Bluetooth LE 対応機器が必要です。</string>
