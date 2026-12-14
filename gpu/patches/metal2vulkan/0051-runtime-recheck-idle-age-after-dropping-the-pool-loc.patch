@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:23:24 +0000
+Subject: [PATCH] runtime: recheck idle age after dropping the pool lock
+
+A take and return can complete while the block-maker checks the old retirement wait. The live count is then zero again. Do not free a freshly idle allocation or overwrite the wait installed by that return. Restart the maker loop to recompute its deadline even if both notifications already passed.
+
+Exercise the race through Places on a long texture block, counting foreground allocations and checking eventual reclamation at the original idle age.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     | 34 +++++++++----
+ .../metal2vulkan-runtime/src/tests/memory.rs  | 51 +++++++++++++++++++
+ 2 files changed, 74 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 02bb491b6014879c14be44ddddca8f225926d1af..d18333bca9e0e97014145f56f1e3656b7178485d 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1202,6 +1202,12 @@ impl Pool {
+         self.rounds.load(Ordering::SeqCst)
+     }
+ 
++    /// For the device tests: whether the block-maker is checking or awaiting retirement.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn awaiting(&self) -> bool {
++        self.awaiting.load(Ordering::SeqCst)
++    }
++
+     fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+         self.changed
+             .wait(state)
+@@ -1906,7 +1912,7 @@ pub(crate) fn run(core: Arc<Core>) {
+     }
+     let pool = &core.pool;
+     let mut state = pool.lock();
+-    loop {
++    'maker: loop {
+         // A free whose wait is not over holds; a retirement round since this read wakes it.
+         let round = pool.rounds.load(Ordering::SeqCst);
+         let mut held = false;
+@@ -2011,22 +2017,28 @@ pub(crate) fn run(core: Arc<Core>) {
+         for class in MemoryClass::ALL {
+             let due = match pool.rule(&state, class, now) {
+                 Rule::Free(memory) => {
+-                    let Some(mut wait) = state.find(class, memory).map(|a| a.wait) else {
++                    let Some(allocation) = state.find(class, memory) else {
+                         continue;
+                     };
++                    let since = allocation.idle_since;
++                    let mut wait = allocation.wait;
+                     pool.awaiting.store(true, Ordering::SeqCst);
+                     drop(state);
+                     let over = wait.over(&core);
+                     state = pool.lock();
+-                    match state.find(class, memory) {
+-                        // Still idle: no take landed in it while the lock was dropped.
+-                        Some(allocation) if allocation.live == 0 && over => {}
+-                        Some(allocation) => {
+-                            allocation.wait = wait;
+-                            held |= allocation.live == 0;
+-                            continue;
+-                        }
+-                        None => continue,
++                    let Some(allocation) = state.find(class, memory) else {
++                        continue 'maker;
++                    };
++                    // A take and a return while unlocked leave it idle again, with a new
++                    // wait and deadline. Discard the old check and recompute before sleeping:
++                    // the notifications for both changes could already have passed.
++                    if allocation.live != 0 || allocation.idle_since != since {
++                        continue 'maker;
++                    }
++                    if !over {
++                        allocation.wait = wait;
++                        held = true;
++                        continue;
+                     }
+                     gone = state.take_out(class, memory);
+                     pool.settle(&mut state, class);
+diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+index 463562a6ee7c7cd1eac198593ee87201d3203667..378bc2b5a20bc06e343a836d174a940e0425d893 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -1684,6 +1684,57 @@ mod on_device {
+         }
+     }
+ 
++    /// Take and return a long texture block while the block-maker has dropped the pool lock
++    /// to check its old wait. The block is idle again, but the old free is no longer due.
++    #[test]
++    fn every_device_restarts_the_idle_age_when_a_block_returns_during_the_wait_check() {
++        const LEN: u64 = 23 * (1 << 20) + (1 << 17);
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "no device of this cfg's kind");
++        for (name, physical) in &devices {
++            let device = Device::new(physical, DeviceOptions::default())
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let core = device.core();
++            let counters = device.counters();
++            core.pool.await_internals();
++            let take = || core.places.place(core, LEN, 4096).unwrap();
++            let (place, first) = take();
++            // Model a commit ending without a submission. Its mark makes Wait::over enter
++            // Work::settled. Hold the work lock there, not the pool lock.
++            let work = core.work.lock();
++            core.pool.committed(1);
++            core.places.release(core, place);
++            core.pool.ended();
++            wait_until("the block-maker checking the old wait", || {
++                core.pool.awaiting()
++            });
++            let (place, second) = take();
++            let returned = crate::host_time();
++            core.places.release(core, place);
++            drop(work);
++            assert_eq!(second.device_memory(), first.device_memory());
++            wait_until("the block-maker finished checking", || {
++                !core.pool.awaiting()
++            });
++            let before = counters.metrics();
++            let (place, _) = take();
++            core.places.release(core, place);
++            let after = counters.metrics();
++            let made =
++                after.texture_block_allocations.count - before.texture_block_allocations.count;
++            let reused = after.private_long_reuses - before.private_long_reuses;
++            println!("memory: {name}: next long take: {made} allocations, {reused} reuses");
++            // The test thread itself can be descheduled past the new deadline. Always
++            // check the actual free time below, even then.
++            if crate::host_time() - returned < IDLE_AGE_NANOS {
++                assert_eq!((made, reused), (0, 1), "{name}: fresh idle period");
++            }
++            wait_until("the long block freed", || !core.pool.frees().is_empty());
++            assert_freed_at_the_idle_age(name, &core.pool.frees());
++        }
++    }
++
+     /// An allocation a take longer than the unit made for itself is never the reserve: a Shared
+     /// block of 64 MiB, given back, leaves its allocation idle with free bytes, newer than the
+     /// class's first one, and nothing else of the class live. The long allocation is freed at its
