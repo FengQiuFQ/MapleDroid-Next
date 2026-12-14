@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "entry_maps.h"
+#include "entry_slots.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "log.h"
@@ -75,6 +76,7 @@ struct Table {
   int32_t collect_at;  // collect when `used` reaches this
   uint64_t remote_cursor;
   int32_t remote_hint;
+  EntrySlots slots;
   Entry entries[kEntries];
   RemoteMap remote[kRemoteMaps];
 };
@@ -295,7 +297,7 @@ void free_entry(int i) {
     file_of(i, p, sizeof p);
     unlink(p);
   }
-  g->entries[i].used = false;
+  g->slots.release(g->entries, i);
   g->entries[i].backing = 0;
   g->entries[i].base = 0;
   g->used--;
@@ -421,24 +423,25 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
   return false;
 }
 
+// Both backing files and sub-range views use the same entry ids. Lock held.
+int insert_entry(const Entry& entry) {
+  if (g->collect_at == 0) g->collect_at = 1024;
+  if (g->used >= g->collect_at) collect();
+  int idx = g->slots.insert(g->entries, entry);
+  if (idx < 0) {
+    collect();
+    idx = g->slots.insert(g->entries, entry);
+  }
+  if (idx >= 0) ++g->used;
+  return idx;
+}
+
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
   if (g->collect_at && g->used >= g->collect_at) reclaim_dead_remote();
   int idx;
   {
     shm::Hold h(g->lock);
-    if (g->collect_at == 0) g->collect_at = 1024;
-    if (g->used >= g->collect_at) collect();
-    idx = -1;
-    for (int pass = 0; pass < 2 && idx < 0; ++pass) {
-      for (int i = 1; i < kEntries; ++i)
-        if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, 0, 0, len, ledger};
-          idx = i;
-          break;
-        }
-      if (idx < 0 && pass == 0) collect();
-    }
-    if (idx >= 0) g->used++;
+    idx = insert_entry({true, immutable, static_cast<int32_t>(getpid()), 1, 0, 0, len, ledger});
   }
   if (idx < 0) {
     logf("ikernel: out of memory entries");
@@ -886,25 +889,13 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
   }
   // Pin root_id before collect() may run so it cannot be reclaimed underneath us.
   __atomic_add_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
-  if (g->collect_at == 0) g->collect_at = 1024;
-  if (g->used >= g->collect_at) collect();
-  int idx = -1;
-  for (int pass = 0; pass < 2 && idx < 0; ++pass) {
-    for (int i = 1; i < kEntries; ++i)
-      if (!g->entries[i].used) {
-        g->entries[i] = {true, root.immutable, static_cast<int32_t>(getpid()), 1, root_id, root_off, len,
-                         root.ledger};
-        idx = i;
-        break;
-      }
-    if (idx < 0 && pass == 0) collect();
-  }
+  int idx = insert_entry({true, root.immutable, static_cast<int32_t>(getpid()), 1, root_id, root_off,
+                          len, root.ledger});
   if (idx < 0) {
     __atomic_sub_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
     logf("ikernel: out of memory entries");
     return -1;
   }
-  g->used++;
   return idx;
 }
 
