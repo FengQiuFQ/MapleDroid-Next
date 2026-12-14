@@ -66,6 +66,13 @@ STUBS = {
                 e.action=0;e.code=30;check(k.handle(e,p));
                 k.release();k.release();check(p.out.endsWith("+5-5"));
                 e.action=1;check(!k.handle(e,p));
+                e.action=0;e.code=113;check(k.handle(e,p)); // Ctrl
+                e.code=66;check(k.handle(e,p)); // Return
+                e.action=1;e.code=113;check(k.handle(e,p));
+                e.code=66;check(k.handle(e,p));
+                check(p.out.endsWith("+224+40-224-40"));
+                e.action=0;e.code=160;check(k.handle(e,p));
+                k.release();check(p.out.endsWith("+40-40"));
                 e.device=null;check(!k.handle(e,p));
                 System.out.println("Physical keyboard gating, releases and repeat passed");
             }

@@ -322,10 +322,7 @@ public final class MainActivity extends Activity {
             }
             if (e.getAction() != KeyEvent.ACTION_UP || pressed != e.getKeyCode()) return false;
             cancel();
-            if (!e.isCanceled()) {
-                link.hidKey(PanelLink.PAGE_KEYBOARD, PanelLink.USAGE_RETURN, true);
-                link.hidKey(PanelLink.PAGE_KEYBOARD, PanelLink.USAGE_RETURN, false);
-            }
+            if (!e.isCanceled()) link.tapReturn();
             return true;
         }
     }
@@ -353,6 +350,9 @@ public final class MainActivity extends Activity {
                     returnKey.cancel();
                     return super.dispatchKeyEvent(e);
                 }
+                // Physical chords must preserve modifier and Return order. Keep
+                // deferred taps for IMEs and other non-physical Enter events.
+                if (resumed && !isInPictureInPictureMode() && guestKeyboard.handle(e, link)) return true;
                 return returnKey.handle(e, link) || super.dispatchKeyEvent(e);
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
