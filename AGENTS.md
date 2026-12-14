@@ -3,6 +3,46 @@
 Guidance for coding agents working in the iDroid repository. Read this file first; load the
 deeper references under `docs/` and `gpu/` only when your task touches those areas.
 
+## Maple-iDroid-Next maintenance
+
+`FengQiuFQ/iDroid` maintains `Maple-iDroid-Next` as its performance integration
+branch. Keep `main` a fast-forward mirror of `tiann/iDroid:main`. Fetch and record
+the upstream SHA before integrating. If the mirror diverges, preserve both histories
+and investigate. Merge upstream into Next, check for equivalent changes, and retire
+redundant patches without rewriting published history. Keep experiments separate.
+Send portable, independently tested changes upstream on focused `perf/*` branches.
+Preserve original authors, sign-offs, licenses and source commits. Check the GPU
+patch sequence after every sync. Keep local signing files and raw device data private.
+
+Prioritize visible stalls during app launch, switching, notification animations and
+rapid scroll reversals on SM8850 / Adreno 840. Investigate CPU waits, memory pressure,
+process restarts and GPU work together. Preserve app data, location, networking,
+the normal non-root path and the device's thermal limits. Verify App Store browsing,
+download, installation, first launch and local IPA import separately. Use ASoftware
+and OneiOS as references. Verify their behavior on comparable workloads before
+claiming parity. Keep source and license provenance for any port.
+
+The following are **targets** for a 120 Hz device. Report what actually ran.
+
+| Workload | Target |
+| --- | --- |
+| Home and Settings scrolling | 118–120 distinct frames/s each |
+| App switcher / notification shade | 115–120 / 110–120 distinct frames/s |
+| Routine GPU work per frame | ≤ 5 ms |
+| Touch to first meaningful movement | ≤ 40 ms |
+| Tap release to sustained warm animation / usable content | ≤ 80 / ≤ 300 ms |
+| Active animation | P99 interval ≤ 16.67 ms, aim for zero stalls over 50 ms |
+| Sustained use | Compare first and last windows over 30 minutes for degradation |
+
+Test one variable at a time against a named baseline, preferably in ABBA order.
+Record build SHA, GPU driver, wallpaper, resolution, actual panel and guest rates,
+thermal state, memory pressure and sample counts. Separate cold and warm starts.
+Correlate input, guest submit, GPU timing and unique presents on a common clock.
+Check visible motion or content using privacy-safe recordings where appropriate.
+Exclude capture gaps and mixed-rate controls explicitly. Report median and tail
+latencies, repeats, large jumps and regressions. Keep the last known-good build
+available for rollback. Label experimental results separately from Next builds.
+
 ## Project overview
 
 iDroid runs the user space of an unmodified iOS firmware (`iOS 27.2.1` / `24B156` for
