@@ -12,7 +12,7 @@ constexpr uint32_t kFlagManager = 0x00100000;  // WQ_FLAG_THREAD_EVENT_MANAGER
 constexpr uint32_t kFlagOvercommit = 0x00010000;
 
 struct Request {
-  uint32_t upcall_flags;  // priority and overcommit bits; KEVENT for event delivery
+  uint32_t upcall_flags = 0;  // priority and overcommit bits; KEVENT for event delivery
   uint64_t wl_id = 0;     // WORKLOOP: the workloop to serve
 
   bool constrained() const {
@@ -80,9 +80,9 @@ class PendingRequests {
   uint32_t count_ = 0;
   uint16_t limited_head_ = 0, limited_tail_ = 0;
   uint16_t ready_head_ = 0, ready_tail_ = 0;
-  Request front_;
-  Request limited_[kCapacity], ready_[kCapacity];
-  uint16_t fence_[kCapacity];
+  Request front_{};
+  Request limited_[kCapacity]{}, ready_[kCapacity]{};
+  uint16_t fence_[kCapacity]{};
 };
 
 }  // namespace idroid::threads

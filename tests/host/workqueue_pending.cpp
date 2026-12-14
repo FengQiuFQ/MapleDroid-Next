@@ -13,6 +13,10 @@
 namespace {
 
 using namespace idroid::threads;
+#if __cplusplus >= 202002L
+// The production queue is constinit, including unused request slots on GCC.
+[[maybe_unused]] constinit PendingRequests initial_queue{};
+#endif
 constexpr unsigned kCapacity = PendingRequests::kCapacity;
 constexpr unsigned kIterations = 100000;
 
