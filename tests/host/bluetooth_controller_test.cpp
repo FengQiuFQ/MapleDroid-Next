@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone Android arm64 test. Link only kernel/bluetooth.cpp, -pthread.
 #include "../../kernel/bluetooth.h"
+#include "../../kernel/identity.h"
 
 #ifdef NDEBUG
 #error Compile this test with assertions enabled
@@ -13,6 +14,11 @@
 #include <unistd.h>
 
 namespace idroid {
+const identity::Identity& identity::get() {
+  static const Identity phone{};
+  return phone;
+}
+
 int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
   return pthread_create(thread, attr, start, arg);
 }
@@ -42,6 +48,23 @@ int main() {
   int in = idroid::bluetooth::open_endpoint("/dev/idroid-bt-in");
   int out = idroid::bluetooth::open_endpoint("/dev/idroid-bt-out");
   assert(in >= 0 && out >= 0);
+  auto read_name = [&](const char* value) {
+    unsigned char event[255] = {4, 14, 252, 1, 0x14, 12, 0};
+    memcpy(event + 7, value, strlen(value));
+    put(in, {1, 0x14, 12, 0});
+    expect(out, event);
+  };
+  auto write_name = [&](const char* value) {
+    unsigned char cmd[252] = {1, 0x13, 12, 248};
+    memcpy(cmd + 4, value, strlen(value));
+    put(in, cmd);
+    expect(out, {4, 14, 4, 1, 0x13, 12, 0});
+  };
+  read_name("iPhone");
+  write_name("Guest 设备");
+  read_name("Guest 设备");
+  write_name("");
+  read_name("iPhone");
   put(in, {1, 12, 32, 2, 1, 0});
   expect(out, {4, 14, 4, 1, 12, 32, 0});
   int radio = accept(server, nullptr, nullptr);

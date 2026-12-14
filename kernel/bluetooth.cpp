@@ -19,6 +19,7 @@
 #include <mutex>
 
 #include "bluetooth_acl.h"
+#include "identity.h"
 #include "signals.h"
 
 namespace idroid::bluetooth {
@@ -451,8 +452,15 @@ void* controller(void* arg) {
         else
           event[6] = 0x12;
         break;
-      case 0x0c14:
-        memcpy(data, name, sizeof name);
+      case 0x0c14:  // Read Local Name
+        // Settings can ask before bluetoothd issues Write Local Name. Use the
+        // guest's hostname for an empty controller, never the Android name.
+        if (name[0]) {
+          memcpy(data, name, sizeof name);
+        } else {
+          const auto& hostname = identity::get().hostname;
+          memcpy(data, hostname, strnlen(hostname, sizeof hostname));
+        }
         event[2] += sizeof name;
         break;
       case 0x0c23:
