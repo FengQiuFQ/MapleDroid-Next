@@ -90,6 +90,7 @@ bool write_all(int fd, const void* p, size_t n) {
 
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
+  pthread_setname_np(pthread_self(), "panel-input");
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;

@@ -587,6 +587,7 @@ class Host {
 
   // One connection, to its end.
   void serve(int fd) {
+    pthread_setname_np(pthread_self(), "gpu-channel");
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
