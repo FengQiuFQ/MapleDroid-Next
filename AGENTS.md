@@ -22,6 +22,22 @@ download, installation, first launch and local IPA import separately. Use ASoftw
 and OneiOS as references. Verify their behavior on comparable workloads before
 claiming parity. Keep source and license provenance for any port.
 
+Use the native iOS behavior as the reference. Locate the first divergence
+between the guest request, host operation, completion and guest-visible result.
+For rendering, remove extra work on the same frame, not effects, samples or
+resolution. Preserve synchronization and test both uninterrupted and resumed
+draws. Check pixels and input latency as well as throughput. Treat zero added
+overhead as a design target, not a measured result.
+
+For features, test the actual iOS service and app, including disconnect and
+recovery. A working host API or bridge is not proof of guest support. In the
+Store, verify Today and Search without sign-in separately from acquisition;
+ordinary DNS, HTTPS and local IPA import are controls, not Store acceptance.
+Keep one APK with a working non-root path. Only investigate an opt-in Root
+enhancement per feature after isolating a permission limit; distinguish it
+from missing hardware, driver support or implementation. Fall back on denial
+or revocation without disrupting other features.
+
 Cellular status must be rendered by the native iOS status bar, Control Center
 and Settings from real service and network state. Never add a host-drawn label,
 overlay, imitation signal bars, custom control or replacement status UI. Never
