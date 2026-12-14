@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -72,6 +73,16 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+uint32_t dns_scope_id(const char* zone) {
+  // Inet6Address.getHostAddress() can emit a decimal index instead of an
+  // interface name. Linux interface indices are positive signed ints.
+  const char* end = zone + strlen(zone);
+  int index = 0;
+  auto [ptr, ec] = std::from_chars(zone, end, index);
+  if (ptr != end) return if_nametoindex(zone);
+  return ec == std::errc{} && index > 0 ? index : 0;
 }
 
 namespace {
@@ -2040,7 +2051,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint32_t scope = 0;
     if (char* pct = strchr(ip, '%')) {
       *pct = 0;
-      scope = if_nametoindex(pct + 1);
+      scope = dns_scope_id(pct + 1);
       if (!scope) return;
     }
     in6_addr v6{};

@@ -32,4 +32,7 @@ struct NetworkRoute {
   }
 };
 NetworkRoute network_route();
+
+// Zone suffix of an IPv6 nameserver in NetworkLink's network-dns file.
+uint32_t dns_scope_id(const char* zone);
 }  // namespace idroid::trap
