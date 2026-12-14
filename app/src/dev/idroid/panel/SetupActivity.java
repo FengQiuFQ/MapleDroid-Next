@@ -421,6 +421,7 @@ public final class SetupActivity extends Activity {
         text(body, getString(R.string.gpu_body), 16, WHITE);
         if (!Gpu.supportsHost()) {
             item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
+            if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             return;
         }
         askGpu();
@@ -432,15 +433,17 @@ public final class SetupActivity extends Activity {
             next.setEnabled(false);
             return;
         }
+        int appsMsg = Device.current(this) == Device.WATCH ? R.string.gpu_apps : R.string.gpu_apps_device;
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok
                 : gpu == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
-                : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
-                : gpu == Gpu.Probe.POSTERS ? R.string.gpu_posters
+                : gpu == Gpu.Probe.APPS ? appsMsg
+                : gpu == Gpu.Probe.SERVICES ? R.string.gpu_services
                 : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         int color = gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN
                 : gpu == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
         item(R.string.gpu_title, getString(what), color);
         if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED) {
+            if (Device.current(this) == Device.PHONE) text(body, getString(R.string.gpu_camera_unavailable), 14, GREY);
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);

@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
@@ -30,7 +31,7 @@ import java.util.function.Supplier;
  */
 final class MacControls extends FrameLayout {
     // USB HID Keyboard/Keypad usage codes (page 0x07).
-    private static final int HID_RETURN = 0x28;
+    private static final int HID_RETURN = PanelLink.USAGE_RETURN;
     private static final int HID_ESCAPE = 0x29;
     private static final int HID_BACKSPACE = 0x2A;
     private static final int HID_TAB = 0x2B;
@@ -50,7 +51,10 @@ final class MacControls extends FrameLayout {
     private static final int HID_LGUI = MacKeyMap.HID_LGUI;
     private static final int HID_RALT = MacKeyMap.HID_RALT;
     private static final int HID_RGUI = MacKeyMap.HID_RGUI;
-    private static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
+    private static final int ALT_GUI_MASK =
+            (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
+            | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
+    static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
     private final InputSink inputSink;
@@ -60,6 +64,8 @@ final class MacControls extends FrameLayout {
     private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
+    private int pressedModifiers;
+    private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
@@ -67,6 +73,7 @@ final class MacControls extends FrameLayout {
         this.linkSupplier = linkSupplier;
         this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
+        this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
@@ -168,7 +175,7 @@ final class MacControls extends FrameLayout {
     void setKeyboardOpen(boolean open) {
         keyboardOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
-        toggleBtn.setVisibility(open ? GONE : VISIBLE);
+        updateToggleVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (open) {
             inputSink.requestFocus();
@@ -178,6 +185,36 @@ final class MacControls extends FrameLayout {
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
         }
+    }
+
+    /** Releases all latched and physically held modifier keys (e.g. on focus loss). */
+    void releaseAllModifiers() {
+        releaseLatchedModifiers();
+        int mask = pressedModifiers;
+        pressedModifiers = 0;
+        for (int i = 0; i < 8; i++) {
+            if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
+        }
+    }
+
+    void reloadPrefs() {
+        swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
+        styleChip(swapAltCmdBtn, swapAltCmd);
+        updateToggleVisibility();
+    }
+
+    void updateHardwareKeyboard(Configuration cfg) {
+        hardwareKeyboard = cfg != null
+                && cfg.keyboard == Configuration.KEYBOARD_QWERTY
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+        updateToggleVisibility();
+    }
+
+    private void updateToggleVisibility() {
+        boolean hide = keyboardOpen || (hideOverlay && hardwareKeyboard);
+        toggleBtn.setVisibility(hide ? GONE : VISIBLE);
     }
 
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
@@ -204,6 +241,11 @@ final class MacControls extends FrameLayout {
             if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
             boolean mod = MacKeyMap.isModifier(usage);
             if (down && e.getRepeatCount() > 0 && mod) return true;
+            if (mod) {
+                int bit = 1 << (usage - HID_LCTRL);
+                if (down) pressedModifiers |= bit;
+                else pressedModifiers &= ~bit;
+            }
             sendHid(usage, down);
             if (!down && !mod) releaseLatchedModifiers();
             return true;
@@ -236,6 +278,7 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
+        pressedModifiers &= ~ALT_GUI_MASK;
         sendHid(HID_LALT, false);
         sendHid(HID_LGUI, false);
         sendHid(HID_RALT, false);

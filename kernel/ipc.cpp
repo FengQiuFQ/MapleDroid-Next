@@ -369,7 +369,7 @@ uint64_t port_key(uint32_t id) {
 
 uint32_t port_for_key(uint64_t key) {
   const uint32_t id = static_cast<uint32_t>(key);
-  if (!id || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
+  if (!id || id >= kMaxPorts || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
   return id;
 }
 
@@ -1958,6 +1958,30 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (p.kind != Kind::kKobj) return mig::Kobj::kNone;
   if (data) *data = p.kobj_data;
   return p.kobj;
+}
+
+uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 0;
+  const uint32_t id = e->port;
+  if (!id || id >= kMaxPorts) return 0;
+  const Port& p = g->ports[id];
+  if (!p.used || !p.alive || e->port_gen != p.gen || p.kind != Kind::kKobj || p.kobj != kind ||
+      p.owner_task != g_task)
+    return 0;
+  return port_key(id);
+}
+
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
+  if (!key) return 0;
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return 0;
+  Port& p = g->ports[id];
+  if (p.kind != Kind::kKobj || p.kobj != kind || p.owner_task != g_task) return 0;
+  p.srights++;
+  return insert(id, R_SEND);
 }
 
 // WebKit passes semaphore send rights between WebContent and the GPU process.

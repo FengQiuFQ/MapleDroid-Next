@@ -72,6 +72,8 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -147,15 +149,21 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_blksize = 4096;
 }
 
-// Resolves (dirfd, path) to a host path.
-int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
+// Resolves (dirfd, path) to a host path. st_out and have_st, when given, take the final
+// component's metadata where the resolver had it (path::resolve_stat).
+int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
+            struct stat* st_out = nullptr, bool* have_st = nullptr) {
+  if (have_st) *have_st = false;
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
-  if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(gpth, follow, host_out);
   char base[path::kMax];
-  if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
-  return path::resolve(gpth, follow, host_out, nullptr, base);
+  const char* b = nullptr;
+  if (gpth[0] != '/' && static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
+    if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
+    b = base;
+  }
+  if (st_out && have_st) return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
+  return path::resolve(gpth, follow, host_out, nullptr, b);
 }
 
 Sys open_camera(int flags, uint8_t stream) {
@@ -342,9 +350,15 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
   return 0;
 }
 
-Sys do_stat(const char* host_path, bool follow, uint64_t out) {
+Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
   struct stat st;
-  int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
+  int r;
+  if (pre_st) {
+    st = *pre_st;
+    r = 0;
+  } else {
+    r = follow ? stat(host_path, &st) : lstat(host_path, &st);
+  }
   bool raw;
   uint32_t rdev;
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
@@ -425,6 +439,7 @@ Sys do_mmap(const uint64_t* a) {
     mprotect(r, len, prot);
   }
   vm::mark(addr, len, true);
+  memobj::bump_maps_gen();
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   return Sys::ok(addr);
@@ -679,6 +694,26 @@ Sys do_getdirentries64(const uint64_t* a) {
                                      a[3] ? &base : nullptr, &e);
   if (n < 0) return Sys::fail(e);
   if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
+  // What the read returned names files: their inodes are worth keeping, so that a call
+  // that comes back with one (openbyid_np) can find the file again. The folder is the one the
+  // descriptor names, and only a descriptor that names one of the guest's has such a name:
+  // without it there is nothing to put a listed entry under, and no table to fill.
+  char dir[path::kMax];
+  if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
+    const uint8_t* block = gp<const uint8_t>(a[1]);
+    const int32_t fsid = volume_dev(static_cast<int>(a[0]));
+    size_t at = 0;
+    bsd_fd::Listed e;
+    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+      // "." and ".." are the folder itself and its parent, not entries of it: a path built
+      // from one names a folder other than the one the id is kept under.
+      if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+      char g[path::kMax];
+      int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
+                       e.name);
+      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+    }
+  }
   return Sys::ok(static_cast<uint64_t>(n));
 }
 
@@ -1500,8 +1535,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
-      Sys r = do_stat(hp, follow, a[1]);
+      struct stat st;
+      bool have_st = false;
+      if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
+                         : path::resolve(gstr(a[0]), false, hp))
+        return Sys::fail(e);
+      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
     }
@@ -1514,8 +1553,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
-      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp)) return Sys::fail(e);
-      return do_stat(hp, follow, a[2]);
+      struct stat st;
+      bool have_st = false;
+      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
+                          follow ? &st : nullptr, follow ? &have_st : nullptr))
+        return Sys::fail(e);
+      return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
@@ -1723,7 +1766,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int prot = linux_prot(a[2]);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
-      return host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      Sys r = host(mprotect(reinterpret_cast<void*>(addr), len, prot));
+      memobj::bump_maps_gen();
+      return r;
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page
@@ -2187,6 +2232,68 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       proc::on_exit(6);
       _exit(134);
     }
+    case B_openbyid_np: {
+      // openbyid_np(fsid_t *fsid, uint64_t *objid, int oflags) -> fd: open what the volume's
+      // (fsid, inode) names, with no path in the call at all. Foundation takes this after it
+      // has an inode and wants the file again - replacing one in place, and the Files app's zip
+      // of a folder, are written that way - so a call that fails here fails a rename that had
+      // nothing else wrong with it.
+      //
+      // XNU reads the two as the separate pointers the call declares, answers the descriptor as
+      // the call's own result, and leaves both inputs as the caller wrote them.
+      if (!vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8)) return Sys::fail(d::EFAULT_);
+      int32_t fsid;
+      uint64_t ino;
+      memcpy(&fsid, gp<uint8_t>(a[0]), 4);
+      memcpy(&ino, gp<uint8_t>(a[1]), 8);
+      int dflags = static_cast<int>(a[2]);
+      // O_EVTONLY opens a descriptor to be told of changes to; only its number is used
+      // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
+      dflags &= ~d::O_EVTONLY_;
+      char guest[path::kMax], host[path::kMax];
+      if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
+          !find_inode_path(fsid, ino, guest, sizeof guest)) {
+        ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
+        return Sys::fail(d::ENOENT_);
+      }
+      if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
+      // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
+      int lflags = d::open_flags_to_linux(dflags);
+      if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+          d::is_macos_sealed_host_path(host)) {
+        return Sys::fail(d::EROFS_);
+      }
+      // The descriptor is the call's result, and it is answered only if it is the file that was
+      // named: the volume it is on and its number in it. A cached path that has since been
+      // replaced (the same name, another file) would otherwise hand back the wrong one.
+      //
+      // Nothing that changes the file is asked of open: a path that has been replaced names
+      // another file by now, and O_TRUNC or O_CREAT on it would empty or make that other file
+      // before the identity below could say it is the wrong one. O_CREAT has nothing to make
+      // here in any case - an object number is a file that already exists - so it is dropped
+      // and the truncation is the descriptor's own, once the descriptor is known to be right.
+      const int destructive = lflags & (O_TRUNC | O_APPEND);
+      int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
+      if (fd < 0) return Sys::fail(d::err(errno));
+      // The number must be the file's, and the volume the one asked for. A volume this kernel
+      // does not mount is not answered: XNU's vnode_getfromid, given an id whose mount it
+      // cannot resolve, fails too (bsd/vfs/vfs_syscalls.c), and every id a caller can have
+      // come from a call that answers with one of this kernel's own (stat's st_dev,
+      // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
+      struct stat got;
+      if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
+          volume_dev(host) != fsid) {
+        close(fd);
+        return Sys::fail(d::ENOENT_);
+      }
+      if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
+        const int e2 = errno;
+        close(fd);
+        return Sys::fail(d::err(e2));
+      }
+      if (destructive & O_APPEND) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
+      return Sys::ok(static_cast<uint64_t>(fd));
+    }
     case B_fsgetpath:
     case B_fsgetpath_ext: {
       // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
@@ -2202,6 +2309,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             static_cast<uint64_t>(st.st_ino) == a[3]) {
           known = cached;
         }
+      }
+      // A file the cache has not seen: the volume's own tree is walked for the inode, once,
+      // near the bottom of the volume (the containers an app works in are three levels down).
+      // Foundation asks for a path by inode before replacing a file in place, and the answer
+      // decides whether the replacement happens at all.
+      char walked[path::kMax];
+      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
+        known = walked;
       }
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).

@@ -51,9 +51,10 @@ final class DisplayLink {
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
-    /** The panel's rectangle on that surface, and whether the panel is on. */
-    static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, on);
+    /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
+    static synchronized void panel(PanelView view, int left, int top, int width, int height,
+                                   int quarterTurns, boolean on) {
+        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -105,7 +106,7 @@ final class DisplayLink {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
         Display d = view.getDisplay();
         float hz = d == null ? 0 : d.getRefreshRate();
-        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L);
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
     }
 
     /** No end-of-scroll event on the link. Cover the fast part after a flick. */
@@ -113,10 +114,11 @@ final class DisplayLink {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
         Display d = start ? view.getDisplay() : null;
         // Use the screen's rate at lift, not the guest's (which can be higher).
-        setPacing(d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate())) / 2, 1_250_000_000L);
+        long period = d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate()));
+        setPacing(period, 1_250_000_000L, false);
     }
 
-    private static native void setPacing(long waitNanos, long durationNanos);
+    private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
     private static native void setSurface(Surface surface, SurfaceControl parent);
 
@@ -130,7 +132,7 @@ final class DisplayLink {
 
     private static native boolean onScreenNative();
 
-    private static native void setPanel(int left, int top, int width, int height, boolean on);
+    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
 
     private DisplayLink() {}
 }

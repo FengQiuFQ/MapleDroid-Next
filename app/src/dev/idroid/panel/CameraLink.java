@@ -40,6 +40,7 @@ import org.json.JSONException;
 
 /** Foreground Android endpoint for the guest capture service's camera streams. */
 final class CameraLink implements Closeable {
+    static final String ENABLED = "iphone_camera_enabled";
     static final int REQUEST = 71;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
