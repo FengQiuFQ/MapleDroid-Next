@@ -368,26 +368,39 @@ struct PlaneCopy {
 };
 
 #if defined(__aarch64__)
-// Full-size NV12 preview. Chroma centres lie between luma pixels, so each
-// component takes three quarters of this pair and one quarter of its neighbour.
+// Both the preview chroma upsample and 2x recording zoom take three
+// quarters of each texel and one quarter of its neighbour, per axis.
 // Preserve sample()'s two truncations, including at a clamped edge.
-struct Chroma {
-  uint16x8_t even, odd;  // four interleaved CbCr pairs for each parity
+struct ZoomPair {
+  uint16x8_t even, odd;  // eight Y or four interleaved CbCr pairs per parity
 };
 
-inline Chroma horizontal(const uint8_t* row, int x, int width) {
+template <int N>
+inline ZoomPair horizontal(const uint8_t* row, int x, int width) {  // x and width in bytes
   const uint8x8_t cur = vld1_u8(row + x);
-  const uint16x4_t pairs = vreinterpret_u16_u8(cur);
-  const uint8x8_t left = x ? vld1_u8(row + x - 2)
-                           : vreinterpret_u8_u16(vext_u16(vdup_lane_u16(pairs, 0), pairs, 3));
-  const uint8x8_t right = x + 8 < width ? vld1_u8(row + x + 2)
-                                       : vreinterpret_u8_u16(vext_u16(pairs, vdup_lane_u16(pairs, 3), 1));
+  uint8x8_t left, right;
+  if constexpr (N == 1) {
+    left = x ? vld1_u8(row + x - 1) : vext_u8(vdup_lane_u8(cur, 0), cur, 7);
+    right = x + 8 < width ? vld1_u8(row + x + 1) : vext_u8(cur, vdup_lane_u8(cur, 7), 1);
+  } else {
+    const uint16x4_t pairs = vreinterpret_u16_u8(cur);
+    left = x ? vld1_u8(row + x - 2) : vreinterpret_u8_u16(vext_u16(vdup_lane_u16(pairs, 0), pairs, 3));
+    right = x + 8 < width ? vld1_u8(row + x + 2)
+                          : vreinterpret_u8_u16(vext_u16(pairs, vdup_lane_u16(pairs, 3), 1));
+  }
   const uint16x8_t three = vmull_u8(cur, vdup_n_u8(3));
   auto mix = [&](uint8x8_t adjacent) {
     const uint16x8_t sum = vaddw_u8(three, adjacent);
     return vaddq_u16(vshlq_n_u16(sum, 6), vshrq_n_u16(sum, 2));  // sum * 257 / 4
   };
   return {mix(left), mix(right)};
+}
+
+template <int N>
+inline ZoomPair zoom_pair(const uint8_t* current, const uint8_t* adjacent, int x, int width) {
+  const auto a = horizontal<N>(current, x, width), b = horizontal<N>(adjacent, x, width);
+  auto mix = [](uint16x8_t v, uint16x8_t w) { return vhaddq_u16(v, vhaddq_u16(v, w)); };
+  return {mix(a.even, b.even), mix(a.odd, b.odd)};
 }
 
 void preview_rows(void* ctx, int first, int last) {
@@ -406,9 +419,7 @@ void preview_rows(void* ctx, int first, int last) {
       // Repeat a few pixels in the last vector instead of reading row padding.
       const int x = std::min(end, y.w - 8);
       end = x + 8;
-      const Chroma a = horizontal(current, x, y.w), b = horizontal(adjacent, x, y.w);
-      auto mix = [](uint16x8_t v, uint16x8_t w) { return vhaddq_u16(v, vhaddq_u16(v, w)); };
-      const uint16x8_t even = mix(a.even, b.even), odd = mix(a.odd, b.odd);
+      const auto [even, odd] = zoom_pair<2>(current, adjacent, x, y.w);
       const uint16x8_t u = vzip1q_u16(vuzp1q_u16(even, even), vuzp1q_u16(odd, odd));
       const uint16x8_t v = vzip1q_u16(vuzp2q_u16(even, even), vuzp2q_u16(odd, odd));
       const uint16x8_t l = vmulq_n_u16(vmovl_u8(vld1_u8(luma + x)), 257);
@@ -449,7 +460,36 @@ void nv12_rows(void* ctx, int first, int last) {
       memmove(q, src.p + (fy >> 16) * src.stride + (fx >> 16) * N, count * N);
       continue;
     }
-    for (int i = 0; i < count; ++i, q += N) {
+    int i = 0;
+#if defined(__aarch64__)
+    // Pixel-centred 2x: each source column yields samples at -1/4 and +1/4.
+    // Check each plane's actual walk: an odd crop may shift the chroma phase.
+    if (!Turn && w.dxx == 32768 && w.dyy == 32768 && (fx & 65535) == 49152 &&
+        (fy & 32767) == 16384 && fx >= -16384) {
+      const int y = int((fy + 16384) >> 16);
+      const int other = y + ((fy & 32768) ? -1 : 1);
+      const uint8_t* a = src.p + std::clamp(y, 0, src.h - 1) * src.stride;
+      const uint8_t* b = src.p + std::clamp(other, 0, src.h - 1) * src.stride;
+      auto narrow = [](uint16x8_t v) {
+        return vmovn_u16(vcombine_u16(vrshrn_n_u32(vmull_n_u16(vget_low_u16(v), 255), 16),
+                                      vrshrn_n_u32(vmull_n_u16(vget_high_u16(v), 255), 16)));
+      };
+      int x = int((fx + 16384) >> 16) * N;
+      for (; i + 16 / N <= count && x + 8 <= src.w * N; i += 16 / N, q += 16, x += 8) {
+        const auto pair = zoom_pair<N>(a, b, x, src.w * N);
+        const uint8x8_t even = narrow(pair.even), odd = narrow(pair.odd);
+        if constexpr (N == 1) {
+          const uint8x8x2_t luma = {{even, odd}};
+          vst2_u8(q, luma);
+        } else {
+          const auto uv = vzip_u16(vreinterpret_u16_u8(even), vreinterpret_u16_u8(odd));
+          vst1q_u8(q, vreinterpretq_u8_u16(vcombine_u16(uv.val[0], uv.val[1])));
+        }
+      }
+      fx += i * w.dxx;
+    }
+#endif
+    for (; i < count; ++i, q += N) {
       const int x = int(fx >> 16), y = int(fy >> 16);
       const int left = std::clamp(x, 0, src.w - 1) * N;
       const int right = std::clamp(x + 1, 0, src.w - 1) * N;

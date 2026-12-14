@@ -260,8 +260,9 @@ int main() {
   // both planes of the separate-buffer NV12 path, including untouched row padding.
   for (uint32_t fmt : {k420v, k420f}) {
     bool same = true;
-    auto compare = [&](int w, int h, scaler::Rect from, scaler::Box to, uint32_t transform) {
-      const auto s = yuv(w, h, fmt), d = yuv(71, 39, fmt);
+    auto compare = [&](int w, int h, scaler::Rect from, scaler::Box to, uint32_t transform,
+                       int dw = 71, int dh = 39) {
+      const auto s = yuv(w, h, fmt), d = yuv(dw, dh, fmt);
       auto combined = d;
       combined.alloc_size += s.alloc_size;
       for (int p = 0; p < 2; ++p) combined.planes[p].offset += s.alloc_size;
@@ -274,6 +275,12 @@ int main() {
     };
     compare(71, 39, {0, 0, 71, 39}, {0, 0, 71, 39}, 0);
     compare(84, 56, {4, 6, 64, 32}, {2, 4, 64, 32}, 0);
+    // 2x recording zoom: the crop's neighbours are still part of the image.
+    // Exercise both clamped borders, a partial vector and nonzero output offsets.
+    compare(64, 32, {16, 8, 32, 16}, {0, 0, 64, 32}, 0, 64, 32);
+    compare(32, 16, {0, 0, 32, 16}, {0, 0, 64, 32}, 0, 64, 32);
+    compare(34, 16, {0, 0, 34, 16}, {2, 4, 68, 32}, 0, 74, 38);
+    compare(37, 17, {1, 1, 35, 15}, {1, 3, 70, 30}, 0);
     for (uint32_t t = 0; t < 8; ++t) {
       compare(1, 1, {0, 0, 1, 1}, {0, 0, 71, 39}, t);
       compare(37, 65, {.25f, 0, 36.75f, 65}, {3, 1, 68, 37}, t);
