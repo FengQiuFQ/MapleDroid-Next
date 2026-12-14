@@ -37,6 +37,11 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::wifi {
+
+bool is_wifid() {
+  return !strcmp(g_exe_path, "/usr/sbin/wifid") || !strcmp(g_exe_path, "/usr/libexec/wifid");
+}
+
 namespace {
 
 namespace d = idroid::darwin;
@@ -161,7 +166,7 @@ struct Scan {
   unsigned index = 0;
   time_t published = 0;
 
-  void load(bool request) {
+  void read_snapshot() {
     count = index = 0;
     char file[path::kMax + 32];
     snprintf(file, sizeof file, "%s/../wlan-scan", path::root());
@@ -177,9 +182,14 @@ struct Scan {
       }
       close(fd);
     }
+  }
+
+  void load(bool request) {
+    read_snapshot();
     if (request || count <= 1) {
+      char file[path::kMax + 32];
       snprintf(file, sizeof file, "%s/../wlan-refresh", path::root());
-      fd = open(file, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+      int fd = open(file, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
       if (fd >= 0) close(fd);
     }
   }
@@ -209,16 +219,14 @@ struct Scan {
   }
 };
 
-bool is_wifid() {
-  return !strcmp(g_exe_path, "/usr/sbin/wifid") || !strcmp(g_exe_path, "/usr/libexec/wifid");
-}
-
 struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> generation{0};
   std::atomic<uint32_t> event_seq{0};
   bool enabled = false;
   bool has_report = false;
+  bool guest_off = false;
+  std::atomic<uint32_t> radio_epoch{0};
   Report report{};
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
@@ -386,7 +394,20 @@ void* kev_watch_main(void* arg) {
         shm::Hold hold(g_shared->lock);
         copy = g_shared->events[seen % kEventRingSize];
       }
-      if (copy.seq == seen) deliver_event_to_local_sockets(copy);
+      if (copy.seq != seen) continue;
+      // WlanLink publishes asynchronously. An immediate SCAN_DONE can beat
+      // both that publication and Settings' first subscription on 24B156.
+      // Only defer delivery to wifid, never the ioctl or a power/link event.
+      if (copy.kev_class == kKevClassIeee80211 && copy.event_code == kEvtScanDone && is_wifid()) {
+        shm::wait(&g_shared->event_seq, seen, 230'000'000);
+        Scan latest;
+        latest.read_snapshot();
+        shm::Hold hold(g_shared->lock);
+        if (g_shared->guest_off || (g_shared->has_report && !g_shared->report.powered)) continue;
+        if (g_shared->event_seq.load(std::memory_order_relaxed) == seen && g_shared->current_pending)
+          g_shared->scan = latest;
+      }
+      deliver_event_to_local_sockets(copy);
     }
   }
 }
@@ -680,12 +701,20 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       if (!g_shared || !r.powered) return Sys::fail(cache ? d::ENOENT_ : d::EIO_);
       static thread_local Scan ui;
       static thread_local bool begin = true;
-      if (cache && begin) ui.load(false);
+      static thread_local uint32_t epoch = 0;
+      if (cache) {
+        const uint32_t now = g_shared->radio_epoch.load(std::memory_order_acquire);
+        if (epoch != now) begin = true;
+        epoch = now;
+        if (begin) ui.load(false);
+      }
       Report row{};
       uint8_t rsn[64]{};
       bool found = false;
       {
         shm::Hold hold(g_shared->lock);
+        if (g_shared->guest_off || (g_shared->has_report && !g_shared->report.powered))
+          return Sys::fail(cache ? d::ENOENT_ : d::EIO_);
         auto& scan = cache ? ui : g_shared->scan;
         bool& first = cache ? begin : g_shared->current_pending;
         if (first) {
@@ -743,10 +772,13 @@ Sys handle_set_a80211(const A80211Req& req) {
         }
       }
       if (g_shared) {
+        if (!powered()) return Sys::fail(d::EIO_);
         Scan scan;
         if (is_wifid()) scan.load(true);
         {
           shm::Hold hold(g_shared->lock);
+          if (g_shared->guest_off || (g_shared->has_report && !g_shared->report.powered))
+            return Sys::fail(d::EIO_);
           g_shared->scan = scan;
           g_shared->current_pending = true;
           g_shared->scan_channel_count = ch_count;
@@ -758,13 +790,29 @@ Sys handle_set_a80211(const A80211Req& req) {
       return Sys::ok();
     }
     case 19: {  // POWER
-      if (g_shared) {
-        {
-          shm::Hold hold(g_shared->lock);
-          push_80211_event_locked(kEvtPowerChanged);
-        }
-        shm::futex_wake_all(&g_shared->event_seq);
+      // The guest can disable its own radio, not Android's global Wi-Fi.
+      if (!g_shared || !is_wifid()) return Sys::fail(d::EACCES_);
+      struct { uint32_t version, num_radios, state; } power{};
+      if (req.req_len < sizeof power) return Sys::fail(d::EINVAL_);
+      if (!req.req_data || !trap::copy_in(&power, req.req_data, sizeof power)) return Sys::fail(d::EFAULT_);
+      if (power.version != 1 || power.num_radios != 1 || power.state > 1)
+        return Sys::fail(d::EINVAL_);
+      Scan fresh;
+      if (power.state && !powered()) fresh.load(true);
+      {
+        shm::Hold hold(g_shared->lock);
+        const bool off = !power.state;
+        if (off == g_shared->guest_off) return Sys::ok();
+        g_shared->guest_off = off;
+        g_shared->radio_epoch.fetch_add(1, std::memory_order_release);
+        g_shared->scan = fresh;
+        g_shared->current_pending = true;
+        g_shared->scan_channel_count = 0;
+        push_80211_event_locked(kEvtPowerChanged);
+        if (!off && g_shared->has_report && g_shared->report.powered)
+          push_80211_event_locked(kEvtScanDone);
       }
+      shm::futex_wake_all(&g_shared->event_seq);
       return Sys::ok();
     }
     case 20: {  // ASSOCIATE: report current host state
@@ -845,9 +893,13 @@ void report(const Report& r) {
     g_shared->generation.fetch_add(1, std::memory_order_release);
 
     if (!first) {
-      bool prev_assoc = prev.powered && prev.associated;
-      bool now_assoc = r.powered && r.associated;
-      if (prev.powered != r.powered) {
+      bool prev_assoc = !g_shared->guest_off && prev.powered && prev.associated;
+      bool now_assoc = !g_shared->guest_off && r.powered && r.associated;
+      if (!g_shared->guest_off && prev.powered != r.powered) {
+        g_shared->radio_epoch.fetch_add(1, std::memory_order_release);
+        g_shared->scan = {};
+        g_shared->current_pending = true;
+        g_shared->scan_channel_count = 0;
         push_80211_event_locked(kEvtPowerChanged);
         notify_events = true;
       }
@@ -856,7 +908,7 @@ void report(const Report& r) {
                           (memcmp(prev.ssid, r.ssid, std::min<uint32_t>(r.ssid_len, 32)) != 0) ||
                           (memcmp(prev.bssid, r.bssid, 6) != 0) ||
                           (prev.security != r.security);
-      if (link_changed) {
+      if (!g_shared->guest_off && link_changed) {
         LinkChangedData lc{};
         lc.down = now_assoc ? 0 : 1;
         lc.rssi = std::clamp(r.rssi, -100, -20);
@@ -896,6 +948,10 @@ void report(const Report& r) {
 void current(Report* out) {
   if (g_shared) {
     shm::Hold hold(g_shared->lock);
+    if (g_shared->guest_off) {
+      *out = {};
+      return;
+    }
     if (g_shared->has_report) {
       *out = g_shared->report;
       return;

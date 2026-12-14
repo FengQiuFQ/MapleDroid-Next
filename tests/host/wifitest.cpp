@@ -81,6 +81,12 @@ static std::atomic<uint32_t> g_mock_en0_addr{0};
 static std::atomic<uint32_t> g_mock_en0_mask{0};
 
 namespace trap {
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<void*>(src), n);
+  return true;
+}
+
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
   uint32_t a = g_mock_en0_addr.load(std::memory_order_acquire);
   uint32_t m = g_mock_en0_mask.load(std::memory_order_acquire);
@@ -373,6 +379,9 @@ void test_socket_and_security() {
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "SCAN_RESULT returns EIO after first entry");
   check(a80211_get(390, scan.data(), scan.size()).err == darwin::EACCES_, "UI cache restricted to wifid");
+  uint32_t power[6] = {1, 1, 0};
+  check(a80211_set(19, power, sizeof power).err == darwin::EACCES_ && wifi::powered(),
+        "only wifid can control guest power");
   strcpy(g_exe_path, "/usr/sbin/wifid");
 #ifdef __ANDROID__
   char dir[] = "/data/local/tmp/wifitest-XXXXXX";
@@ -403,6 +412,19 @@ void test_socket_and_security() {
   check(a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_, "UI end");
   check(!a80211_get(390, scan.data(), scan.size()).err &&
         a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_, "UI reloads empty cache");
+  wifi::Report host{};
+  wifi::current(&host);
+  check(a80211_set(19, power, 8).err == darwin::EINVAL_ && wifi::powered(), "reject short POWER");
+  check(!a80211_get(390, scan.data(), scan.size()).err, "begin cache before power off");
+  check(!a80211_set(19, power, sizeof power).err && !wifi::powered(), "disable guest radio");
+  wifi::report(host);
+  check(!wifi::powered() && !wifi::associated(), "host refresh preserves guest power setting");
+  check(a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_ &&
+        a80211_set(10, scan_req.data(), scan_req.size()).err == darwin::EIO_, "no scans when off");
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err && wifi::associated(), "restore current host link");
+  check(!a80211_get(390, scan.data(), scan.size()).err && scan[0x60] == 8,
+        "re-enable starts a fresh UI enumeration");
   unlink((std::string(dir) + "/wlan-refresh").c_str());
   rmdir(path::test_root.c_str());
   rmdir(dir);
