@@ -16,12 +16,12 @@ import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 
@@ -212,19 +212,34 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private void writeDns(LinkProperties properties) {
         File dns = new File(file.getParentFile(), "network-dns");
         File tmp = new File(file.getParentFile(), "network-dns.tmp");
-        try {
-            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
-                if (properties != null && !privateDnsActive(properties))
-                    for (InetAddress a : properties.getDnsServers()) {
-                        String host = a.getHostAddress();
-                        if (host != null) out.write((host + "\n").getBytes(StandardCharsets.UTF_8));
-                    }
+        StringBuilder servers = new StringBuilder();
+        if (properties != null && !privateDnsActive(properties))
+            for (InetAddress a : properties.getDnsServers()) {
+                String host = a.getHostAddress();
+                if (host != null) servers.append(host).append('\n');
             }
-            Files.move(tmp.toPath(), dns.toPath(), StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) {
-            tmp.delete();
-            dns.delete();
-            Log.w("iDroid", "Cannot update network-dns", e);
+        byte[] next = servers.toString().getBytes(StandardCharsets.UTF_8);
+        // A duplicate callback need not risk losing a valid list to a failed
+        // rewrite. Compare the file itself: missing is not an empty policy.
+        try {
+            if (Files.isRegularFile(dns.toPath(), LinkOption.NOFOLLOW_LINKS) && dns.length() == next.length
+                    && Arrays.equals(next, Files.readAllBytes(dns.toPath()))) return;
+        } catch (IOException ignored) {
+            // An unreadable publication still needs replacing.
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Files.write(tmp.toPath(), next);
+                Files.move(tmp.toPath(), dns.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                return;
+            } catch (IOException e) {
+                // A skipped write can leave a stale temporary entry. Retry only
+                // after cleanup; never keep the old servers on a failed change.
+                if (tmp.delete() && attempt == 0) continue;
+                dns.delete();
+                Log.w("iDroid", "Cannot update network-dns", e);
+                return;
+            }
         }
     }
 
