@@ -172,7 +172,11 @@ STUBS = {
             return routed ? java.util.Arrays.asList(new RouteInfo()) : java.util.Collections.emptyList();
         }
         public java.util.List<java.net.InetAddress> getDnsServers() {
-            return java.util.Arrays.asList(java.net.InetAddress.getLoopbackAddress());
+            byte[] addr = new byte[16];
+            addr[0] = (byte)0xfe; addr[1] = (byte)0x80; addr[15] = 1;
+            try {
+                return java.util.Arrays.asList(java.net.Inet6Address.getByAddress(null, addr, 7));
+            } catch (java.net.UnknownHostException e) { throw new AssertionError(e); }
         }
         public boolean isPrivateDnsActive() { return strict; }
         public String getPrivateDnsServerName() { return null; }
@@ -323,7 +327,9 @@ public class Replay {
         if (Handler.next == null) throw new AssertionError("missed hint on route publication");
         Handler.next.run();
         if (!context.wifi.held) throw new AssertionError("first hint");
-        if (Files.size(dns) == 0) throw new AssertionError("DNS not restored");
+        java.util.List<String> servers = Files.readAllLines(dns);
+        if (servers.size() != 1 || !servers.get(0).endsWith("%7"))
+            throw new AssertionError("DNS scope not restored");
         link = new LinkProperties();
         link.name = "hidden";
         cb.onLinkPropertiesChanged(a, link);

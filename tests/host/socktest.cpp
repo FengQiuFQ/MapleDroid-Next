@@ -9,6 +9,7 @@
 //   scripts/test-host.sh
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -503,6 +504,11 @@ static void ipv4_metadata() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
+  unsigned lo = if_nametoindex("lo");
+  check("named IPv6 DNS scope", lo && trap::dns_scope_id("lo") == lo);
+  check("invalid IPv6 DNS scope", !trap::dns_scope_id("") && !trap::dns_scope_id("0") &&
+        !trap::dns_scope_id("2147483648") && !trap::dns_scope_id("4294967297"));
   necp_monitor();
   pending_error();
   multicast_options();
