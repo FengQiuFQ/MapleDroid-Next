@@ -42,6 +42,30 @@ constexpr bool invalid_fragments() {
   return !a.push(1, p, 7) && !a.used;
 }
 
+constexpr bool pairing_request() {
+  AttAssembler a;
+  uint8_t request[] = {7, 0, 6, 0, 1, 3, 0, 1, 16, 1, 1};
+  if (a.push(1, request, 6) || a.push(0x1001, request + 6, 5) != sizeof request) return false;
+  if (a.bytes[2] != 6 || a.used) return false;
+  request[4] = 5;  // Never reply to a failure or treat it as ATT.
+  if (a.push(1, request, sizeof request)) return false;
+  request[4] = 1;
+  request[2] = 5;
+  if (a.push(1, request, sizeof request)) return false;
+  constexpr uint8_t expected[] = {2, 0, 6, 0, 5, 5};
+  unsigned pos = 0;
+  auto accept = [&](uint8_t* f, unsigned n) {
+    if (f[0] != 2 || f[1] != 1 || f[2] != (pos ? 16 : 32) || n != 5u + f[3] || f[4] || f[3] > 4)
+      return false;
+    for (unsigned i = 5; i < n; ++i)
+      if (pos == sizeof expected || f[i] != expected[pos++]) return false;
+    return true;
+  };
+  return !send_att(expected, sizeof expected, 4, accept) && !pos &&
+         pairing_unsupported(4, accept) && pos == sizeof expected;
+}
+
+static_assert(pairing_request());
 static_assert(invalid_fragments());
 static_assert(roundtrip(5, 4));
 static_assert(roundtrip(27, 27));

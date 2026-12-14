@@ -5,7 +5,9 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.media.MediaRouter2;
 import android.net.Uri;
+import android.os.Build;
 import android.provider.Settings;
 import android.widget.Toast;
 
@@ -23,6 +25,8 @@ final class BluetoothSettings {
         .setTitle(R.string.bt_title)
         .setMessage(a.getString(status) + "\n\n" + a.getString(R.string.bt_explain))
         .setNegativeButton(android.R.string.cancel, null);
+    if (Build.VERSION.SDK_INT >= 34)
+      dialog.setNeutralButton(R.string.bt_output, (d, w) -> output(a));
     if (BluetoothLink.available(a)) {
       dialog.setPositiveButton(on ? R.string.bt_stop : R.string.bt_start, (d, w) -> {
         if (!on && !BluetoothLink.allowed(a)) BluetoothLink.request(a);
@@ -30,6 +34,15 @@ final class BluetoothSettings {
       });
     }
     dialog.show();
+  }
+
+  // Android routes the guest's media stream. This is independent of BLE opt-in.
+  static void output(Activity a) {
+    try {
+      if (Build.VERSION.SDK_INT >= 34 && MediaRouter2.getInstance(a).showSystemOutputSwitcher()) return;
+    } catch (SecurityException unavailable) {
+    }
+    toast(a, R.string.bt_output_unavailable);
   }
 
   static void result(Activity a, int[] grants) {

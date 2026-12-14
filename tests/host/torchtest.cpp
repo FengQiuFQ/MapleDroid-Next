@@ -53,12 +53,12 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(voi
 namespace battery {
 void report(const Report&) {}
 }  // namespace battery
-namespace sensors {
-void report_location(const Report&) {}
-}  // namespace sensors
 namespace wifi {
 void report(const Report&) {}
 }  // namespace wifi
+namespace sensors {
+void report_location(const Report&) {}
+}  // namespace sensors
 }  // namespace idroid
 
 using namespace idroid;

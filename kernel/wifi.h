@@ -49,6 +49,7 @@ void init();
 // Marks the Wi-Fi bridge active (called when --wifi-socket is given, before iokit::init()).
 void enable();
 bool enabled();
+bool is_wifid();
 
 // Waits briefly for the host's first Wi-Fi report after the listener starts.
 bool wait_for_report();

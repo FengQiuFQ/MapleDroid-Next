@@ -13,6 +13,7 @@ import android.os.Build;
 import android.system.Os;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -22,18 +23,39 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 
 /** The default network's IPv4 prefixes and next hop, which an app cannot read from Linux's
  * routing tables. Keep one subscription across panel reconnections and activity recreation. */
 final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static NetworkLink current;
+    private static Context panelApp;
+    private static MdnsWindow mdns;
     private final File file;
     private Network active;
     private LinkProperties properties;
     private int pathFlags;
+    private byte[] wifiRoute;
 
     private NetworkLink(File home) {
         file = new File(home, "network-v4");
+    }
+
+    static synchronized void mdnsPanel(Context panel) {
+        panelApp = panel == null ? null : panel.getApplicationContext();
+        syncMdns();
+    }
+
+    // All calls under NetworkLink.class. A new default first clears the old
+    // snapshot, even when both networks have the same IPv4 address.
+    private static void syncMdns() {
+        if (panelApp == null || current == null || current.wifiRoute == null ||
+                !current.file.getParentFile().equals(Kernel.home(panelApp))) {
+            if (mdns != null) mdns.close();
+            mdns = null;
+        } else if (mdns == null || mdns.isClosed()) {
+            mdns = MdnsWindow.watch(panelApp, current.file.getParentFile());
+        }
     }
 
     static synchronized void start(Context context, File home) {
@@ -43,6 +65,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         try {
             if (current != null) cm.unregisterNetworkCallback(current);
             current = null;
+            syncMdns();
             // Register first so a switch during boot is delivered after this snapshot.
             cm.registerDefaultNetworkCallback(next);
             current = next;
@@ -128,8 +151,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // One 16-byte record per IPv4 address. A direct default has no gateway.
     private void write() {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        boolean wifi = false;
         try {
-            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+            ByteArrayOutputStream routes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(routes)) {
                 if (properties != null) {
                     byte[] gateway = new byte[4];
                     int flags = pathFlags | indexBits(properties.getInterfaceName());
@@ -142,6 +167,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
+                        // Default route, known Wi-Fi only (no VPN or mixed transports).
+                        if ((flags & 31) == 7) wifi = true;
                         out.write(a.getAddress().getAddress());
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
@@ -150,11 +177,23 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                 }
             }
-            // Install DNS first. The kernel watches the route rename for handover.
+            byte[] records = routes.toByteArray();
+            Files.write(tmp.toPath(), records);
+            // Install DNS and arm the observer before the route rename wakes the guest.
             writeDns(properties);
+            byte[] next = wifi ? records : null;
+            // The same Network can change its IPv4 addresses or interface index.
+            if (mdns != null && !Arrays.equals(wifiRoute, next)) {
+                mdns.close();
+                mdns = null;
+            }
+            wifiRoute = next;
+            syncMdns();
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
             WifiLink.refresh();
         } catch (IOException e) {
+            wifiRoute = null;
+            syncMdns();
             tmp.delete();
             file.delete();
             // No routes were published, so no DNS servers of this network either:
