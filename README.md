@@ -1,158 +1,62 @@
-<p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
-</p>
+<h1 align="center">MapleDroid-Next</h1>
 
-<h1 align="center">iDroid</h1>
-
-<p align="center">
-  Run unmodified iOS natively on Android, inside an ordinary app.<br>
-  No flashing. No root. No CPU emulation.
-</p>
+<p align="center"><b>让 iOS 应用在 Android 上跑得更快，用得更顺。</b><br>
+High-performance iOS on ARM64 Android · Adreno graphics · Low-latency input · App compatibility</p>
 
 <p align="center">
-  <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
-  <a href="KNOWN-ISSUES.md">Known Issues</a> ·
-  <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
-</p>
-
----
-
-iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
-on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
-emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
-
-> **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
-> software: the app downloads the firmware directly from Apple's servers onto your device.
-
-## Demo
-
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">
-    <img src="https://img.youtube.com/vi/Af5EwiU-crM/maxresdefault.jpg" alt="iOS 27.2 running on Android in an ordinary app" width="600">
-  </a>
+  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/actions/workflows/next-gate.yml"><img alt="Next checks" src="https://github.com/FengQiuFQ/MapleDroid-Next/actions/workflows/next-gate.yml/badge.svg?branch=Maple-iDroid-Next"></a>
+  <a href="LICENSE"><img alt="GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0%2B-286452"></a>
 </p>
 
 <p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Watch on YouTube Shorts: iOS 27.2 running on Android in an ordinary app</a>
-  · Interactive preview at <a href="https://idroid.run/">idroid.run</a>
+  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/releases"><b>Next 发布</b></a> ·
+  <a href="docs/maple-next/README.md">真机实测</a> ·
+  <a href="docs/maple-next/feature-matrix.md">兼容性</a> ·
+  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/issues/4">开发队列</a> ·
+  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/issues/new/choose">问题反馈</a> ·
+  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/discussions">讨论</a>
 </p>
 
-## What it can do
+**MapleDroid-Next** 是面向 ARM64 Android 的高性能 iOS 运行环境。iOS 用户态代码直接在手机 CPU 上运行，`ikernel` 提供系统调用、Mach IPC 和 IOKit，Metal 通过 Vulkan 使用设备 GPU。日常以普通 Android 应用运行，无需刷机或 Root。
 
-- **Ordinary app, no flashing or root.** Your Android system and data stay untouched.
-  Switching away keeps iOS running in the background; force-stopping or uninstalling the app
-  shuts it down cleanly.
-- **Native speed.** iOS code runs directly on your phone's CPU with no instruction
-  translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** On supported GPUs, Metal runs on your
-  phone's GPU via Vulkan at up to your screen's refresh rate; otherwise iOS falls back to
-  CPU rendering.
-- **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
-  cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
-  plays iOS audio through your speaker.
-- **Internet access.** iOS apps share your Android device's outbound network connection,
-  while internal listening services stay confined to loopback.
-- **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
-  iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
-  encrypted and will not run.) The same installer accepts IPA-format `.tipa` files.
-  For downloads inside iOS, install **iDroid Assistant** in Android settings
-  within iDroid, then share a file from Files to iDroid and confirm in iOS.
-  This does not provide TrollStore privileges.
+我们围绕三个实际体验做优化：**点开应用多久能用、滑动时每帧是否连贯、应用能否真正接入手机硬件**。首要验证平台是 vivo V2505A，搭载骁龙 SM8850 和 Adreno 840。
 
-## How it works
+## Next 的重点
 
-Android phones and iPhones share the arm64 architecture, so iDroid replaces only the kernel:
+| 方向 | 我们改了什么 | 如何验证 |
+| --- | --- | --- |
+| **高刷与触控** | 显式 120 Hz 上限、连续手势交接、按批读取已到达的输入事件 | 看列表实际位移、大跳步和反向首动，而非只看刷新率 |
+| **Adreno 图形** | 复用重复的片元插值，按需启用附件读取顺序；GPU 回复精确唤醒，IOSurface 按队列回收写入记录 | 通知中心、应用启动、后台切换的 P99 和最长停顿 |
+| **相机与视频** | ARM64 NEON 色彩转换与 2× 缩放，减少多余的图像复制和预览缓冲等待 | 取景帧龄、录像、保存、相册播放分别验收 |
+| **应用与网络兼容** | Wi-Fi 扫描、蜂窝网络路径与 DNS 修复、位置桥接、IPv4 组播和本地 IPA 诊断 | 分开验证联网、原生状态、服务发现和应用首次启动 |
 
-- **`ikernel` plays XNU.** Every system call iOS makes is intercepted via `seccomp` and
-  answered by `ikernel` (BSD calls, Mach IPC, IOKit, and more).
-- **Real processes.** Each iOS process runs as a Linux process inside the app's sandbox,
-  sharing kernel state through shared memory.
-- **Metal on your GPU.** On supported GPUs, Metal is translated to Vulkan through
-  [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`, with CPU
-  rendering as fallback.
-- **Hardware described, not emulated.** The display, touch, volume keys, speaker, and motion
-  sensors (accelerometer, gyroscope, magnetometer, with device motion and which way up the
-  phone is held, so the screen turns with it) are exposed directly to iOS as its own devices.
+### 真机成绩
 
-For technical details, see [docs/architecture.md](docs/architecture.md) and
-[gpu/README.md](gpu/README.md).
+- **滑动节奏** · 同一台 120 Hz 面板、同一 APK，客体从 Auto（144 Hz）切到 120 Hz 后，设置列表惯性段的大跳步从 **119/600 降到 1/600**。这里的分母是有效位移采样点。[复现方法与数据](docs/maple-next/README.md#settings-scroll)
+- **相机转色** · 1170 × 2532 NV12 → BGRA，V2505A 四轮交叉测试的单次中位耗时为 **20.83 → 1.82 → 2.68 → 20.95 ms**，输出摘要一致。[转换代码与测试记录](https://github.com/FengQiuFQ/MapleDroid-Next/commit/772a0e1)
+- **兼容性** · Wi-Fi 关闭时，客体已经通过蜂窝网络完成 DNS 解析和 HTTPS 访问。[原生蜂窝显示](https://github.com/FengQiuFQ/MapleDroid-Next/issues/9)、[商店下载及首次启动](https://github.com/FengQiuFQ/MapleDroid-Next/issues/10)、[录制时取景延迟](https://github.com/FengQiuFQ/MapleDroid-Next/issues/11) 分别跟踪。
 
-## Requirements
+**目标是原画质持续流畅。** 在 120 Hz 面板上，桌面和设置以每秒 118–120 个有效新画面为目标，触控首动 ≤40 ms，连续运动 P99 ≤16.67 ms。我们同时记录超 50 ms 的画面停顿和 30 分钟持续使用表现。[完整目标](AGENTS.md#maple-idroid-next-maintenance) · [已测结果与复测条件](docs/maple-next/README.md#merged-build-comparison)
 
-The in-app setup guide checks your device automatically. See
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) for current device and GPU compatibility.
+## 使用与开发
 
-| Requirement | Details |
-| --- | --- |
-| **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
-| **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
-| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
-
-## Getting started
-
-1. Download the latest `iDroid-*.apk` from
-   [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
-   Untested builds of the latest code, made at every change, are the
-   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
-   **Settings → Beta builds** to be offered them in the app.
-2. Follow the first-run setup guide:
-   - **Check device:** checks processor, kernel, memory, storage, and GPU.
-   - **Allow processes:** lifts Android's child-process ("phantom process") limit
-     (Developer options on Android 13+, ADB on Android 12) and allows background running.
-   - **Get firmware:** downloads the required firmware (~11 GB, resumable) from Apple's
-     servers, or lets you pick a local IPSW file already on your phone.
-   - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
-   newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
-
-### Running in Docker
-
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
-(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
-(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
+1. 获取安装包时认准本仓库的 [Releases](https://github.com/FengQiuFQ/MapleDroid-Next/releases)。尚未发布的代码可按[构建文档](docs/building.md)自行构建。上游的正式版和 beta 与 Next 分开维护。
+2. 准备支持 LSE 的 ARM64 Android 设备、建议 8 GB 以上内存、约 50 GB 可用空间。硬件渲染需要 Android 11 或更高版本以及兼容的 Vulkan 驱动。[设备要求与已知问题](KNOWN-ISSUES.md)
+3. 首次启动按向导准备系统。仓库不包含 Apple 固件。使用自己的固件和应用时，请保留原始数据备份。
+4. 遇到问题请提供机型、构建号、复现动作和脱敏证据。性能问题请补充显示分辨率、实际刷新率、GPU 驱动和热状态。
 
 ```sh
-docker run --rm -it \
-  --platform linux/arm64 \
-  --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 \
-  -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+git clone --branch Maple-iDroid-Next https://github.com/FengQiuFQ/MapleDroid-Next.git
+cd MapleDroid-Next
 ```
 
-The image contains no Apple firmware: on first start, it downloads the required iOS
-firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
-rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
-interactive web viewer. See [Dockerfile](Dockerfile) and
-[docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
-components.
+## 参与维护
 
-### Troubleshooting & bug reports
+开发和 PR 的目标分支是 **`Maple-iDroid-Next`**。`main` 保持上游镜像。请从[维护队列](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4)认领具体任务，提交可独立回退的改动、回归测试和对照结果。
 
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
-report, long-press iDroid's icon → **Settings** → **Share logs** right after the problem
-(before reopening the app, as each boot overwrites the log) and attach the ZIP to a
-[bug report](https://github.com/tiann/iDroid/issues/new/choose).
+[维护与审批流程](docs/maple-next/maintenance.md) · [贡献规范](CONTRIBUTING.md) · [架构](docs/architecture.md) · [开发工具](docs/development.md) · [GPU 构建与测试](gpu/README.md)
 
-## Documentation
-
-Want to build iDroid from source, inspect how it works, or contribute?
-
-| Document | Contents |
-| --- | --- |
-| [docs/building.md](docs/building.md) | Building from source, deploying from a computer, and host-side firmware setup |
-| [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
-| [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
-| [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
-| [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
-| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues, device requirements, and GPU support status |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, and clean-room policy |
+MapleDroid-Next is an independently maintained fork of [tiann/iDroid](https://github.com/tiann/iDroid). We maintain our own development branch, compatibility tests, performance measurements and release channel. We credit the upstream project and its contributors and send portable improvements upstream.
 
 ## Legal
 

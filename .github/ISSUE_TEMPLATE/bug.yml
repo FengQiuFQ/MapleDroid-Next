@@ -1,76 +1,43 @@
-# The one form for an issue. The logs are what make a report something we can act on: an
-# issue without them is closed at once, until its author replies with them
-# (workflows/issues.yml).
-name: Bug report
-description: iDroid fails, hangs or crashes. With its logs.
-labels: [bug]
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: 故障报告 · Bug
+description: 启动失败、崩溃、画面异常或数据回归。
+labels: ["bug", "queue:triage", "bot-skip"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Before you report**
-
-        - Most stuck first boots are answered already: read the [known issues](https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md) first.
-        - Search [every issue, closed ones too](https://github.com/tiann/iDroid/issues?q=is%3Aissue). For the same problem, add your logs to the issue that is there.
-        - Questions, requests for a device and ideas go to [Discussions](https://github.com/tiann/iDroid/discussions).
-
-  - type: checkboxes
-    id: checks
-    attributes:
-      label: Checks
-      options:
-        - label: I use the [latest release](https://github.com/tiann/iDroid/releases/latest). Coming from v0.1, I uninstalled it and prepared the firmware again.
-          required: true
-        - label: I read the known issues and searched the issues, closed ones too.
-          required: true
-        - label: Every check of the first-run guide passed (none is red).
-          required: true
-
+        请先查看 [现有任务](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4)。此表单用于 MapleDroid-Next。
+        支持中文和英文。Please redact account information, device identifiers and location.
   - type: input
     id: version
     attributes:
-      label: App version
-      description: The version the settings show.
-      placeholder: "0.5"
+      label: Next 版本或提交 SHA
+      placeholder: 填写安装包版本、构建号或提交短哈希
     validations:
       required: true
-
   - type: input
     id: device
     attributes:
-      label: Phone, processor, Android version
-      placeholder: "Xiaomi 15 Pro, Snapdragon 8 Elite (Adreno 830), Android 16"
+      label: 手机型号、Android 版本、芯片与客体系统
+      placeholder: 例如：V2505A / Android 17 / SM8850 / iOS 27.2.1
     validations:
       required: true
-
-  - type: dropdown
-    id: stage
-    attributes:
-      label: Where it goes wrong
-      options:
-        - Downloading the firmware
-        - Preparing the firmware
-        - First boot (the Apple logo, or "Starting iOS for the first time")
-        - After the Home Screen shows
-        - Installing an IPA
-        - Something else
-    validations:
-      required: true
-
   - type: textarea
-    id: what
+    id: steps
     attributes:
-      label: What happens
-      description: What you did, what you saw, what you expected. A screenshot or a recording helps.
+      label: 最短复现步骤
+      description: 从哪个页面开始，按顺序做了哪些操作？
     validations:
       required: true
-
   - type: textarea
-    id: logs
+    id: result
     attributes:
-      label: Logs
-      description: |
-        Long-press iDroid's icon → **Settings** → **Share logs**, and drop the ZIP file here. Share them after the problem and before opening the app again: each boot overwrites the log. A report without them is closed until they are added.
-      placeholder: Drop idroid-logs-*.zip here
+      label: 期望结果与实际行为
+      description: 请说明第一次出错的步骤、出现频率和最后一个正常版本。
     validations:
       required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 补充材料（可选）
+      description: 请勿公开未经处理的日志。只附脱敏摘要或测试素材，不附固件、个人照片、密钥或身份信息。

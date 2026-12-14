@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: 卡顿与延迟 · Performance
+description: 启动、滑动、动画、录像延迟或持续性能下降。
+labels: ["performance", "queue:triage", "bot-skip"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先查看 [现有任务](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4)。此表单用于 MapleDroid-Next。
+        支持中文和英文。Please redact account information, device identifiers and location.
+  - type: input
+    id: version
+    attributes:
+      label: Next 版本或提交 SHA
+      placeholder: 填写安装包版本、构建号或提交短哈希
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 手机型号、Android 版本、芯片与客体系统
+      placeholder: 例如：V2505A / Android 17 / SM8850 / iOS 27.2.1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最短复现步骤
+      description: 从哪个页面开始，按顺序做了哪些操作？
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 哪里发生了停顿？
+      description: 描述按下、抬手、动画、内容就绪或取景画面中哪个阶段慢，是否冷启动，重复时是否发热。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 补充材料（可选）
+      description: 如有数据，可注明系统或 Turnip 驱动、客体和面板刷新率、分辨率、热状态及前后版本。只附脱敏摘要或测试素材，不附固件、个人照片、密钥或身份信息。

@@ -5,7 +5,7 @@ deeper references under `docs/` and `gpu/` only when your task touches those are
 
 ## Maple-iDroid-Next maintenance
 
-`FengQiuFQ/iDroid` maintains `Maple-iDroid-Next` as its performance integration
+`FengQiuFQ/MapleDroid-Next` maintains `Maple-iDroid-Next` as its performance integration
 branch. Keep `main` a fast-forward mirror of `tiann/iDroid:main`. Fetch and record
 the upstream SHA before integrating. If the mirror diverges, preserve both histories
 and investigate. Merge upstream into Next, check for equivalent changes, and retire

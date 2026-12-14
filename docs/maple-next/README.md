@@ -1,6 +1,6 @@
 # Maple-iDroid-Next on SM8850
 
-The maintained branch is [Maple-iDroid-Next](https://github.com/FengQiuFQ/iDroid/tree/Maple-iDroid-Next).
+The maintained branch is [Maple-iDroid-Next](https://github.com/FengQiuFQ/MapleDroid-Next/tree/Maple-iDroid-Next).
 The first integration starts at `tiann/iDroid` revision `ead5311`. See
 [AGENTS.md](../../AGENTS.md#maple-idroid-next-maintenance) for the acceptance targets.
 The [feature evidence table](feature-matrix.md) tracks ASoftware and OneiOS by
@@ -68,9 +68,9 @@ to 60 Hz at idle. Keep raw video, logs, identity data and firmware local.
 ### Merged build comparison
 
 One pass per build on the same V2505A, in order: `2b550d78`, then `534ea5e7`
-with [#1](https://github.com/FengQiuFQ/iDroid/pull/1),
-[#2](https://github.com/FengQiuFQ/iDroid/pull/2) and
-[#3](https://github.com/FengQiuFQ/iDroid/pull/3). Existing app data retained.
+with [#1](https://github.com/FengQiuFQ/MapleDroid-Next/pull/1),
+[#2](https://github.com/FengQiuFQ/MapleDroid-Next/pull/2) and
+[#3](https://github.com/FengQiuFQ/MapleDroid-Next/pull/3). Existing app data retained.
 The 120 Hz runs had different Android thermal levels (1 and 2). No memory
 pressure or content-motion trace was collected. These are observations of
 distinct SurfaceFlinger present timestamps, not a per-PR effect or unique images.

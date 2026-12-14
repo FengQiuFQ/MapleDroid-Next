@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: MapleDroid Next
+
+on:
+  pull_request:
+    branches: [Maple-iDroid-Next]
+  push:
+    branches: [Maple-iDroid-Next]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Next review gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check proposed commits and whitespace
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check "$BASE...$TIP" -- . ':(exclude)gpu/patches/**'
+          commits=$(git rev-list --no-merges "$BASE..$TIP")
+          for sha in $commits; do
+            if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$sha" |
+              grep -E '.+ <[^<>[:space:]]+@[^<>[:space:]]+>' >/dev/null; then
+              echo "::error::Missing Signed-off-by trailer on $sha. See CONTRIBUTING.md."
+              exit 1
+            fi
+          done
+      - name: Verify translations and frame metrics
+        run: |
+          python3 -B scripts/check-translations.py
+          python3 -B -m unittest discover -s docs/maple-next/cadence
+          python3 -B -m unittest discover -s gpu/perf
+      - name: Check GPU queue and surface synchronization
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in surfacewritestest queuewaiterstest; do
+            c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror "tests/host/$t.cpp" -o "$RUNNER_TEMP/$t"
+            "$RUNNER_TEMP/$t"
+          done
