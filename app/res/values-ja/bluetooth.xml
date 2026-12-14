@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="bt_title">iOS Bluetooth ブリッジ</string>
+    <string name="bt_detail">ゲストの Bluetooth LE アクセスを管理</string>
+    <string name="bt_unsupported">Android 12 以降と Bluetooth LE 対応機器が必要です。</string>
+    <string name="bt_disabled">iOS ブリッジはオフです。</string>
+    <string name="bt_off">Android の Bluetooth がオフか、利用できません。iOS の再起動前に確認してください。</string>
+    <string name="bt_next">ブリッジを有効にしました。iOS を起動または再起動してください。</string>
+    <string name="bt_connected">ゲストが Bluetooth 機器に接続しています。</string>
+    <string name="bt_listening">ブリッジは待機中です。ゲストの接続はありません。</string>
+    <string name="bt_explain">バックグラウンドを含め、iOS で付近の BLE 機器の検出とデータの読み書きを許可します。ペア設定と音声は Android が管理します。停止するとゲストの接続が切れます。</string>
+    <string name="bt_start">有効にする</string>
+    <string name="bt_stop">停止する</string>
+    <string name="bt_denied">付近のデバイスへのアクセスが許可されていないため、ブリッジはオフです。Android のアプリ設定で権限を変更できます。</string>
+    <string name="bt_permissions">アプリの設定</string>
+    <string name="bt_no_settings">Android の設定を開けません。</string>
+</resources>

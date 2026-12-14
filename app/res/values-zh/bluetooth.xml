@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="bt_title">iOS 蓝牙桥接</string>
+    <string name="bt_detail">管理客体的低功耗蓝牙访问</string>
+    <string name="bt_unsupported">需要 Android 12 及以上系统和低功耗蓝牙硬件。</string>
+    <string name="bt_disabled">iOS 蓝牙桥接已关闭。</string>
+    <string name="bt_off">Android 蓝牙已关闭或暂不可用。请在重启 iOS 前检查系统蓝牙。</string>
+    <string name="bt_next">已启用桥接。启动或重启 iOS 后生效。</string>
+    <string name="bt_connected">客体已连接蓝牙外设。</string>
+    <string name="bt_listening">桥接正在监听，客体当前没有连接外设。</string>
+    <string name="bt_explain">允许 iOS 扫描附近的低功耗蓝牙设备并读写数据，iOS 在后台运行时也可使用。配对和音频由 Android 管理。关闭桥接会断开客体连接。</string>
+    <string name="bt_start">启用桥接</string>
+    <string name="bt_stop">关闭桥接</string>
+    <string name="bt_denied">缺少“附近的设备”权限，桥接保持关闭。可在 Android 应用设置中修改权限。</string>
+    <string name="bt_permissions">应用设置</string>
+    <string name="bt_no_settings">系统设置暂不可用。</string>
+</resources>

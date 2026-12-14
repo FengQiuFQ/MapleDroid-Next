@@ -85,6 +85,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        BluetoothLink.checkPermission(this);
         diagnostics.resume();
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
@@ -115,6 +116,12 @@ public final class SettingsActivity extends Activity {
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == BluetoothLink.REQUEST) BluetoothSettings.result(this, results);
     }
 
     @Override
@@ -365,6 +372,8 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+            row(guest, getString(R.string.bt_title), getString(R.string.bt_detail),
+                    v -> BluetoothSettings.show(this));
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);

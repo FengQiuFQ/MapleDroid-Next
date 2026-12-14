@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="bt_title">iOS Bluetooth bridge</string>
+    <string name="bt_detail">Manage guest access to Bluetooth LE</string>
+    <string name="bt_unsupported">Requires Android 12 or later and Bluetooth LE hardware.</string>
+    <string name="bt_disabled">The iOS bridge is off.</string>
+    <string name="bt_off">Android Bluetooth is off or unavailable. Check it before restarting iOS.</string>
+    <string name="bt_next">Bridge enabled. Start or restart iOS to use it.</string>
+    <string name="bt_connected">The guest has a Bluetooth connection.</string>
+    <string name="bt_listening">The bridge is listening. The guest has no active connection.</string>
+    <string name="bt_explain">Allow iOS to scan for and exchange data with nearby BLE devices, including while iOS runs in the background. Android retains pairing and audio control. Stopping the bridge closes the guest connection.</string>
+    <string name="bt_start">Enable bridge</string>
+    <string name="bt_stop">Stop bridge</string>
+    <string name="bt_denied">Nearby devices access was not granted. The bridge stays off. You can change permissions in Android app settings.</string>
+    <string name="bt_permissions">App settings</string>
+    <string name="bt_no_settings">Android settings are unavailable.</string>
+</resources>

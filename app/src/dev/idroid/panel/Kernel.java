@@ -161,11 +161,13 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder builder = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            builder.environment().remove("IDROID_BT_SOCKET");
+            if (device == Device.PHONE) BluetoothLink.start(c, builder);
+            process = builder.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;
@@ -181,6 +183,7 @@ final class Kernel {
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
+            BluetoothLink.stop();
             return launchFailed(c, boot, "cannot start ikernel", e);
         }
     }
@@ -430,6 +433,7 @@ final class Kernel {
             boolean restart;
             synchronized (bootLock) {
                 if (boot != generation) return;  // a later boot owns the marker and the screen
+                BluetoothLink.stop();
                 String how = null;
                 try {
                     how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
@@ -583,6 +587,7 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll() {
+        BluetoothLink.stop();
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;

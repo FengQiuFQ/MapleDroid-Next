@@ -553,6 +553,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        BluetoothLink.checkPermission(this);
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
