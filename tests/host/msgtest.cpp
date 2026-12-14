@@ -221,6 +221,25 @@ static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  // TASK_BOOTSTRAP_PORT (Darwin task_special_ports.h). A standalone ctlookup
+  // gets success with no name. An inherited right may die after the get.
+  {
+    constexpr int bootstrap = 4;
+    const int self = ipc::current_task();
+    uint32_t name = ~0u, type = 0;
+    check(!ipc::special_port_get(self, bootstrap, &name) && name == 0, "standalone: no bootstrap");
+    uint32_t local = ipc::port_allocate(1);  // private receive right, no server
+    check(local && !ipc::special_port_set(self, bootstrap, local), "set private special port");
+    int child = ipc::task_create_for_spawn(103, self);
+    check(!ipc::special_port_set(self, bootstrap, 0), "clear parent special port");
+    check(child >= 0 && !ipc::special_port_get(child, bootstrap, &name) && name == local &&
+              !ipc::port_type(name, &type) && (type & ipc::TYPE_SEND),
+          "child inherited a send right");
+    if (child >= 0) ipc::task_destroy(child, 103);
+    check(!ipc::port_mod_refs(local, 1, -1) && !ipc::port_type(name, &type) && type == ipc::TYPE_DEAD_NAME,
+          "same name after receiver loss is no longer a send right");
+    check(!ipc::port_deallocate(name), "release dead name");
+  }
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
