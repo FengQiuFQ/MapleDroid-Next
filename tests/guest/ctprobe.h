@@ -10,8 +10,7 @@
 static void ct_timeout(int sig) {
   (void)sig;
   // Covers setup, calls, result inspection and teardown, not just IPC.
-  static const char line[] = "ct timeout ipc_reply=unproven deadline=process\n";
-  (void)write(1, line, sizeof(line) - 1);
+  // Report the timeout only by exit status. Even a short write can block on a full pipe.
   _exit(124);
 }
 
