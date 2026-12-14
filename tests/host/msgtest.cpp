@@ -421,6 +421,29 @@ int main() {
     ipc::mk_timer_destroy(t2);
   }
 
+  // Without MACH_RCV_LARGE a short receive discards the message. Check the
+  // suffix now, but not at the expense of earlier members on the next call.
+  {
+    uint32_t set = ipc::port_allocate(3);
+    uint32_t a = ipc::port_allocate(1), b = ipc::port_allocate(1), c = ipc::port_allocate(1);
+    for (uint32_t p : {a, b, c}) check(!ipc::port_insert_member(p, set), "add port-set member");
+    auto send = [&](uint32_t p) {
+      uint32_t msg[6] = {20, 24, p, 0, 0, 71};
+      check(!ipc::kernel_send(p, 20, reinterpret_cast<uint8_t*>(msg), sizeof msg), "queue port-set message");
+    };
+    uint32_t buf[16]{}, size = 0, member = 0;
+    bool more = false;
+    auto receive = [&](uint32_t cap) {
+      return ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(buf), cap, &size, &member, &more);
+    };
+    send(c);
+    send(b);
+    check(receive(16) == ipc::MACH_RCV_TOO_LARGE && member == b && more, "discard finds next member");
+    send(a);
+    check(!receive(sizeof buf) && member == a && more, "new receive rechecks earlier members");
+    check(!receive(sizeof buf) && member == c && !more, "last member drains set");
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;
