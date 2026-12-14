@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Compare control slot contents against the staging path in gpu-host at
-// 6e480a2. Run with --bench for ABBA batches, excluding ring waits and GPU time.
+// Check control reply cancellation and compare slot contents against the staging
+// path at 6e480a2. Run with --bench for ABBA batches, excluding ring waits and GPU time.
 #include "../../gpu/host/control_message.hpp"
+#include "../../gpu/host/control_wait.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -80,6 +81,32 @@ void test() {
   puts("GPU control messages: type, size, sequence, payload, source and guards match");
 }
 
+void test_submit_close() {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::atomic<bool> closed{false};
+  bool done = false;
+  unsigned polls = 0;
+  std::unique_lock<std::mutex> hold(mutex);
+  auto gone = [&] {
+    check(!hold.owns_lock());
+    ++polls;
+    return true;
+  };
+
+  // Detach has notified after registration, before the submitter starts waiting.
+  closed = true;
+  changed.notify_one();
+  check(!idroid::wait_for_control_reply(hold, changed, done, &closed, gone));
+  check(hold.owns_lock() && polls == 0);
+
+  // An answer delivered before the submitter reacquires the lock wins over close.
+  done = true;
+  check(idroid::wait_for_control_reply(hold, changed, done, &closed, gone));
+  check(hold.owns_lock() && polls == 0);
+  puts("GPU control replies: close before wait skips polling; delivered answer wins");
+}
+
 template <typename Write>
 double bench(Write write, size_t size) {
   std::vector<uint8_t> src(size, 0x88), dst(size);
@@ -97,6 +124,7 @@ double bench(Write write, size_t size) {
 
 int main(int argc, char** argv) {
   test();
+  test_submit_close();
   if (argc != 2 || std::strcmp(argv[1], "--bench")) return 0;
   puts("size,staged_ns,direct_ns");
   for (size_t size : {24u, 48u, 128u, 512u, 4096u, 16384u}) {
