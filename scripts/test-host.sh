@@ -60,6 +60,8 @@ if [ -x "$CXX" ]; then
     tests/host/signtest.cpp -o build/host/signtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -ldl -o build/host/framehinttest
+  "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -82,7 +84,7 @@ if [ -x "$CXX" ]; then
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/scalertest ] || [ ! -f build/host/threadinfotest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/scalertest ] || [ ! -f build/host/threadinfotest ] || [ ! -f build/host/vulkanadapttest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -171,6 +173,12 @@ if [ "$TARGET" = local ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/keventservicetest.cpp kernel/kevent.cpp -o build/host/keventservicetest
 fi
+# Exercise a busy Mach deletion against the real event collector.
+if [ "$TARGET" = local ] && [ ! -x build/host/keventdeletetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventdeletetest.cpp -o build/host/keventdeletetest
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   sources=
@@ -201,6 +209,8 @@ if [ "$TARGET" = local ]; then
   build/host/scalertest
   build/host/signtest
   build/host/framehinttest
+  chmod 755 build/host/vulkanadapttest
+  build/host/vulkanadapttest
   build/host/iosurfacetest
   build/host/plainformtest
   build/host/panelreadtest
@@ -210,6 +220,7 @@ if [ "$TARGET" = local ]; then
   build/host/shareabletest
   build/host/threadinfotest
   build/host/keventservicetest
+  build/host/keventdeletetest
   build/host/workqtest
   exec build/host/locktest
 fi
@@ -231,6 +242,8 @@ adb shell /data/local/tmp/idroid/iokittest
 adb shell /data/local/tmp/idroid/scalertest
 adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/framehinttest
+adb push -q build/host/vulkanadapttest /data/local/tmp/idroid/ >/dev/null
+adb shell /data/local/tmp/idroid/vulkanadapttest
 adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/plainformtest
 adb shell /data/local/tmp/idroid/panelreadtest

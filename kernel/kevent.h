@@ -10,6 +10,8 @@
 
 namespace idroid::kevent {
 
+constexpr int kMaxKqs = 4096;
+
 trap::Sys kqueue_create();
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);

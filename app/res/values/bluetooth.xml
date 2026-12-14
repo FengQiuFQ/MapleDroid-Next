@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="bt_output">Audio output</string>
+    <string name="bt_output_unavailable">Android audio output selection is unavailable.</string>
     <string name="bt_title">iOS Bluetooth bridge</string>
     <string name="bt_detail">Manage guest access to Bluetooth LE</string>
     <string name="bt_unsupported">Requires Android 12 or later and Bluetooth LE hardware.</string>

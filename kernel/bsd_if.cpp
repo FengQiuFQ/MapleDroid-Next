@@ -21,6 +21,8 @@
 #include "trap.h"
 #include "wifi.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::trap {
 namespace {
 namespace d = idroid::darwin;
@@ -28,6 +30,7 @@ namespace d = idroid::darwin;
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
+  bool cellular = false;
 };
 
 int en0_flags(const NetIfInfo& info) {
@@ -96,7 +99,8 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   const auto route = network_route();
-  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, route.routed()};
+  if (!route.addr || route.published)
+    return {route.addr, route.mask, route.gateway, route.routed(), route.functional_type() == 5};
   NetIfInfo info{route.addr};
 
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
@@ -246,6 +250,12 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
+  // v0.8 idroid-dns uses a gateway-only query to choose primary vs supplemental DNS.
+  // A modem gateway is not a Wi-Fi router. Let that helper publish its supplemental
+  // resolver while wifid owns the idle radio. Preserve the actual route for clients.
+  if (af == 2 && op == 2 && flags_arg == 2 && info.cellular && wifi::enabled() &&
+      !strcmp(g_exe_path, "/usr/libexec/idroid-dns"))
+    return read_blob(nullptr, 0, oldp, oldlenp);
   std::vector<uint8_t> out;
   const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
   const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
@@ -526,12 +536,14 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         return true;
       }
       const auto route = network_route();
-      const int32_t media = route.media(wifi::enabled());
+      // Discovery belongs to the radio, even when en0 routes through mobile data.
+      const bool radio = wifi::enabled() && wifi::is_wifid();
+      const int32_t media = radio ? 0x80 : route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = route.addr != 0 || (wifi::enabled() && wifi::associated());
+      bool up = (!radio && route.addr != 0) || (wifi::enabled() && wifi::associated());
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

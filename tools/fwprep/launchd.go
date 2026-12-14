@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -677,6 +678,7 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -707,14 +709,20 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
-	if err := stageSystemApps(*root); err != nil {
-		return err
+	// The app boots even if job fails. A broken staged bundle must not strand
+	// the independent launchd migration (including the Store's on-demand jobs).
+	stageErr := stageSystemApps(*root)
+	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
+	if jobErr == nil {
+		jobErr = pruneLaunchdCache(*root)
 	}
-	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
-		return err
+	// A current prune stamp skips ownJobs. Even on a staging error, reconcile
+	// daemons the app installed after the cache was stamped.
+	if stageErr != nil && jobErr == nil {
+		jobErr = ensureOwnJobs(*root)
 	}
-	if err := pruneLaunchdCache(*root); err != nil {
-		return err
+	if stageErr != nil || jobErr != nil {
+		return errors.Join(stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
 		return err
@@ -725,8 +733,8 @@ func jobCmd(args []string) error {
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
 		// file must not prevent DNS registration or the CPU overlay refresh.
-		if err := syncWifiService(*root, true); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
+		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {

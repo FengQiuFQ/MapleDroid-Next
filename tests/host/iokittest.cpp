@@ -31,6 +31,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
@@ -79,8 +80,14 @@ bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptu
 bool kept_from_here() { return false; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
-int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
+int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>&, const std::string&, uint64_t room,
+               std::vector<uint64_t>& scalars, std::vector<uint8_t>& bytes) {
+  if (type != kBundleClient || scalars.size() != 1) return 1;
+  scalars[0] = room;
+  bytes.clear();
+  if (selector) bytes = {1, 2, 3};
+  return 0;
+}
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
@@ -103,6 +110,11 @@ namespace battery {
 bool current(Report*, int64_t*) { return false; }
 uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
 }  // namespace battery
+
+namespace trap {
+// No guest memory is mapped by the registry test.
+bool copy_out(uint64_t, const void*, size_t) { return false; }
+}  // namespace trap
 
 namespace wifi {
 bool enabled() { return false; }
@@ -387,6 +399,43 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   return out.ports[0] - 0x4000;
 }
 
+// The bundle advertises room for a full reply even when returning few or no bytes.
+static void gpu_replies() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>RgfxAccelerator</string></dict>");
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  put32(type, gpu::kBundleClient);
+  const auto conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open GPU bundle", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  for (uint32_t selector : {0u, 1u}) {
+    std::string req, reply, want;
+    put32(req, selector);
+    req.append(24, 0);  // no scalars, inline bytes or out-of-line input
+    put32(req, 128);
+    put32(req, 1);
+    req.append(16, 0);
+    put32(want, selector ? 3 : 0);
+    if (selector) want.append("\1\2\3\0", 4);  // padded to a MIG word
+    put32(want, 1);
+    put32(want, 128);
+    want.append(12, 0);  // scalar high word and out-of-line size
+    expect("GPU bundle method", ask(2865, conn, req, &reply, mig::Kobj::kIoConnect), 0);
+    expect(selector ? "short GPU reply" : "empty GPU reply", reply == want, 1);
+    if (selector) {
+      // An undersized out-of-line destination must fail before the write.
+      req.resize(req.size() - 16);
+      put32(req, 0);
+      put32(req, 1);
+      put32(req, 2);
+      put32(req, 0);
+      expect("GPU out-of-line limit", ask(2865, conn, req, &reply, mig::Kobj::kIoConnect),
+             static_cast<int32_t>(0xe00002c2));
+    }
+  }
+}
+
 // Threads that look services up and open them all at once, from the process's first call on, which
 // loads the registry: each gets its own iterator and its own connection, to the service it asked for.
 static constexpr int kThreads = 8, kRounds = 4000;
@@ -445,6 +494,10 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val accelerator = Val::dictOf({
+      {"name", Val("RgfxAccelerator")}, {"class", Val("RgfxAccelerator")}, {"id", Val(6)}, {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("RgfxAccelerator"), Val(gpu::kServiceClass), Val("IOService")})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -452,7 +505,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, accelerator})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -525,6 +578,7 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  gpu_replies();
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

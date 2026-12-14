@@ -9,6 +9,7 @@
 //   scripts/test-host.sh
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -18,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +124,16 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 uint32_t net_ipv4_source() { return route_addr; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<void*>(src), n);
+  return true;
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
 }
 
 using namespace idroid;
@@ -266,6 +278,16 @@ static void necp_monitor() {
   check("cellular carries data with the Wi-Fi bridge enabled", trap::network_route().media(true) == 0x20);
   check("NECP repeat mobile snapshot stays quiet", publish_route(true, ip, mobile) &&
         !readable(first) && !readable(second));
+  constexpr uint32_t registered = mobile | 0x80;
+  check("NECP PS confirmation changes generation, not transport or cost",
+        change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
+  check("NECP repeated PS confirmation stays quiet",
+        publish_route(true, ip, registered) && !readable(first) && !readable(second));
+  check("NECP PS withdrawal leaves the same live route satisfied",
+        change(mobile, true, 0, &after) && after != before && details(first, 5, 0x1401, after));
+  check("NECP PS recovery at unchanged address and index wakes all clients",
+        change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
+  check("NECP reset observation", change(mobile, true));
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
   check("NECP host index alone changes", change(0x082d, true));
   check("NECP flags without default do not satisfy", change(0x082c, false) && details(first, 5, 0));
@@ -337,6 +359,51 @@ static void necp_monitor() {
   rmdir(test_root.c_str());
   rmdir(dir);
   test_root = "/";
+}
+
+// Connect to a port held but not listening. Each attempt leaves one real
+// ECONNREFUSED for Darwin SO_ERROR, even if the caller asks for only a byte.
+static void pending_error() {
+  int server = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof addr;
+  if (server < 0 || bind(server, reinterpret_cast<sockaddr*>(&addr), size) ||
+      getsockname(server, reinterpret_cast<sockaddr*>(&addr), &size)) {
+    check("SO_ERROR setup", false);
+    if (server >= 0) close(server);
+    return;
+  }
+  auto once = [&](uint64_t dst, uint32_t len, int error = 0) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    pollfd p{fd, POLLOUT, 0};
+    bool ready = connect(fd, reinterpret_cast<sockaddr*>(&addr), size) == -1 && errno == EINPROGRESS &&
+                 poll(&p, 1, 2000) == 1 && (p.revents & POLLERR);
+    auto get = [&](uint64_t value, uint64_t length) {
+      return call(B_getsockopt, {static_cast<uint64_t>(fd), 0xffff, 0x1007, value, length}).err;
+    };
+    // A failed length read precedes consumption. A failed value write follows it.
+    bool ok = ready && get(G(kData), 0) == darwin::EFAULT_;
+    *P<uint32_t>(kLen) = len;
+    *P<int>(kData) = -1;
+    ok = ok && get(dst, G(kLen)) == error;
+    int expected = -1, refused = darwin::ECONNREFUSED_;
+    uint32_t used = dst ? std::min<uint32_t>(len, sizeof refused) : 0;
+    if (!error) memcpy(&expected, &refused, used);
+    ok = ok && *P<uint32_t>(kLen) == (error ? len : used) && *P<int>(kData) == expected;
+    *P<uint32_t>(kLen) = sizeof(int);
+    ok = ok && !get(G(kData), G(kLen)) && !*P<int>(kData);
+    close(fd);
+    return ok;
+  };
+  check("SO_ERROR zero length consumes", once(G(kData), 0));
+  check("SO_ERROR short translated prefix", once(G(kData), 1) && once(G(kData), 2) && once(G(kData), 3));
+  check("SO_ERROR full and oversized", once(G(kData), 4) && once(G(kData), 8));
+  check("SO_ERROR null value consumes", once(0, 4));
+  check("SO_ERROR copyout fault consumes", once(1, 8, darwin::EFAULT_));
+  close(server);
 }
 
 // Keep membership local to loopback. No packets are sent.
@@ -437,7 +504,13 @@ static void ipv4_metadata() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
+  unsigned lo = if_nametoindex("lo");
+  check("named IPv6 DNS scope", lo && trap::dns_scope_id("lo") == lo);
+  check("invalid IPv6 DNS scope", !trap::dns_scope_id("") && !trap::dns_scope_id("0") &&
+        !trap::dns_scope_id("2147483648") && !trap::dns_scope_id("4294967297"));
   necp_monitor();
+  pending_error();
   multicast_options();
   ipv4_metadata();
 
