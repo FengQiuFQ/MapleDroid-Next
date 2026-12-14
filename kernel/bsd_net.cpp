@@ -970,10 +970,32 @@ int lo_route(int fd, Address& dst, bool binding, bool* done) {
 bool lo_routed(const Address& dst) { return dst.storage.ss_family == AF_UNIX && dst.dir < 0 && lo_port(
     reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path, sizeof(sockaddr_un) - offsetof(sockaddr_un, sun_path)) >= 0; }
 
+// Android may filter Wi-Fi multicast even after a successful group join.
+// A close on the panel's private, empty file is a hint, never a requirement
+// for the socket operation. No addresses or payloads cross this link.
+constexpr uint32_t kMdnsGroup = 0xe00000fb;  // 224.0.0.251
+void mdns_receive(int fd, uint64_t membership = 0) {
+  if (strcmp(g_exe_path, "/usr/sbin/mDNSResponder") || !wifi::enabled() || !inet_udp(fd)) return;
+  if (membership) {
+    ip_mreq group;
+    if (!copy_in(&group, membership, sizeof group) || group.imr_multiaddr.s_addr != htonl(kMdnsGroup) ||
+        (ntohl(group.imr_interface.s_addr) >> 24) == 127) return;
+  }
+  char signal[path::kMax + 32];
+  snprintf(signal, sizeof signal, "%s/../mdns-receive", path::root());
+  int f = open(signal, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (f >= 0) close(f);
+}
+
 // A send to a private port: a port with no server (no name, or a name left behind) drops the
 // datagram, as UDP does on a port nobody has.
-Sys lo_sent(const Address& dst, bool dgram, long r, size_t size) {
+Sys lo_sent(int fd, const Address& dst, bool dgram, long r, size_t size) {
   if (r < 0 && (errno == ENOENT || errno == ECONNREFUSED) && lo_routed(dst)) return Sys::ok(size);
+  // A responder may keep its membership across many foreground sessions.
+  if (r >= 12 && dst.storage.ss_family == AF_INET) {
+    const auto& in = reinterpret_cast<const sockaddr_in&>(dst.storage);
+    if (in.sin_port == htons(5353) && in.sin_addr.s_addr == htonl(kMdnsGroup)) mdns_receive(fd);
+  }
   return sent(dgram, r);
 }
 
@@ -1165,7 +1187,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
     long r = sendmsg(fd, &msg, sflags);
     if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, sflags);
-    return lo_sent(peer, dgram, r, size);
+    return lo_sent(fd, peer, dgram, r, size);
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -1655,7 +1677,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!get) {
     if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
-    return host(setsockopt(fd, level, opt, gp<void>(a[3]), a[4]));
+    auto result = host(setsockopt(fd, level, opt, gp<void>(a[3]), a[4]));
+    if (!result.err && level == IPPROTO_IP && opt == IP_ADD_MEMBERSHIP) mdns_receive(fd, a[3]);
+    return result;
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
@@ -2518,7 +2542,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       };
       long r = e ? -1 : send();
       if (!e && r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
-      *out = e ? Sys::fail(e) : lo_sent(addr, dgram, r, a[2]);
+      *out = e ? Sys::fail(e) : lo_sent(fd, addr, dgram, r, a[2]);
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel: {
