@@ -350,6 +350,7 @@ int main() {
 
   // Batched port-ready notification and receive_into queue state.
   {
+    constexpr uint32_t message_size = 32;
     // The two hooks count apart: with a batch hook set, watch_main must not fall back to
     // the single hook, and the port set is empty at registration, so no direct call either.
     static std::atomic<int> batch_hits{0}, single_hits{0};
@@ -373,7 +374,7 @@ int main() {
 
     trap::Ctx ctx{};
     for (uint32_t dest : {m1, m1, m2}) {
-      uint8_t msg[24] = {};
+      uint8_t msg[message_size] = {};
       uint32_t bits = 20, sz = sizeof msg, id = 0x1111;
       memcpy(msg, &bits, 4);
       memcpy(msg + 4, &sz, 4);
@@ -406,6 +407,16 @@ int main() {
                             &omore) == 0 &&
               omember == m1 && omore,
           "receive_into reports second member and remaining queue state");
+
+    // A short kevent receive must leave the last message ready for retry. There is
+    // no other queued message or new send to make the port set ready again.
+    uint32_t header[6] = {}, needed = 0;
+    constexpr uint64_t large = 2 | 4 | 8;  // MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY
+    omore = false;
+    check(ipc::receive_into(pset, large, reinterpret_cast<uint64_t>(header), sizeof header, &needed,
+                            &omember, &omore) == ipc::MACH_RCV_TOO_LARGE &&
+              omore && omember == m2 && header[3] == m2 && header[1] == needed && needed >= message_size,
+          "short receive reports required size and keeps the last port-set member ready");
     check(ipc::receive_into(pset, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz, &omember,
                             &omore) == 0 &&
               omember == m2 && !omore,
