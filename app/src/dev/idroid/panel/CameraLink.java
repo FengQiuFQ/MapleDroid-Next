@@ -121,7 +121,11 @@ final class CameraLink implements Closeable {
                 previous = current;
                 current = client;
             }
-            if (previous != null) disconnect(previous.socket);
+            if (previous != null) {
+                // The replacement may disconnect before it ever opens a camera.
+                handler.post(() -> releaseCameraIf(previous));
+                disconnect(previous.socket);
+            }
             Client active = client;
             activity.runOnUiThread(() -> {
                 if (closed || current != active) return;
@@ -134,16 +138,16 @@ final class CameraLink implements Closeable {
         } catch (IOException e) {
             if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
         } finally {
-            if (client != null) {
-                Client finishing = client;
-                boolean wasCurrent;
-                synchronized (this) {
-                    wasCurrent = (current == finishing);
-                    if (wasCurrent) current = null;
-                }
-                if (wasCurrent) handler.post(() -> releaseCameraIf(finishing));
-            }
+            if (client != null) finishClient(client);
         }
+    }
+
+    private void finishClient(Client client) {
+        synchronized (this) {
+            if (current != client) return;
+            current = null;
+        }
+        handler.post(() -> releaseCameraIf(client));
     }
 
     void permissionResult(boolean allowed) {
@@ -154,7 +158,7 @@ final class CameraLink implements Closeable {
     }
 
     private void open(Client client) {
-        if (closed || current != client) return;
+        if (closed || current != client || activeClient == client) return;
         releaseCamera();
         activeClient = client;
         CameraManager manager = activity.getSystemService(CameraManager.class);
@@ -477,7 +481,20 @@ final class CameraLink implements Closeable {
         int maxImages = tag == 1 ? 2 : 3;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            private boolean sending;
+            // Only the camera handler claims the frame. Release it as soon as write returns,
+            // before a queued preview callback can discard a frame waiting for a second post.
+            private volatile boolean sending;
+            private final Runnable send = () -> {
+                if (current != client) return;
+                try { out.write(frame); }
+                catch (IOException e) {
+                    finishClient(client);
+                    disconnect(client.socket);
+                    return;
+                }
+                sending = false;
+                if (tag == 1) handler.post(() -> onImageAvailable(images));
+            };
 
             @Override public void onImageAvailable(ImageReader source) {
                 if (current != client || (source != reader && source != stillReader)) return;
@@ -501,14 +518,10 @@ final class CameraLink implements Closeable {
                     }
                 }
                 sending = true;
-                sender.post(() -> {
-                    try { out.write(frame); }
-                    catch (IOException e) { disconnect(client.socket); }
-                    handler.post(() -> {
-                        sending = false;
-                        if (tag == 1) onImageAvailable(source);
-                    });
-                });
+                if (!sender.post(send)) {
+                    finishClient(client);
+                    disconnect(client.socket);
+                }
             }
         }, handler);
         return images;
@@ -534,6 +547,9 @@ final class CameraLink implements Closeable {
 
     private void releaseCamera() {
         activeClient = null;
+        // Only this handler queues writes, and the next reader is not installed yet.
+        // Drop pending full-size arrays; disconnect() interrupts any write in progress.
+        sender.removeCallbacksAndMessages(null);
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
         if (reader != null) { reader.close(); reader = null; }
