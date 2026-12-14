@@ -238,6 +238,19 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        if (current == Device.MAC) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            int selected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
+            String label = getString(R.string.settings_mac_touch);
+            String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
+            LinearLayout input = group(null);
+            row(input, label, modes[selected], v -> ui.choose(label, modes, selected, which -> {
+                if (which == selected) return;
+                prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, which == 1).apply();
+                render();
+            }));
+            ui.footer(input, getString(R.string.settings_mac_touch_external));
+        }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
         row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));

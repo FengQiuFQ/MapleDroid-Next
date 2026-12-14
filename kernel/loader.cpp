@@ -66,6 +66,12 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
+// An exec can cross the --gpu-only boundary in either direction. The inherited
+// read-only mappings then have the wrong CAMetalContextCreate implementation.
+bool g_cache_metal = false;
+bool needs_metal() {
+  return gpu::present() && (!gpu::restricted() || !gpu::kept_from_here());
+}
 bool g_cache_overflow = false;
 
 template <typename T>
@@ -618,13 +624,16 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) {
+  g_cache_metal = needs_metal();
+  if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
     // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
     if (identity::ios()) restore_metal_compositor();
     else if (!identity::mac())
       apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
-  } else if (identity::phone()) {
+  }
+  // Even GPU-backed extensions send their snapshots to the CPU window server.
+  if (identity::phone() && (!gpu::present() || (gpu::restricted() && gpu::kept_from("backboardd")))) {
     apply_cache_words(host, "idroid-cpu");
   }
   if (identity::phone()) set_counter_rate();
@@ -671,7 +680,7 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());

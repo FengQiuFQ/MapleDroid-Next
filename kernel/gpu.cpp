@@ -94,6 +94,8 @@ bool g_present = false;
 constexpr int kMaxKept = 16;
 char g_kept[kMaxKept][64];
 int g_nkept = 0;
+const char* g_allowed[kMaxKept];
+int g_nallowed = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
 
@@ -505,10 +507,18 @@ void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
 }
 
+void allow_only(const char* program) {
+  if (g_nallowed < kMaxKept) g_allowed[g_nallowed++] = program;
+}
+
+bool restricted() { return g_nallowed != 0; }
+
 bool kept_from(const char* program) {
   for (int i = 0; i < g_nkept; ++i)
     if (strcmp(g_kept[i], program) == 0) return true;
-  return false;
+  for (int i = 0; i < g_nallowed; ++i)
+    if (strcmp(g_allowed[i], program) == 0) return false;
+  return restricted();
 }
 
 bool kept_from_here() {

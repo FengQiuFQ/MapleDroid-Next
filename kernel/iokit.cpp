@@ -34,8 +34,8 @@
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
-#include "shm.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid::iokit {
 
@@ -92,20 +92,18 @@ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrap
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
+struct DictEntry;
+
 struct Value {
   enum T : uint8_t { kNone, kDict, kArray, kSet, kNumber, kString, kData, kBool } t = kNone;
   uint64_t num = 0;
   uint32_t bits = 64;
   bool b = false;
   std::string s;  // string or data bytes
-  std::vector<std::pair<std::string, Value>> dict;
+  std::vector<DictEntry> dict;
   std::vector<Value> arr;
 
-  const Value* get(const char* key) const {
-    for (const auto& kv : dict)
-      if (kv.first == key) return &kv.second;
-    return nullptr;
-  }
+  const Value* get(const char* key) const;
 
   // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
   // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
@@ -135,6 +133,17 @@ struct Value {
     return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : UINT64_MAX;
   }
 };
+
+struct DictEntry {
+  std::string first;
+  Value second;
+};
+
+inline const Value* Value::get(const char* key) const {
+  for (const auto& kv : dict)
+    if (kv.first == key) return &kv.second;
+  return nullptr;
+}
 
 bool equal(const Value& a, const Value& b) {
   if (a.t != b.t) {
@@ -601,6 +610,86 @@ void add_network_stack() {
     g_nodes.push_back(std::move(n));
   }
   if (!have_iface && platform >= 0) {
+    if (wifi::enabled()) {
+      // Expose a Wi-Fi device-tree node (IODeviceTree:/wlan) and an IO80211Controller /
+      // IO80211Interface pair for en0 so launchd spawns wifid and configd names en0 as Wi-Fi.
+      bool have_dt_wlan = false;
+      for (size_t i = 0; i < g_nodes.size(); ++i) {
+        if ((g_nodes[i].planes & 2) && g_nodes[i].name == "wlan") have_dt_wlan = true;
+      }
+      if (!have_dt_wlan && g_dt_root >= 0) {
+        Node dt;
+        dt.name = "wlan";
+        dt.cls = "IOPlatformDevice";
+        dt.chain = {"IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+        dt.id = ++top;
+        dt.planes = 2;
+        dt.props.t = Value::kDict;
+        dt.props.dict = {{"name", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
+                         {"compatible", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
+                         {"device_type", bytes(reinterpret_cast<const uint8_t*>("network"), 8)},
+                         {"mac-address-wifi0", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+        dt.parent = g_dt_root;
+        g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
+        g_nodes.push_back(std::move(dt));
+      }
+
+      int bus_idx = static_cast<int>(g_nodes.size());
+      Node bus;
+      bus.name = "wlan";
+      bus.cls = "AppleARMIODevice";
+      bus.chain = {"AppleARMIODevice", "IOService", "IORegistryEntry", "OSObject"};
+      bus.id = ++top;
+      bus.planes = 1;
+      bus.props.t = Value::kDict;
+      bus.props.dict = {{"name", str("wlan")},
+                        {"IOClass", str("AppleARMIODevice")}};
+      bus.parent = platform;
+      g_nodes[platform].children.push_back(bus_idx);
+      g_nodes.push_back(std::move(bus));
+
+      int ctl_idx = static_cast<int>(g_nodes.size());
+      Node ctl;
+      ctl.name = "iDroidWLANController";
+      ctl.cls = "IO80211Controller";
+      ctl.chain = {"IO80211Controller", "IOEthernetController", "IONetworkController",
+                   "IOService", "IORegistryEntry", "OSObject"};
+      ctl.id = ++top;
+      ctl.planes = 1;
+      ctl.props.t = Value::kDict;
+      ctl.props.dict = {{"IOClass", str("IO80211Controller")},
+                        {"IOProviderClass", str("AppleARMIODevice")},
+                        {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)},
+                        {"IOBuiltin", flag(true)}};
+      ctl.parent = bus_idx;
+      g_nodes[bus_idx].children.push_back(ctl_idx);
+      g_nodes.push_back(std::move(ctl));
+
+      int if_idx = static_cast<int>(g_nodes.size());
+      Node iface;
+      iface.name = "en0";
+      iface.cls = "IO80211Interface";
+      iface.chain = {"IO80211Interface", "IOEthernetInterface", "IONetworkInterface",
+                     "IOService", "IORegistryEntry", "OSObject"};
+      iface.id = ++top;
+      iface.planes = 1;
+      iface.props.t = Value::kDict;
+      iface.props.dict = {{"IOClass", str("IO80211Interface")},
+                          {"IOProviderClass", str("IO80211Controller")},
+                          {"IOInterfaceName", str("en0")},
+                          {"BSD Name", str("en0")},
+                          {"IOInterfaceNamePrefix", str("en")},
+                          {"IOInterfaceUnit", num(0, 32)},
+                          {"IOInterfaceType", num(6, 32)},
+                          {"IOBuiltin", flag(true)},
+                          {"IOPrimaryInterface", flag(true)},
+                          {"IO80211InterfaceRole", str("Infrastructure")},
+                          {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+      iface.parent = ctl_idx;
+      g_nodes[ctl_idx].children.push_back(if_idx);
+      g_nodes.push_back(std::move(iface));
+      return;
+    }
     // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
     // IOService parents: interface (IOEthernetInterface "en0") -> controller
     // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
@@ -1122,7 +1211,7 @@ void release_fast_path(Connection& c) {
 
 uint32_t object_port(int node) {
   if (node < 0) return 0;
-  return ipc::kobject_port(Kobj::kIoObject, static_cast<uint64_t>(node));
+  return ipc::io_object_port(static_cast<uint32_t>(node));
 }
 
 uint32_t iterator_port(std::vector<int> items) {
@@ -1538,8 +1627,10 @@ struct {
   float start_x, start_y, last_x[2], last_y[2];
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
-uint32_t g_pointer_buttons = 0;
-int g_pointer_source = -1;
+constexpr uint32_t kPointerButtonCount = 3;  // IDPT: left, right, middle
+constexpr uint32_t kPointerButtonMask = (1u << kPointerButtonCount) - 1;
+struct PointerButtons { int source; uint32_t mask; };
+std::vector<PointerButtons> g_pointer_buttons;  // only connections holding physical buttons
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1713,8 +1804,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
   if (phase == 3) change |= kCancel;
   if (f.from_edge) change |= kFromEdgeTip;
-  bool any = false;
-  for (auto& g : g_fingers) any |= g.down;
+  const bool mac = identity::mac();
 
   struct Element {
     HidEventHeader h;
@@ -1726,20 +1816,29 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   head.timestamp = mach_time_of(d.input_time, time_ns);
   if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
-  head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
   HidDigitizerEventData hand{};
   hand.size = sizeof hand;
   hand.type = kDigitizer;
-  hand.options = head.options | kOptDisplayIntegrated;
-  hand.x = f.x;
-  hand.y = f.y;
+  // IOHIDEventOptionIsCollection (IOHIDFamily's IOHIDEventTypes.h, also observed
+  // by setting DigitizerCollection in macOS 26B131). Without it, macOS uses the
+  // parent as a single contact and ignores the identities of its finger children.
+  constexpr uint32_t kOptCollection = 1u << 1;
   hand.transducer_type = kHand;
   hand.event_mask = change & ~kFromEdgeTip;
+  unsigned active = 0;
+  double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
     auto& g = g_fingers[k];
     bool changed = k == finger;
     if (!g.down && !changed) continue;
+    if (g.down) {
+      ++active;
+      if (mac) {
+        sum_x += g.x;
+        sum_y += g.y;
+      }
+    }
     HidDigitizerEventData e{};
     e.size = sizeof e;
     e.type = kDigitizer;
@@ -1759,6 +1858,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
+  head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
+  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
+  hand.x = mac && active ? sum_x / active : f.x;
+  hand.y = mac && active ? sum_y / active : f.y;
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
@@ -1997,13 +2100,30 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
-void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns,
-                       bool absolute = false) {
+// Lock held. Motion from another connection must not release buttons held by this one.
+bool set_pointer_buttons(int source, uint32_t mask) {
+  for (auto it = g_pointer_buttons.begin(); it != g_pointer_buttons.end(); ++it) {
+    if (it->source != source) continue;
+    if (mask) it->mask = mask;
+    else g_pointer_buttons.erase(it);
+    return true;
+  }
+  if (mask) g_pointer_buttons.push_back({source, mask});
+  return false;
+}
+
+void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bool absolute = false,
+                       uint32_t tap = 0) {
+  uint32_t button_mask = tap | (g_trackpad.dragging ? 1u : 0u);
+  for (const auto& p : g_pointer_buttons) button_mask |= p.mask;
+  struct Child {
+    HidEventHeader h;
+    HidButtonEventData e;
+  } __attribute__((packed));
   struct {
     HidEventHeader h;
     HidPointerEventData e;
-    HidEventHeader child;
-    HidButtonEventData button;
+    Child children[kPointerButtonCount];
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
@@ -2016,41 +2136,58 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   q.e.y = absolute ? (dy < 0.0 ? 0.0 : dy > 1.0 ? 1.0 : dy) : dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
-  uint32_t changed = d.pointer_buttons ^ button_mask;
+  const uint32_t changed = d.pointer_buttons ^ button_mask;
   d.pointer_buttons = button_mask;
-  if (!changed) {
-    hid_enqueue(d, &q, sizeof q.h + sizeof q.e);
-    return;
+  // IOHIDEvent::relativePointerEvent reports one button child per transition.
+  uint32_t n = 0;
+  for (uint32_t bit = 0; bit < kPointerButtonCount && (changed >> bit); ++bit) {
+    const uint32_t mask = 1u << bit;
+    if (!(changed & mask)) continue;
+    HidButtonEventData button{};
+    button.size = sizeof button;
+    button.type = 2;
+    button.options = kHidOptAbsolute;
+    button.depth = 1;
+    button.mask = button_mask;
+    button.number = bit + 1;
+    button.clicks = 1;
+    button.state = (button_mask & mask) != 0;
+    button.pressure = button.state << 16;
+    q.children[n++].e = button;
   }
-  // IOHIDEvent::relativePointerEvent reports the transition as a child.
-  // The trackpad presses or releases one button at a time.
-  q.h.event_count = 2;
-  q.child = q.h;
-  q.child.options = kHidOptAbsolute;
-  q.button.size = sizeof q.button;
-  q.button.type = 2;
-  q.button.options = kHidOptAbsolute;
-  q.button.depth = 1;
-  q.button.mask = button_mask;
-  q.button.number = changed == 1 ? 1 : 2;
-  q.button.clicks = 1;
-  q.button.state = button_mask != 0;
-  q.button.pressure = q.button.state << 16;
-  hid_enqueue(d, &q, sizeof q);
+  q.h.event_count += n;
+  for (uint32_t i = 0; i < n; ++i) {
+    q.children[i].h = q.h;
+    q.children[i].h.options = kHidOptAbsolute;
+  }
+  hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
-  if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
+  if (in.kind == hostlink::Input::kDisconnected) {
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
-      if (in.kind == hostlink::Input::kDisconnected) {
-        for (uint32_t i = 0; i < 5; ++i) {
-          auto& f = g_fingers[i];
-          if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
-        }
-        return;
+      for (uint32_t i = 0; i < 5; ++i) {
+        auto& f = g_fingers[i];
+        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
       }
-      if (in.a >= 5) return;
+    }
+    bool release = false;
+    if (g_trackpad.source == in.source) {
+      release = g_trackpad.dragging;
+      g_trackpad = {};
+    }
+    if (set_pointer_buttons(in.source, 0) || release) {
+      if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
+        pointer_from_host(*p, 0.0, 0.0, 0);
+    }
+    return;
+  }
+  if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
+    HidService* d = in.kind == hostlink::Input::kTouch
+                        ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
+    if (d) {
+      if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
@@ -2058,21 +2195,16 @@ void input_from_host(const hostlink::Input& in) {
         f.source = in.source;
       } else if (f.source != in.source) return;
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
-    } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
-      // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
-      if (in.kind == hostlink::Input::kDisconnected) {
-        if (g_trackpad.source == in.source) {
-          if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_trackpad = {};
-        }
-        if (g_pointer_buttons && g_pointer_source == in.source) {
-          pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_pointer_buttons = 0;
-        }
-        return;
+    } else {
+      if (in.kind == hostlink::Input::kTouch) {
+        // The registry, not client open order, decides whether direct touches can fall back.
+        // Otherwise a down can reach the trackpad and its up be lost to the touchscreen.
+        static const int touchscreen = hid_node_of(kUsagePageDigitizer, kUsageTouchScreen);
+        if (touchscreen >= 0) return;
       }
-      if (in.a > 1) return;
+      HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+      // Relative trackpad: tap-to-click, drag, two-finger right-click and scroll.
+      if (!p || in.a > 1) return;
       const uint32_t fi = in.a;
       const float cx = in.x < 0 ? 0 : in.x > 1 ? 1 : in.x;
       const float cy = in.y < 0 ? 0 : in.y > 1 ? 1 : in.y;
@@ -2094,13 +2226,13 @@ void input_from_host(const hostlink::Input& in) {
           g_trackpad.dragging = drag;
           g_trackpad.start_x = cx;
           g_trackpad.start_y = cy;
-          if (drag) pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+          if (drag) pointer_from_host(*p, 0.0, 0.0, in.time_ns);
         } else if (g_trackpad.source != in.source) {
           return;
         } else {
           if (g_trackpad.dragging) {
-            pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
             g_trackpad.dragging = false;
+            pointer_from_host(*p, 0.0, 0.0, in.time_ns);
           }
           g_trackpad.two_finger = true;
         }
@@ -2124,8 +2256,8 @@ void input_from_host(const hostlink::Input& in) {
             // single press only when a stationary hold turns into motion.
             if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
                 when - g_trackpad.down_ns >= 350'000'000ULL) {
-              pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
               g_trackpad.dragging = true;
+              pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             }
             g_trackpad.moved = true;
           }
@@ -2136,20 +2268,20 @@ void input_from_host(const hostlink::Input& in) {
             wheel_from_host(*p, static_cast<float>(dy * 0.12));
           }
         } else if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
-          pointer_from_host(*p, dx * 0.85, dy * 0.85, g_trackpad.dragging ? 1 : 0, in.time_ns);
+          pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
       } else {  // finger up / cancel
         g_trackpad.down[fi] = false;
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
           const bool tap = (in.b == 2 && !g_trackpad.moved);
           if (g_trackpad.dragging) {
-            pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
             g_trackpad.dragging = false;
+            pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             g_trackpad.last_tap_ns = 0;
           } else if (tap) {
             const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
-            pointer_from_host(*p, 0.0, 0.0, btn, in.time_ns);
-            pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+            pointer_from_host(*p, 0.0, 0.0, in.time_ns, false, btn);
+            pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
           } else {
             g_trackpad.last_tap_ns = 0;
@@ -2177,9 +2309,8 @@ void input_from_host(const hostlink::Input& in) {
     if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      g_pointer_buttons = in.a;
-      g_pointer_source = in.source;
-      pointer_from_host(*p, in.x, in.y, in.a, in.time_ns, (in.b & 1) != 0);
+      set_pointer_buttons(in.source, in.a & kPointerButtonMask);
+      pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
     }
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
@@ -2768,6 +2899,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (conforms(g_nodes[node], gpu::kServiceClass)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
+      }
+      if (conforms(g_nodes[node], "IO80211Controller") || conforms(g_nodes[node], "IO80211Interface")) {
+        out.ret = kIOReturnUnsupported;
+        return true;
       }
       g_conns.push_back({node, type});
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {

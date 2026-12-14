@@ -190,6 +190,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   edge is the one the panel saw the touch come down at before Android took it. The whole
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
+  macOS uses native touchscreen input by default, including app-supported multi-finger
+  gestures. **Settings → macOS touch input** can switch to **Trackpad** without rebooting.
+  When macOS is shown on an external display, the device running the app acts as a trackpad
+  regardless of this setting.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
@@ -237,6 +241,11 @@ If the active source is absent (for example on a stacked 464XLAT link), the kern
 queries Linux for that address and its route. A directly connected default route
 identifies the link itself and has no IPv4 gateway.
 
+In a shared log archive, `device.txt` reports the saved IPv4 default route as
+`direct`, `via gateway` or `none` without including addresses. An empty snapshot
+has no IPv4 records. Check the timestamp of `network-v4` in the file listing.
+The snapshot can outlive the panel and does not establish Internet reachability.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 
@@ -246,8 +255,8 @@ the app's network access:
   The process's epoll thread watches the panel's atomic replacement of `network-v4`
   through inotify and checks the effective IPv4 route again, even while clients are
   waiting. Its timer thread also checks every three seconds while clients exist,
-  as the file can outlive the panel. A change of route availability makes all
-  their results unread again. Duplicates surviving a fork share the client and
+  as the file can outlive the panel. A change of the route (its availability or
+  the source address it selects) makes all their results unread again. Duplicates surviving a fork share the client and
   flow tables with the parent, along with the descriptor's readiness.
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers

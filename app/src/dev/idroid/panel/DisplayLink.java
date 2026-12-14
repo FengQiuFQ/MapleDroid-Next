@@ -75,6 +75,11 @@ final class DisplayLink {
         return LOADED ? frameSizeNative() : 0;
     }
 
+    /** Whether the layer currently has a committed frame shown on SurfaceFlinger. */
+    static synchronized boolean onScreen(PanelView view) {
+        return LOADED && view == owner && onScreenNative();
+    }
+
     /**
      * Called from the link's thread when the pictures' size is new (its first, or another);
      * the panel lays out again by it. The main thread's, where there is one to post to.
@@ -82,6 +87,12 @@ final class DisplayLink {
     private static void onFrameSize() {
         PanelView view = owner;
         if (view != null) view.post(view::layoutByFrameSize);
+    }
+
+    /** Called when the layer's first frame transaction completes on SurfaceFlinger. */
+    private static void onLayerShown() {
+        PanelView view = owner;
+        if (view != null) view.post(view::onLayerShown);
     }
 
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
@@ -116,6 +127,8 @@ final class DisplayLink {
     private static native long frameCount();
 
     private static native long frameSizeNative();
+
+    private static native boolean onScreenNative();
 
     private static native void setPanel(int left, int top, int width, int height, boolean on);
 

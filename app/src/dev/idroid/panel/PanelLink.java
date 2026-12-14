@@ -22,6 +22,7 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
@@ -61,6 +62,7 @@ final class PanelLink {
     private int port = PORT;
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
+    private boolean firstTouch;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
@@ -104,12 +106,15 @@ final class PanelLink {
      * A touch change that happened at `nanos` of the monotonic clock (a MotionEvent's time);
      * 0: now, as the server gets it.
      */
-    synchronized void touch(long nanos, int finger, int phase, float x, float y) {
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
+    synchronized void touch(long nanos, int finger, int phase, float x, float y, boolean trackpad) {
+        // iOS can miss the first orientation during startup. Without a fresh sample,
+        // AssistiveTouch can wait for the phone to turn before opening its menu.
+        if (!trackpad && firstTouch && phase == DOWN) {
+            firstTouch = false;
+            sensors.refreshOrientation();
         }
-        send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        time(nanos);
+        send(packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
@@ -120,8 +125,8 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
-        // A stalled writer must not build a backlog of samples ahead of touches. The
-        // orientation is sent only when it changes: never left out.
+        // Drop frequent samples when the writer falls behind touches. Keep orientation
+        // events since the next one may not arrive until the phone turns.
         if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
         time(nanos);
         send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
@@ -193,6 +198,7 @@ final class PanelLink {
                     if (!running) break;
                     outgoing.clear();
                     touchTime = 0;
+                    firstTouch = true;
                     socket = s;
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.

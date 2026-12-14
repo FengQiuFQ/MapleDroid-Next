@@ -31,6 +31,9 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// --gpu-only NAME (repeatable): only these programs may see an accelerator.
+void allow_only(const char* program);
+bool restricted();
 // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
 // device, as in a boot without a GPU. For one whose use of it the host's driver cannot take.
 void keep_from(const char* program);

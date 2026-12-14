@@ -400,11 +400,12 @@ int main() {
     uint32_t port = make_4page_entry(0x50, &eid);
     uint64_t va = map_remote_4page(1, eid, PROT_READ);
     check(memobj::on_remote_fault(va), "first thread realizes PROT_READ mapping");
+    memobj::on_protect(va, 4 * vm::kPage, PROT_READ);
     PeerRetryArgs pa{va, false, true};
     pthread_t th;
     pthread_create(&th, nullptr, peer_retry_thread, &pa);
     pthread_join(th, nullptr);
-    check(pa.first_retry, "late peer thread gets single retry after slot cleared");
+    check(pa.first_retry, "late remote reader gets one retry across PROT_READ");
     check(!pa.second_retry, "second fault on same page+generation rejected (genuine fault)");
 
     // Real SIGSEGV write to PROT_READ realized mapping must deliver a fault (not loop).
@@ -523,6 +524,24 @@ int main() {
           "handle_write_fault accepts SEGV_ACCERR on tracked CoW src");
     check(!memobj::handle_write_fault(SIGSEGV, SEGV_MAPERR, 0x100000000ull, unmapped_va),
           "handle_write_fault rejects unmapped address");
+
+    // Both writers faulted before the first one restored the entire range.
+    // The second one may be on a different page, after the last guard is gone.
+    auto delayed = [](void* ptr) -> void* {
+      uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+      bool once = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
+      bool twice = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
+      return once && !twice ? ptr : nullptr;
+    };
+    pthread_t writer;
+    void* page = reinterpret_cast<void*>(src_va + vm::kPage);
+    if (pthread_create(&writer, nullptr, delayed, page)) fatal("cannot start delayed writer");
+    void* result = nullptr;
+    pthread_join(writer, &result);
+    check(result == page, "late CoW writer retries exactly once");
+    memobj::on_protect(src_va, cow_len, PROT_READ);
+    check(!memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, src_va),
+          "a new read-only protection cancels the CoW retry");
 
     // 9b. Real multi-threaded SIGSEGV write fault through shared handle_write_fault().
     memset(src, 0x5A, cow_len);

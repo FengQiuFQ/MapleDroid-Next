@@ -105,10 +105,31 @@ var codePatches = []codePatch{
 		words: []uint32{0x949AE3BA}}, // bl internalSWContextWithOptions:
 	{addr: 0x1A59AD100, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
 		words: []uint32{0xD503201F}}, // tbz -> nop
+	// QuartzCore: what the window server tells the apps of its display. Bit 3 of its flags is
+	// "extended colours", and CADisplay makes the gamut of it that UIKit's traits give: P3, or
+	// sRGB. With the 8-bit framebuffer asked for (CAEnableDeepFramebuffer, data.go) the bit is
+	// off, as it also chooses the framebuffer's format. But the display has the gamut
+	// (HasExtendedColorDisplay; an iPad's too, whose cache has this QuartzCore at the same
+	// addresses), and the firmware's pictures are thinned for it: 4,352 in 138 of iOS 27.2.1's
+	// catalogues are there for P3 alone, and an app that asks for sRGB gets nil. Journal ends on
+	// that as it opens. So the copy that is sent has the bit, and the server's own stays:
+	// ldr x9, [x8, #688] (this word and the next in one); orr x9, x9, #8;
+	// str x9, [x20, #8856]; nop.
+	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
+		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
 		words: posterSnapshot()},
+	// _FBSSnapshot: request standard gamut (mov w2, #0 for
+	// kCASnapshotFormatWideGamut). The software window server fails to
+	// render the wide surface, leaving a transparent but cacheable image.
+	{addr: 0x1A88B49DC, cpuSubcache: ".11", sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+		words: []uint32{0x52800002}},
+	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
+	// format. The software compositor cannot display ASTC snapshots.
+	{addr: 0x1B409055C, cpuSubcache: ".13", sum: "bcd421e838a0c4da10dfe6fbc5722e0402ce81a3eac35dee0ded37210d008096",
+		words: []uint32{branch(0x1B409055C, 0x1B40E8F5C)}},
 	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
 	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
@@ -701,7 +722,7 @@ func saveRestoreFiles(dir string) error {
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
 const cpuFile = "idroid-cpu"
 
-// Also runs on an existing install from fwprep job. Only read the two
+// Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
 	const main = "dyld_shared_cache_arm64e"
@@ -1047,22 +1068,36 @@ func patchCache(dir string) error {
 	return saveRestoreFiles(dir)
 }
 
-// A watch's root prepared by an older fwprep gets the code patches added since, before a
-// boot (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does,
-// once for each version of the list (a patch already made is left). The Data volume is not
-// touched.
-const watchCachePatchVersion = "2\n" // 1: the empty face gallery; 2: appsRestoreFile
+// A root prepared by an older fwprep gets the code patches added since, before a boot
+// (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
+// each version of the list (a patch already made is left). The Data volume is not touched.
+const (
+	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-1\n" // 1: the display's gamut (an iPad's too)
+)
 
-func refreshWatchCachePatches(root string) error {
-	if !isWatch(root) {
-		return nil
+func refreshCachePatches(root string) error {
+	if isMac(root) {
+		return nil // refreshMacCachePatches
 	}
-	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
-	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+	version := phoneCachePatchVersion
+	if isWatch(root) {
+		version = watchCachePatchVersion
+	}
+	dir := ""
+	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld"} {
+		d := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+			dir = d
+			break
+		}
+	}
+	if dir == "" {
 		return nil // no cache yet: an install prepares it with this list
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == watchCachePatchVersion {
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
@@ -1071,7 +1106,7 @@ func refreshWatchCachePatches(root string) error {
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
 	}
-	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
+	return writeFileAtomic(stamp, []byte(version))
 }
 
 const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune

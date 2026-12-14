@@ -244,8 +244,11 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     static std::atomic<bool> g_ficlone_unsupported{false};
     bool cloned = false;
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
+      // Android SELinux denies FICLONE on app_data_file / shell data mounts with EACCES
+      // (and seccomp filters may return EPERM), whereas bad fd modes return EBADF in VFS.
       if (ioctl(out, 0x40049409 /*FICLONE*/, in) == 0) cloned = true;
-      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS)
+      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS ||
+               errno == EACCES || errno == EPERM)
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
     if (!cloned) {
