@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:00:18 +0900
+Subject: [PATCH] runtime: keep viewport state across scissor changes
+
+Compare the count and clipped rectangles, and record only a scissor update when they differ. Preserve first draw and secondary state, viewport-dependent scissors and hidden transitions. Test clipped repeats and single/multi-viewport switches without a device.
+
+Upstream-Status: Pending
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 159 +++++++++++++++---
+ 1 file changed, 135 insertions(+), 24 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b41d9bfd5da56b209c4adbf68fd582b0d50a9204..79d45a1a19ee9f6ff1d20868a5479872ff8c464a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -253,7 +253,46 @@ const BLEND: u32 = 32;
+ const BIAS: u32 = 64;
+ const STENCIL: u32 = 128;
+ const LOCATIONS: u32 = 256;
+-const ALL: u32 = 511;
++const SCISSOR: u32 = 512;
++const ALL: u32 = 1023;
++
++/// A viewport change also changes the scissors: each is cut to the pixels of its
++/// viewport. A scissor change never changes the viewports.
++fn view_updates(dirty: u32, visibility_changed: bool) -> (bool, bool) {
++    (
++        dirty & VIEWPORT != 0,
++        dirty & (VIEWPORT | SCISSOR) != 0 || visibility_changed,
++    )
++}
++
++/// Update the first `count` rectangles, clipped to Metal's render area. One
++/// rectangle covers every viewport, so changing only the count matters too.
++fn update_scissors(
++    scissors: &mut [[[u32; 2]; 2]; MAX_VIEWPORTS],
++    count: &mut usize,
++    [width, height]: [u32; 2],
++    rects: &[ScissorRect],
++) -> u32 {
++    let cut = |origin: u64, size: u64, limit: u32| {
++        let limit = u64::from(limit);
++        [origin.min(limit), origin.saturating_add(size).min(limit)].map(|at| at as u32)
++    };
++    let mut changed = *count != rects.len();
++    for (at, rect) in scissors.iter_mut().zip(rects) {
++        let next = [
++            cut(rect.x, rect.width, width),
++            cut(rect.y, rect.height, height),
++        ];
++        changed |= *at != next;
++        *at = next;
++    }
++    *count = rects.len();
++    if changed {
++        SCISSOR
++    } else {
++        0
++    }
++}
+ 
+ /// An image the pass moved whole to the feedback layout, which its second barrier moves home.
+ struct Moved {
+@@ -2387,26 +2426,16 @@ impl RenderCommandEncoder {
+         self.dirty |= VIEWPORT;
+     }
+ 
+-    /// Metal's scissor rectangle `rect` cut to Metal's render area.
+-    fn cut(&self, rect: ScissorRect) -> [[u32; 2]; 2] {
+-        let [width, height] = self.pass.area;
+-        let cut = |origin: u64, size: u64, limit: u32| {
+-            let limit = u64::from(limit);
+-            [origin.min(limit), origin.saturating_add(size).min(limit)].map(|at| at as u32)
+-        };
+-        [
+-            cut(rect.x, rect.width, width),
+-            cut(rect.y, rect.height, height),
+-        ]
+-    }
+-
+     /// `setScissorRect:`. Metal's default is Metal's render area. A rectangle past that area,
+     /// which Metal's validation stops, is cut to it, as plain Metal cuts it; the pass's load and
+     /// store reach past it to 32-pixel rounding (`RenderPassDescriptor::render_target_width`).
+     pub fn set_scissor_rect(&mut self, rect: ScissorRect) {
+-        self.scissors[0] = self.cut(rect);
+-        self.scissor_count = 1;
+-        self.dirty |= VIEWPORT;
++        self.dirty |= update_scissors(
++            &mut self.scissors,
++            &mut self.scissor_count,
++            self.pass.area,
++            &[rect],
++        );
+     }
+ 
+     /// `setCullMode:`. Metal's default culls nothing.
+@@ -2757,11 +2786,12 @@ impl RenderCommandEncoder {
+                 kind: DrawKind::Viewports,
+             }));
+         }
+-        for (at, rect) in rects.iter().enumerate() {
+-            self.scissors[at] = self.cut(*rect);
+-        }
+-        self.scissor_count = rects.len();
+-        self.dirty |= VIEWPORT;
++        self.dirty |= update_scissors(
++            &mut self.scissors,
++            &mut self.scissor_count,
++            self.pass.area,
++            rects,
++        );
+         Ok(())
+     }
+ 
+@@ -5469,7 +5499,8 @@ impl RenderCommandEncoder {
+         unsafe {
+             // As many scissors as viewports, as Vulkan's with-count states require.
+             let count = self.viewport_count;
+-            if dirty & VIEWPORT != 0 {
++            let (viewport, scissor) = view_updates(dirty, hidden != self.hidden);
++            if viewport {
+                 let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
+                 for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
+                     *at = vk_viewport(viewport);
+@@ -5480,7 +5511,7 @@ impl RenderCommandEncoder {
+                 }
+                 device.cmd_set_viewport_with_count(command, &viewports[..count]);
+             }
+-            if dirty & VIEWPORT != 0 || hidden != self.hidden {
++            if scissor {
+                 let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
+                 if !hidden {
+                     for (at, scissor) in scissors[..count].iter_mut().enumerate() {
+@@ -6478,3 +6509,83 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
+         axis(v.origin_y, v.height, extent[1]),
+     ]
+ }
++
++#[cfg(test)]
++mod scissor_tests {
++    use super::{
++        update_scissors, view_updates, ScissorRect, ALL, CULL, MAX_VIEWPORTS, SCISSOR, VIEWPORT,
++    };
++
++    #[test]
++    fn scissor_changes_record_only_scissors_after_the_first_draw() {
++        let mut scissors = [[[0, 32], [0, 16]]; MAX_VIEWPORTS];
++        let mut count = 1;
++        let mut dirty = ALL;
++        let mut calls = (0, 0);
++        for x in 0..32 {
++            let rect = ScissorRect {
++                x,
++                y: 0,
++                width: 1,
++                height: 16,
++            };
++            for height in [16, u64::MAX] {
++                dirty |= update_scissors(
++                    &mut scissors,
++                    &mut count,
++                    [32, 16],
++                    &[ScissorRect { height, ..rect }],
++                );
++                let (view, clip) = view_updates(dirty, false);
++                calls.0 += usize::from(view);
++                calls.1 += usize::from(clip);
++                assert_eq!(scissors[0], [[x as u32, x as u32 + 1], [0, 16]]);
++                dirty = 0;
++            }
++        }
++        assert_eq!(calls, (1, 32));
++        assert_eq!(view_updates(VIEWPORT, false), (true, true));
++        assert_eq!(view_updates(CULL, false), (false, false));
++        assert_eq!(view_updates(0, true), (false, true));
++        assert_eq!(view_updates(ALL, false), (true, true));
++    }
++
++    #[test]
++    fn changing_scissor_count_replaces_broadcast_even_with_the_same_prefix() {
++        let mut scissors = [[[0, 32], [0, 16]]; MAX_VIEWPORTS];
++        let mut count = 1;
++        let first = ScissorRect {
++            x: 0,
++            y: 0,
++            width: 32,
++            height: 16,
++        };
++        let last = ScissorRect {
++            x: 31,
++            y: u64::MAX,
++            width: u64::MAX,
++            height: 4,
++        };
++        let mut rects = [first; MAX_VIEWPORTS];
++        rects[MAX_VIEWPORTS - 1] = last;
++        for (n, expected) in [
++            (1, 0),
++            (MAX_VIEWPORTS, SCISSOR),
++            (MAX_VIEWPORTS, 0),
++            (1, SCISSOR),
++            (MAX_VIEWPORTS, SCISSOR),
++        ] {
++            let dirty = update_scissors(&mut scissors, &mut count, [32, 16], &rects[..n]);
++            assert_eq!((count, dirty), (n, expected));
++            if n > 1 {
++                assert_eq!(scissors[n - 1], [[31, 32], [16, 16]]);
++            }
++        }
++        rects[1].x = 5;
++        assert_eq!(
++            update_scissors(&mut scissors, &mut count, [32, 16], &rects),
++            SCISSOR
++        );
++        assert_eq!(scissors[1], [[5, 32], [0, 16]]);
++    }
++}

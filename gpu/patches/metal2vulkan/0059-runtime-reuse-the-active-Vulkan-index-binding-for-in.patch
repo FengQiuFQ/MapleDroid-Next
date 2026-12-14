@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:01:10 +0900
+Subject: [PATCH] runtime: reuse the active Vulkan index binding for indexed
+ draws
+
+Compare the device buffer, absolute byte offset and index type after validation. Direct, indirect and stencil bit draws can share one bind while their state matches. Forget it on every segment or secondary boundary and after generated commands. Exercise new bindings, large suballocations, type changes, repeats and invalidation without a GPU.
+
+Upstream-Status: Pending
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 76 ++++++++++++++++++-
+ .../src/render_encoder.rs                     | 17 +++--
+ 2 files changed, 83 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cdbbf49c107a31b9768c350e9247b27529a2eb20..c8716a9f669b38633439b2541b43cb1b612a2ba1 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -295,6 +295,8 @@ pub(crate) struct Building {
+     /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
+     /// offset. Vulkan keeps a binding across renderings and pipeline binds of one command buffer.
+     vertex: Vec<(u32, vk::Buffer, u64)>,
++    /// The index binding of the same command buffer, until a generated command changes it.
++    pub(crate) index: IndexBinding,
+     /// What the encoders counted since the last one ended, added to the device's counters as each
+     /// ends ([`CommandBuffer::close_encoder`]).
+     tally: Tally,
+@@ -306,6 +308,27 @@ pub(crate) struct Building {
+     marks: Option<Box<Marks>>,
+ }
+ 
++/// The index binding names the Vulkan buffer and byte offset reached by the Metal
++/// buffer. Two suballocations of one buffer can start at different offsets.
++#[derive(Default)]
++pub(crate) struct IndexBinding(Option<(vk::Buffer, u64, vk::IndexType)>);
++
++impl IndexBinding {
++    /// Whether this draw needs a bind. A non-indexed draw leaves the binding alone.
++    pub(crate) fn needed(&mut self, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) -> bool {
++        let next = Some((buffer, offset, ty));
++        if self.0 == next {
++            return false;
++        }
++        self.0 = next;
++        true
++    }
++
++    fn forget(&mut self) {
++        self.0 = None;
++    }
++}
++
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+ ///
+ /// Every pipeline, compute and graphics, has the device's one layout and its one push range of
+@@ -567,6 +590,7 @@ impl CommandBuffer {
+                         pushed: Pushed::default(),
+                         host_written: false,
+                         vertex: Vec::new(),
++                        index: IndexBinding::default(),
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
+@@ -1287,6 +1311,7 @@ impl Building {
+         self.pushed.bytes.clear();
+         self.pushed.last_len = 0;
+         self.vertex.clear();
++        self.index.forget();
+     }
+ 
+     /// Ends the last segment's commands, if it has any, `moves` in its end barrier and `end`, the
+@@ -1905,10 +1930,11 @@ impl Building {
+         self.gpu.queries.take(self.device.core())
+     }
+ 
+-    /// The push bytes are undefined from now: an execution of an indirect command buffer's
+-    /// commands left them so, and the next draw pushes its own again.
+-    pub(crate) fn pushes_lost(&mut self) {
++    /// Generated commands leave the push bytes and index binding undefined. The next
++    /// draw must record its own values even if they match the ones before the execution.
++    pub(crate) fn generated_commands_ended(&mut self) {
+         self.pushed = Pushed::default();
++        self.index.forget();
+     }
+ 
+     /// Keeps `block` until the command buffer retires, handed over by the current segment's
+@@ -2456,3 +2482,47 @@ impl Drop for CbInner {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod index_tests {
++    use super::IndexBinding;
++    use ash::vk::{Buffer, Handle, IndexType};
++
++    #[test]
++    fn index_binding_compares_the_device_buffer_full_offset_and_type() {
++        let mut binding = IndexBinding::default();
++        let a = Buffer::from_raw(1);
++        let b = Buffer::from_raw(2);
++        let short = IndexType::UINT16;
++        let long = IndexType::UINT32;
++        let high = (1_u64 << 32) + 4;
++        for (buffer, offset, ty) in [
++            (a, 4, short),
++            (a, high, short),
++            (a, high, long),
++            (b, high, long),
++            (a, high, long),
++            (a, 0, long),
++        ] {
++            assert!(binding.needed(buffer, offset, ty));
++            assert!(!binding.needed(buffer, offset, ty));
++        }
++    }
++
++    #[test]
++    fn repeated_indexed_draws_bind_once_per_uninterrupted_recording() {
++        let mut binding = IndexBinding::default();
++        let buffer = Buffer::from_raw(1);
++        let mut binds = 0;
++        for recording in 1..=4 {
++            for draw in 0..64 {
++                let needed = binding.needed(buffer, 16, IndexType::UINT32);
++                assert_eq!(needed, draw == 0);
++                binds += usize::from(needed);
++            }
++            assert_eq!(binds, recording);
++            // New segment, entering/leaving a secondary or executing generated commands.
++            binding.forget();
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 79d45a1a19ee9f6ff1d20868a5479872ff8c464a..326ad1402b0e8fda306bf8f27d6e425afc935b38 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4549,6 +4549,12 @@ impl RenderCommandEncoder {
+                     device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
+                 }
+             }
++            // The indexed draw and all its stencil bit draws use the same binding.
++            if let Some((_, buffer, offset, ty)) = index {
++                if building.index.needed(buffer, offset, ty) {
++                    device.cmd_bind_index_buffer(command, buffer, offset, ty);
++                }
++            }
+             building.push_draw(core, command, &self.push);
+             // A draw by bits: each of its draws after its tests, its reference and, past the
+             // first, whose bit is the one the push bytes hold, its bit.
+@@ -4576,9 +4582,8 @@ impl RenderCommandEncoder {
+                             base_vertex,
+                             ..
+                         },
+-                        Some((_, buffer, offset, ty)),
++                        Some(_),
+                     ) => {
+-                        device.cmd_bind_index_buffer(command, buffer, offset, ty);
+                         device.cmd_draw_indexed(
+                             command,
+                             index_count,
+@@ -4624,8 +4629,7 @@ impl RenderCommandEncoder {
+                         let (reached, at) = arguments.device_range();
+                         let stride = indirect_bytes(index.is_some()) as u32;
+                         match index {
+-                            Some((_, buffer, index_offset, ty)) => {
+-                                device.cmd_bind_index_buffer(command, buffer, index_offset, ty);
++                            Some(_) => {
+                                 device.cmd_draw_indexed_indirect(
+                                     command,
+                                     reached,
+@@ -4725,12 +4729,11 @@ impl RenderCommandEncoder {
+             }
+         }
+         // An execution holds its records, layout and region until the command buffer retires,
+-        // and leaves the push bytes undefined (and the index buffer, which every indexed draw
+-        // binds again).
++        // and leaves the push bytes and index binding undefined.
+         if let (Call::Commands { buffer, .. }, Some((_, executed, _))) = (call, execution) {
+             building.keep_block(buffer.records());
+             building.keep_executed(executed);
+-            building.pushes_lost();
++            building.generated_commands_ended();
+         }
+         // After a draw by bits, the push bytes keep every fragment again, and the next draw
+         // records the encoder's tests and reference where they differ from the last draw's.

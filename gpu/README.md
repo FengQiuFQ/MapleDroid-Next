@@ -449,3 +449,34 @@ Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass a
 under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
 them, and `scripts/build-apk.sh` adds their licenses to the package's notices
 (`build/gpu/driver/LICENSES.txt`).
+
+## Render state checks
+
+After applying the series, run these in `work/src/metal2vulkan` with its pinned Rust toolchain.
+
+```sh
+cargo test -p metal2vulkan-runtime --lib -- \
+  tests::pass::discard_before_clear_requires_every_aspect_and_texel \
+  render_encoder::scissor_tests:: command::index_tests::
+```
+
+- 0057 changes only the old layout on an existing transition before the first
+  rendering. The actual render area must cover the selected level and every
+  aspect of that image must clear. A packed depth/stencil view has one barrier.
+  Loading either aspect or leaving one unattached keeps both. Render-only images
+  already at the required layout take no new barrier. Resumed loads and final
+  stores are unchanged. See [Metal load actions](https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/LoadandStoreActions.html)
+  and [Vulkan image transitions](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageMemoryBarrier2.html).
+- 0058 separates scissor changes from viewport changes. A sequence of 32 moving
+  scissors each set twice before 64 draws needs one viewport and 32 scissor
+  updates instead of 64 of each. A viewport change still updates both.
+- 0059 compares the actual Vulkan buffer, 64-bit offset and index type. In four
+  independent recordings of 64 matching indexed draws it needs four binds
+  instead of 256. A segment change, secondary boundary or generated command
+  execution invalidates the binding.
+
+These are counts from state tests. They do not measure bandwidth or frame time.
+For a device run, use the existing depth/stencil copy test under `--cfg m2v_gpu`
+to check both planes after mixed loads and interruption. Compare the same wallpaper,
+notification shade and app transitions at fixed resolution, MSAA, refresh rate and
+thermal conditions. Check pixels first, then GPU queue overlap and frame tails.
