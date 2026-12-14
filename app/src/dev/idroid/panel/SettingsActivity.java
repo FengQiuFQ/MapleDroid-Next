@@ -242,6 +242,11 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.panel_ambient), getString(R.string.panel_ambient_detail),
                 panelPrefs.getBoolean(WindowBrightness.AMBIENT, false),
                 (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply());
+        if (current == Device.PAD) {
+            ui.switchRow(group(null), getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
+                    panelPrefs.getBoolean(PenContact.KEY, false),
+                    (button, checked) -> panelPrefs.edit().putBoolean(PenContact.KEY, checked).apply());
+        }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             int selected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;

@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="pad_pen">スタイラスの筆圧</string>
+    <string name="pad_pen_detail">実験機能。対応カーネルでタッチに筆圧を追加します。ホバーや Pencil のペアリングには非対応です。</string>
+</resources>
