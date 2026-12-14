@@ -10,6 +10,8 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.RouteInfo;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.system.Os;
 import android.util.Log;
 
@@ -38,6 +40,35 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private byte[] wifiRoute;
     private byte[] cellRoute;
     private PacketRegistration registration;
+
+    // Only the phone home publishes the registration bit. A paused or retired
+    // writer may have no more callbacks after a failed withdrawal.
+    private static NetworkLink pendingWithdrawal;
+    private static final Handler handler = new Handler(Looper.getMainLooper());
+    private static final Runnable RETRY = NetworkLink::retryWithdrawal;
+
+    private void deferWithdrawal() {
+        if (pendingWithdrawal == null) handler.postDelayed(RETRY, 5000);
+        pendingWithdrawal = this;
+    }
+
+    private void cancelWithdrawal() {
+        if (pendingWithdrawal == null || !pendingWithdrawal.file.equals(file)) return;
+        pendingWithdrawal = null;
+        handler.removeCallbacks(RETRY);
+    }
+
+    private static synchronized void retryWithdrawal() {
+        NetworkLink link = pendingWithdrawal;
+        if (link == null) return;
+        pendingWithdrawal = null;
+        if (link.cellRoute != null) {
+            link.publishRegistration();  // Re-evaluate, never replay an old sample.
+        } else if (!link.file.delete() && link.file.exists()) {
+            // A failed full update invalidated the route, not just its bit.
+            link.deferWithdrawal();
+        }
+    }
 
     private NetworkLink(File home) {
         file = new File(home, "network-v4");
@@ -92,9 +123,11 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 Files.write(tmp.toPath(), next);
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
                 cellRoute = next;
+                cancelWithdrawal();
                 return;
             } catch (IOException e) {
                 if (tmp.delete() && withdrawing && attempt == 0) continue;
+                if (withdrawing) deferWithdrawal();
                 Log.w("iDroid", "Cannot refresh packet registration", e);
                 return;
             }
@@ -213,6 +246,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // One 16-byte record per IPv4 address. A direct default has no gateway.
     private void write() {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        boolean registered = cellRoute != null && (cellRoute[15] & 0x80) != 0;
         boolean wifi = false;
         boolean cellular = false;
         try {
@@ -260,6 +294,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             wifiRoute = next;
             syncMdns();
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            cancelWithdrawal();
             WifiLink.refresh();
         } catch (IOException e) {
             cellRoute = null;
@@ -267,7 +302,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             wifiRoute = null;
             syncMdns();
             tmp.delete();
-            file.delete();
+            if (file.delete() || !file.exists()) cancelWithdrawal();
+            else if (registered || (pendingWithdrawal != null && pendingWithdrawal.file.equals(file)))
+                deferWithdrawal();
             // No routes were published, so no DNS servers of this network either:
             // clear the previous network's list rather than leave it stale.
             writeDns(null);

@@ -66,7 +66,10 @@ STUBS = {
         public NetworkRegistrationInfo(int d, int t, boolean r) { domain = d; transport = t; registered = r; }
         public int getDomain() { return domain; }
         public int getTransportType() { return transport; }
-        public boolean isNetworkRegistered() { return registered; }
+        public boolean isRegistered() {
+            if (android.os.Build.VERSION.SDK_INT >= 34) throw new AssertionError("legacy registration");
+            return registered;
+        }
     """,
     "dev.idroid.panel.Kernel": """
         static java.io.File dir;
@@ -74,15 +77,28 @@ STUBS = {
     """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
-        public static Runnable next, expiry;
+        public static Runnable next, expiry, withdrawal;
         public Handler(Looper looper) {}
         public boolean post(Runnable r) { next = r; return true; }
         public boolean postDelayed(Runnable r, long ms) {
+            if (ms == 5000 && withdrawal == null) {
+                withdrawal = r;
+                return true;
+            }
             if (ms != 10000 || expiry != null) throw new AssertionError("mDNS window");
             expiry = r;
             return true;
         }
-        public void removeCallbacks(Runnable r) { if (expiry == r) expiry = null; }
+        public void removeCallbacks(Runnable r) {
+            if (expiry == r) expiry = null;
+            if (withdrawal == r) withdrawal = null;
+        }
+        public static void retry() {
+            if (withdrawal == null) throw new AssertionError("no pending withdrawal");
+            Runnable task = withdrawal;
+            withdrawal = null;
+            task.run();
+        }
     """,
     "android.os.FileObserver": """
         public static final int CLOSE_WRITE = 8;
@@ -108,7 +124,7 @@ STUBS = {
             public boolean isHeld() { return held; }
         }
     """,
-    "android.os.Build": "public static class VERSION { public static int SDK_INT = 33; }",
+    "android.os.Build": "public static class VERSION { public static int SDK_INT = Integer.getInteger(\"sdk\", 33); }",
     "android.system.Os": """
         public static int if_nametoindex(String name) {
             if (name.equals("hidden")) throw new SecurityException();
@@ -204,6 +220,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.*;
 
 public class Replay {
+    static final int SDK = android.os.Build.VERSION.SDK_INT;
     static Path v4, dns;
     static void expect(String step, int flags, String summary) throws Exception {
         byte[] raw = Files.readAllBytes(v4);
@@ -333,7 +350,7 @@ public class Replay {
         android.os.Build.VERSION.SDK_INT = 29;
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_CELLULAR, NET_CAPABILITY_TEMPORARILY_NOT_METERED));
         expect("api29", 0x076d, "via gateway");
-        android.os.Build.VERSION.SDK_INT = 33;
+        android.os.Build.VERSION.SDK_INT = SDK;
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_WIFI, -1));
         expect("metered-wifi", 0x0767, "via gateway");
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_WIFI, -1);
@@ -446,7 +463,7 @@ public class Replay {
         android.os.Build.VERSION.SDK_INT = 32;
         NetworkLink.panel(context);
         if (listener != null) throw new AssertionError("old Android");
-        android.os.Build.VERSION.SDK_INT = 33;
+        android.os.Build.VERSION.SDK_INT = SDK;
         NetworkLink.panel(context);
         listener.onServiceStateChanged(registered);
         expect("before-pause-fault", 0x07ed, "via gateway");
@@ -467,16 +484,48 @@ public class Replay {
         NetworkLink.panel(null);
         if (listener != null || !Files.exists(busy)) throw new AssertionError("persistent pause fault");
         expect("blocked-last-publication", 0x07ed, "via gateway");
+        Handler.retry();  // Storage is still blocked, and the panel stays paused.
         Files.delete(busy);
         Files.delete(blocked);
+        Handler.retry();
+        expect("paused-storage-recovered", 0x076d, "via gateway");
+        if (listener != null || Handler.withdrawal != null) throw new AssertionError("retry still active");
         NetworkLink.panel(context);
         retired.onServiceStateChanged(registered);
         expect("pause-recovered", 0x076d, "via gateway");
         if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
             throw new AssertionError("pause fault touched DNS or Wi-Fi");
-        retired = listener;
         listener.onServiceStateChanged(registered);
         expect("fresh-after-recovery", 0x07ed, "via gateway");
+        Files.createDirectory(blocked);
+        busy = Files.createFile(blocked.resolve("busy"));
+        NetworkLink.panel(null);
+        Runnable stale = Handler.withdrawal;
+        Files.delete(busy);
+        Files.delete(blocked);
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        if (stale == null || Handler.withdrawal != null) throw new AssertionError("stale retry");
+        NetworkLink.panel(context);
+        listener.onServiceStateChanged(registered);
+        stale.run();
+        expect("newer-route-kept", 0x07ed, "via gateway");
+
+        // A route change can lose both the full write and its fallback unlink.
+        // Simulate an unremovable target, then expose the old file again.
+        Files.createDirectory(blocked);
+        Path last = Files.move(v4, v4.resolveSibling("saved-route"));
+        Files.createDirectory(v4);
+        Path obstacle = Files.createFile(v4.resolve("busy"));
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        Files.delete(obstacle);
+        Files.delete(v4);
+        Files.move(last, v4);
+        Handler.retry();
+        if (Files.exists(v4)) throw new AssertionError("old route survived failed full update");
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        listener.onServiceStateChanged(registered);
+        expect("after-full-retry", 0x07ed, "via gateway");
+        retired = listener;
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
         vpn.vpn = true;
         cb.onCapabilitiesChanged(network, vpn);
@@ -507,22 +556,33 @@ public class Replay {
 """
 
 
-def replay(folder):
+def replay(folder, sdk):
+    registration = "android.telephony.NetworkRegistrationInfo"
     for qualified, body in STUBS.items():
         package, name = qualified.rsplit(".", 1)
+        if qualified == registration:
+            body += "public boolean isNetworkRegistered() { return registered; }"
         (folder / (name + ".java")).write_text(f"package {package}; public class {name} {{{body}}}\n")
     (folder / "Replay.java").write_text(DRIVER)
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
                     PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java",
                     PANEL / "PacketRegistration.java"], check=True)
-    subprocess.run(["java", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
+    if sdk == 33:
+        # Compile against the modern SDK, then run with the actual API 33 method set.
+        source = folder / "NetworkRegistrationInfo.java"
+        source.write_text("package android.telephony; public class NetworkRegistrationInfo {"
+                          + STUBS[registration] + "}")
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-cp", folder,
+                        "-d", folder, source], check=True)
+    subprocess.run(["java", f"-Dsdk={sdk}", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
                    check=True)
 
 
 class NetworkLinkTest(unittest.TestCase):
     def test_handover(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            replay(Path(tmp))
+        for sdk in (33, 34):
+            with self.subTest(sdk=sdk), tempfile.TemporaryDirectory() as tmp:
+                replay(Path(tmp), sdk)
 
 
 if __name__ == "__main__":
