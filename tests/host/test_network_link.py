@@ -66,7 +66,10 @@ STUBS = {
         public NetworkRegistrationInfo(int d, int t, boolean r) { domain = d; transport = t; registered = r; }
         public int getDomain() { return domain; }
         public int getTransportType() { return transport; }
-        public boolean isNetworkRegistered() { return registered; }
+        public boolean isRegistered() {
+            if (android.os.Build.VERSION.SDK_INT >= 34) throw new AssertionError("legacy registration");
+            return registered;
+        }
     """,
     "dev.idroid.panel.Kernel": """
         static java.io.File dir;
@@ -108,7 +111,7 @@ STUBS = {
             public boolean isHeld() { return held; }
         }
     """,
-    "android.os.Build": "public static class VERSION { public static int SDK_INT = 33; }",
+    "android.os.Build": "public static class VERSION { public static int SDK_INT = Integer.getInteger(\"sdk\", 33); }",
     "android.system.Os": """
         public static int if_nametoindex(String name) {
             if (name.equals("hidden")) throw new SecurityException();
@@ -204,6 +207,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.*;
 
 public class Replay {
+    static final int SDK = android.os.Build.VERSION.SDK_INT;
     static Path v4, dns;
     static void expect(String step, int flags, String summary) throws Exception {
         byte[] raw = Files.readAllBytes(v4);
@@ -304,7 +308,7 @@ public class Replay {
         android.os.Build.VERSION.SDK_INT = 29;
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_CELLULAR, NET_CAPABILITY_TEMPORARILY_NOT_METERED));
         expect("api29", 0x076d, "via gateway");
-        android.os.Build.VERSION.SDK_INT = 33;
+        android.os.Build.VERSION.SDK_INT = SDK;
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_WIFI, -1));
         expect("metered-wifi", 0x0767, "via gateway");
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_WIFI, -1);
@@ -417,7 +421,7 @@ public class Replay {
         android.os.Build.VERSION.SDK_INT = 32;
         NetworkLink.panel(context);
         if (listener != null) throw new AssertionError("old Android");
-        android.os.Build.VERSION.SDK_INT = 33;
+        android.os.Build.VERSION.SDK_INT = SDK;
         NetworkLink.panel(context);
         listener.onServiceStateChanged(registered);
         expect("before-pause-fault", 0x07ed, "via gateway");
@@ -478,22 +482,33 @@ public class Replay {
 """
 
 
-def replay(folder):
+def replay(folder, sdk):
+    registration = "android.telephony.NetworkRegistrationInfo"
     for qualified, body in STUBS.items():
         package, name = qualified.rsplit(".", 1)
+        if qualified == registration:
+            body += "public boolean isNetworkRegistered() { return registered; }"
         (folder / (name + ".java")).write_text(f"package {package}; public class {name} {{{body}}}\n")
     (folder / "Replay.java").write_text(DRIVER)
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
                     PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java",
                     PANEL / "PacketRegistration.java"], check=True)
-    subprocess.run(["java", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
+    if sdk == 33:
+        # Compile against the modern SDK, then run with the actual API 33 method set.
+        source = folder / "NetworkRegistrationInfo.java"
+        source.write_text("package android.telephony; public class NetworkRegistrationInfo {"
+                          + STUBS[registration] + "}")
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-cp", folder,
+                        "-d", folder, source], check=True)
+    subprocess.run(["java", f"-Dsdk={sdk}", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
                    check=True)
 
 
 class NetworkLinkTest(unittest.TestCase):
     def test_handover(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            replay(Path(tmp))
+        for sdk in (33, 34):
+            with self.subTest(sdk=sdk), tempfile.TemporaryDirectory() as tmp:
+                replay(Path(tmp), sdk)
 
 
 if __name__ == "__main__":

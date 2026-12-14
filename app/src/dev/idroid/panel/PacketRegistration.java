@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.os.Build;
 import android.telephony.AccessNetworkConstants;
 import android.telephony.NetworkRegistrationInfo;
 import android.telephony.ServiceState;
@@ -50,6 +51,7 @@ final class PacketRegistration {
         catch (RuntimeException unavailable) { /* Retired callbacks are ignored. */ }
     }
 
+    @SuppressWarnings("deprecation")  // Android 13 only has isRegistered().
     private static boolean registered(ServiceState state) {
         if (state == null) return false;
         NetworkRegistrationInfo ps = null;
@@ -59,7 +61,7 @@ final class PacketRegistration {
             if (ps != null) return false;  // ambiguous, even if the entries agree
             ps = info;
         }
-        return ps != null && ps.isNetworkRegistered();
+        return ps != null && (Build.VERSION.SDK_INT >= 34 ? ps.isNetworkRegistered() : ps.isRegistered());
     }
 
     private final class Watch extends TelephonyCallback implements TelephonyCallback.ServiceStateListener {
