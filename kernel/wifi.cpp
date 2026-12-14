@@ -8,6 +8,10 @@
 // Darwin ABI struct layouts and ioctl numbers follow XNU headers (sys/sockio.h,
 // net/if.h, sys/kern_event.h) and observed iOS 27.2.1 (24B156) wifid/configd calls.
 #include "wifi.h"
+#include "path.h"
+#include <sys/stat.h>
+#include <ctime>
+#include <cstdio>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -29,6 +33,8 @@
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::wifi {
 namespace {
@@ -148,6 +154,65 @@ struct SharedEvent {
   uint8_t data[kMaxEventData];
 };
 
+// WlanLink publishes up to 32 WIF1 records followed by their 64-byte RSN slots.
+struct Scan {
+  uint8_t data[4096]{};
+  unsigned count = 0;
+  unsigned index = 0;
+  time_t published = 0;
+
+  void load(bool request) {
+    count = index = 0;
+    char file[path::kMax + 32];
+    snprintf(file, sizeof file, "%s/../wlan-scan", path::root());
+    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+      struct stat st{};
+      time_t now = time(nullptr);
+      if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
+          st.st_size <= static_cast<off_t>(sizeof data) && !(st.st_size % 128) &&
+          st.st_mtime <= now && now - st.st_mtime <= 18 && read(fd, data, st.st_size) == st.st_size) {
+        count = st.st_size / 128;
+        published = st.st_mtime;
+      }
+      close(fd);
+    }
+    if (request || count <= 1) {
+      snprintf(file, sizeof file, "%s/../wlan-refresh", path::root());
+      fd = open(file, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+      if (fd >= 0) close(fd);
+    }
+  }
+
+  bool next(Report& row, uint8_t* rsn) {
+    while (index < count && time(nullptr) - published <= 18) {
+      const uint8_t* p = data + 64 * index++;
+      if (memcmp(p, "WIF1", 4) || !p[5] || p[5] > 32) continue;
+      auto word = [&](int offset) {
+        uint32_t v;
+        memcpy(&v, p + offset, sizeof v);
+        return ntohl(v);
+      };
+      row.frequency = word(44);
+      row.rssi = static_cast<int32_t>(word(48));
+      if (row.frequency < 2412 || row.frequency > 5885 || row.rssi <= -127 || row.rssi >= 0) continue;
+      row.ssid_len = p[5];
+      memcpy(row.ssid, p + 6, row.ssid_len);
+      memcpy(row.bssid, p + 38, 6);
+      const auto security = word(60);
+      row.security = security == 0 ? kSecOpen : security == 1 ? kSecWpa2Psk :
+                     security == 2 ? kSecWpa3Sae : kSecUnknown;
+      memcpy(rsn, p + 64 * count, 64);
+      return true;
+    }
+    return false;
+  }
+};
+
+bool is_wifid() {
+  return !strcmp(g_exe_path, "/usr/sbin/wifid") || !strcmp(g_exe_path, "/usr/libexec/wifid");
+}
+
 struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> generation{0};
@@ -157,7 +222,8 @@ struct Shared {
   Report report{};
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
-  uint32_t scan_index = 0;
+  Scan scan;
+  bool current_pending = true;
   uint32_t scan_channel_count = 0;
   uint32_t scan_channels[kMaxScanChannels]{};
   SharedEvent events[kEventRingSize]{};
@@ -337,7 +403,7 @@ void ensure_kev_watcher_locked() {
 }
 
 // Builds minimal IEEE 802.11 Information Elements (SSID + Supported Rates + optional RSN).
-size_t build_ies(const Report& r, uint8_t* dst, size_t cap) {
+size_t build_ies(const Report& r, uint8_t* dst, size_t cap, const uint8_t* beacon) {
   size_t pos = 0;
   auto push_ie = [&](uint8_t id, const void* data, uint8_t len) {
     if (pos + 2 + len > cap) return;
@@ -352,7 +418,9 @@ size_t build_ies(const Report& r, uint8_t* dst, size_t cap) {
   push_ie(1, kRates, sizeof kRates);
   static constexpr uint8_t kExtRates[] = {0x30, 0x48, 0x60, 0x6c};
   push_ie(50, kExtRates, sizeof kExtRates);
-  if (r.security == kSecWpa2Psk || r.security == kSecWpa3Sae || r.security == kSecEap) {
+  if (beacon && beacon[0] == 48 && beacon[1] >= 2 && beacon[1] <= 62) {
+    push_ie(48, beacon + 2, beacon[1]);
+  } else if (r.security == kSecWpa2Psk || r.security == kSecWpa3Sae || r.security == kSecEap) {
     const uint8_t akm = (r.security == kSecWpa3Sae) ? 0x08 : (r.security == kSecEap ? 0x01 : 0x02);
     const uint8_t rsn_cap_lo = (r.security == kSecWpa3Sae) ? 0xc0 : 0x00;  // MFPC | MFPR for SAE
     const uint8_t rsn[] = {
@@ -371,7 +439,7 @@ size_t build_ies(const Report& r, uint8_t* dst, size_t cap) {
 
 // Fills apple80211_scan_result (iOS 27.2.1 2280-byte layout: elements_length at +0x8a,
 // elements data starting at +0x8c).
-Sys fill_scan_result(const A80211Req& req, const Report& r) {
+Sys fill_scan_result(const A80211Req& req, const Report& r, const uint8_t* beacon = nullptr) {
   if (!req.req_data || req.req_len < 0x90) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
 
@@ -389,7 +457,7 @@ Sys fill_scan_result(const A80211Req& req, const Report& r) {
   int16_t snr = static_cast<int16_t>(std::max(0, rssi - noise));
   uint16_t beacon_iv = 100;
   // ESS | ShortPreamble | ShortSlot, plus Privacy (0x0010) only when protected.
-  const bool protected_net = r.security >= kSecWep;
+  const bool protected_net = r.security >= kSecWep || (beacon && beacon[0] == 48);
   uint16_t cap = protected_net ? 0x0431 : 0x0421;
   uint8_t rate_count = 12;
   static constexpr uint32_t kRates[12] = {1, 2, 5, 11, 6, 9, 12, 18, 24, 36, 48, 54};
@@ -409,7 +477,7 @@ Sys fill_scan_result(const A80211Req& req, const Report& r) {
   buf[0x60] = slen;
   if (slen) memcpy(buf.data() + 0x61, r.ssid, slen);
   // age_ms = 0 at 0x84, flags = 0 at 0x88
-  size_t ie_len = max_ie ? build_ies(r, buf.data() + 0x8c, max_ie) : 0;
+  size_t ie_len = max_ie ? build_ies(r, buf.data() + 0x8c, max_ie, beacon) : 0;
   uint16_t ie_len16 = static_cast<uint16_t>(ie_len);
   memcpy(buf.data() + 0x8a, &ie_len16, 2);
 
@@ -604,17 +672,37 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case 11: {  // SCAN_RESULT: yield current network once if it matches requested channels, then EIO
-      uint32_t idx = 0;
-      bool matches = true;
-      uint32_t cur_ch = freq_to_channel(r.frequency);
-      if (g_shared) {
+    case 390:  // 24B156 CoreWiFi UI scan cache, independent of SCAN_REQ.
+    case 11: {  // SCAN_RESULT
+      const bool cache = req.req_type == 390;
+      const bool daemon = is_wifid();
+      if (cache && !daemon) return Sys::fail(d::EACCES_);
+      if (!g_shared || !r.powered) return Sys::fail(cache ? d::ENOENT_ : d::EIO_);
+      static thread_local Scan ui;
+      static thread_local bool begin = true;
+      if (cache && begin) ui.load(false);
+      Report row{};
+      uint8_t rsn[64]{};
+      bool found = false;
+      {
         shm::Hold hold(g_shared->lock);
-        matches = channel_matches_scan_locked(cur_ch);
-        idx = g_shared->scan_index++;
+        auto& scan = cache ? ui : g_shared->scan;
+        bool& first = cache ? begin : g_shared->current_pending;
+        if (first) {
+          first = false;
+          if (assoc && (cache || channel_matches_scan_locked(freq_to_channel(r.frequency)))) {
+            row = r;
+            found = true;
+          }
+        }
+        while (!found && daemon && scan.next(row, rsn)) {
+          if (assoc && !memcmp(row.bssid, r.bssid, 6)) continue;
+          if (cache || channel_matches_scan_locked(freq_to_channel(row.frequency))) found = true;
+        }
       }
-      if (!assoc || !matches || idx > 0) return Sys::fail(d::EIO_);
-      return fill_scan_result(req, r);
+      if (found) return fill_scan_result(req, row, rsn);
+      if (cache) begin = true;
+      return Sys::fail(cache ? d::ENOENT_ : d::EIO_);
     }
     case 103: {  // CURRENT_NETWORK
       if (!assoc) return Sys::fail(d::ENXIO_);
@@ -655,9 +743,12 @@ Sys handle_set_a80211(const A80211Req& req) {
         }
       }
       if (g_shared) {
+        Scan scan;
+        if (is_wifid()) scan.load(true);
         {
           shm::Hold hold(g_shared->lock);
-          g_shared->scan_index = 0;
+          g_shared->scan = scan;
+          g_shared->current_pending = true;
           g_shared->scan_channel_count = ch_count;
           if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
           push_80211_event_locked(kEvtScanDone);

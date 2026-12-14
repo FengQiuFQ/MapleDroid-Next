@@ -632,7 +632,10 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         if (macExternal != null) macExternal.start();
-        if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
+        if (Device.current(this).ios()) {
+            LocationLink.start(this);
+            WlanLink.start(this);
+        }
     }
 
     /**
@@ -740,6 +743,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        WlanLink.stop();
         LocationLink.stop(this);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }

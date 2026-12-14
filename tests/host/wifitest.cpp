@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -36,6 +37,11 @@
 
 namespace idroid {
 
+char g_exe_path[1024]{};
+namespace path {
+static std::string test_root;
+const char* root() { return test_root.c_str(); }
+}  // namespace path
 uint32_t g_log_mask = 0;
 
 void logf(const char* fmt, ...) {
@@ -366,6 +372,41 @@ void test_socket_and_security() {
         "SCAN_RESULT yields entry on matching channel");
   check(a80211_get(11, scan.data(), static_cast<uint32_t>(scan.size())).err == darwin::EIO_,
         "SCAN_RESULT returns EIO after first entry");
+  check(a80211_get(390, scan.data(), scan.size()).err == darwin::EACCES_, "UI cache restricted to wifid");
+  strcpy(g_exe_path, "/usr/sbin/wifid");
+#ifdef __ANDROID__
+  char dir[] = "/data/local/tmp/wifitest-XXXXXX";
+#else
+  char dir[] = "/tmp/wifitest-XXXXXX";
+#endif
+  if (!mkdtemp(dir)) { check(false, "scan directory"); return; }
+  path::test_root = std::string(dir) + "/root";
+  check(!mkdir(path::test_root.c_str(), 0700), "scan root");
+  std::string file = std::string(dir) + "/wlan-scan";
+  uint8_t packet[128] = {'W','I','F','1',0,3,'A','P','1'};
+  packet[38] = 2;
+  packet[43] = 7;
+  uint32_t fields[] = {htonl(2412), htonl(-50)};
+  memcpy(packet + 44, fields, sizeof fields);
+  FILE* f = fopen(file.c_str(), "wb");
+  if (!f) { check(false, "scan file"); return; }
+  check(fwrite(packet, 1, sizeof packet, f) == sizeof packet, "write scan");
+  fclose(f);
+  memcpy(scan_req.data() + 0x48, miss_chs, sizeof miss_chs);
+  check(!a80211_set(10, scan_req.data(), scan_req.size()).err, "start nearby scan");
+  check(!a80211_get(390, scan.data(), scan.size()).err && scan[0x60] == 8, "UI current network first");
+  unlink(file.c_str());
+  check(!a80211_get(11, scan.data(), scan.size()).err && !memcmp(scan.data()+0x61, "AP1", 3),
+        "active scan filters current network by channel and keeps nearby row");
+  check(!a80211_get(390, scan.data(), scan.size()).err && !memcmp(scan.data()+0x61, "AP1", 3),
+        "UI snapshot survives refresh independently");
+  check(a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_, "UI end");
+  check(!a80211_get(390, scan.data(), scan.size()).err &&
+        a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_, "UI reloads empty cache");
+  unlink((std::string(dir) + "/wlan-refresh").c_str());
+  rmdir(path::test_root.c_str());
+  rmdir(dir);
+  g_exe_path[0] = 0;
 }
 
 void test_events_and_handover() {
