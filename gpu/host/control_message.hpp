@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+namespace idroid {
+
+// Borrow the connection's receive packet or the caller's wire struct only
+// during post(). No source pointer is retained by the ring or reply waiter.
+struct ControlMessage {
+  const uint8_t* data;
+  size_t size;
+
+  template <class Header>
+  bool valid(size_t maximum) const {
+    return data && size >= sizeof(Header) && size <= maximum && size % 8 == 0;
+  }
+
+  // The caller has checked the size and reserved a contiguous slot after any wrap padding.
+  // Only stamp the copy owned by the ring. The source may be unaligned and
+  // dispatch still needs it for tracing or caching after the answer arrives.
+  template <class Header>
+  uint32_t write_to(uint8_t* slot, uint64_t seqno) const {
+    Header h;
+    std::memcpy(&h, data, sizeof h);
+    h.size = static_cast<uint32_t>(size);
+    h.seqno = seqno;
+    std::memcpy(slot, &h, sizeof h);
+    std::memcpy(slot + sizeof h, data + sizeof h, size - sizeof h);
+    return h.type;
+  }
+};
+
+template <typename T>
+ControlMessage bytes_of(const T& message) {
+  static_assert(std::is_trivially_copyable_v<T>);
+  return {reinterpret_cast<const uint8_t*>(&message), sizeof message};
+}
+
+}  // namespace idroid

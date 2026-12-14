@@ -7,6 +7,8 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Single-message control submissions](control-ring.md) — host staging costs,
+  byte-for-byte checks and the remaining device tests for texture uploads.
 - [Safari tiles and cached IOSurface rows](surface-cache-alignment.md) — why a tile can
   disappear on restore or after a repaint, and how to check both cases.
 - [In-place attachment reads (`[[color(n)]]`) on Adreno](in-place-attachment-reads.md) —

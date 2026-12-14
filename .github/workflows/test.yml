@@ -94,6 +94,10 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: GPU control message encoding
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/controlmessagetest.cpp -o build/host/controlmessagetest
+          build/host/controlmessagetest
       - name: GPU surface retirement
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/surfacewritestest.cpp -o build/host/surfacewritestest
