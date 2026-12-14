@@ -574,8 +574,10 @@ void visit_maps(uint64_t addr, Visit visit) {
   bool done = false;
   ssize_t got;
   auto parse_line = [&]() {
-    g_maps_line[ll] = 0;
+    const size_t len = ll;
     ll = 0;
+    if (MapsReader::ends_at_or_before(g_maps_line, len, addr)) return;
+    g_maps_line[len] = 0;
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
     int pos = 0;
