@@ -16,6 +16,11 @@ struct NetworkRoute {
   // route probe for NECP. A saved record alone can never bring the path up.
   bool routed() const { return addr && (!published || (flags & 1)); }
   bool expensive() const { return (flags & 0x60) == 0x60; }  // cost known and metered
+  // Keep the Wi-Fi control plane visible while cellular carries en0's data.
+  // An idle 802.11 medium prevents guest DNS selection on a cellular default.
+  int32_t media(bool wifi_bridge) const {
+    return wifi_bridge && functional_type() != 5 ? 0x80 : 0x20;  // IFM_IEEE80211 / IFM_ETHER
+  }
   uint32_t functional_type() const {  // IFRTYPE_FUNCTIONAL_* in XNU bsd/net/if.h
     if (!(flags & 4)) return 0;
     switch (flags & (2 | 8 | 16)) {

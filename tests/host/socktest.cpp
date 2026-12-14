@@ -28,6 +28,7 @@
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/network_route.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
@@ -257,8 +258,11 @@ static void necp_monitor() {
   };
   uint32_t before = 0, after = 0;
   check("NECP Wi-Fi default", change(wifi, true, 0, &before) && before && details(first, 3, 0x1400, before));
+  check("Wi-Fi medium follows the control bridge", trap::network_route().media(true) == 0x80 &&
+        trap::network_route().media(false) == 0x20);
   check("NECP metered cellular replaces Wi-Fi at the same address and index",
         change(mobile, true, 0, &after) && after && after != before && details(first, 5, 0x1401, after));
+  check("cellular carries data with the Wi-Fi bridge enabled", trap::network_route().media(true) == 0x20);
   check("NECP repeat mobile snapshot stays quiet", publish_route(true, ip, mobile) &&
         !readable(first) && !readable(second));
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
@@ -267,6 +271,7 @@ static void necp_monitor() {
   check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));
   check("NECP Ethernet path", change(0x0815, true) && details(first, 2, 0x1400));
   check("NECP return to Wi-Fi", change(wifi, true, 0x0a000001) && details(first, 3, 0x1400));
+  check("returning to Wi-Fi restores its medium", trap::network_route().media(true) == 0x80);
   check("NECP next hop alone changes", change(wifi, true, 0x0a000003));
   check("NECP metered Wi-Fi", change(0x0767, true, 0x0a000003) && details(first, 3, 0x1401));
 
