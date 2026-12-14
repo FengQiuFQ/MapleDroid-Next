@@ -167,6 +167,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shareabletest
 fi
+# Exercise a busy Mach deletion against the real event collector.
+if [ "$TARGET" = local ] && [ ! -x build/host/keventdeletetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventdeletetest.cpp -o build/host/keventdeletetest
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   sources=
@@ -207,6 +213,7 @@ if [ "$TARGET" = local ]; then
   build/host/aiotest
   build/host/shareabletest
   build/host/threadinfotest
+  build/host/keventdeletetest
   build/host/workqtest
   exec build/host/locktest
 fi
