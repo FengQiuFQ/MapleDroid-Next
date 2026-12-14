@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:30:16 +0000
+Subject: [PATCH] Runtime: allocate managed texture entries only for device
+ copies
+
+Heap, ordinary Shared and unified buffers never use the texture
+writeback table for a Managed device copy. Avoid allocating an Arc,
+mutex and count for them. Keep a distinct table from creation for
+every buffer with a device copy. A capture still owns the same table
+after the buffer is gone.
+
+Check overlapping heap buffers, ordinary Shared buffers and Managed
+buffers in both forms, including table identity across capture.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/buffer.rs     | 24 ++++++++++++-------
+ .../metal2vulkan-runtime/src/tests/alias.rs   |  2 ++
+ .../metal2vulkan-runtime/src/tests/managed.rs | 10 ++++++++
+ 3 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 45dc686c72c01c5f1fa02837f9d5b580ef0b8d2a..3be28b027a0a8ca2c8fd164b1cb31cb8330eeb23 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -80,7 +80,7 @@ pub(crate) struct BufferInner {
+     copy: Option<Arc<DeviceCopy>>,
+     /// Its textures over it in images of their own, as a Managed buffer with a device copy keeps
+     /// them (`crate::over::ManagedOvers`); a capture of its ranges holds them too.
+-    overs: Arc<ManagedOvers>,
++    overs: Option<Arc<ManagedOvers>>,
+ }
+ 
+ /// A Managed buffer's device copy: `len` bytes at `offset` in a Private block the consumer placed
+@@ -128,6 +128,11 @@ impl BufferInner {
+         self.heap.as_ref()
+     }
+ 
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn has_over_entries(&self) -> bool {
++        self.overs.is_some()
++    }
++
+     /// Its bytes' placement in its heap, where it was placed in one (`crate::alias`).
+     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
+         self.place.as_ref()
+@@ -142,7 +147,7 @@ impl BufferInner {
+             copy: Arc::clone(copy),
+             cpu: Arc::clone(&self.block),
+             offset: self.offset,
+-            overs: Arc::clone(&self.overs),
++            overs: Arc::clone(self.over_entries()),
+             ranges,
+         })
+     }
+@@ -521,8 +526,8 @@ impl BufferInner {
+             offset,
+             length,
+             contents,
++            overs: copy.as_ref().map(|_| Arc::default()),
+             copy,
+-            overs: Arc::default(),
+         })
+     }
+ }
+@@ -700,13 +705,16 @@ pub(crate) trait BufferObject {
+     /// Its textures over its device copy in images of their own, where it is a Managed buffer
+     /// with a device copy and has one (`crate::over::ManagedOvers`).
+     fn managed_overs(&self) -> Option<&ManagedOvers> {
+-        let inner = self.object();
+-        (inner.copy.is_some() && inner.overs.any()).then_some(&*inner.overs)
++        self.object().overs.as_deref().filter(|overs| overs.any())
+     }
+ 
+-    /// Its textures over it in images of their own, as it keeps them.
+-    fn over_entries(&self) -> &ManagedOvers {
+-        &self.object().overs
++    /// The entries of a buffer known to have a Managed device copy, even before its
++    /// first texture. A capture keeps these same entries past the buffer's release.
++    fn over_entries(&self) -> &Arc<ManagedOvers> {
++        self.object()
++            .overs
++            .as_ref()
++            .expect("a buffer with a Managed device copy has entries")
+     }
+ 
+     /// The block, and a Managed buffer's device copy, for a command buffer to keep.
+diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
+index 15275ef31e147f07ff83a0d2826b2c8b0bf40f11..08e72138e8aee4ac3d248a3a03382f9c18bd7a4b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/alias.rs
++++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
+@@ -413,6 +413,8 @@ mod on_device {
+                     .unwrap_or_else(|error| panic!("{name}: {error}"))
+             };
+             let [a, b] = [buffer(0), buffer(0)];
++            assert!(!a.object().has_over_entries());
++            assert!(!b.object().has_over_entries());
+             let placement = |x: &Buffer| {
+                 let place = BufferObject::object(x).placement();
+                 Arc::clone(place.expect("a heap buffer's placement"))
+diff --git a/crates/metal2vulkan-runtime/src/tests/managed.rs b/crates/metal2vulkan-runtime/src/tests/managed.rs
+index 77777c76a7ab6d99d99c0581b0d034fd64b99a0f..9c02108af0cda81ef87c3edb60a0701a2dad6903 100644
+--- a/crates/metal2vulkan-runtime/src/tests/managed.rs
++++ b/crates/metal2vulkan-runtime/src/tests/managed.rs
+@@ -300,6 +300,16 @@ pub(crate) mod on_device {
+             // The first half copied, the rest zero.
+             let managed = (new_managed(&device, cpu.id, 0, LEN, LEN / 2))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
++            assert!(!into.object().has_over_entries());
++            assert_eq!(managed.object().has_over_entries(), copied);
++            if let Some(capture) = managed.object().modified(Vec::new()) {
++                assert!(std::sync::Arc::ptr_eq(
++                    &capture.overs,
++                    managed.over_entries()
++                ));
++            } else {
++                assert!(!copied);
++            }
+             let mut expected = first.clone();
+             if copied {
+                 expected[LEN as usize / 2..].fill(0);

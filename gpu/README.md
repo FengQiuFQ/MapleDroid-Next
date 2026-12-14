@@ -513,3 +513,11 @@ For [Maple #5](https://github.com/FengQiuFQ/MapleDroid-Next/issues/5), compare
 texture block bytes, pool idle bytes, physical memory, foreground allocation
 time and frame gaps on the same device. This test cannot establish the
 frequency of concurrent misses or explain a dedicated 23.125 MiB allocation.
+
+Patch 0063 allocates the texture writeback table only for buffers with a
+separate Managed device copy. Captures still retain that same table. Heap
+placements, ordinary Shared buffers and Managed buffers on unified memory
+need no table. The device tests for overlapping heap buffers and changed
+Managed ranges check both absence and identity. This removes a CPU heap
+allocation per such buffer, not a Vulkan allocation or a texture copy.
+Track the impact on pipeline request gaps in [Maple #6](https://github.com/FengQiuFQ/MapleDroid-Next/issues/6).
