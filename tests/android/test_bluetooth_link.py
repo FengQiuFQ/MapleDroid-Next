@@ -72,16 +72,27 @@ STUBS = {
         public String getString(int id){return "#"+id;}
         public void startActivity(Intent intent){launches++;throw new ActivityNotFoundException();}
     }''',
+    'android.media.MediaRouter2': '''public class MediaRouter2 {
+        public static boolean available=true,denied;
+        public static int calls;
+        public static MediaRouter2 getInstance(Context c){return new MediaRouter2();}
+        public boolean showSystemOutputSwitcher(){
+            calls++;
+            if(denied)throw new SecurityException();
+            return available;
+        }
+    }''',
     'android.app.AlertDialog': '''public class AlertDialog {
         public interface Click {void run(Object d,int which);}
         public static class Builder {
             public static Builder last;
-            public Click positive; public String message;
+            public Click positive,neutral; public String message;
             public Builder(Activity a){last=this;}
             public Builder setTitle(int s){return this;}
             public Builder setMessage(int s){return this;}
             public Builder setMessage(String s){message=s;return this;}
             public Builder setPositiveButton(int s,Click c){positive=c;return this;}
+            public Builder setNeutralButton(int s,Click c){neutral=c;return this;}
             public Builder setNegativeButton(int s,Click c){return this;}
             public void show(){}
         }
@@ -137,6 +148,7 @@ STUBS = {
 TEST = '''
 import android.app.Activity;
 import android.app.AlertDialog.Builder;
+import android.media.MediaRouter2;
 import android.net.*;
 import android.os.Build;
 class Radio {
@@ -168,6 +180,19 @@ public class LinkTest {
         Build.VERSION.SDK_INT=30;check(show().positive==null);
         Build.VERSION.SDK_INT=31;a.pm.le=false;check(show().positive==null);a.pm.le=true;
         a.scan=a.connect=false;Builder disabled=show();check(a.requests==0);
+        check(disabled.neutral==null);
+        Build.VERSION.SDK_INT=34;
+        show().neutral.run(null,0);
+        check(MediaRouter2.calls==1 && a.requests==0 && !a.enabled && a.launches==0);
+        MediaRouter2.available=false;
+        show().neutral.run(null,0);
+        check(android.widget.Toast.last==R.string.bt_output_unavailable);
+        android.widget.Toast.last=-1;
+        MediaRouter2.denied=true;
+        show().neutral.run(null,0);
+        check(android.widget.Toast.last==R.string.bt_output_unavailable && MediaRouter2.calls==3);
+        check(a.requests==0 && !a.enabled && a.launches==0);
+        Build.VERSION.SDK_INT=31;
         disabled.positive.run(null,0);check(a.requests==1);
         for(int[] denied:new int[][]{{},{0},{0,-1},{0,0}}){
             a.scan=true;BluetoothSettings.result(a,denied);

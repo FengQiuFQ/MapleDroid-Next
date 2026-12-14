@@ -108,7 +108,11 @@ final class Radio implements BluetoothScan.Listener {
     }
   }
 
+  @Override
   public void failed(int code) {
+    // A failed registration is no longer active. Wait for an explicit guest enable.
+    update(0);
+    if (!closed) BluetoothLink.checkPermission(context);
     android.util.Log.w("iDroidBLE", "Radio scan failed " + code);
   }
 
@@ -123,6 +127,7 @@ final class Radio implements BluetoothScan.Listener {
     try {
       mac = r.getDevice().getAddress();
     } catch (SecurityException denied) {
+      BluetoothLink.checkPermission(context);
       return;
     }
     if (r.isConnectable()) {
@@ -144,7 +149,7 @@ final class Radio implements BluetoothScan.Listener {
         if (p != null)
           events.offer(p);
     } catch (SecurityException denied) {
-      failed(253);
+      BluetoothLink.checkPermission(context);
     }
   }
 }

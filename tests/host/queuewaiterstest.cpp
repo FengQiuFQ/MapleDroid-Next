@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../gpu/host/queue_waiters.hpp"
+#include "../../gpu/host/surface_writes.hpp"
 
 #include <cassert>
 #include <thread>
@@ -79,4 +80,38 @@ int main() {
   lock.unlock();
   for (auto& t : workers) t.join();
   assert(done == 4);
+
+  // Two backlogged queues. Earlier completions must not wake the reader.
+  // Once the first queue reaches its target, the other one must still block.
+  idroid::SurfaceWrites::Targets targets;
+  for (uint64_t seq = 1; seq <= 8; ++seq) {
+    targets.add({1, seq});
+    targets.add({2, 9 - seq});
+  }
+  uint64_t completed[3] = {};
+  uint64_t asleep_on = 0;
+  lock.lock();
+  std::thread blocked([&] {
+    std::unique_lock<std::mutex> guard(mutex);
+    const auto end = steady_clock::now() + seconds(5);
+    auto runs = [&](uint64_t queue, uint64_t through) { return completed[queue] < through; };
+    while (auto pending = targets.pending(runs)) {
+      assert(steady_clock::now() < end);
+      asleep_on = pending->first;
+      changed.notify_one();
+      waiting.wait_until(guard, pending->first, pending->second, end);
+    }
+    asleep_on = 3;
+    changed.notify_one();
+  });
+  for (uint64_t queue : {1u, 2u}) {
+    assert(changed.wait_for(lock, seconds(5), [&] { return asleep_on == queue; }));
+    for (uint64_t seq = 1; seq <= 8; ++seq) {
+      completed[queue] = seq;
+      assert(waiting.completed(queue, seq) == (seq == 8 ? 1u : 0u));
+    }
+  }
+  lock.unlock();
+  blocked.join();
+  assert(asleep_on == 3);
 }

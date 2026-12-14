@@ -164,6 +164,16 @@ final class GuestQuickActions {
         LinearLayout middle = row(box);
         button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
+        if (Build.VERSION.SDK_INT >= 34) {
+            android.widget.Button output = new android.widget.Button(activity);
+            output.setText(R.string.bt_output);
+            output.setAllCaps(false);
+            output.setTextColor(ui.textPrimary);
+            output.setBackground(new RippleDrawable(ColorStateList.valueOf(0x66ffffff),
+                    background(17, 0x558f99a8, 0x50293442), null));
+            output.setOnClickListener(v -> { close(); BluetoothSettings.output(activity); });
+            row(box).addView(output, dp(160), dp(48));
+        }
         LinearLayout bottom = row(box);
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
