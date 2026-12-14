@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:24:37 +0000
+Subject: [PATCH] Runtime: omit dead memoryless depth and stencil stores at
+ encoder end
+
+The resolved colour survives. For an already eligible pass only,
+discard a memoryless aspect independently if it was cleared or not
+loaded and the final store is DontCare. A late change of store action
+or an interruption keeps all stores. Do not opt a pass into secondary
+recording for depth or stencil alone.
+
+Test the store masks separately, including a combined image with one
+aspect retained. Show the aspect masks in the existing pass trace.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  9 ++--
+ crates/metal2vulkan-runtime/src/pass_trace.rs |  2 +-
+ .../src/render_encoder.rs                     | 12 ++++-
+ .../metal2vulkan-runtime/src/render_pass.rs   | 48 ++++++++++++++++---
+ .../src/tests/memoryless.rs                   | 10 ++++
+ .../src/tests/render_pass.rs                  | 14 ++++++
+ 6 files changed, 82 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index f7bf789d390d1d6e7573ae109a9091bfe8ad6c45..a8ec5349a0f2bb1238b2f8945af1de176583b6bc 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -6650,9 +6650,12 @@ cache is answered compile-required on both.
+   `DontCare` stores next to a stored colour, or with `MultisampleResolve` stores whose resolve
+   target is stored directly. The first drawing subpass records into a secondary
+   command buffer, so its compatible render pass can be chosen after recording. An interruption
+-  forces the original stores and all resumed renderings stay inline. Visibility queries, depth,
+-  stencil, layered rendering, stand-in or copy-out resolves, extra planes, late stores and dynamic
+-  rendering retain the original stores. The initial zero clear of a `DontCare` colour remains.
++  forces the original stores and all resumed renderings stay inline. With depth or stencil,
++  only one directly resolved colour qualifies. A memoryless depth or stencil aspect cleared
++  or not loaded can then also omit a final `DontCare` store, independently of the other.
++  Visibility queries, layered rendering, stand-in or copy-out resolves, depth or stencil
++  resolves, extra planes, late stores and dynamic rendering retain the original stores.
++  The initial zero clear of a `DontCare` colour remains.
+ - An attachment whose home layout is shader-read-only (a texture of shader-read and render-target
+   usage) is moved to the attachment layout and back by every pass that renders into it. A pass
+   that reads it through a texture moves the whole image to the feedback layout at its first
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index cffd2b78ef97304cb3dba4487ebd500a31b6162a..912fb47c858c3b83bfb5a9011c635d361cd679b9 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -133,7 +133,7 @@ impl Trace {
+         });
+     }
+ 
+-    /// Colour slots whose final store changed to DONT_CARE, decided at encoder end.
++    /// Omitted stores at encoder end: colours in bits 0..7, depth in 8, stencil in 9.
+     pub(crate) fn discard(&mut self, mask: u32) {
+         if self.open && mask != 0 {
+             let _ = write!(self.spans.last_mut().unwrap().label, "~{mask:x}");
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 43cffdd73bbc5784d8ec2c454c7bc905c87b9a1b..abd92bf98492c2603ac0d5e93a86cad63423d7ce 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2760,7 +2760,11 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.depth.as_ref())
++        later_store(action, self.pass.depth.as_ref())?;
++        if let Some(deferred) = &mut self.deferred {
++            deferred.may_discard = false;
++        }
++        Ok(())
+     }
+ 
+     /// `setStencilStoreAction:`: the store action of the stencil attachment, as
+@@ -2768,7 +2772,11 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
+     pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
+-        later_store(action, self.pass.stencil.as_ref())
++        later_store(action, self.pass.stencil.as_ref())?;
++        if let Some(deferred) = &mut self.deferred {
++            deferred.may_discard = false;
++        }
++        Ok(())
+     }
+ 
+     /// `memoryBarrierWithScope:afterStages:beforeStages:` and
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 04fdb105f8212093d6f45d3d7ee43cfb77a736ba..9705e0952edd25582c89a8a5eb625b704b4f349e 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -110,6 +110,10 @@ impl Described {
+     }
+ }
+ 
++/// Bits above the colour slots denote the two independent depth/stencil stores.
++pub(crate) const SKIP_DEPTH: u32 = 1 << crate::pass::MAX_COLOR_ATTACHMENTS;
++pub(crate) const SKIP_STENCIL: u32 = SKIP_DEPTH << 1;
++
+ /// A render pass object of one subpass: its attachments, and the attachments its subpass
+ /// references, each by its place in `attachments`.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -184,6 +188,15 @@ impl Shape {
+                 shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
+             }
+         }
++        if let Some(at) = self.depth_stencil {
++            let ds = &mut shape.attachments[at as usize];
++            if mask & SKIP_DEPTH != 0 {
++                ds.store = vk::AttachmentStoreOp::DONT_CARE;
++            }
++            if mask & SKIP_STENCIL != 0 {
++                ds.stencil_store = vk::AttachmentStoreOp::DONT_CARE;
++            }
++        }
+         shape
+     }
+ 
+@@ -599,6 +612,11 @@ impl Shape {
+         self.attachments.iter().map(|a| a.store).collect()
+     }
+ 
++    pub(crate) fn aspect_stores(&self) -> [vk::AttachmentStoreOp; 2] {
++        let ds = &self.attachments[self.depth_stencil.unwrap() as usize];
++        [ds.store, ds.stencil_store]
++    }
++
+     /// Each attachment's load and its stencil load.
+     pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
+         (self.attachments.iter())
+@@ -641,7 +659,7 @@ pub(crate) struct Begun {
+ pub(crate) struct BegunHeld {
+     begin: Arc<Object>,
+     resume: Arc<Object>,
+-    /// An uninterrupted pass may omit the final stores of these memoryless colours.
++    /// An uninterrupted pass may omit these final memoryless attachment stores.
+     discard: Option<(Arc<Object>, u32)>,
+     framebuffer: Arc<Framebuffer>,
+ }
+@@ -759,8 +777,8 @@ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+     if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
+         return 0;
+     }
+-    // With depth/stencil, allow only a single direct colour resolve. The mask never
+-    // changes either depth/stencil store; exclude late stores and aspect resolves.
++    // With depth/stencil, allow only a single direct colour resolve.
++    // Exclude late stores and aspect resolves.
+     if pass.depth.is_some() || pass.stencil.is_some() {
+         let z = &desc.depth_attachment;
+         let s = &desc.stencil_attachment;
+@@ -816,11 +834,27 @@ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+             _ => return 0,
+         }
+     }
+-    if stored {
+-        mask
+-    } else {
+-        0
++    if !stored || mask == 0 {
++        return 0;
++    }
++    // Never introduce secondary recording for depth/stencil alone. A combined
++    // image can keep one aspect while discarding the other.
++    let scratch = |t: Option<&Target>, load, store| {
++        store == StoreAction::DontCare
++            && matches!(load, LoadAction::Clear | LoadAction::DontCare)
++            && t.is_some_and(|t| {
++                t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
++            })
++    };
++    let z = &desc.depth_attachment;
++    let s = &desc.stencil_attachment;
++    if scratch(pass.depth.as_ref(), z.load_action, z.store_action) {
++        mask |= SKIP_DEPTH;
++    }
++    if scratch(pass.stencil.as_ref(), s.load_action, s.store_action) {
++        mask |= SKIP_STENCIL;
+     }
++    mask
+ }
+ 
+ /// The depth a depth target clears to.
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 10a8cc1d1a16744ad852b6352508acd7bd1fac66..2c1c3f68c8ae3f0503d27529cca24c32250db651 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -254,6 +254,16 @@ mod on_device {
+             // StoreAndMultisampleResolve, Unknown, and Load must keep conservative stores.
+             let command = queue.command_buffer().unwrap();
+             if depth.is_some() {
++                let mut encoder = command.render_command_encoder(&pass).unwrap();
++                encoder.set_depth_store_action(StoreAction::Store).unwrap();
++                assert!(!encoder.stores_deferred());
++                encoder.end_encoding();
++                if pass.stencil_attachment.texture.is_some() {
++                    let mut encoder = command.render_command_encoder(&pass).unwrap();
++                    encoder.set_stencil_store_action(StoreAction::Store).unwrap();
++                    assert!(!encoder.stores_deferred());
++                    encoder.end_encoding();
++                }
+                 pass.depth_attachment.store_action = StoreAction::Unknown;
+                 let encoder = command.render_command_encoder(&pass).unwrap();
+                 assert!(!encoder.stores_deferred());
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index bd90e0fbc32b779cd15b285e6f48f2835d66e7a4..8d0eeb077ac18898c0e50fe259a5ab97ca2484e1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -126,6 +126,7 @@ fn optional_stores_only_change_the_selected_colour_descriptions() {
+ 
+ #[test]
+ fn optional_stores_with_depth_stencil_preserve_both_aspects_and_resolve() {
++    use crate::render_pass::{SKIP_DEPTH, SKIP_STENCIL};
+     let store = vk::AttachmentStoreOp::STORE;
+     let skip = vk::AttachmentStoreOp::DONT_CARE;
+     for inputs in [false, true] {
+@@ -135,6 +136,19 @@ fn optional_stores_with_depth_stencil_preserve_both_aspects_and_resolve() {
+         assert!(initial.loads() == final_pass.loads());
+         assert!(initial.resumed().stores() == [store; 3]);
+         assert!(final_pass.stores() == [skip, store, store]);
++        assert!(final_pass.aspect_stores() == [store, store]);
++        for (bits, expected) in [
++            (SKIP_DEPTH, [skip, store]),
++            (SKIP_STENCIL, [store, skip]),
++            (SKIP_DEPTH | SKIP_STENCIL, [skip, skip]),
++        ] {
++            let ds = initial.discarding(1 | bits);
++            assert!(ds.references() == initial.references());
++            assert!(ds.loads() == initial.loads());
++            assert!(ds.aspect_stores() == expected);
++            assert!(ds.stores() == [skip, expected[0], store]);
++            assert!(initial.resumed().aspect_stores() == [store, store]);
++        }
+     }
+ }
+ 
