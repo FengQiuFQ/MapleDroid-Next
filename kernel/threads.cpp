@@ -394,14 +394,16 @@ void kill_others() {
 void kevent_request(bool manager) {
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
   if (g_kevent_requested[manager].load()) return;
-  Hold h(g_wq_lock);
-  // Publish the reservation and enqueue together: a returning worker
-  // must not spend a new reservation on an old slot mid-enqueue.
-  if (g_kevent_requested[manager].exchange(true)) return;
+  {
+    Hold h(g_wq_lock);
+    // Publish the reservation and enqueue together: a returning worker
+    // must not spend a new reservation on an old slot mid-enqueue.
+    if (g_kevent_requested[manager].exchange(true)) return;
+    // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
+    start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
+                                 : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
+  }
   ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
-  // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
-  start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
-                               : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
 void spawn(const GuestRegs& r, uint32_t port) {
