@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:02:06 +0000
+Subject: [PATCH] runtime: skip range storage for exclusive texture blocks
+
+A request longer than a unit fills an allocation of the rounded size, including on a pool hit. Its base is zero and the block leaves the texture set with its only place. Neither scanning existing blocks nor allocating a list of holes can find a second place in it.
+
+Take that block without the initial set lock and register it directly. Keep the existing release path, pool policy, spill handling, allocation limits and gauges. Test live isolation, rounded reuse, a failed take and empty range storage.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/places.rs     | 62 ++++++++++++++-----
+ .../metal2vulkan-runtime/src/tests/places.rs  | 45 ++++++++++++++
+ 2 files changed, 93 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 137fb5790de850552affd179497df69d9912266a..6cb1f87d965236b5cf85dc3459b68977537398f4 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -127,12 +127,42 @@ impl Places {
+         len: u64,
+         align: u64,
+     ) -> Result<(Place, Memory), Error> {
+-        // A place no longer than the block length goes in a block of that length; a longer one
+-        // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
+-            false => block.live == 0,
++        let take = || {
++            let memory =
++                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock)?;
++            // A block that spilled out of device-local memory holds no place: textures then take
++            // memory of their own, and a Managed buffer's device copy a Private block of its own.
++            if memory.spilled() {
++                core.pool.give_back(memory);
++                return Err(Error::out_of_device_memory());
++            }
++            Ok(memory)
+         };
++        // A longer block fills its pool allocation, including on reuse. It starts at zero
++        // and leaves the set with its only place. Neither a search nor a free list can put
++        // another image in it, even when rounding left bytes past the image.
++        if len > BLOCK_LEN {
++            let memory = take()?;
++            debug_assert_eq!(memory.base(), 0);
++            let mut block = PlaceBlock {
++                memory,
++                free: Ranges { free: Vec::new() },
++                live: 0,
++                placed: 0,
++            };
++            let place = Place {
++                block: memory.id,
++                offset: 0,
++                len,
++            };
++            let mut blocks = lock(&self.blocks);
++            core.counters
++                .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
++            block.count(core, len, true);
++            blocks.push(block);
++            return Ok((place, memory));
++        }
++        let serves = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
+         let mut blocks = lock(&self.blocks);
+         loop {
+             for block in blocks.iter_mut().filter(|block| serves(block)) {
+@@ -148,14 +178,7 @@ impl Places {
+                 }
+             }
+             drop(blocks);
+-            let memory =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock)?;
+-            // A block that spilled out of device-local memory holds no place: textures then take
+-            // memory of their own, and a Managed buffer's device copy a Private block of its own.
+-            if memory.spilled() {
+-                core.pool.give_back(memory);
+-                return Err(Error::out_of_device_memory());
+-            }
++            let memory = take()?;
+             blocks = lock(&self.blocks);
+             core.counters
+                 .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
+@@ -178,7 +201,9 @@ impl Places {
+             return;
+         };
+         let block = &mut blocks[index];
+-        block.free.give(place.offset, place.len);
++        if place.len <= BLOCK_LEN {
++            block.free.give(place.offset, place.len);
++        }
+         block.count(core, place.len, false);
+         let standard = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
+         let empty = |block: &PlaceBlock| block.live == 0 && standard(block);
+@@ -196,6 +221,15 @@ impl Places {
+     pub(crate) fn blocks(&self) -> usize {
+         lock(&self.blocks).len()
+     }
++
++    /// For the device tests: heap slots kept for free ranges in the set.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn range_slots(&self) -> usize {
++        lock(&self.blocks)
++            .iter()
++            .map(|block| block.free.free.capacity())
++            .sum()
++    }
+ }
+ 
+ /// A block's free ranges, `start..end` by offset, no two adjacent.
+diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
+index bfd89a9a0132c50828a8bbaca494cc0a57514812..ffa6c9f2fede532e214b966ec7d5117590fef98d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/places.rs
++++ b/crates/metal2vulkan-runtime/src/tests/places.rs
+@@ -264,6 +264,51 @@ mod on_device {
+         }
+     }
+ 
++    /// A long texture has an exclusive block, even when its length leaves a rounded tail.
++    /// Only the pool tracks free ranges there; the texture set needs none.
++    #[test]
++    fn long_places_reuse_whole_allocations_without_range_storage() {
++        use crate::tests::command::on_device::each_device;
++        use std::sync::atomic::Ordering::Relaxed;
++
++        each_device("long_places", |name, _, device| {
++            let core = device.core();
++            let places = &core.places;
++            let counters = device.counters();
++            let unit = MemoryClass::Private.block_len();
++            let len = unit + 1;
++            let (a, first) = places.place(core, len, 4096).unwrap();
++            let (b, second) = places.place(core, len, 4096).unwrap();
++            assert_ne!(first.device_memory(), second.device_memory(), "{name}");
++            assert_eq!((a.offset, b.offset), (0, 0), "{name}");
++            let slots = places.range_slots();
++            places.release(core, a);
++            let before = counters.metrics();
++            let (c, again) = places.place(core, first.len, 65536).unwrap();
++            assert_eq!(again.device_memory(), first.device_memory(), "{name}");
++            assert_ne!(c.block(), a.block(), "{name}");
++            assert_eq!(c.offset, 0, "{name}");
++            let after = counters.metrics();
++            assert_eq!(after.private_long_reuses, before.private_long_reuses + 1);
++            assert_eq!(
++                after.texture_block_allocations.count,
++                before.texture_block_allocations.count
++            );
++            places.release(core, b);
++            places.release(core, c);
++            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
++            assert_eq!(places.blocks(), 0, "{name}");
++            // A fresh size forces a new take. A spill must still go back, not become a place.
++            core.fail_private.store(1, Relaxed);
++            let failed = places.place(core, first.len * 2, 4096);
++            assert_eq!(core.fail_private.load(Relaxed), 0, "{name}");
++            assert!(matches!(failed, Err(e) if e.is_out_of_device_memory()));
++            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
++            assert_eq!(places.blocks(), 0, "{name}");
++            assert_eq!(slots, 0, "{name}: exclusive blocks own no range storage");
++        });
++    }
++
+     /// The consumer's Private allocations' gauges: each held whole, its blocks' bytes, and the
+     /// sparse ones, holding less than a sixteenth of their length.
+     fn takes(gauges: &Gauges) -> [u64; 4] {
