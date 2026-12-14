@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Mon, 14 Dec 2026 16:16:34 +0000
+Subject: [PATCH] Runtime: read small cache entries through bounded scratch
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A positive render record names up to three separate lowerings. Each
+full lookup was querying the length and allocating a zeroed vector
+before reading even a tiny record.
+
+Try one lazy 64 KiB scratch buffer per store for full reads. Keep
+reading short results until EOF or a full buffer, retry interruptions
+and check the length on the same handle at the boundary. Large entries
+keep their own allocation. A busy buffer falls back without waiting.
+Length-filtered probes keep checking before they read.
+
+Keep the same decoders, key and device checks, removal of torn entries,
+and promotion only after success. Exercise the boundary, a nested read,
+a stale tail and a trailing byte beyond an otherwise valid frame.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 72 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/cache.rs   | 29 ++++++++
+ 2 files changed, 91 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..a69da3c891d9f9b9dde2a7fdf67a41ccb93040b6 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -293,6 +293,8 @@ impl Versions {
+ /// half of `cap` bytes each (the module's doc).
+ pub(crate) struct Store {
+     root: PathBuf,
++    /// One lazy read buffer per store. A concurrent or nested lookup never waits for it.
++    scratch: Mutex<Vec<u8>>,
+     /// Half the cap: the most bytes young counts.
+     half: u64,
+     /// The translator's versions the store writes its files under.
+@@ -349,6 +351,7 @@ impl Store {
+         };
+         let store = Arc::new(Store {
+             root,
++            scratch: Mutex::new(Vec::new()),
+             half: cap / 2,
+             versions,
+             state,
+@@ -429,7 +432,7 @@ impl Store {
+         file: &str,
+         decode: impl FnOnce(&[u8]) -> Option<T>,
+     ) -> Option<T> {
+-        self.lookup(file, |_| true, decode, true)
++        self.lookup(file, decode, None)
+     }
+ 
+     /// Whether the directory holds `bytes` as `file`, reading it only where its length is
+@@ -455,7 +458,7 @@ impl Store {
+                 .find(|&&(_, marker)| marker == held)
+                 .map(|&(tag, _)| tag)
+         };
+-        self.lookup(file, fits, find, false)
++        self.lookup(file, find, Some(&fits))
+     }
+ 
+     /// Keeps `bytes` as `file` in young. False where they were not written: more than half the
+@@ -511,14 +514,13 @@ impl Store {
+         self.join_removal();
+     }
+ 
+-    /// Looks `file` up in young, then old: `decode`'s answer for its bytes where they are `len`
+-    /// long (any length with none). Bytes that do not decode are removed where `torn`.
++    /// Looks `file` up in young, then old. A marker probe checks the length before reading
++    /// and leaves other files alone. A full lookup removes bytes that do not decode.
+     fn lookup<T>(
+         self: &Arc<Self>,
+         file: &str,
+-        fits: impl Fn(u64) -> bool,
+         decode: impl FnOnce(&[u8]) -> Option<T>,
+-        torn: bool,
++        marker: Option<&dyn Fn(u64) -> bool>,
+     ) -> Option<T> {
+         let young = self.young()?;
+         let mut decode = Some(decode);
+@@ -526,19 +528,31 @@ impl Store {
+             let path = self.generation(number).join(file);
+             #[cfg(test)]
+             self.file_opens.fetch_add(1, Relaxed);
+-            let bytes = match read_fitting(&path, &fits) {
++            let mut scratch = match marker {
++                None => self.scratch.try_lock().ok(),
++                Some(_) => None,
++            };
++            let read = match &mut scratch {
++                Some(buf) => read_entry(&path, buf).map(Some),
++                None => read_fitting(&path, |len| marker.is_none_or(|fits| fits(len)))
++                    .map(|bytes| bytes.map(std::borrow::Cow::Owned)),
++            };
++            let bytes = match read {
+                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                 Ok(Some(bytes)) => bytes,
+                 Ok(None) | Err(_) => return None,
+             };
+-            let Some(value) = decode.take().and_then(|decode| decode(&bytes)) else {
+-                if torn {
++            let len = bytes.len() as u64;
++            let value = decode.take().and_then(|decode| decode(&bytes));
++            drop(scratch);
++            let Some(value) = value else {
++                if marker.is_none() {
+                     let _ = fs::remove_file(&path);
+                 }
+                 return None;
+             };
+             if old {
+-                self.promote(&path, file, bytes.len() as u64);
++                self.promote(&path, file, len);
+             }
+             return Some(value);
+         }
+@@ -849,6 +863,44 @@ fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Ve
+     Ok(Some(bytes))
+ }
+ 
++/// A short read need not be EOF. Fill the buffer or see an actual EOF before decoding.
++fn fill_entry(mut input: impl Read, buf: &mut [u8]) -> io::Result<usize> {
++    let mut used = 0;
++    while used < buf.len() {
++        match input.read(&mut buf[used..]) {
++            Ok(0) => break,
++            Ok(n) => used += n,
++            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
++            Err(error) => return Err(error),
++        }
++    }
++    Ok(used)
++}
++
++/// Most records and lowerings fit in the scratch buffer. Read those without a length
++/// query or a fresh allocation. For a full buffer check the length on the same handle
++/// and read any remainder into a private allocation, never retained by the store.
++fn read_entry<'a>(path: &Path, buf: &'a mut Vec<u8>) -> io::Result<std::borrow::Cow<'a, [u8]>> {
++    let mut file = File::open(path)?;
++    buf.resize(64 * 1024, 0);
++    let used = fill_entry(&mut file, buf)?;
++    if used < buf.len() {
++        return Ok(std::borrow::Cow::Borrowed(&buf[..used]));
++    }
++    let len = usize::try_from(file.metadata()?.len()).map_err(|_| ErrorKind::OutOfMemory)?;
++    if len < used {
++        return Err(ErrorKind::UnexpectedEof.into());
++    }
++    if len == used {
++        return Ok(std::borrow::Cow::Borrowed(buf));
++    }
++    let mut bytes = Vec::with_capacity(len);
++    bytes.extend_from_slice(buf);
++    bytes.resize(len, 0);
++    file.read_exact(&mut bytes[used..])?;
++    Ok(std::borrow::Cow::Owned(bytes))
++}
++
+ /// The lowercase hex of `bytes`.
+ pub(crate) fn hex(bytes: &[u8]) -> String {
+     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..776bc89ccd8a47fa3fc902f7aecfa4815791e766 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -740,6 +740,35 @@ fn the_dead_generations_are_removed_lowest_first() {
+     assert_eq!(store.dead(), dead);
+ }
+ 
++/// A full buffer must not hide trailing bytes, and the next smaller entry sees no stale tail.
++#[test]
++fn whole_entries_cross_the_scratch_boundary() {
++    let scratch = Scratch::new("entry-sizes");
++    let store = Store::open(scratch.0.clone(), 2 << 20, Counters::new(), Versions::BUILT);
++    let key = name(1);
++    for len in [65535, 65536, 65537, 163840, 0, RECORD_LEN] {
++        let data: Vec<_> = (0..len).map(|i| i as u8).collect();
++        assert!(store.put(&key, &data));
++        assert_eq!(store.get(&key, whole), Some(data));
++    }
++    let (file, bytes) = record_of(2);
++    assert!(store.put(&file, &bytes));
++    // A nested full lookup must not wait for or overwrite the outer one's buffer.
++    assert_eq!(
++        store.get(&file, |outer| {
++            assert_eq!(store.get(&key, whole)?.len(), RECORD_LEN);
++            whole(outer)
++        }),
++        Some(bytes)
++    );
++    let cut = framed(&vec![42; 65536 - 24]);
++    assert_eq!(cut.len(), 65536);
++    let path = store.generation(1).join(&key);
++    assert!(store.put(&key, &[&cut[..], &[1]].concat()));
++    assert_eq!(store.get(&key, |held| unframe(held).map(<[u8]>::len)), None);
++    assert!(!path.exists());
++}
++
+ #[test]
+ fn a_torn_file_is_a_miss_and_is_removed() {
+     let scratch = Scratch::new("store-torn");
