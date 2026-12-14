@@ -521,7 +521,6 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        refreshAudioRoute();
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
@@ -700,21 +699,10 @@ public final class MainActivity extends Activity {
         }
     };
 
-    private void refreshAudioRoute() {
-        if (sound != null) sound.refreshRoute(audio,
-                getSharedPreferences("panel", MODE_PRIVATE).getBoolean(AudioLink.PREFER_BT, false));
-    }
-
     /** An output came or went: its step can be Android's own, so iOS's is applied again. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
-        @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) {
-            refreshAudioRoute();
-            applyGuestVolume();
-        }
-        @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) {
-            refreshAudioRoute();
-            applyGuestVolume();
-        }
+        @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { applyGuestVolume(); }
+        @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { applyGuestVolume(); }
     };
 
     @Override
