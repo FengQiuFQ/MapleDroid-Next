@@ -68,4 +68,4 @@ jobs:
         run: |
           cargo test -p metal2vulkan-runtime --lib -- \
             tests::pass::discard_before_clear_requires_every_aspect_and_texel \
-            render_encoder::scissor_tests:: command::index_tests::
+            render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests::

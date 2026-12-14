@@ -457,7 +457,7 @@ After applying the series, run these in `work/src/metal2vulkan` with its pinned 
 ```sh
 cargo test -p metal2vulkan-runtime --lib -- \
   tests::pass::discard_before_clear_requires_every_aspect_and_texel \
-  render_encoder::scissor_tests:: command::index_tests::
+  render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests::
 ```
 
 - 0057 changes only the old layout on an existing transition before the first
@@ -474,6 +474,16 @@ cargo test -p metal2vulkan-runtime --lib -- \
   independent recordings of 64 matching indexed draws it needs four binds
   instead of 256. A segment change, secondary boundary or generated command
   execution invalidates the binding.
+
+- 0060 and 0061 keep each barrier and copy in order but avoid an empty
+  LOAD/STORE between consecutive interruptions. For an already stored pass
+  without a resolve or visibility results, ending before another draw needs
+  no reload. The initial clear of a drawless pass still runs. Sixteen groups
+  of four consecutive outside operations require 16 interruptions instead
+  of 64 in the state test. See the [Khronos render pass sample](https://docs.vulkan.org/samples/latest/samples/performance/render_passes/README.html).
+  The GPU test `adjacent_interruptions_preserve_pixels_and_all_barriers`
+  checks the barrier count and both halves of the output, with and without a
+  trailing interruption.
 
 These are counts from state tests. They do not measure bandwidth or frame time.
 For a device run, use the existing depth/stencil copy test under `--cfg m2v_gpu`
