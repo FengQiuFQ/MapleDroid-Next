@@ -457,7 +457,7 @@ After applying the series, run these in `work/src/metal2vulkan` with its pinned 
 ```sh
 cargo test -p metal2vulkan-runtime --lib -- \
   tests::pass::discard_before_clear_requires_every_aspect_and_texel \
-  render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests::
+  render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests:: tests::places::
 ```
 
 - 0057 changes only the old layout on an existing transition before the first
@@ -490,3 +490,26 @@ For a device run, use the existing depth/stencil copy test under `--cfg m2v_gpu`
 to check both planes after mixed loads and interruption. Compare the same wallpaper,
 notification shade and app transitions at fixed resolution, MSAA, refresh rate and
 thermal conditions. Check pixels first, then GPU queue overlap and frame tails.
+
+
+## Concurrent texture placement
+
+Patch 0062 keeps the existing limit of one empty 16 MiB texture block when
+several threads request blocks simultaneously. A caller releases the placement
+lock before taking memory. By the time it reacquires the lock, another caller
+may have provided space in an earlier block. The new block can stay empty
+forever because no texture in it will ever trigger a release. The retry now
+returns a surplus empty block to the pool after unlocking. Live blocks retain
+their offsets, and a failed take still returns its original error.
+
+The host test `concurrent_texture_takes_leave_one_empty_unit` holds eight
+simulated pool takes at a barrier and places eight 1 MiB images. With the
+original retry the texture allocator holds 128 MiB. With 0062 it holds
+32 MiB, including the one spare which satisfies a subsequent whole-unit
+request. The other 96 MiB are available to the pool. The initial eight
+takes still happen. The normal idle policy governs physical release.
+
+For [Maple #5](https://github.com/FengQiuFQ/MapleDroid-Next/issues/5), compare
+texture block bytes, pool idle bytes, physical memory, foreground allocation
+time and frame gaps on the same device. This test cannot establish the
+frequency of concurrent misses or explain a dedicated 23.125 MiB allocation.

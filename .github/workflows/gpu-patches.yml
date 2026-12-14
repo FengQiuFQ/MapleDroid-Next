@@ -61,11 +61,11 @@ jobs:
           done
       - name: Each commit compiles
         run: scripts/test-gpu-patches.sh commits
-      - name: Render attachment and dynamic state regressions
+      - name: Render state and texture placement regressions
         working-directory: build/gpu-patches/metal2vulkan
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/build/gpu-patches/target-metal2vulkan
         run: |
           cargo test -p metal2vulkan-runtime --lib -- \
             tests::pass::discard_before_clear_requires_every_aspect_and_texel \
-            render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests::
+            render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests:: tests::places::
