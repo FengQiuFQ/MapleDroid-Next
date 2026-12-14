@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="bt_audio">Prefer Bluetooth audio</string>
+    <string name="bt_audio_detail">Request the only connected A2DP or LE media output. Otherwise follow Android, which may use the speaker.</string>
+    <string name="bt_pair">Pair devices in Android settings</string>
+    <string name="bt_unavailable">Bluetooth settings unavailable</string>
+</resources>

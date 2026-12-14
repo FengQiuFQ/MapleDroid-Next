@@ -4,6 +4,8 @@ package dev.idroid.panel;
 
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
@@ -49,6 +51,43 @@ final class AudioLink {
     private volatile Socket socket;
     private Thread thread;
     private volatile int latencyMs;
+    static final String PREFER_BT = "preferBluetoothAudio";
+    private AudioDeviceInfo preferred;
+    private AudioTrack output;
+
+    // Called only on a device change or resume. Leave the system in control
+    // when multiple media sinks are connected. Never select a call (SCO) route.
+    void refreshRoute(AudioManager manager, boolean enabled) {
+        AudioDeviceInfo selected = null;
+        if (enabled) {
+            for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int type = device.getType();
+                if (type != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && type != AudioDeviceInfo.TYPE_BLE_HEADSET
+                        && type != AudioDeviceInfo.TYPE_BLE_SPEAKER) continue;
+                if (selected != null) {
+                    selected = null;
+                    break;
+                }
+                selected = device;
+            }
+        }
+        synchronized (this) {
+            if (!running || preferred == selected) return;
+            if (preferred != null && selected != null && preferred.getId() == selected.getId()) return;
+            preferred = selected;
+            if (output != null) applyRoute(output);
+        }
+    }
+
+    // A route request is advisory. Its failure must never restart the audio stream.
+    private void applyRoute(AudioTrack track) {
+        try {
+            if (!track.setPreferredDevice(preferred) && preferred != null)
+                track.setPreferredDevice(null);
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException ignored) {
+            Log.d(TAG, "Media route unavailable");
+        }
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -116,6 +155,10 @@ final class AudioLink {
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .build();
+                synchronized (this) {
+                    output = track;
+                    if (preferred != null) applyRoute(track);
+                }
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the
@@ -274,6 +317,7 @@ final class AudioLink {
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
+                    output = null;
                 }
                 if (track != null) track.release();
             }

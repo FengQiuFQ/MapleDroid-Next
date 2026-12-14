@@ -260,6 +260,17 @@ public final class SettingsActivity extends Activity {
             }));
             ui.footer(input, getString(R.string.settings_mac_touch_external));
         }
+        LinearLayout wireless = group(null);
+        ui.switchRow(wireless, getString(R.string.bt_audio), getString(R.string.bt_audio_detail),
+                panelPrefs.getBoolean(AudioLink.PREFER_BT, false),
+                (button, checked) -> panelPrefs.edit().putBoolean(AudioLink.PREFER_BT, checked).apply());
+        row(wireless, getString(R.string.bt_pair), null, v -> {
+            try {
+                startActivity(new android.content.Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));
+            } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                android.widget.Toast.makeText(this, R.string.bt_unavailable, android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
         LinearLayout rate = group(null);
         row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));

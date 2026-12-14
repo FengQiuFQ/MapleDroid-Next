@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="bt_audio">Bluetooth オーディオを優先</string>
+    <string name="bt_audio_detail">A2DP または LE のメディア出力が 1 台のとき優先します。それ以外は Android に従い、スピーカーから再生されることがあります。</string>
+    <string name="bt_pair">Android の設定で Bluetooth デバイスをペアリング</string>
+    <string name="bt_unavailable">Bluetooth 設定を開けません</string>
+</resources>

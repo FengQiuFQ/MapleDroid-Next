@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="bt_audio">优先使用蓝牙音频</string>
+    <string name="bt_audio_detail">仅连接一个 A2DP 或 LE 媒体设备时优先使用。其他情况跟随 Android，可能从扬声器播放。</string>
+    <string name="bt_pair">前往 Android 设置配对蓝牙设备</string>
+    <string name="bt_unavailable">无法打开蓝牙设置</string>
+</resources>
