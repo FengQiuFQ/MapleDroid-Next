@@ -65,6 +65,60 @@ guest, 1440 × 3168 panel, moving wallpaper and normal Android thermal controls.
 The guest requested 120 Hz except for the Auto comparison. The panel can switch
 to 60 Hz at idle. Keep raw video, logs, identity data and firmware local.
 
+### Merged build comparison
+
+One pass per build on the same V2505A, in order: `2b550d78`, then `534ea5e7`
+with [#1](https://github.com/FengQiuFQ/iDroid/pull/1),
+[#2](https://github.com/FengQiuFQ/iDroid/pull/2) and
+[#3](https://github.com/FengQiuFQ/iDroid/pull/3). Existing app data retained.
+The 120 Hz runs had different Android thermal levels (1 and 2). No memory
+pressure or content-motion trace was collected. These are observations of
+distinct SurfaceFlinger present timestamps, not a per-PR effect or unique images.
+
+| Window | Before | Merged |
+| --- | ---: | ---: |
+| 12 alternating swipes, presents / s | 582 / 111.2 Hz | 581 / 111.1 Hz |
+| Alternating swipes, P99 / max interval (ms) | 24.91 / 41.52 | 18.36 / 58.12 |
+| Enter switcher, max interval (ms) | 107.97 | 33.23 |
+| Switcher left / right, max interval (ms) | 8.31 / 16.61 | 8.35 / 8.31 |
+| Open card, command end to sustained presents (ms) | 173.5 | 155.0 |
+| First warm Settings launch, max interval (ms) | 149.54 | 166.16 |
+
+From command start through command end plus 150 ms for swipes, 720 ms
+for taps, or 120 ms after the last alternating swipe. Sustained means
+the start of ten presents with every gap below 21 ms. Command end is not
+finger release. Both first Settings opens ran at 60 Hz and are excluded.
+Repeat at matched thermal levels with actual movement and touch times:
+the merged build still has a reversal gap over 50 ms.
+
+### Camera scaling
+
+On V2505A the isolated 2× NV12 centre crop (640 × 360 to 1280 × 720)
+compared `8ae90dd` and `1537ca40` in ABBA order. The 10th sorted duration
+of 20 calls after three warmups was 2417 / 270 / 235 / 3414 µs; the 19th
+was 5445 / 924 / 850 / 10816 µs. Thermal levels were 0 / 1 / 1 / 1.
+Output matched in 1,600 zoom and 1,600 general transform comparisons.
+This measures CPU scaling, not GPU time or camera-to-screen latency.
+Check frame identities during recording against preview alone.
+
+### Cellular service boundary
+
+With Wi-Fi off, both builds in the merged comparison passed guest DNS and
+HTTPS over Android's validated cellular uplink. A separate no-permission
+Android app received packet registration, network technology, data connection
+and signal callbacks and read a known SIM state twice. It was removed without
+restarting Next. No subscriber identity or location is required by that test.
+
+In the original 24B156 launch cache, the two mutually exclusive CommCenter
+jobs share 13 service names including `com.apple.commcenter.coretelephony.xpc`.
+The cellular job has three more. No job in the prepared cache provides any
+of these endpoints. [Job filtering](../../tools/fwprep/launchd.go) excludes
+both variants and the mobile helper. The [device tree](../../tools/fwprep/registry.go)
+also omits the modem. Restoring just the noncellular job would not establish
+radio service. The [OneiOS SM8850 experiment](https://github.com/akshaynexus/OneiOS/blob/c801314e0f97ca7f1fbd4cc4446667c5462ecf19/docs/cellular.md#L270-L284)
+targets a different handset in exclusive takeover mode. Test the native
+status bar, Control Center and Settings independently on loss and recovery.
+
 ### Settings scroll
 
 On `b67ece8`, both settings used the same APK, a measured 120 Hz panel and
