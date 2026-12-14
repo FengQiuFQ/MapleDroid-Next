@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.res.Configuration;
+import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
@@ -47,6 +48,7 @@ public final class MainActivity extends Activity {
     private MacControls macControls;
     private MacExternalDisplay macExternal;
     private final ReturnKey returnKey = new ReturnKey();
+    private final GuestKeyboard guestKeyboard = new GuestKeyboard();
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -366,7 +368,15 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
             case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
-            default: return super.dispatchKeyEvent(e);
+            default:
+                if (!mac && !watch && resumed && panel != null && panel.showsIos()
+                        && hasWindowFocus() && !isInPictureInPictureMode()
+                        && (getCurrentFocus() == null || getCurrentFocus() == panel)) {
+                    if (guestKeyboard.handle(e, link)) return true;
+                } else {
+                    guestKeyboard.release();
+                }
+                return super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
         // go on turning it while held (the crown is pressed, and the side button, on the case).
@@ -586,6 +596,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (!mac && !watch) getSystemService(InputManager.class).registerInputDeviceListener(guestKeyboard, null);
         BluetoothLink.checkPermission(this);
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
@@ -604,6 +615,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (!mac && !watch) getSystemService(InputManager.class).unregisterInputDeviceListener(guestKeyboard);
+        guestKeyboard.release();
         NetworkLink.mdnsPanel(null);
         ambient.stop(this);
         returnKey.cancel();
@@ -660,6 +673,7 @@ public final class MainActivity extends Activity {
             applyImmersiveMode();
         } else {
             returnKey.cancel();
+            guestKeyboard.release();
             if (macControls != null) scheduleModifierRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }

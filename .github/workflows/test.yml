@@ -104,6 +104,7 @@ jobs:
           c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only tests/host/bluetooth_acl_test.cpp
           python3 tests/android/test_bluetooth_link.py
           python3 tests/android/test_gatt_link.py
+          python3 tests/android/test_guest_keyboard.py
           mkdir -p build/host/java-classes
           for cls in AttRead AttWrite BluetoothReports; do
             javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \

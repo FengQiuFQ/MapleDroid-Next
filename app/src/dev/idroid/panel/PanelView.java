@@ -1534,6 +1534,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public boolean onGenericMotionEvent(MotionEvent e) {
         int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL && !mac && !watch && hasWindowFocus()
+                && showsIos() && isMouseEvent(e)) {
+            float dy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            float dx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            if (dy != 0f || dx != 0f) link.wheel(dy * 3f, -dx * 3f);
+            return true;
+        }
         if (action == MotionEvent.ACTION_SCROLL
                 || action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_MOVE

@@ -24,6 +24,16 @@ Panel settings control access only. A listener is not a peripheral connection.
   The controller reports LE establishment separately from GATT discovery.
   An unsupported SMP Pairing Request receives Pairing Failed, not a simulated bond.
 
+## Android-connected input
+
+On Android 10+, an external alphabetic keyboard can use the same HID key
+mapping as the desktop guest while the phone or tablet panel has focus.
+Losing focus or disconnecting the keyboard releases held keys. A mouse uses
+the existing click/drag path and forwards wheel events to the guest. This
+does not pair a device in iOS, or translate a gamepad into a keyboard.
+Test with `python3 tests/android/test_guest_keyboard.py` and then check text,
+modifiers, focus changes and scrolling on a real device.
+
 ## Headphones
 
 The iOS media stream plays on Android's current media output, independently of
