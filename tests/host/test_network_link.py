@@ -269,8 +269,37 @@ public class Replay {
                 throw new AssertionError("queued hint survived Wi-Fi route change " + i);
         }
         FileObserver unchanged = FileObserver.current;
+        // A duplicate callback must not depend on being able to write a new
+        // resolver file. A policy change still has to withdraw the old list.
+        Path previousDns = Files.createLink(home.resolve("previous-dns"), dns);
+        Path dnsTmp = Files.createDirectory(home.resolve("network-dns.tmp"));
         cb.onLinkPropertiesChanged(a, changed);
         if (FileObserver.current != unchanged) throw new AssertionError("unnecessary rearm");
+        if (!Files.exists(dns) || !Files.isSameFile(previousDns, dns))
+            throw new AssertionError("duplicate callback lost published DNS");
+        changed.strict = true;
+        cb.onLinkPropertiesChanged(a, changed);
+        if (!Files.exists(dns) || Files.size(dns) != 0)
+            throw new AssertionError("lost Private DNS marker after cleanup");
+        Files.delete(dns);
+        cb.onLinkPropertiesChanged(a, changed);
+        if (Files.size(dns) != 0) throw new AssertionError("missing Private DNS marker");
+        changed.strict = false;
+        cb.onLinkPropertiesChanged(a, changed);
+        byte[] expectedDns = Files.readAllBytes(previousDns);
+        Files.write(dns, new byte[expectedDns.length]);
+        cb.onLinkPropertiesChanged(a, changed);
+        if (!java.util.Arrays.equals(expectedDns, Files.readAllBytes(dns)))
+            throw new AssertionError("same-size stale DNS not repaired");
+        Files.createDirectory(dnsTmp);
+        Path busy = Files.createFile(dnsTmp.resolve("busy"));
+        changed.strict = true;
+        cb.onLinkPropertiesChanged(a, changed);
+        if (Files.exists(dns) && Files.size(dns) != 0) throw new AssertionError("stale DNS");
+        Files.delete(busy);
+        Files.delete(dnsTmp);
+        changed.strict = false;
+        cb.onLinkPropertiesChanged(a, changed);
         context.wifi.deny = true;
         FileObserver.current.onEvent(FileObserver.CLOSE_WRITE, null);
         Handler.next.run();
