@@ -167,12 +167,25 @@ static int listener(void);
 static int through_dup(int edge);
 static int http(int port);
 
+// Only fixed subtest names reach the runner. Keep executing the other tests.
+static int checked(const char* name, int bad) {
+  if (bad) printf("network failed: %s\n", name);
+  return bad;
+}
+
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-  int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | through_dup(0) | through_dup(1) | interfaces() | routing_socket() | refused();
-  if (argc == 2) bad |= http(atoi(argv[1]));
+  int bad = checked("udp4", datagram((struct sockaddr*)&v4));
+  bad |= checked("udp6", datagram((struct sockaddr*)&v6));
+  bad |= checked("sockopts", sockopts_and_close_reuse());
+  bad |= checked("listener", listener());
+  bad |= checked("dup", through_dup(0));
+  bad |= checked("dup-edge", through_dup(1));
+  bad |= checked("interfaces", interfaces());
+  bad |= checked("route", routing_socket());
+  bad |= checked("refused", refused());
+  if (argc == 2) bad |= checked("http", http(atoi(argv[1])));
   puts(bad ? "FAILED" : "done");
   return bad;
 }
@@ -280,13 +293,18 @@ static int listener(void) {
   enum { sock_filter = -13, connected = 0x800, disconnected = 0x1000 };
   struct kevent64_s watch = {.ident = s, .filter = sock_filter, .flags = EV_ADD | EV_DISPATCH,
                              .fflags = connected | disconnected};
-  bad |= kevent64(kq, &watch, 1, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || ev.fflags != connected;
+  int n = kevent64(kq, &watch, 1, &ev, 1, 0, &wait);
+  int replay = n == 1 && ev.filter == EVFILT_READ && ev.ident == (uint64_t)ls;
+  bad |= n != 1 || ev.filter != sock_filter || ev.fflags != connected;
   struct linger reset = {.l_onoff = 1, .l_linger = 0};
   bad |= setsockopt(c, SOL_SOCKET, SO_LINGER, &reset, sizeof reset) != 0;
   close(c);
   bad |= poll(&p, 1, 2000) != 1;
   watch.flags = EV_ENABLE;
-  bad |= kevent64(kq, &watch, 1, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || ev.fflags != disconnected;
+  n = kevent64(kq, &watch, 1, &ev, 1, 0, &wait);
+  bad |= n != 1 || ev.filter != sock_filter || ev.fflags != disconnected;
+  if (replay || (n == 1 && ev.filter == EVFILT_READ && ev.ident == (uint64_t)ls))
+    puts("network failed: listener-replay");
   printf("TCP listen: %s\n", bad ? "failed" : "ok");
   close(s);
   close(ls);
