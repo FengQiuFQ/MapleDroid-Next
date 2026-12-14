@@ -31,8 +31,10 @@ final class MdnsWindow extends FileObserver {
             WifiManager wifi = app.getSystemService(WifiManager.class);
             if (wifi == null) return null;
             File signal = new File(home, "mdns-receive");
-            // Watch closes, not file existence: never replay a background request.
-            if (!signal.createNewFile() && !signal.isFile()) return null;
+            // A writer opened before pause or handover may close after we resume.
+            // Watch a fresh inode, so that close belongs to the old window only.
+            if (signal.isFile() && !signal.delete()) return null;
+            if (!signal.createNewFile()) return null;
             MdnsWindow window = new MdnsWindow(signal, wifi);
             window.startWatching();
             return window;
@@ -65,6 +67,8 @@ final class MdnsWindow extends FileObserver {
             Log.w("iDroid", "Guest mDNS release failed", e);
         }
     }
+
+    synchronized boolean isClosed() { return closed; }
 
     synchronized void close() {
         closed = true;

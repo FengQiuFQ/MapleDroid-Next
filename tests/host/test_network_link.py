@@ -45,11 +45,15 @@ STUBS = {
         public void onEvent(int event, String path) {}
     """,
     "android.net.wifi.WifiManager": """
-        public boolean held;
+        public boolean held, deny;
         public MulticastLock createMulticastLock(String tag) { return new MulticastLock(); }
         public class MulticastLock {
             public void setReferenceCounted(boolean enabled) { if (enabled) throw new AssertionError(); }
-            public void acquire() { if (held) throw new AssertionError(); held = true; }
+            public void acquire() {
+                if (deny) throw new SecurityException();
+                if (held) throw new AssertionError();
+                held = true;
+            }
             public void release() { if (!held) throw new AssertionError(); held = false; }
             public boolean isHeld() { return held; }
         }
@@ -95,7 +99,8 @@ STUBS = {
             try { return java.net.InetAddress.getByAddress(new byte[]{(byte)192,0,2,(byte)last}); }
             catch (java.net.UnknownHostException e) { throw new AssertionError(e); }
         }
-        public java.net.InetAddress getAddress() { return address(11); }
+        public int last = 11;
+        public java.net.InetAddress getAddress() { return address(last); }
         public int getPrefixLength() { return 29; }
     """,
     "android.net.IpPrefix": "public java.net.InetAddress getAddress() { return LinkAddress.address(0); }",
@@ -108,7 +113,8 @@ STUBS = {
         public String name = "7";
         public boolean routed = true, strict;
         public String getInterfaceName() { return name; }
-        public java.util.List<LinkAddress> getLinkAddresses() { return java.util.Arrays.asList(new LinkAddress()); }
+        public final LinkAddress local = new LinkAddress();
+        public java.util.List<LinkAddress> getLinkAddresses() { return java.util.Arrays.asList(local); }
         public java.util.List<RouteInfo> getRoutes() {
             return routed ? java.util.Arrays.asList(new RouteInfo()) : java.util.Collections.emptyList();
         }
@@ -118,7 +124,15 @@ STUBS = {
         public boolean isPrivateDnsActive() { return strict; }
         public String getPrivateDnsServerName() { return null; }
     """,
-    "dev.idroid.panel.WifiLink": "static int refreshes; static void refresh() { ++refreshes; }",
+    "dev.idroid.panel.WifiLink": """
+        static int refreshes;
+        static boolean signal;
+        static void refresh() {
+            ++refreshes;
+            if (signal && android.os.FileObserver.current != null)
+                android.os.FileObserver.current.onEvent(android.os.FileObserver.CLOSE_WRITE, null);
+        }
+    """,
 }
 
 DRIVER = """package dev.idroid.panel;
@@ -179,7 +193,31 @@ public class Replay {
         Handler.next.run();
         if (context.wifi.held || FileObserver.current != null || Handler.expiry != null)
             throw new AssertionError("paused with a queued hint");
+        Path signal = home.resolve("mdns-receive");
+        Path old = Files.createLink(home.resolve("held-open"), signal);
         NetworkLink.mdnsPanel(context);
+        if (Files.isSameFile(signal, old)) throw new AssertionError("reused pre-pause inode");
+        LinkProperties changed = new LinkProperties();
+        for (int i = 0; i < 2; i++) {
+            FileObserver previous = FileObserver.current;
+            previous.onEvent(FileObserver.CLOSE_WRITE, null);
+            if (i == 0) changed.local.last = 12;
+            else changed.name = "13";
+            cb.onLinkPropertiesChanged(a, changed);
+            Handler.next.run();
+            if (context.wifi.held || previous == FileObserver.current)
+                throw new AssertionError("queued hint survived Wi-Fi route change " + i);
+        }
+        FileObserver unchanged = FileObserver.current;
+        cb.onLinkPropertiesChanged(a, changed);
+        if (FileObserver.current != unchanged) throw new AssertionError("unnecessary rearm");
+        context.wifi.deny = true;
+        FileObserver.current.onEvent(FileObserver.CLOSE_WRITE, null);
+        Handler.next.run();
+        if (FileObserver.current != null || context.wifi.held) throw new AssertionError("denial");
+        context.wifi.deny = false;
+        cb.onLinkPropertiesChanged(a, changed);
+        if (FileObserver.current == null || context.wifi.held) throw new AssertionError("rearm after denial");
         FileObserver.current.onEvent(FileObserver.CLOSE_WRITE, null);
         Handler.next.run();
         if (Files.size(dns) == 0) throw new AssertionError("DNS missing");
@@ -220,9 +258,15 @@ public class Replay {
         cb.onAvailable(a);
         cb.onLinkPropertiesChanged(a, context.cm.links);
         expect("properties-first", 0x0701, "via gateway");
+        Handler.next = null;
+        WifiLink.signal = true;
         cb.onCapabilitiesChanged(a, wifi);
+        WifiLink.signal = false;
         expect("return", 0x0727, "via gateway");
         if (FileObserver.current == null || context.wifi.held) throw new AssertionError("stale hint");
+        if (Handler.next == null) throw new AssertionError("missed hint on route publication");
+        Handler.next.run();
+        if (!context.wifi.held) throw new AssertionError("first hint");
         if (Files.size(dns) == 0) throw new AssertionError("DNS not restored");
         link = new LinkProperties();
         link.name = "hidden";
