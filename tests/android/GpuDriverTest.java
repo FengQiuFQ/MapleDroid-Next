@@ -8,6 +8,10 @@ import java.util.Arrays;
 
 public class GpuDriverTest {
     public static void main(String[] args) throws Exception {
+        if (Gpu.RefreshMode.AUTO.cap(144) != 144 || Gpu.RefreshMode.HZ120.cap(144) != 120
+                || Gpu.RefreshMode.HZ120.cap(119.88f) != 119.88f || Gpu.RefreshMode.HZ120.cap(90) != 90
+                || Gpu.RefreshMode.HZ120.cap(0) != 0 || Gpu.RefreshMode.HZ60.cap(120) != 60
+                || Gpu.RefreshMode.HZ30.cap(60) != 30) throw new AssertionError("guest refresh cap");
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.POSTERS.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()

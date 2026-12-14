@@ -417,20 +417,18 @@ final class Gpu {
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        float allowed = allowedRate(c, false);
-        int limit = RefreshMode.current(c).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
+        float allowed = RefreshMode.current(c).cap(allowedRate(c, false));
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
     /**
      * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
-     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
-     * processor). The one source of the guest's --refresh, with allowedRate.
+     * capped at 120, 60 or 30 Hz. The one source of the guest's --refresh, with allowedRate.
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -446,6 +444,10 @@ final class Gpu {
             this.label = label;
             this.detail = detail;
             this.hz = hz;
+        }
+
+        float cap(float allowed) {
+            return hz > 0 ? Math.min(allowed, hz) : allowed;
         }
 
         static RefreshMode current(Context c) {
