@@ -13,6 +13,9 @@
 // and hands every call to it. The system's loader stays the one that presents: Android's
 // swapchain is the loader's, over the driver's VK_ANDROID_native_buffer. Where adrenotools opens
 // nothing, the system's loader with the vendor's driver, as without --driver.
+//
+// Where IDROID_VULKAN_ADAPT is set (gpu-host --adapt), the loader's functions are answered
+// through vulkan_adapt.c, which shows a driver below Vulkan 1.3 to the runtime as a 1.3 one.
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -23,6 +26,8 @@
 #include <unistd.h>
 
 #include <adrenotools/driver.h>
+
+#include "vulkan_adapt.h"
 
 static PFN_vkGetInstanceProcAddr target;
 static PFN_vkGetPhysicalDeviceProperties2 real_get_props2;
@@ -92,6 +97,7 @@ static void open_loader(void) {
         loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
     if (loader) target = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
+    if (target) target = vulkan_adapt(target);
 }
 
 // libadrenotools can silently fall back to the vendor driver if the custom driver fails to load.

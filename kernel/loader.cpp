@@ -635,9 +635,10 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
-    if (identity::ios()) restore_metal_compositor();
-    else if (!identity::mac())
+    // looks before it writes). Keep the CPU compositor patches when backboardd is excluded
+    // (--gpu-not backboardd, apps-only fallback). macOS has no CPU-only QuartzCore patches to undo.
+    if (identity::ios() && !gpu::kept_from("backboardd")) restore_metal_compositor();
+    else if (!identity::ios() && !identity::mac())
       apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.

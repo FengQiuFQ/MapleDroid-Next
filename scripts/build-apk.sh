@@ -71,8 +71,10 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
   # Turnip / PanVK and what loads them (scripts/build-gpu.sh driver), which the host takes where
-  # the device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
-  if [ -f build/gpu/driver/libvulkan_freedreno.so ] || [ -f build/gpu/driver/libvulkan_panfrost.so ]; then
+  # the device's own driver is below the floor (app/src/.../Gpu.java), with their licenses; or
+  # the loader shim alone (build-gpu.sh shim), with its Vulkan 1.3 adapter for a device's own
+  # driver below 1.3.
+  if [ -f build/gpu/driver/libvulkan_freedreno.so ] || [ -f build/gpu/driver/libvulkan_panfrost.so ] || [ -f build/gpu/driver/libidroid_vulkan.so ]; then
     cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
     (cd "$O" && zip -q base.apk $DRIVER_LIBS)

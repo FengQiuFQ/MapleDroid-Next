@@ -101,6 +101,12 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with). On a phone allow the wallpaper providers and,
      * with the Camera2 provider installed, the capture service. The display stays on the CPU.
+     * Last, where no driver's device is over the floor and the package carries the shim: the
+     * device's own driver through its Vulkan 1.3 adapter (gpu-host --adapt,
+     * gpu/host/vulkan_adapt.c), under the small floor, as ARM's r38p0 for the Mali-G78
+     * (Vulkan 1.1) is taken. As with any small-floor fallback, it draws for the apps alone
+     * (`--gpu-not backboardd`) until translator support for missing pixel interlock and
+     * dual-source blending is present.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
         if (!supportsHost()) return Collections.emptyList();
@@ -118,15 +124,13 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
-            List<Driver> order = drivers(c, home);
+            List<Attempt> order = attempts(c, home);
             log.delete();
             boolean watch = device == Device.WATCH;
-            boolean hasPanvk = hasDriver(c, Driver.PANVK);
             boolean stuck = false;
-            for (int pass = 0; pass < (watch || device == Device.PHONE || hasPanvk ? 2 : 1) && !stuck; pass++)
-            for (Driver drv : order) {
-                boolean small = pass == 1;
-                if (small && !watch && device != Device.PHONE && drv != Driver.PANVK) continue;
+            for (Attempt a : order) {
+                Driver drv = a.drv;
+                boolean small = a.small;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -135,6 +139,7 @@ final class Gpu {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, drv));
+                if (a.adapt) cmd.add("--adapt");
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -150,15 +155,17 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                boolean restricted = small && device == Device.PHONE && drv != Driver.PANVK;
+                boolean restricted = small && !a.adapt && device == Device.PHONE && drv != Driver.PANVK;
                 if (!restricted) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + drv.label
-                            + (restricted ? ", for selected services" : small && watch ? ", for the apps alone" : "") + ")");
+                    boolean appsOnly = (small && watch) || (a.adapt && device != Device.MAC)
+                            || (device != Device.MAC && new File(home, "gpu-apps-only").exists());
+                    Log.i(TAG, "the GPU's host is up (" + a.name()
+                            + (restricted ? ", for selected services" : appsOnly ? ", for the apps alone" : "") + ")");
                     remember(c, home, drv);
                     if (restricted) {
                         try {
@@ -169,11 +176,11 @@ final class Gpu {
                         return serviceOptions(home, true, enableCamera);
                     }
                     List<String> o = options(c, home, small, enableCamera);
-                    if (small && watch) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (appsOnly) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
                 boolean ended = end(p);
-                Log.w(TAG, "the GPU's host did not start with " + drv.label);
+                Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
                 if (!ended) { stuck = true; break; }
             }
@@ -234,15 +241,13 @@ final class Gpu {
         try {
             Device device = Device.current(c);
             boolean watch = device == Device.WATCH;
-            boolean hasPanvk = hasDriver(c, Driver.PANVK);
-            boolean stuck = false;
-            for (int pass = 0; pass < (watch || device == Device.PHONE || hasPanvk ? 2 : 1) && !stuck; pass++)
-            for (Driver drv : drivers(c, null)) {
-                boolean small = pass == 1;
-                if (small && !watch && device != Device.PHONE && drv != Driver.PANVK) continue;
+            for (Attempt a : attempts(c, null)) {
+                Driver drv = a.drv;
+                boolean small = a.small;
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, drv));
+                if (a.adapt) cmd.add("--adapt");
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
@@ -250,11 +255,12 @@ final class Gpu {
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, drv);
+                    if (a.adapt) return device != Device.MAC ? Probe.APPS : Probe.YES;
                     if (small && watch) return Probe.APPS;
                     if (small && device == Device.PHONE && drv != Driver.PANVK) return Probe.SERVICES;
                     return drv == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
                 }
-                if (!ended) { stuck = true; break; }
+                if (!ended) break;
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
@@ -269,6 +275,43 @@ final class Gpu {
         if (!new File(libs, SHIM).exists()) return false;
         String lib = drv == Driver.PANVK ? PANVK : TURNIP;
         return new File(libs, lib).exists();
+    }
+
+    /** One way to start the host: driver, small floor, and whether through the 1.3 adapter. */
+    private static final class Attempt {
+        final Driver drv;
+        final boolean small, adapt;
+
+        Attempt(Driver drv, boolean small, boolean adapt) {
+            this.drv = drv;
+            this.small = small;
+            this.adapt = adapt;
+        }
+
+        String name() {
+            return drv.label + (adapt ? " through the 1.3 adapter" : "");
+        }
+    }
+
+    /**
+     * The ways to try, in order (`start` and `probe`): each driver; small-floor passes where
+     * applicable; then the device's driver through the 1.3 adapter where the shim is packaged.
+     */
+    private static List<Attempt> attempts(Context c, File home) {
+        List<Attempt> order = new ArrayList<>();
+        Device device = Device.current(c);
+        boolean watch = device == Device.WATCH;
+        boolean hasPanvk = hasDriver(c, Driver.PANVK);
+        List<Driver> drvs = drivers(c, home);
+        for (int pass = 0; pass < (watch || device == Device.PHONE || hasPanvk ? 2 : 1); pass++)
+            for (Driver drv : drvs) {
+                boolean small = pass == 1;
+                if (small && !watch && device != Device.PHONE && drv != Driver.PANVK) continue;
+                order.add(new Attempt(drv, small, false));
+            }
+        if (new File(c.getApplicationInfo().nativeLibraryDir, SHIM).exists())
+            order.add(new Attempt(Driver.SYSTEM, true, true));
+        return order;
     }
 
     /**

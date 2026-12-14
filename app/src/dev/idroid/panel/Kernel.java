@@ -126,7 +126,7 @@ final class Kernel {
         }
         java.util.List<String> gpu = Gpu.start(c, home, display, camera);
         cmd.addAll(gpu);
-        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
+        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only") || gpu.contains("backboardd");
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
