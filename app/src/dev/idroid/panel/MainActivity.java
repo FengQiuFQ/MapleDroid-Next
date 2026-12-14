@@ -335,10 +335,7 @@ public final class MainActivity extends Activity {
             }
             if (e.getAction() != KeyEvent.ACTION_UP || pressed != e.getKeyCode()) return false;
             cancel();
-            if (!e.isCanceled()) {
-                link.hidKey(PanelLink.PAGE_KEYBOARD, PanelLink.USAGE_RETURN, true);
-                link.hidKey(PanelLink.PAGE_KEYBOARD, PanelLink.USAGE_RETURN, false);
-            }
+            if (!e.isCanceled()) link.tapReturn();
             return true;
         }
     }
