@@ -22,6 +22,13 @@ download, installation, first launch and local IPA import separately. Use ASoftw
 and OneiOS as references. Verify their behavior on comparable workloads before
 claiming parity. Keep source and license provenance for any port.
 
+Cellular status must be rendered by the native iOS status bar, Control Center
+and Settings from real service and network state. Never add a host-drawn label,
+overlay, imitation signal bars, custom control or replacement status UI. Never
+invent a carrier, signal level, radio generation, SIM or registration state.
+Verify these three system surfaces separately on the device, including loss
+and recovery. Record cellular internet access as a separate result.
+
 Maintain the [feature evidence table](docs/maple-next/feature-matrix.md) when
 syncing related changes. Track ASoftware and OneiOS together, pin the app and
 engine separately, and distinguish author reports, code paths and same-device
