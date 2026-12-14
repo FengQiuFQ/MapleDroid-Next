@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Mon, 14 Dec 2026 15:57:23 +0000
+Subject: [PATCH] bundle: release idle small texture uploads at scheduling
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Wait for scheduling rather than GPU completion only for a fully staged, tracked, whole 2D upload up to 64 KiB on a driven copy queue with a commit-order slot. Keep the command and its staging resources in flight; report late errors on completion.
+
+Reserve the first position under the enqueue lock. A busy writer queue can schedule a group it does not yet have room to submit. Leave that case, readbacks and externally backed textures on the completion path.
+
+Exercise idle and busy queues, missing order, cross-queue naming and the explicit resource wait in the guest queue tests.
+
+Refs #7
+
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.h  |   3 +
+ guest/bundle/src/RgfxCommandObjects.mm |  17 +++++
+ guest/bundle/src/RgfxTexture.mm        |  34 ++++++++-
+ guest/bundle/tests/queue_tests.mm      | 102 +++++++++++++++++++++++++
+ 4 files changed, 152 insertions(+), 4 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.h b/guest/bundle/src/RgfxCommandObjects.h
+index 4feef5e6014a3c8d877dfe904f867b640d2600e6..07031dc8bb9e7f8f7ff38f00e7258a67f14ac32d 100644
+--- a/guest/bundle/src/RgfxCommandObjects.h
++++ b/guest/bundle/src/RgfxCommandObjects.h
+@@ -194,6 +194,9 @@ NS_ASSUME_NONNULL_BEGIN
+ /// each other queue in `order` put on its ring since, and the queue's slot goes as it does.
+ /// Once, before its first commit.
+ - (void)rgfxJoinCommitOrder:(std::shared_ptr<class RgfxCommitOrder>)order;
++
++/// Enqueue an upload only when it can return at scheduling. The caller commits it either way.
++- (BOOL)rgfxEnqueueIdleUpload:(RgfxCmdBuffer *)cb;
+ #endif
+ 
+ @end
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0b5a85838ca541b9e77b9b4c279f003c10398933..d244834cba2150c09a449fcb0c81875b4a9224cf 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -1117,6 +1117,23 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+ 	return YES;
+ }
+ 
++// A busy queue can schedule a group before it has room to submit it. Only an idle
++// writer can rely on commit order with a later reader on another queue. Reserve that
++// first place under the enqueue lock; a concurrent copy must not slip in ahead.
++- (BOOL)rgfxEnqueueIdleUpload:(RgfxCmdBuffer *)cb
++{
++	RgfxReplyReader *reader = self.replyReader;
++	if (_commitOrder == nullptr || _commitSlot == RgfxCommitOrder::kNoSlot ||
++	    reader == nullptr || !reader->driven() || reader->stopped())
++		return NO;
++	std::lock_guard<std::mutex> hold(_orderLock);
++	if (!_order.empty() || dispatch_group_wait(_committedGroup, DISPATCH_TIME_NOW) != 0 ||
++	    ![cb rgfxTakeEnqueue])
++		return NO;
++	_order.push_back(cb);
++	return YES;
++}
++
+ - (void)rgfxPostReady
+ {
+ 	RgfxCommandQueue *keep = self; // a buffer posted here may hold the queue's last reference
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 8ce13030eb29cf44b9f30b0afeb98a812baf6f0b..5e864ee93c08c76bc372d066e30db88abaa06f7a 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -7,6 +7,7 @@
+ #import <IOSurface/IOSurfaceRef.h>
+ 
+ #import "RgfxBuffer.h"
++#import "RgfxCommandObjects.h"
+ #import "RgfxHeap.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxMetalPrivate.h"
+@@ -2634,9 +2635,9 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 
+ // Copies `region` (of shape `shape`) of `level` and `slice` between the texture and the
+ // caller's `caller`, rows `bytesPerRow` apart and images `imageBytes` apart, through a staging
+-// buffer of the region's rows, packed, by a blit on the device's copy queue that the call waits
+-// for: out of the texture when `toBytes`, else into it. NO where no staging buffer or command
+-// buffer is made or the device fails the blit, each logged once, having copied nothing out.
++// buffer of the region's rows, packed, by a blit on the device's copy queue: out of the texture
++// when `toBytes`, else into it. Reads wait for completion. An ordered upload may return at
++// scheduling; its caller takes no result and a later failure is logged at completion.
+ - (BOOL)rgfxCopyRegionByBlit:(MTLRegion)region
+                  mipmapLevel:(NSUInteger)level
+                        slice:(NSUInteger)slice
+@@ -2692,10 +2693,35 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 		      destinationOrigin:region.origin];
+ 	}
+ 	[blit endEncoding];
++	// Only a small whole image whose CPU access goes through this queue. The command
++	// buffer keeps both resources until completion. Wait for scheduling, not just commit:
++	// the resource waits count this write from submission. Only take this path with
++	// nothing ahead of the upload on the copy queue (rgfxEnqueueIdleUpload:).
++	const bool orderedUpload =
++	    !toBytes && shape.images == 1 && stageImage <= 64 * 1024 &&
++	    _desc.texture_type == MTLTextureType2D && _desc.sample_count == 1 &&
++	    _desc.mipmap_level_count == 1 && _desc.array_length == 1 &&
++	    region.size.width == _desc.width && region.size.height == _desc.height &&
++	    _buffer == nil && _parent == nil && _share == nullptr && !_isDrawable && !_framebufferOnly &&
++	    self.storageMode == MTLStorageModeShared && self.heap == nil && self.iosurface == nullptr &&
++	    self.hazardTrackingMode == MTLHazardTrackingModeTracked &&
++	    [queue isKindOfClass:[RgfxCommandQueue class]] &&
++	    [(RgfxCommandQueue *)queue rgfxEnqueueIdleUpload:(RgfxCmdBuffer *)cb];
++	static std::atomic<bool> logged{false};
++	if (orderedUpload) {
++		[cb addCompletedHandler:^(id<MTLCommandBuffer> result) {
++			if (result.status == MTLCommandBufferStatusError)
++				rgfxNoteCopyRefused(logged, @"the device failed a CPU copy's blit", self);
++		}];
++	}
+ 	[cb commit];
++	if (orderedUpload) {
++		[cb waitUntilScheduled];
++		if (cb.status == MTLCommandBufferStatusScheduled)
++			return YES;
++	}
+ 	[cb waitUntilCompleted];
+ 	if (cb.status != MTLCommandBufferStatusCompleted) {
+-		static std::atomic<bool> logged{false};
+ 		rgfxNoteCopyRefused(logged, @"the device failed a CPU copy's blit", self);
+ 		return NO;
+ 	}
+diff --git a/guest/bundle/tests/queue_tests.mm b/guest/bundle/tests/queue_tests.mm
+index bac3a3d808972761fb613e445eaba924729736e2..ea2a4b56cdec5f78f670856da2c0907f0f497e52 100644
+--- a/guest/bundle/tests/queue_tests.mm
++++ b/guest/bundle/tests/queue_tests.mm
+@@ -40,6 +40,7 @@
+ #import "RgfxTexture.h"
+ #import "RgfxUnsupported.h"
+ 
++#include "RgfxCommitOrder.hpp"
+ #include "RgfxCompletionThread.hpp"
+ #include "RgfxObjectModel.hpp"
+ #include "RgfxRegion.hpp"
+@@ -93,6 +94,7 @@ RGFX_RESOURCE_SPI
+ // A device for that queue alone: it answers newCommandQueue with the queue it is given.
+ @interface QueueTestCopyDevice : NSObject
+ @property(nonatomic, strong) id<MTLCommandQueue> queue;
++@property(nonatomic, strong) id<MTLBuffer> stage;
+ @end
+ 
+ @implementation QueueTestCopyDevice
+@@ -100,6 +102,10 @@ RGFX_RESOURCE_SPI
+ {
+ 	return self.queue;
+ }
++- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
++{
++	return length == self.stage.length && options == MTLResourceStorageModeShared ? self.stage : nil;
++}
+ @end
+ 
+ // The command-buffer SPI the guest's frameworks send (MTLCommandBufferSPI), as the AMD 5300M's and
+@@ -1458,6 +1464,101 @@ bool oneIdChunk(void *context, uint64_t *first, uint64_t *ids)
+ 	return true;
+ }
+ 
++// A small upload may return at scheduling, not before. Its staging bytes and texture are
++// still in flight. Reads, a busy copy queue and no commit order all need completion.
++void test_ordered_texture_upload_waits_for_scheduling()
++{
++	enum class Mode { Unordered, Busy, Idle };
++	for (Mode mode : {Mode::Unordered, Mode::Busy, Mode::Idle}) {
++		Queue q(true);
++		Driven driven({&q});
++		auto order = std::make_shared<RgfxCommitOrder>();
++		if (mode != Mode::Unordered)
++			[q.queue rgfxJoinCommitOrder:order];
++		int calls = 0;
++		q.ids.setResourceIdSource(&oneIdChunk, &calls);
++		QueueTestCopyDevice *device = [QueueTestCopyDevice new];
++		device.queue = q.queue;
++		uint8_t bytes[96 * 58] = {};
++		device.stage = [RgfxBuffer bufferOverHostMemoryWithContents:bytes
++		                                               regionOffset:0x10000
++		                                                     length:sizeof(bytes)
++		                                                    options:MTLResourceStorageModeShared
++		                                                deallocator:nil
++		                                                     device:nil
++		                                                 serializer:&q.ser];
++		MTLTextureDescriptor *desc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
++		                                                       width:96
++		                                                      height:58
++		                                                   mipmapped:NO];
++		desc.storageMode = MTLStorageModeShared;
++		RgfxTexture *tex = [RgfxTexture textureWithDescriptor:desc
++		                                               heap:RGFX_OBJ_NONE
++		                                         heapOffset:0
++		                                             device:(id<MTLDevice>)device
++		                                         serializer:&q.ser];
++		CHECK(tex != nil && device.stage != nil);
++		for (bool read : {false, true}) {
++			id<MTLCommandBuffer> prior = nil;
++			uint64_t priorSeq = 0;
++			if (mode == Mode::Busy && !read) {
++				prior = [q.queue commandBuffer];
++				[prior commit];
++				priorSeq = nextSeqno(q);
++				hostScheduled(q, *driven.kext, priorSeq, prior);
++			}
++			uint8_t caller[128 * 58] = {}; // caller padding is not staging storage
++			caller[128] = 42;
++			const bool early = mode == Mode::Idle && !read;
++			dispatch_semaphore_t returned = dispatch_semaphore_create(0);
++			std::thread copy([&] {
++				@autoreleasepool {
++					MTLRegion r = MTLRegionMake2D(0, 0, 96, 58);
++					if (read)
++						[tex getBytes:caller bytesPerRow:128 fromRegion:r mipmapLevel:0];
++					else
++						[tex replaceRegion:r mipmapLevel:0 withBytes:caller bytesPerRow:128];
++					dispatch_semaphore_signal(returned);
++					if (early) {
++						RgfxResourceWaitUntilComplete(tex);
++						dispatch_semaphore_signal(returned);
++					}
++				}
++			});
++			const uint64_t seq = nextSeqno(q);
++			CHECK(waitFor(returned, 0.02) != 0);
++			// The copy queue's reader dispatches both records by seqno alone.
++			hostScheduled(q, *driven.kext, seq, nil);
++			CHECK((waitFor(returned, early ? 5 : 0.05) == 0) == early);
++			if (early) {
++				CHECK(waitFor(returned, 0.05) != 0); // the resource wait still blocks
++				caller[128] = 0;
++				CHECK(bytes[96] == 42 && !RgfxResourceIsComplete(tex));
++				CHECK(!RgfxResourceIsComplete((RgfxBuffer *)device.stage));
++				// A different queue's next commit must still name this upload.
++				RgfxCommitNamed named;
++				std::vector<RgfxSurfaceOrderWait> waits;
++				const size_t other = order->join(q.queue.rgfxObjId + 1);
++				order->name(other, named, waits);
++				CHECK(waits.size() == 1 && waits[0].queue_obj_id == q.queue.rgfxObjId &&
++				      waits[0].seqno == seq);
++				order->leave(other);
++			}
++			if (read)
++				bytes[96] = 77;
++			if (prior != nil)
++				hostComplete(q, *driven.kext, priorSeq, prior);
++			hostComplete(q, *driven.kext, seq, nil);
++			CHECK(waitFor(returned, 5) == 0);
++			copy.join();
++			CHECK(RgfxResourceIsComplete(tex));
++			if (read)
++				CHECK(caller[128] == 77);
++		}
++	}
++}
++
+ // A buffer that writes only surfaces in place retires its writes as the completion thread takes
+ // its completion, before its handlers, which run behind the queue's earlier ones: a CPU lock
+ // waiting for its writes goes on there, as Metal's waits only for the GPU. Its delivery retires
+@@ -3300,6 +3401,7 @@ void rgfxQueueTests(const char *self)
+ 	test_threads_commit_in_enqueue_order();
+ 	test_submitted_waits_for_the_buffers_before();
+ 	test_resources_wait_for_their_buffers_in_flight();
++	test_ordered_texture_upload_waits_for_scheduling();
+ 	test_buffers_keep_what_they_name_until_completed();
+ 	test_enqueue_and_commit_are_once();
+ 	test_an_event_call_with_an_encoder_open_ends_the_process();
