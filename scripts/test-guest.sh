@@ -39,6 +39,12 @@ for t in $TESTS; do
   fi
 done
 if [ -z "$*" ]; then
-  if scripts/test-host.sh 2>&1 | grep -q '^done$'; then echo "ok      locktest (host)"; else echo "FAILED  locktest (host)"; failed=1; fi
+  # Earlier host tests also print "done". Wait for the suite and check locktest's final line.
+  if host=$(scripts/test-host.sh 2>&1) && printf '%s\n' "$host" | tail -n 1 | grep -q '^done$'; then
+    echo "ok      locktest (host)"
+  else
+    echo "FAILED  locktest (host)"
+    failed=1
+  fi
 fi
 exit $failed

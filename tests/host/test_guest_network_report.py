@@ -9,6 +9,25 @@ RUNNER = Path(__file__).resolve().parents[2] / "scripts/test-guest.sh"
 
 
 class NetworkReport(unittest.TestCase):
+    def test_full_run_requires_host_success(self):
+        with tempfile.TemporaryDirectory() as folder:
+            scripts = Path(folder) / "scripts"
+            scripts.mkdir()
+            (scripts / RUNNER.name).write_bytes(RUNNER.read_text().encode())
+            guest = scripts / "run.sh"
+            guest.write_bytes(b"#!/bin/sh\necho done\n")
+            guest.chmod(0o755)
+            host = scripts / "test-host.sh"
+            for tail, status in (("exit 7", 1), ("echo FAILED", 1), ("echo done", 0)):
+                with self.subTest(tail=tail):
+                    host.write_bytes(f"#!/bin/sh\necho done\n{tail}\n".encode())
+                    host.chmod(0o755)
+                    p = subprocess.run(["sh", "scripts/test-guest.sh"], cwd=folder,
+                                       text=True, stdout=subprocess.PIPE)
+                    self.assertEqual(p.returncode, status)
+                    self.assertEqual(p.stdout.splitlines()[-1],
+                                     ("FAILED  " if status else "ok      ") + "locktest (host)")
+
     def test_report(self):
         with tempfile.TemporaryDirectory() as folder:
             scripts = Path(folder) / "scripts"

@@ -262,8 +262,9 @@ jobs:
           file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest build/host/scalertest build/host/threadinfotest || true
       - name: Host tests
         run: |
+          set -o pipefail
           scripts/test-host.sh 2>&1 | tee locktest.log
-          grep -q '^done$' locktest.log
+          tail -n 1 locktest.log | grep -q '^done$'
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
