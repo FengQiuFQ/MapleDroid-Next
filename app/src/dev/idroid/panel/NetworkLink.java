@@ -10,6 +10,8 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.RouteInfo;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.system.Os;
 import android.util.Log;
 
@@ -36,14 +38,100 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private LinkProperties properties;
     private int pathFlags;
     private byte[] wifiRoute;
+    private byte[] cellRoute;
+    private PacketRegistration registration;
+
+    // Only the phone home publishes the registration bit. A paused or retired
+    // writer may have no more callbacks after a failed withdrawal.
+    private static NetworkLink pendingWithdrawal;
+    private static final Handler handler = new Handler(Looper.getMainLooper());
+    private static final Runnable RETRY = NetworkLink::retryWithdrawal;
+
+    private void deferWithdrawal() {
+        if (pendingWithdrawal == null) handler.postDelayed(RETRY, 5000);
+        pendingWithdrawal = this;
+    }
+
+    private void cancelWithdrawal() {
+        if (pendingWithdrawal == null || !pendingWithdrawal.file.equals(file)) return;
+        pendingWithdrawal = null;
+        handler.removeCallbacks(RETRY);
+    }
+
+    private static synchronized void retryWithdrawal() {
+        NetworkLink link = pendingWithdrawal;
+        if (link == null) return;
+        pendingWithdrawal = null;
+        if (link.cellRoute != null) {
+            link.publishRegistration();  // Re-evaluate, never replay an old sample.
+        } else if (!link.file.delete() && link.file.exists()) {
+            // A failed full update invalidated the route, not just its bit.
+            link.deferWithdrawal();
+        }
+    }
 
     private NetworkLink(File home) {
         file = new File(home, "network-v4");
     }
 
-    static synchronized void mdnsPanel(Context panel) {
+    static synchronized void panel(Context panel) {
         panelApp = panel == null ? null : panel.getApplicationContext();
         syncMdns();
+        if (current != null) current.refreshRegistration();
+    }
+
+    // Only the phone uses files/ directly. Never watch across a home switch.
+    private void syncRegistration() {
+        if (Build.VERSION.SDK_INT >= 33 && panelApp != null && cellRoute != null &&
+                current == this && file.getParentFile().equals(panelApp.getFilesDir()) &&
+                file.getParentFile().equals(Kernel.home(panelApp))) {
+            if (registration == null)
+                registration = new PacketRegistration(panelApp, this::publishRegistration);
+            registration.refresh();
+        } else if (registration != null) {
+            registration.close();
+            registration = null;
+        }
+    }
+
+    private void refreshRegistration() {
+        syncRegistration();
+        publishRegistration();
+    }
+
+    // NECP compares all 16 bytes. Bit 7 of the last, big-endian word
+    // means affirmative PS/WWAN evidence, not internet reachability.
+    private byte[] withRegistration() {
+        boolean confirmed = registration != null && registration.confirmed();
+        if (cellRoute == null || confirmed == ((cellRoute[15] & 0x80) != 0)) return cellRoute;
+        byte[] next = cellRoute.clone();
+        for (int i = 15; i < next.length; i += 16) next[i] ^= 0x80;
+        return next;
+    }
+
+    private void publishRegistration() {
+        byte[] next = withRegistration();
+        if (next == cellRoute) return;
+        // Only update the last successful cellular route. No DNS or Wi-Fi writes.
+        File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        // A withdrawal can be the last event before the listener is gone.
+        // Retry once if cleanup cleared the obstacle. A persistent failure
+        // must leave cellRoute at the last publication for the next refresh.
+        boolean withdrawing = (next[15] & 0x80) == 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Files.write(tmp.toPath(), next);
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                cellRoute = next;
+                cancelWithdrawal();
+                return;
+            } catch (IOException e) {
+                if (tmp.delete() && withdrawing && attempt == 0) continue;
+                if (withdrawing) deferWithdrawal();
+                Log.w("iDroid", "Cannot refresh packet registration", e);
+                return;
+            }
+        }
     }
 
     // All calls under NetworkLink.class. A new default first clears the old
@@ -63,8 +151,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
         NetworkLink next = new NetworkLink(home);
         try {
-            if (current != null) cm.unregisterNetworkCallback(current);
-            current = null;
+            if (current != null) {
+                cm.unregisterNetworkCallback(current);
+                NetworkLink previous = current;
+                current = null;
+                previous.refreshRegistration();
+            }
             syncMdns();
             // Register first so a switch during boot is delivered after this snapshot.
             cm.registerDefaultNetworkCallback(next);
@@ -100,7 +192,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         synchronized (NetworkLink.class) {
             if (current != this || !network.equals(active)) return;
             int updated = flags(caps);
-            if (pathFlags == updated) return;  // e.g. signal strength alone
+            if (pathFlags == updated) {
+                refreshRegistration();  // a data SIM change can preserve all flags
+                return;
+            }
             pathFlags = updated;
             if (properties != null) write();
         }
@@ -151,7 +246,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // One 16-byte record per IPv4 address. A direct default has no gateway.
     private void write() {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        boolean registered = cellRoute != null && (cellRoute[15] & 0x80) != 0;
         boolean wifi = false;
+        boolean cellular = false;
         try {
             ByteArrayOutputStream routes = new ByteArrayOutputStream();
             try (DataOutputStream out = new DataOutputStream(routes)) {
@@ -167,8 +264,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
-                        // Default route, known Wi-Fi only (no VPN or mixed transports).
+                        // A known default with a single transport (not VPN or mixed).
                         if ((flags & 31) == 7) wifi = true;
+                        if ((flags & 31) == 13) cellular = true;
                         out.write(a.getAddress().getAddress());
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
@@ -178,6 +276,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
             }
             byte[] records = routes.toByteArray();
+            cellRoute = cellular ? records : null;
+            syncRegistration();
+            if (cellular) {
+                cellRoute = withRegistration();
+                records = cellRoute;
+            }
             Files.write(tmp.toPath(), records);
             // Install DNS and arm the observer before the route rename wakes the guest.
             writeDns(properties);
@@ -190,12 +294,17 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             wifiRoute = next;
             syncMdns();
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            cancelWithdrawal();
             WifiLink.refresh();
         } catch (IOException e) {
+            cellRoute = null;
+            syncRegistration();
             wifiRoute = null;
             syncMdns();
             tmp.delete();
-            file.delete();
+            if (file.delete() || !file.exists()) cancelWithdrawal();
+            else if (registered || (pendingWithdrawal != null && pendingWithdrawal.file.equals(file)))
+                deferWithdrawal();
             // No routes were published, so no DNS servers of this network either:
             // clear the previous network's list rather than leave it stale.
             writeDns(null);

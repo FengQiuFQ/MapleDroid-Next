@@ -107,6 +107,7 @@ constexpr int kMaxConstrained = 64;
 constexpr int kMaxThreads = 512;  // WORKQUEUE_MAXTHREADS
 int g_constrained = 0;
 constinit PendingRequests g_pending{};
+constinit EventOverflow<kevent::kMaxKqs> g_event_overflow{};
 
 uint32_t upcall_from_priority(uint64_t pp) {
   uint32_t qos_bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
@@ -216,7 +217,8 @@ void start_worker(const Request& rq) {
     return;
   }
   if (!g_idle && g_nworkers - (g_idle ? 1 : 0) >= kMaxThreads) {
-    g_pending.push(rq);
+    if (!g_event_overflow.push(g_pending, rq) && (rq.upcall_flags & kFlagKevent))
+      logf("ikernel: workqueue: unexpected duplicate event reservation");
     return;
   }
   if (constrained) ++g_constrained;
@@ -287,7 +289,7 @@ void park_until_request(Worker* w) {
       w->constrained = false;
     }
     // A waiting request this thread may run: take it instead of parking.
-    if (g_pending.pop(g_constrained < kMaxConstrained, w->req)) {
+    if (g_event_overflow.pop(g_pending, g_constrained < kMaxConstrained, w->req, g_kevent_requested)) {
       w->constrained = w->req.constrained();
       if (w->constrained) ++g_constrained;
       return;
@@ -378,6 +380,7 @@ void reset_after_fork() {
   g_nworkers = 0;
   g_constrained = 0;
   g_pending.clear();
+  g_event_overflow.clear();
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
@@ -390,13 +393,17 @@ void kill_others() {
 
 void kevent_request(bool manager) {
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
-  bool expected = false;
-  if (!g_kevent_requested[manager].compare_exchange_strong(expected, true)) return;
+  if (g_kevent_requested[manager].load()) return;
+  {
+    Hold h(g_wq_lock);
+    // Publish the reservation and enqueue together: a returning worker
+    // must not spend a new reservation on an old slot mid-enqueue.
+    if (g_kevent_requested[manager].exchange(true)) return;
+    // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
+    start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
+                                 : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
+  }
   ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
-  Hold h(g_wq_lock);
-  // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
-  start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
-                               : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
 void spawn(const GuestRegs& r, uint32_t port) {

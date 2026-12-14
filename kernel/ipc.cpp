@@ -1047,18 +1047,30 @@ struct DeallocList {
   }
 };
 
+enum class Sender { kTask, kKernel };
+
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
-                    Msg** out, DeallocList* deallocs = nullptr) {
+                    Sender sender, Msg** out, DeallocList* deallocs = nullptr) {
   Msg* m = shm::make<Msg>();
   m->bits = bits & 0x80000000u;
   m->id = id;
-  m->sender_pid = g->tasks[g_task].pid;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
-  m->sender_ruid = proc::cred().ruid;
-  m->sender_rgid = proc::cred().rgid;
-  m->sender_asid = proc::asid();
-  m->sender_auid = trap::audit_auid_of(m->sender_asid);
+  // Kernel replies and notifications have a fixed audit token. Avoid taking the
+  // audit session lock under the IPC lock for a sender we would discard.
+  if (sender == Sender::kKernel) {
+    m->sender_pid = 0;
+    m->sender_uid = m->sender_gid = 0;
+    m->sender_ruid = m->sender_rgid = 0;
+    m->sender_auid = -1;
+    m->sender_asid = 100000;
+  } else {
+    m->sender_pid = g->tasks[g_task].pid;
+    m->sender_uid = proc::cred().euid;
+    m->sender_gid = proc::cred().egid;
+    m->sender_ruid = proc::cred().ruid;
+    m->sender_rgid = proc::cred().rgid;
+    m->sender_asid = proc::asid();
+    m->sender_auid = trap::audit_auid_of(m->sender_asid);
+  }
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
     shm::free(m);
@@ -1330,16 +1342,21 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   free_msg_storage(m);
 }
 
-uint32_t ready_port(uint32_t name, bool* bad) {
+// The IPC lock keeps the member list and every queue stable from lookup
+// through dequeue. If the chosen queue empties, only the suffix can be ready.
+uint32_t next_ready_member(const Port& set, uint32_t& next) {
+  while (next < set.nmembers) {
+    const uint32_t id = set.members[next++];
+    if (g->ports[id].head) return id;
+  }
+  return 0;
+}
+
+uint32_t ready_port(uint32_t name, bool* bad, uint32_t& next) {
   *bad = false;
   Entry* e = entry(name);
   if (!e) { *bad = true; return 0; }
-  if (e->pset) {
-    Port& s = g->ports[e->port];
-    for (uint32_t i = 0; i < s.nmembers; ++i)
-      if (g->ports[s.members[i]].head) return s.members[i];
-    return 0;
-  }
+  if (e->pset) return next_ready_member(g->ports[e->port], next);
   if (!e->recv) { *bad = true; return 0; }
   return g->ports[e->port].head ? e->port : 0;
 }
@@ -1361,7 +1378,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     {
       IpcHold h;
       bool bad;
-      uint32_t id = ready_port(name, &bad);
+      uint32_t next = 0;
+      uint32_t id = ready_port(name, &bad, next);
       if (bad) {
         if (out_more) *out_more = false;
         return MACH_RCV_INVALID_NAME;
@@ -1394,30 +1412,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
-          if (out_more) {
-            bool more = p.head != nullptr;
-            if (!more && e->pset) {
-              const Port& s = g->ports[e->port];
-              for (uint32_t i = 0; i < s.nmembers; ++i)
-                if (g->ports[s.members[i]].head) { more = true; break; }
-            }
-            *out_more = more;
-          }
+          if (out_more) *out_more = p.head || (e->pset && next_ready_member(waitp, next));
           destroy_msg(m);
           return MACH_RCV_TOO_LARGE;
         }
         p.head = m->next;
         if (!p.head) p.tail = nullptr;
         --p.count;
-        if (out_more) {
-          bool more = p.head != nullptr;
-          if (!more && e->pset) {
-            const Port& s = g->ports[e->port];
-            for (uint32_t i = 0; i < s.nmembers; ++i)
-              if (g->ports[s.members[i]].head) { more = true; break; }
-          }
-          *out_more = more;
-        }
+        if (out_more) *out_more = p.head || (e->pset && next_ready_member(waitp, next));
         meta = prepare_copyout_msg(m, id);
         *out_size = meta.size;
         got = m;
@@ -1580,7 +1582,8 @@ void* watch_main(void*) {
         uint32_t id = t.ring[t.ring_head];
         t.ring_head = (t.ring_head + 1) % kRing;
         Port& p = g->ports[id];
-        if (p.used && p.hook_task == g_task) {
+        // A queued port id can outlive the hook that posted it.
+        if (p.used && p.hook_task == g_task && p.hook_posted) {
           p.hook_posted = false;
           batch[nbatch++] = p.hook_cookie;
         }
@@ -2706,16 +2709,11 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   memcpy(&bits, msg, 4);
   memcpy(&id, msg + 20, 4);
   Msg* m;
-  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, Sender::kKernel, &m);
   if (r) {
     drop_send(notifier);
     return r;
   }
-  m->sender_pid = 0;
-  m->sender_uid = m->sender_gid = 0;
-  m->sender_ruid = m->sender_rgid = 0;
-  m->sender_auid = -1;
-  m->sender_asid = 100000;
   m->dest_right = right;
   if (notifier) {
     m->descs[0].port = notifier;
@@ -2751,7 +2749,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = MACH_SEND_INVALID_DEST;
         } else {
           Msg* m;
-          send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
+          send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, Sender::kTask, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             enqueue(dest_id, m);
@@ -2791,7 +2789,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   IpcHold h;
   bool bad;
-  uint32_t id = ready_port(name, &bad);
+  uint32_t next = 0;
+  uint32_t id = ready_port(name, &bad, next);
   if (!id) return false;
   if (size) *size = msg_size(g->ports[id].head);
   if (member_name) {
@@ -2809,10 +2808,12 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 
 void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }
 
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
+void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>* live) {
   bool ready = false;
   {
     IpcHold h;
+    // EV_DELETE can run while the installer has dropped the kevent lock.
+    if (live && live->load(std::memory_order_relaxed) != cookie) return;
     Entry* e = entry(name);
     if (!e || e->port == kDead) return;
     g_hook.store(hook, std::memory_order_release);
@@ -2828,10 +2829,12 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   if (ready) hook(cookie);
 }
 
-void clear_ready_hook(uint32_t name) {
+void clear_ready_hook(uint32_t name, uint64_t cookie) {
   IpcHold h;
   Entry* e = entry(name);
-  if (e && e->port != kDead) g->ports[e->port].hook_task = -1;
+  if (!e || e->port == kDead) return;
+  Port& p = g->ports[e->port];
+  if (p.hook_task == g_task && p.hook_cookie == cookie) p.hook_task = -1;
 }
 
 uint32_t mk_timer_create() {
