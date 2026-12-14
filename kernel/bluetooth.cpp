@@ -87,6 +87,12 @@ void* controller(void* arg) {
   using Clock = std::chrono::steady_clock;
   int radio = -1;
   uint8_t previous = 0;
+  auto set_scanning = [&](bool enable) {
+    scanning = enable;
+    // Reassert explicit enables even within the stop grace period. The panel
+    // coalesces live scans, but Android may have rejected the previous one.
+    if (enable) previous = 0;
+  };
   auto retry = Clock::now();
   auto stop_le = Clock::time_point::max();
   auto idle_close = Clock::time_point::max();
@@ -306,7 +312,7 @@ void* controller(void* arg) {
           memcpy(scan_control, params, sizeof scan_control);
         else
           event[6] = 0x12;
-        if (!event[6]) scanning = scan_control[0] != 0;
+        if (!event[6]) set_scanning(scan_control[0] != 0);
         break;
       case 0xfe37:  // 24B156 leScanParamsLPCoreCb
         if (header[3] == sizeof lp_scan)
@@ -496,7 +502,7 @@ void* controller(void* arg) {
         if (header[3] != 6 || params[0] > 1)
           event[6] = 0x12;
         else
-          scanning = params[0];
+          set_scanning(params[0]);
         break;
       case 0x200b:
         if (scanning)
@@ -510,7 +516,7 @@ void* controller(void* arg) {
         if (header[3] != 2 || params[0] > 1 || params[1] > 1)
           event[6] = 0x12;
         else
-          scanning = params[0];
+          set_scanning(params[0]);
         break;
       case 0x200f:
         data[0] = 1;
