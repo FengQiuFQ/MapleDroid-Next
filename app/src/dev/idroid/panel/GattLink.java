@@ -17,8 +17,8 @@ final class GattLink extends BluetoothGattCallback {
   private final AttRead reads = new AttRead();
   private final AttWrite writes = new AttWrite();
   private BluetoothGatt gatt;
-  private byte[] peer, pending;
-  private boolean connected;
+  private byte[] peer, pending, deferred;
+  private boolean connected, discovering;
   private int mtu = 23;
 
   GattLink(BlockingQueue<byte[]> events) {
@@ -41,12 +41,16 @@ final class GattLink extends BluetoothGattCallback {
       complete(0x3e);
       return;
     }
-    final BluetoothGatt target = gatt;
+    armTimeout(gatt, false);
+  }
+
+  // Split the previous 20 s budget between establishment and service discovery.
+  private void armTimeout(BluetoothGatt target, boolean services) {
     connectTimeout = () -> {
-      if (gatt == target && !connected)
+      if (gatt == target && (services ? discovering : !connected))
         close(true);
     };
-    main.postDelayed(connectTimeout, 20000);
+    main.postDelayed(connectTimeout, 10000);
   }
 
   private void cancelConnectTimeout() {
@@ -74,7 +78,8 @@ final class GattLink extends BluetoothGattCallback {
       else
         complete(0x3e);
     }
-    connected = false;
+    connected = discovering = false;
+    deferred = null;
     clearPending();
     reads.clear();
     writes.clear();
@@ -92,8 +97,16 @@ final class GattLink extends BluetoothGattCallback {
       if (gatt != g)
         return;
       try {
-        if (code == 0 && state == BluetoothProfile.STATE_CONNECTED && g.discoverServices())
-          return;
+        if (code == 0 && state == BluetoothProfile.STATE_CONNECTED) {
+          if (connected) return;
+          if (g.discoverServices()) {
+            // The physical link is up. ATT discovery is a separate operation.
+            complete(0);
+            discovering = true;
+            armTimeout(g, true);
+            return;
+          }
+        }
       } catch (SecurityException ignored) {
       }
       close(true);
@@ -126,7 +139,7 @@ final class GattLink extends BluetoothGattCallback {
   @Override
   public void onServicesDiscovered(BluetoothGatt g, int code) {
     main.post(() -> {
-      if (gatt != g || connected)
+      if (gatt != g || !discovering)
         return;
       if (code != 0) {
         close(true);
@@ -148,7 +161,13 @@ final class GattLink extends BluetoothGattCallback {
         }
         service.end = table.size();
       }
-      complete(0);
+      cancelConnectTimeout();
+      discovering = false;
+      if (deferred != null) {
+        byte[] first = deferred;
+        deferred = null;
+        request(first);
+      }
     });
   }
 
@@ -183,10 +202,15 @@ final class GattLink extends BluetoothGattCallback {
       error(p, 4);
       return;
     }
-    if (pending != null) {
+    if (pending != null || deferred != null) {
       if (op == 22)
         writes.reject(14);
       error(p, 14);
+      return;
+    }
+    // ATT allows one outstanding request. MTU exchange needs no handles.
+    if (discovering && op != 2) {
+      deferred = p;
       return;
     }
     byte[] continuation = reads.resume(p, mtu);

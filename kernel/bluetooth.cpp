@@ -76,7 +76,7 @@ void* controller(void* arg) {
   uint8_t eir[241]{}, name[248]{}, cod[3]{}, scan_enable = 0;
   uint8_t peer[7]{};
   bool listed = false;
-  bool connecting = false, connected = false;
+  bool connecting = false, canceling = false, connected = false;
   uint8_t inquiry_mode = 0, pairing_mode = 0;
   uint8_t lp_scan[12]{}, scan_control[9]{};
   uint8_t host = 0;
@@ -153,10 +153,10 @@ void* controller(void* arg) {
             uint8_t lost[] = {4, 5, 4, 0, 1, 0, 8};
             if (!transfer(fd, lost, sizeof lost, true)) break;
           } else if (connecting) {
-            uint8_t fail[22] = {4, 62, 19, 1, 0x3e};
+            uint8_t fail[22] = {4, 62, 19, 1, static_cast<uint8_t>(canceling ? 2 : 0x3e)};
             if (!transfer(fd, fail, 3 + fail[2], true)) break;
           }
-          connected = connecting = false;
+          connected = connecting = canceling = false;
           retry = Clock::now() + std::chrono::seconds(5);
           continue;
         }
@@ -169,7 +169,13 @@ void* controller(void* arg) {
           continue;
         }
         if (packet[1] == 62 && packet[2] == 19 && packet[3] == 1 && connecting) {
-          connecting = false;
+          // A successful cancel obliges us to report Unknown Connection
+          // Identifier, even if Android had already queued a successful link.
+          if (canceling) {
+            memset(packet + 4, 0, 18);
+            packet[4] = 2;
+          }
+          connecting = canceling = false;
           connected = !packet[4];
           if (!transfer(fd, packet, 22, true)) break;
           continue;
@@ -193,10 +199,15 @@ void* controller(void* arg) {
           !transfer(fd, payload, header[3], false))
         break;
       const unsigned length = connected ? att.push(header[1] | (header[2] << 8), payload, header[3]) : 0;
-      if (length) {
+      if (length && att.bytes[2] == 6) {
+        if (!pairing_unsupported(host_acl_limit,
+                                 [fd](uint8_t* p, unsigned n) { return transfer(fd, p, n, true); }))
+          break;
+      } else if (length) {
         att.bytes[2] = 6;
         att.bytes[3] = att.bytes[0];
-        if (!transfer(radio, att.bytes + 2, length - 2, true)) break;
+        // Losing the panel link disconnects a peripheral, not the HCI controller.
+        if (!transfer(radio, att.bytes + 2, length - 2, true)) shutdown(radio, SHUT_RDWR);
       }
       uint8_t ack[] = {4, 19, 5, 1, header[1], static_cast<uint8_t>(header[2] & 15), 1, 0};
       if (!transfer(fd, ack, sizeof ack, true)) break;
@@ -256,8 +267,12 @@ void* controller(void* arg) {
           event[6] = 2;
         else if (op == 0x200e && header[3] != 0)
           event[6] = 0x12;
-        else if (!(op == 0x0406 ? connected : connecting) || !transfer(radio, &cancel, 1, true))
+        else if (op == 0x200e && (!connecting || canceling))
+          event[6] = 0x0c;
+        else if ((op == 0x0406 && !connected) || !transfer(radio, &cancel, 1, true))
           event[6] = 2;
+        else if (op == 0x200e)
+          canceling = true;
         if (op == 0x200e) break;
         uint8_t status[] = {4, 15, 4, event[6], 1, 6, 4};
         if (!transfer(fd, status, sizeof status, true)) goto finished;
@@ -344,7 +359,7 @@ void* controller(void* arg) {
           previous = 0;
           retry = Clock::now();
         }
-        connected = connecting = false;
+        connected = connecting = canceling = false;
         listed = false;
         scanning = false;
         memset(events, 0, sizeof events);
@@ -421,6 +436,10 @@ void* controller(void* arg) {
       case 0x0c31:
         // No ACL/SCO packets to flow-control in discovery mode.
         if (header[3] != 1 || params[0] > 3) event[6] = 0x12;
+        break;
+      case 0x0c35:  // Host Number Of Completed Packets has no completion event.
+        if (header[3] && header[3] == 1 + 4 * params[0]) continue;
+        event[6] = 0x12;
         break;
       case 0x0c5b:
         // No synchronous data errors in discovery mode.
