@@ -24,6 +24,19 @@ Panel settings control access only. A listener is not a peripheral connection.
   The controller reports LE establishment separately from GATT discovery.
   An unsupported SMP Pairing Request receives Pairing Failed, not a simulated bond.
 
+## Local name in iOS Settings
+
+With the phone bridge opted in and Nearby devices access granted, the panel
+passes `-bluetooth-name` to the existing pre-boot `fwprep job`. It fills a
+missing `System/System/ComputerName` in SystemConfiguration from the guest's
+lockdownd DeviceName, preserving an existing name and all unrelated keys.
+Missing guest files are retried at a later boot. No Android adapter name is
+copied. The label does not imply advertising or pairing support.
+
+On V2505A, the HCI Read Local Name fallback alone left the label at
+`(null)`. Seeding the missing field on the same cec83bc9 build and restarting
+showed the guest name. Automatic seeding is covered by fwprep tests.
+
 ## Android-connected input
 
 On Android 10+, an external alphabetic keyboard can use the same HID key
