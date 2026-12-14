@@ -79,10 +79,11 @@ uint32_t dns_scope_id(const char* zone) {
   // Inet6Address.getHostAddress() can emit a decimal index instead of an
   // interface name. Linux interface indices are positive signed ints.
   const char* end = zone + strlen(zone);
-  int index = 0;
+  // Only decimal digits denote an index; "-7" may be an interface name.
+  unsigned index = 0;
   auto [ptr, ec] = std::from_chars(zone, end, index);
   if (ptr != end) return if_nametoindex(zone);
-  return ec == std::errc{} && index > 0 ? index : 0;
+  return ec == std::errc{} && index <= INT_MAX ? index : 0;
 }
 
 namespace {
