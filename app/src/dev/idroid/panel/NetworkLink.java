@@ -4,12 +4,13 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
-import android.os.Build;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.RouteInfo;
 import android.os.Build;
+import android.system.Os;
 import android.util.Log;
 
 import java.io.DataOutputStream;
@@ -19,6 +20,8 @@ import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 
 /** The default network's IPv4 prefixes and next hop, which an app cannot read from Linux's
  * routing tables. Keep one subscription across panel reconnections and activity recreation. */
@@ -26,6 +29,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static NetworkLink current;
     private final File file;
     private Network active;
+    private LinkProperties properties;
+    private int pathFlags;
 
     private NetworkLink(File home) {
         file = new File(home, "network-v4");
@@ -34,45 +39,103 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     static synchronized void start(Context context, File home) {
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
         if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
+        NetworkLink next = new NetworkLink(home);
         try {
             if (current != null) cm.unregisterNetworkCallback(current);
-            current = new NetworkLink(home);
-            current.active = cm.getActiveNetwork();
-            current.write(current.active == null ? null : cm.getLinkProperties(current.active));
-            cm.registerDefaultNetworkCallback(current);
-        } catch (RuntimeException e) {
             current = null;
+            // Register first so a switch during boot is delivered after this snapshot.
+            cm.registerDefaultNetworkCallback(next);
+            current = next;
+            next.active = cm.getActiveNetwork();
+            if (next.active != null) {
+                next.pathFlags = flags(cm.getNetworkCapabilities(next.active));
+                next.properties = cm.getLinkProperties(next.active);
+            }
+        } catch (RuntimeException e) {
+            // A registered callback can still supply a missing initial snapshot.
             Log.w("iDroid", "Default network unavailable", e);
+        }
+        next.write();
+    }
+
+    // Only onAvailable selects a new default. Drop both halves of the old
+    // snapshot even if the new network reuses its IPv4 address.
+    private void select(Network network) {
+        active = network;
+        properties = null;
+        pathFlags = 0;
+        write();
+    }
+
+    @Override public void onAvailable(Network network) {
+        synchronized (NetworkLink.class) {
+            if (current == this && !network.equals(active)) select(network);
         }
     }
 
-    @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+    @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
         synchronized (NetworkLink.class) {
-            if (current != this) return;
-            active = network;
-            write(properties);
+            if (current != this || !network.equals(active)) return;
+            int updated = flags(caps);
+            if (pathFlags == updated) return;  // e.g. signal strength alone
+            pathFlags = updated;
+            if (properties != null) write();
+        }
+    }
+
+    @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) {
+        synchronized (NetworkLink.class) {
+            if (current != this || !network.equals(active)) return;
+            properties = links;
+            write();
         }
     }
 
     @Override public void onLost(Network network) {
         synchronized (NetworkLink.class) {
-            if (current != this || !network.equals(active)) return;
-            active = null;
-            write(null);
+            if (current == this && network.equals(active)) select(null);
+        }
+    }
+
+    // network-v4 uses the transport bits and host index from tiann/iDroid #1685.
+    // Cost is independent of transport, including on VPNs and metered Wi-Fi.
+    private static int flags(NetworkCapabilities caps) {
+        if (caps == null) return 0;
+        int value = 4 | 32;  // transport known, cost known
+        boolean unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                || (Build.VERSION.SDK_INT >= 30 &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
+        if (!unmetered) value |= 64;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) value |= 8;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) value |= 16;
+        }
+        return value;
+    }
+
+    private static int indexBits(String name) {
+        if (name == null) return 0;
+        try {
+            int index = Os.if_nametoindex(name);
+            return index > 0 && index <= 0xffffff ? index << 8 : 0;
+        } catch (SecurityException hidden) {
+            return 0;  // The route remains usable when Android hides the interface.
         }
     }
 
     // One 16-byte record per IPv4 address. A direct default has no gateway.
-    private void write(LinkProperties properties) {
+    private void write() {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         try {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
                 if (properties != null) {
                     byte[] gateway = new byte[4];
-                    boolean hasDefault = false;
+                    int flags = pathFlags | indexBits(properties.getInterfaceName());
                     for (RouteInfo r : properties.getRoutes()) {
                         if (r.isDefaultRoute() && r.getDestination().getAddress() instanceof Inet4Address) {
-                            hasDefault = true;
+                            flags |= 1;  // original default-route bit
                             if (r.getGateway() instanceof Inet4Address) gateway = r.getGateway().getAddress();
                             break;
                         }
@@ -83,12 +146,13 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
                         out.write(gateway);
-                        out.writeInt(hasDefault ? 1 : 0);
+                        out.writeInt(flags);
                     }
                 }
             }
-            if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
+            // Install DNS first. The kernel watches the route rename for handover.
             writeDns(properties);
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
             WifiLink.refresh();
         } catch (IOException e) {
             tmp.delete();
@@ -117,7 +181,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         if (host != null) out.write((host + "\n").getBytes(StandardCharsets.UTF_8));
                     }
             }
-            if (!tmp.renameTo(dns)) throw new IOException("Cannot publish DNS servers");
+            Files.move(tmp.toPath(), dns.toPath(), StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
             tmp.delete();
             dns.delete();

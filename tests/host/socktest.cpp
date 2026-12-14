@@ -183,13 +183,16 @@ static bool readable(int fd, int ms = 0) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up, uint32_t addr = 0x0a000001) {
+static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 1, uint32_t gateway = 0) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
+  const uint32_t entry[] = {htonl(addr), htonl(0xffffff00), htonl(gateway), htonl(flags)};
+  bool written = !up || write(fd, entry, sizeof entry) == sizeof entry;
   close(fd);
-  route_addr = up ? addr : 0;
+  if (!written) return false;
+  route_addr = up ? htonl(addr) : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
   if (route_source < 0) return true;  // initial publication
   if (!readable(route_source, 1000)) return false;
@@ -210,18 +213,33 @@ static void necp_monitor() {
   auto add = [](int fd) {
     return !call(B_necp_client_action, {uint64_t(fd), 1, G(kAddr), 16, G(kData), 9}).err;
   };
-  auto consume = [](int fd, bool up) {
+  auto consume = [](int fd, bool up, uint32_t* generation = nullptr) {
     // COPY_UPDATED_RESULT, wildcard. The first TLV holds the path flags.
     memset(gmem + kPeer, 0, 16);
     auto result = call(B_necp_client_action, {uint64_t(fd), 16, G(kPeer), 16, G(2048), 256});
-    return !result.err && result.v0 >= 9 && gmem[2048] == 7 && !!(gmem[2053] & 0x20) == up;
+    if (result.err || result.v0 < 9 || gmem[2048] != 7 || !!(gmem[2053] & 0x20) != up) return false;
+    if (generation) {
+      // The final TLV is INTERFACE {generation, index} when satisfied.
+      if (result.v0 < 13 || gmem[2048 + result.v0 - 13] != 8) return false;
+      memcpy(generation, gmem + 2048 + result.v0 - 8, 4);
+    }
+    return true;
+  };
+  auto details = [](int fd, uint32_t type, uint32_t flags, uint32_t generation = 0) {
+    *P<uint32_t>(kPeer) = 4;
+    auto result = call(B_necp_client_action, {uint64_t(fd), 9, G(kPeer), 4, G(2048), 48});
+    return !result.err && !memcmp(gmem + 2048, "en0", 4) && *P<uint32_t>(2048 + 24) == 4 &&
+           *P<uint32_t>(2048 + 32) == type && *P<uint32_t>(2048 + 40) == flags &&
+           (!generation || *P<uint32_t>(2048 + 28) == generation);
   };
   auto a = call(B_necp_open, {}), b = call(B_necp_open, {});
   int first = int(a.v0), second = int(b.v0);
   check("NECP clients on two descriptors", !a.err && !b.err && add(first) && add(first) && add(second));
   check("NECP initial results drained", consume(first, false) && readable(first) &&
         consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
+  check("NECP offline en0 has no routed or DNS flags", details(first, 0, 0));
   check("NECP idle monitors wake on reconnect", publish_route(true) && readable(first) && readable(second));
+  check("NECP legacy record has a route but no transport", details(first, 0, 0x1400));
   check("NECP all clients get the new route", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
@@ -229,8 +247,58 @@ static void necp_monitor() {
         publish_route(true, 0x0a000002) && readable(first) && readable(second));
   check("NECP all clients get the route's new source", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
+  // Keep the live source fixed throughout. The default bit is independent of
+  // the transport, metering and host interface index in NetworkLink's last word.
+  constexpr uint32_t ip = 0x0a000002, wifi = 0x0727, mobile = 0x076d;
+  auto change = [&](uint32_t flags, bool up, uint32_t gateway = 0, uint32_t* generation = nullptr) {
+    return publish_route(true, ip, flags, gateway) && readable(first) && readable(second) &&
+           consume(first, up, generation) && consume(first, up) && consume(second, up) &&
+           !readable(first) && !readable(second);
+  };
+  uint32_t before = 0, after = 0;
+  check("NECP Wi-Fi default", change(wifi, true, 0, &before) && before && details(first, 3, 0x1400, before));
+  check("NECP metered cellular replaces Wi-Fi at the same address and index",
+        change(mobile, true, 0, &after) && after && after != before && details(first, 5, 0x1401, after));
+  check("NECP repeat mobile snapshot stays quiet", publish_route(true, ip, mobile) &&
+        !readable(first) && !readable(second));
+  check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
+  check("NECP host index alone changes", change(0x082d, true));
+  check("NECP flags without default do not satisfy", change(0x082c, false) && details(first, 5, 0));
+  check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));
+  check("NECP Ethernet path", change(0x0815, true) && details(first, 2, 0x1400));
+  check("NECP return to Wi-Fi", change(wifi, true, 0x0a000001) && details(first, 3, 0x1400));
+  check("NECP next hop alone changes", change(wifi, true, 0x0a000003));
+  check("NECP metered Wi-Fi", change(0x0767, true, 0x0a000003) && details(first, 3, 0x1401));
+
+  auto late = call(B_necp_open, {});
+  int third = int(late.v0);
+  check("NECP late subscriber sees the same interface generation", !late.err && add(third) &&
+        consume(third, true, &after) && details(first, 3, 0x1401, after) && !readable(first));
+  trap::net_fd_closed(third);
+  close(third);
+  // Only the duplicate survives in the child. Let it catch a handover
+  // before the parent dispatches its own notification on both descriptors.
   int alias = dup(first);
   if (alias >= 0) trap::necp_duplicated(first, alias);
+  trap::necp_before_fork();
+  pid_t switching = fork();
+  trap::necp_after_fork();
+  if (switching == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(publish_route(true, ip, mobile) && readable(alias) ? 0 : 1);
+  }
+  int switched = 0;
+  check("NECP child observes handover on inherited alias", switching > 0 &&
+        waitpid(switching, &switched, 0) == switching && WIFEXITED(switched) && WEXITSTATUS(switched) == 0 &&
+        readable(first) && readable(route_source, 1000));
+  trap::necp_route_event();
+  check("NECP parent reports same generation after shared handover", consume(first, true, &before) &&
+        consume(first, true) && consume(second, true, &after) && before == after && details(first, 5, 0x1401, after));
+  // A stale panel source must not lend the live route its transport or gateway.
+  route_addr = htonl(ip + 1);
+  trap::necp_route_tick();
+  check("NECP unmatched live source keeps route without stale metadata", consume(first, true) &&
+        consume(first, true) && consume(second, true) && details(first, 0, 0x1400));
   // No rename: the panel has stopped with an old network-v4 file in place.
   route_addr = 0;
   trap::necp_route_tick();

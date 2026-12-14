@@ -39,6 +39,7 @@
 #include "torch.h"
 #include "wifi.h"
 #include "memobj.h"
+#include "network_route.h"
 #include "path.h"
 #include "shm.h"
 #include "trap.h"
@@ -50,6 +51,29 @@ namespace idroid::trap {
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
+
+// Android publishes LinkProperties independently of the socket's route.
+// During a handover, never take another source's gateway or transport.
+NetworkRoute network_route() {
+  NetworkRoute route{net_ipv4_source()};
+  if (!route.addr) return route;
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  if (FILE* f = fopen(file, "rb")) {
+    uint32_t entry[4];
+    while (fread(entry, sizeof entry, 1, f) == 1) {
+      if (entry[0] != route.addr) continue;
+      route.mask = entry[1];
+      route.gateway = entry[2];
+      route.flags = ntohl(entry[3]);
+      route.published = true;
+      break;
+    }
+    fclose(f);
+  }
+  return route;
+}
+
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -1510,8 +1534,8 @@ struct NecpState {
   std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
   size_t nflows = 0;
   bool signalled = false;
-  bool up = false;
-  uint32_t source = 0;  // the IPv4 source address the clients last heard of
+  NetworkRoute route;
+  uint32_t generation = 1;
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -1594,17 +1618,27 @@ void stop_unused_route_watch() {
 }
 
 void refresh_route() {
-  const uint32_t source = net_ipv4_source();
-  const bool up = source != 0;
+  const auto route = network_route();
+  // A duplicate inherited across fork may already have seen this handover.
+  // Take the generation from shared states, including for new subscribers.
+  uint32_t generation = 0;
+  bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    // A VPN can take the default path without it going down: the route stays up
-    // while its source address changes. Compare that too, so clients re-evaluate
-    // their flows instead of keeping the old path.
-    if (up == state.up && source == state.source) continue;
-    state.up = up;
-    state.source = source;
+    bool different = state.route != route;
+    changed |= different || (generation && generation != state.generation);
+    generation = std::max(generation, state.generation + different);
+  }
+  if (!changed) return;
+  for (auto& desc : g_necp) {
+    auto& state = *desc.state;
+    shm::Hold hold(state.lock);
+    // A Wi-Fi/cellular handover can keep the same source address. The
+    // result's interface generation lets clients notice that change too.
+    if (state.generation > generation || (state.route == route && state.generation == generation)) continue;
+    state.route = route;
+    state.generation = generation;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
@@ -1630,7 +1664,7 @@ Sys necp_open() {
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU and
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
+size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -1645,7 +1679,7 @@ size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
   if (up) {
     put32(5, kInterfaceIndex);  // INTERFACE_INDEX
     put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {1, kInterfaceIndex};  // INTERFACE: generation, index
+    const uint32_t iface[2] = {generation, kInterfaceIndex};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   }
   return n;
@@ -1664,7 +1698,7 @@ Sys necp_action(const uint64_t* a) {
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
   if (a[1] == 9) {  // COPY_INTERFACE
     // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
-    // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
+    // type is the functional type, independent of the en0 Wi-Fi control plane.
     struct Interface {
       char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
@@ -1674,8 +1708,15 @@ Sys necp_action(const uint64_t* a) {
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
-    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
+    if (req_index == kInterfaceIndex) {
+      auto& state = *owner->state;
+      if (!state.nclients || g_route_source < 0) refresh_route();
+      shm::Hold hold(state.lock);
+      const auto& route = state.route;
+      uint32_t flags = route.routed() ? 0x1400u : 0u;  // IPV4_ROUTABLE | HAS_DNS
+      if (route.expensive()) flags |= 1;               // EXPENSIVE
+      iface = {"en0", kInterfaceIndex, state.generation, route.functional_type(), 0, flags, 1500};
+    } else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
@@ -1735,7 +1776,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(c->id, state.up, out);
+      size_t n = necp_result(c->id, state.route.routed(), state.generation, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
