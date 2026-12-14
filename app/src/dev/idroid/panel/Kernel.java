@@ -410,6 +410,11 @@ final class Kernel {
     /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
     private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
 
+    // watchEnd may already have consumed ikernel.reboot when ExitReport runs.
+    static boolean expectedExit(int status) {
+        return status == 0 || status == HALT_STATUS || status == RESTART_STATUS;
+    }
+
     /**
      * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
      * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
