@@ -97,6 +97,17 @@ jobs:
           build/host/queuewaiterstest
       - name: SurfaceFlinger timestamp tests
         run: python3 -m unittest discover -s gpu/perf
+      - name: Guest BLE transport and permission lifecycle
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only tests/host/bluetooth_acl_test.cpp
+          python3 tests/android/test_bluetooth_link.py
+          python3 tests/android/test_gatt_link.py
+          mkdir -p build/host/java-classes
+          for cls in AttRead AttWrite BluetoothReports; do
+            javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+              "app/src/dev/idroid/panel/${cls}.java" "tests/android/${cls}Test.java"
+            java -cp build/host/java-classes "dev.idroid.panel.${cls}Test"
+          done
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes
