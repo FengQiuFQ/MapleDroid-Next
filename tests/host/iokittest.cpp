@@ -336,6 +336,28 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+
+  // One size word, hand, then one child per slot. Each element has a 28-byte header
+  // and a 160-byte digitizer event with an unaligned double at offset 64.
+  auto pressure = [&](uint32_t word, uint32_t phase, unsigned child) {
+    Input in{.kind = Input::kTouch, .source = 1, .b = phase, .x = .5f, .y = .5f};
+    hostlink::decode_contact(in, word);
+    uint32_t before = touch[2];
+    hostlink::deliver_input(in);
+    uint32_t pos = before + 4 + (1 + child) * (28 + 160) + 28 + 64;
+    if (touch[2] < pos + sizeof(double)) return -1.0;
+    double value;
+    memcpy(&value, reinterpret_cast<const char*>(touch + 3) + pos, sizeof value);
+    return value;
+  };
+  expect("stylus pressure down", pressure(0x50ffff00, 0, 0) == 1, 1);
+  expect("second finger preserves pen", pressure(1, 0, 0) == 1, 1);
+  expect("finger has no pressure", pressure(1, 2, 1) == 0, 1);
+  double half = pressure(0x50800000, 1, 0);
+  expect("pressure changes without motion", half > .5 && half < .501, 1);
+  expect("cancel clears pressure", pressure(0x50ffff00, 3, 0) == 0, 1);
+  expect("new finger reuses pen slot", pressure(0, 0, 0) == 0, 1);
+  send(Input::kTouch, 1, 0, 2);
 }
 
 int main() {

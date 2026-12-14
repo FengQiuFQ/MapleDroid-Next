@@ -17,7 +17,9 @@
 //     a client that connects.
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
-//     f32 y (0..1 across the panel, origin top left);
+//     f32 y (0..1 across the panel, origin top left). A pressure contact encodes finger
+//     as 0x50 in bits 31..24, normalized tip pressure in bits 23..8 and slot in bits 7..0.
+//     Legacy readers discard these out-of-range slots. Ordinary fingers stay unchanged;
 //   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
 //   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
@@ -95,10 +97,18 @@ struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags
-  float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
+  float x, y, z;  // touch: x, y, pressure; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
   uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
+inline void decode_contact(Input& in, uint32_t word) {
+  in.a = word;
+  in.z = 0;
+  if (in.kind == Input::kTouch && word >> 24 == 0x50) {
+    in.a = word & 0xff;
+    in.z = ((word >> 8) & 0xffff) / 65535.f;
+  }
+}
 using InputSink = void (*)(const Input&);
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.

@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="pad_pen">手写笔压感</string>
+    <string name="pad_pen_detail">实验功能。将笔压附加到触控事件，需要配套内核。暂不支持悬停或 Pencil 配对。</string>
+</resources>

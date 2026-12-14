@@ -104,7 +104,7 @@ void* touch_main(void* arg) {
     in.source = fd;
     if (magic == kTouchMagic || magic == kTrackpadMagic) {
       in.kind = magic == kTouchMagic ? Input::kTouch : Input::kTrackpad;
-      in.a = w[0];
+      decode_contact(in, w[0]);
       in.b = w[1];
       memcpy(&in.x, &w[2], 4);
       memcpy(&in.y, &w[3], 4);

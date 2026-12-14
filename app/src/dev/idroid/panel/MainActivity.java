@@ -427,6 +427,7 @@ public final class MainActivity extends Activity {
 
     static final String PIP = "picture-in-picture";
     private boolean resumed;
+    private final WindowBrightness.Ambient ambient = new WindowBrightness.Ambient();
 
     static boolean hasPip(android.content.Context c) {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
@@ -485,6 +486,8 @@ public final class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (panel == null) return;
+        if (small) ambient.stop(this);
+        else if (resumed) ambient.start(this);
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
@@ -522,13 +525,14 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
-        WindowBrightness.apply(this);
+        if (!isInPictureInPictureMode()) ambient.start(this);
         applyImmersiveMode();
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        ambient.stop(this);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -572,7 +576,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
-            WindowBrightness.apply(this);
+            if (resumed && !isInPictureInPictureMode()) ambient.start(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();

@@ -1396,6 +1396,19 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
+  } else if (level == IPPROTO_IP && opt >= 9 && opt <= 13) {
+    // Darwin netinet/in.h. Pass only address-based requests, never Linux's
+    // extended ip_mreqn with a host interface index.
+    static_assert(sizeof(ip_mreq) == 8);
+    if (get && opt >= 12) return Sys::fail(d::ENOPROTOOPT_);
+    if (!get) {
+      if (opt == 9 && a[4] != sizeof(in_addr)) return Sys::fail(d::EINVAL_);
+      if ((opt == 10 || opt == 11) && a[4] != 1 && a[4] != sizeof(int)) return Sys::fail(d::EINVAL_);
+      if (opt >= 12 && a[4] != sizeof(ip_mreq)) return Sys::fail(d::EINVAL_);
+    }
+    constexpr int multicast[] = {IP_MULTICAST_IF, IP_MULTICAST_TTL, IP_MULTICAST_LOOP,
+                                 IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP};
+    opt = multicast[opt - 9];
   } else if (level == IPPROTO_TCP && opt == 1) {
     opt = TCP_NODELAY;
   } else if (level == IPPROTO_IPV6 && opt == 27) {

@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="pad_pen">Stylus pressure</string>
+    <string name="pad_pen_detail">Experimental. Send pressure with touch contacts. Requires a matching kernel. No hover or Pencil pairing.</string>
+</resources>
