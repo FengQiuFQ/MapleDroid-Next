@@ -96,6 +96,7 @@
 
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "surface_writes.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -434,7 +435,7 @@ struct SurfaceBlock {
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
   bool syncing = false;                 // a CPU lock of it is making its pages current
   bool written = false;                 // a command buffer wrote it since the pages were last made current
-  std::vector<std::pair<uint64_t, uint64_t>> writes;  // (queue, seqno) of the buffers that write it, not retired
+  SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
 
 // A shared event's port, by its name: what the kext keeps of one (RgfxPortName), and the
@@ -1979,18 +1980,16 @@ class Host {
           auto it = surfaces_.find(static_cast<uint32_t>(pair[1]));
           if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
           it->second.written = true;
-          it->second.writes.emplace_back(words[0], words[1]);
+          surface_writes_.add(it->second.writes, words[0], words[1]);
         }
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(surface_lock_);
-        for (auto& [id, b] : surfaces_)
-          b.writes.erase(std::remove_if(b.writes.begin(), b.writes.end(),
-                                        [&](const auto& w) { return w.first == in[0] && w.second <= in[1]; }),
-                         b.writes.end());
-        surface_changed_.notify_all();
+        // No surface lifetime or sync state changed. Writer waits watch queue
+        // completion under lock_, not this bookkeeping under surface_lock_.
+        surface_writes_.retire(in[0], in[1]);
         return kIOReturnSuccess;
       }
       default:
@@ -2718,6 +2717,7 @@ class Host {
         hold.lock();
       }
       // (One not answered may be the device's yet: its block is not given out again.)
+      surface_writes_.forget(b.writes);
       surfaces_.erase(surface);
       surface_changed_.notify_all();
       return r == kIOReturnSuccess ? kIOReturnUnsupported : r;
@@ -2788,6 +2788,7 @@ class Host {
       say("surface %u: the release of its block at %#llx was answered %u; it stays held", surface,
           (unsigned long long)offset, status_of(reply));
     }
+    surface_writes_.forget(b.writes);
     surfaces_.erase(surface);
     surface_changed_.notify_all();
     return kIOReturnSuccess;
@@ -2885,11 +2886,7 @@ class Host {
       if (result == kIOReturnSuccess) {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
-        now.writes.erase(std::remove_if(now.writes.begin(), now.writes.end(),
-                                        [&](const auto& w) {
-                                          return std::find(writes.begin(), writes.end(), w) != writes.end();
-                                        }),
-                         now.writes.end());
+        surface_writes_.downloaded(now.writes, writes);
         if (!read_only) store64(region_ + now.offset + kSurfaceGenAt, ++now.cpu_gen);
       } else if (written) {
         now.written = true;
@@ -3264,6 +3261,7 @@ class Host {
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
+  SurfaceWrites surface_writes_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;

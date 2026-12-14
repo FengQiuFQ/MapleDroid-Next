@@ -85,6 +85,10 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: GPU surface retirement
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/surfacewritestest.cpp -o build/host/surfacewritestest
+          build/host/surfacewritestest
       - name: SurfaceFlinger timestamp tests
         run: python3 -m unittest discover -s gpu/perf
       - name: Java unit tests
