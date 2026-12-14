@@ -2,4 +2,6 @@
 <resources>
     <string name="panel_brightness">iDroid brightness</string>
     <string name="panel_brightness_follow">Follow system brightness</string>
+    <string name="panel_ambient">Ambient light</string>
+    <string name="panel_ambient_detail">Adjust the guest window using the light sensor. The settings above apply when no reading is available.</string>
 </resources>

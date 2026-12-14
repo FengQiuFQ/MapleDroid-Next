@@ -91,6 +91,9 @@ jobs:
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/AmbientLevel.java tests/android/AmbientLevelTest.java
+          java -cp build/host/java-classes dev.idroid.panel.AmbientLevelTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
           java -cp build/host/java-classes dev.idroid.panel.PhoneDisplayTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \

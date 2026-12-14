@@ -3,6 +3,10 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.SeekBar;
@@ -35,6 +39,53 @@ final class WindowBrightness {
     static void apply(Activity a) {
         SharedPreferences p = prefs(a);
         set(a.getWindow(), followsSystem(p) ? -1 : p.getInt(KEY, 50));
+    }
+
+    static final String AMBIENT = "panelAmbient";
+
+    // One listener per foreground panel. The existing policy is the fallback until
+    // the first valid sample arrives, including on devices with no light sensor.
+    static final class Ambient implements SensorEventListener {
+        private SensorManager manager;
+        private Window window;
+        private int level = -1;
+
+        void start(Activity a) {
+            if (!prefs(a).getBoolean(AMBIENT, false)) {
+                stop(a);
+                return;
+            }
+            if (manager != null) return;
+            apply(a);
+            SensorManager sensors = a.getSystemService(SensorManager.class);
+            Sensor light = sensors == null ? null : sensors.getDefaultSensor(Sensor.TYPE_LIGHT);
+            if (light == null) return;
+            try {
+                if (sensors.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL)) {
+                    manager = sensors;
+                    window = a.getWindow();
+                }
+            } catch (SecurityException ignored) { /* Device policy may restrict sensors. */ }
+        }
+
+        void stop(Activity a) {
+            if (manager != null) manager.unregisterListener(this);
+            manager = null;
+            window = null;
+            level = -1;
+            if (a.isInPictureInPictureMode()) set(a.getWindow(), -1);
+            else apply(a);
+        }
+
+        @Override public void onSensorChanged(SensorEvent event) {
+            if (window == null || event.values.length == 0) return;
+            int next = AmbientLevel.next(event.values[0], level);
+            if (next == level) return;
+            level = next;
+            set(window, level);
+        }
+
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     }
 
     static Switch controls(Activity a, Window overlay, SeekBar bar) {
