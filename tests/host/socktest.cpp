@@ -27,6 +27,7 @@
 
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
+#include "../../kernel/darwin.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/network_route.h"
 #include "../../kernel/path.h"
@@ -366,11 +367,79 @@ static void multicast_options() {
   close(static_cast<int>(fd));
 }
 
+// A wildcard mDNS receiver needs the datagram's destination and incoming
+// interface separately from its peer. Exercise recvmsg on loopback only.
+static void ipv4_metadata() {
+  auto sock = call(B_socket, {2, SOCK_DGRAM, 0});
+  check("IPv4 metadata socket", !sock.err);
+  if (sock.err) return;
+  const uint64_t fd = sock.v0;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof addr;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&addr), size) ||
+      getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size)) {
+    check("IPv4 metadata bind", false);
+    close(fd);
+    return;
+  }
+  auto enable = [&](uint64_t opt, int on) {
+    *P<int>(kData) = on;
+    if (call(B_setsockopt, {fd, 0, opt, G(kData), 4}).err) return false;
+    *P<uint32_t>(kLen) = 4;
+    *P<int>(kData) = -1;
+    return !call(B_getsockopt, {fd, 0, opt, G(kData), G(kLen)}).err &&
+           *P<uint32_t>(kLen) == 4 && *P<int>(kData) == on;
+  };
+  auto receive = [&](bool dst, bool iface, uint32_t room = 48, uint32_t flags = 0) {
+    struct Header {  // Darwin arm64 msghdr
+      uint64_t name;
+      uint32_t name_len;
+      iovec* iov;
+      int32_t count;
+      uint64_t control;
+      uint32_t control_len, flags;
+    };
+    auto& msg = *P<Header>(kAddr);
+    *P<iovec>(kPeer) = {gmem + kLen, 1};
+    msg = {0, 0, P<iovec>(kPeer), 1, G(kData), room, 0};
+    memset(gmem + kData, 0xa5, 49);
+    if (sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(&addr), size) != 1) return false;
+    auto result = call(B_recvmsg, {fd, G(kAddr), 0x80});  // MSG_DONTWAIT
+    if (result.err || result.v0 != 1 || gmem[kLen] != 'x' || gmem[kData + room] != 0xa5) return false;
+    if (msg.flags != flags || msg.control_len != (dst ? 16u : 0u) + (iface ? 32u : 0u)) return false;
+    for (uint32_t at = 0; at < msg.control_len;) {
+      auto* c = P<uint32_t>(kData + at);
+      auto* p = gmem + kData + at + 12;
+      if (c[1] != 0 || c[0] > msg.control_len - at) return false;
+      if (dst && c[2] == 7 && c[0] == 16 && !memcmp(p, &addr.sin_addr, 4)) dst = false;
+      else if (iface && c[2] == 20 && c[0] == 32 && p[0] == 20 && p[1] == 18 && p[2] == 1 &&
+               !p[3] && p[4] == 0x18 && p[5] == 3 && !memcmp(p + 8, "lo0", 3)) iface = false;
+      else return false;
+      at += c[0];
+    }
+    return !dst && !iface;
+  };
+  check("IPv4 metadata opt-in", receive(false, false));
+  check("IP_RECVIF", enable(20, 1) && receive(false, true, 32));
+  check("IP_RECVDSTADDR and IP_RECVIF", enable(7, 1) && receive(true, true));
+  constexpr uint32_t ctrunc = 0x20;  // Darwin MSG_CTRUNC
+  check("IPv4 destination still fits", receive(true, false, 16, ctrunc));
+  check("IPv4 metadata truncated", receive(false, false, 15, ctrunc) && receive(false, false, 0, ctrunc));
+  check("IP_RECVDSTADDR alone", enable(20, 0) && receive(true, false, 16));
+  check("IPv4 metadata off", enable(7, 0) && receive(false, false));
+  check("IPv4 metadata requires int", call(B_setsockopt, {fd, 0, 7, G(kData), 1}).err == darwin::EINVAL_ &&
+                                      call(B_setsockopt, {fd, 0, 20, G(kData), 8}).err == darwin::EINVAL_);
+  close(fd);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   necp_monitor();
   multicast_options();
+  ipv4_metadata();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
