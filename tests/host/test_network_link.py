@@ -406,6 +406,14 @@ public class Replay {
         NetworkLink.panel(null);
         expect("paused", 0x076d, "via gateway");
         if (listener != null) throw new AssertionError("background");
+        // The iPad panel may resume before boot switches the route writer.
+        Kernel.dir = v4.getParent().resolve("pad").toFile();
+        NetworkLink.panel(context);
+        if (listener != null) throw new AssertionError("iPad resumed the old phone listener");
+        retired.onServiceStateChanged(registered);
+        expect("pad-before-boot", 0x076d, "via gateway");
+        NetworkLink.panel(null);
+        Kernel.dir = v4.getParent().toFile();
         android.os.Build.VERSION.SDK_INT = 32;
         NetworkLink.panel(context);
         if (listener != null) throw new AssertionError("old Android");

@@ -52,7 +52,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // Only the phone uses files/ directly. Never watch across a home switch.
     private void syncRegistration() {
         if (Build.VERSION.SDK_INT >= 33 && panelApp != null && cellRoute != null &&
-                current == this && file.getParentFile().equals(panelApp.getFilesDir())) {
+                current == this && file.getParentFile().equals(panelApp.getFilesDir()) &&
+                file.getParentFile().equals(Kernel.home(panelApp))) {
             if (registration == null)
                 registration = new PacketRegistration(panelApp, this::publishRegistration);
             registration.refresh();
