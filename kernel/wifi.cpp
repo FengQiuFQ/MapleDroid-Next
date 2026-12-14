@@ -715,6 +715,11 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
         shm::Hold hold(g_shared->lock);
         if (g_shared->guest_off || (g_shared->has_report && !g_shared->report.powered))
           return Sys::fail(cache ? d::ENOENT_ : d::EIO_);
+        // A power cycle can finish while the snapshot is read outside this lock.
+        if (cache && epoch != g_shared->radio_epoch.load(std::memory_order_relaxed)) {
+          begin = true;
+          return Sys::fail(d::ENOENT_);
+        }
         auto& scan = cache ? ui : g_shared->scan;
         bool& first = cache ? begin : g_shared->current_pending;
         if (first) {
