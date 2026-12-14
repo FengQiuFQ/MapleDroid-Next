@@ -36,14 +36,60 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private LinkProperties properties;
     private int pathFlags;
     private byte[] wifiRoute;
+    private byte[] cellRoute;
+    private PacketRegistration registration;
 
     private NetworkLink(File home) {
         file = new File(home, "network-v4");
     }
 
-    static synchronized void mdnsPanel(Context panel) {
+    static synchronized void panel(Context panel) {
         panelApp = panel == null ? null : panel.getApplicationContext();
         syncMdns();
+        if (current != null) current.refreshRegistration();
+    }
+
+    // Only the phone uses files/ directly. Never watch across a home switch.
+    private void syncRegistration() {
+        if (Build.VERSION.SDK_INT >= 33 && panelApp != null && cellRoute != null &&
+                current == this && file.getParentFile().equals(panelApp.getFilesDir())) {
+            if (registration == null)
+                registration = new PacketRegistration(panelApp, this::publishRegistration);
+            registration.refresh();
+        } else if (registration != null) {
+            registration.close();
+            registration = null;
+        }
+    }
+
+    private void refreshRegistration() {
+        syncRegistration();
+        publishRegistration();
+    }
+
+    // NECP compares all 16 bytes. Bit 7 of the last, big-endian word
+    // means affirmative PS/WWAN evidence, not internet reachability.
+    private byte[] withRegistration() {
+        boolean confirmed = registration != null && registration.confirmed();
+        if (cellRoute == null || confirmed == ((cellRoute[15] & 0x80) != 0)) return cellRoute;
+        byte[] next = cellRoute.clone();
+        for (int i = 15; i < next.length; i += 16) next[i] ^= 0x80;
+        return next;
+    }
+
+    private void publishRegistration() {
+        byte[] next = withRegistration();
+        if (next == cellRoute) return;
+        // Only update the last successful cellular route. No DNS or Wi-Fi writes.
+        File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        try {
+            Files.write(tmp.toPath(), next);
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            cellRoute = next;
+        } catch (IOException e) {
+            tmp.delete();
+            Log.w("iDroid", "Cannot refresh packet registration", e);
+        }
     }
 
     // All calls under NetworkLink.class. A new default first clears the old
@@ -63,8 +109,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
         NetworkLink next = new NetworkLink(home);
         try {
-            if (current != null) cm.unregisterNetworkCallback(current);
-            current = null;
+            if (current != null) {
+                cm.unregisterNetworkCallback(current);
+                NetworkLink previous = current;
+                current = null;
+                previous.refreshRegistration();
+            }
             syncMdns();
             // Register first so a switch during boot is delivered after this snapshot.
             cm.registerDefaultNetworkCallback(next);
@@ -100,7 +150,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         synchronized (NetworkLink.class) {
             if (current != this || !network.equals(active)) return;
             int updated = flags(caps);
-            if (pathFlags == updated) return;  // e.g. signal strength alone
+            if (pathFlags == updated) {
+                refreshRegistration();  // a data SIM change can preserve all flags
+                return;
+            }
             pathFlags = updated;
             if (properties != null) write();
         }
@@ -152,6 +205,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private void write() {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         boolean wifi = false;
+        boolean cellular = false;
         try {
             ByteArrayOutputStream routes = new ByteArrayOutputStream();
             try (DataOutputStream out = new DataOutputStream(routes)) {
@@ -167,8 +221,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
-                        // Default route, known Wi-Fi only (no VPN or mixed transports).
+                        // A known default with a single transport (not VPN or mixed).
                         if ((flags & 31) == 7) wifi = true;
+                        if ((flags & 31) == 13) cellular = true;
                         out.write(a.getAddress().getAddress());
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
@@ -178,6 +233,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
             }
             byte[] records = routes.toByteArray();
+            cellRoute = cellular ? records : null;
+            syncRegistration();
+            if (cellular) {
+                cellRoute = withRegistration();
+                records = cellRoute;
+            }
             Files.write(tmp.toPath(), records);
             // Install DNS and arm the observer before the route rename wakes the guest.
             writeDns(properties);
@@ -192,6 +253,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
             WifiLink.refresh();
         } catch (IOException e) {
+            cellRoute = null;
+            syncRegistration();
             wifiRoute = null;
             syncMdns();
             tmp.delete();

@@ -5,7 +5,11 @@
 namespace idroid::trap {
 // NetworkLink writes one network-v4 record per IPv4 address. The low bit is
 // the original default-route flag. Bits 1..4 and the high 24 bits (ifindex)
-// follow tiann/iDroid #1685. Only a matching record can describe this path.
+// follow tiann/iDroid #1685. Bit 7 records affirmative PS/WWAN registration
+// on the active data subscription. Its loss or recovery changes equality
+// (NECP interface generation), never routing, cost or transport. A clear
+// bit includes unavailable observations and legacy publishers.
+// Only a matching record can describe this path.
 struct NetworkRoute {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   uint32_t flags = 0;  // host byte order

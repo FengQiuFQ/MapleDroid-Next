@@ -276,6 +276,16 @@ static void necp_monitor() {
   check("cellular carries data with the Wi-Fi bridge enabled", trap::network_route().media(true) == 0x20);
   check("NECP repeat mobile snapshot stays quiet", publish_route(true, ip, mobile) &&
         !readable(first) && !readable(second));
+  constexpr uint32_t registered = mobile | 0x80;
+  check("NECP PS confirmation changes generation, not transport or cost",
+        change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
+  check("NECP repeated PS confirmation stays quiet",
+        publish_route(true, ip, registered) && !readable(first) && !readable(second));
+  check("NECP PS withdrawal leaves the same live route satisfied",
+        change(mobile, true, 0, &after) && after != before && details(first, 5, 0x1401, after));
+  check("NECP PS recovery at unchanged address and index wakes all clients",
+        change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
+  check("NECP reset observation", change(mobile, true));
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
   check("NECP host index alone changes", change(0x082d, true));
   check("NECP flags without default do not satisfy", change(0x082c, false) && details(first, 5, 0));

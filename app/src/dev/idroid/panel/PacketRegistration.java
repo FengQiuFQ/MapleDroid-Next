@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.content.Context;
+import android.telephony.AccessNetworkConstants;
+import android.telephony.NetworkRegistrationInfo;
+import android.telephony.ServiceState;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
+
+/** Android 13+, foreground phone on a cellular default. Serialized with NetworkLink callbacks.
+ * The active data subscription is a local binding only, never part of the route record. */
+final class PacketRegistration {
+    private final Context app;
+    private final Runnable changed;
+    private Watch watch;
+    private boolean confirmed;
+
+    PacketRegistration(Context app, Runnable changed) {
+        this.app = app;
+        this.changed = changed;
+    }
+
+    boolean confirmed() { return confirmed; }
+
+    void refresh() {
+        try {
+            int id = SubscriptionManager.getActiveDataSubscriptionId();
+            if (watch != null && watch.id == id) return;
+            close();
+            if (!SubscriptionManager.isUsableSubscriptionId(id)) return;
+            TelephonyManager tm = app.getSystemService(TelephonyManager.class);
+            if (tm == null) return;
+            watch = new Watch(id, tm.createForSubscriptionId(id));
+            watch.manager.registerTelephonyCallback(TelephonyManager.INCLUDE_LOCATION_DATA_NONE,
+                    app.getMainExecutor(), watch);
+        } catch (RuntimeException unavailable) {
+            close();
+        }
+    }
+
+    void close() {
+        Watch old = watch;
+        watch = null;
+        confirmed = false;
+        if (old == null) return;
+        try { old.manager.unregisterTelephonyCallback(old); }
+        catch (RuntimeException unavailable) { /* Retired callbacks are ignored. */ }
+    }
+
+    private static boolean registered(ServiceState state) {
+        if (state == null) return false;
+        NetworkRegistrationInfo ps = null;
+        for (NetworkRegistrationInfo info : state.getNetworkRegistrationInfoList()) {
+            if ((info.getDomain() & NetworkRegistrationInfo.DOMAIN_PS) == 0 ||
+                    info.getTransportType() != AccessNetworkConstants.TRANSPORT_TYPE_WWAN) continue;
+            if (ps != null) return false;  // ambiguous, even if the entries agree
+            ps = info;
+        }
+        return ps != null && ps.isNetworkRegistered();
+    }
+
+    private final class Watch extends TelephonyCallback implements TelephonyCallback.ServiceStateListener {
+        final int id;
+        final TelephonyManager manager;
+
+        Watch(int id, TelephonyManager manager) {
+            this.id = id;
+            this.manager = manager;
+        }
+
+        @Override public void onServiceStateChanged(ServiceState state) {
+            synchronized (NetworkLink.class) {
+                if (watch != this) return;
+                refresh();  // The active data SIM can change before the route callback.
+                if (watch == this) {
+                    try { confirmed = registered(state); }
+                    catch (RuntimeException unavailable) { confirmed = false; }
+                }
+                // Deduplicate against the last successful publication, not the
+                // last callback: an interrupted atomic rename can be retried.
+                changed.run();
+            }
+        }
+    }
+}
