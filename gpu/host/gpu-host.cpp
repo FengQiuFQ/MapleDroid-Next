@@ -990,7 +990,7 @@ class Host {
             // A control reply has one owner. Block releases also use other
             // replies as progress signals to recheck the displayed surface.
             it->second.changed.notify_one();
-            releases_changed_.notify_all();
+            replies_changed_.notify_all();
           }
         }
         arm_control();
@@ -1109,7 +1109,7 @@ class Host {
     // The map keeps the node stable across other posts, including in gone().
     auto pending = waiters_.find(seqno);
     Waiter& w = pending->second;
-    auto& changed = w.sent_type == RGFX_CMD_BLOCK_RELEASE ? releases_changed_ : w.changed;
+    auto& changed = w.sent_type == RGFX_CMD_BLOCK_RELEASE ? replies_changed_ : w.changed;
     while (!w.done) {
       changed.wait_for(hold, std::chrono::milliseconds(200));
       if (w.done) break;
@@ -1288,7 +1288,7 @@ class Host {
         closer = true;
         c->wakes_changed.notify_all();
         for (auto& entry : waiters_) entry.second.changed.notify_one();
-        releases_changed_.notify_all();
+        replies_changed_.notify_all();
         // Its calls in flight leave first: each sees the close at its next look.
         c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
       }
@@ -3241,7 +3241,7 @@ class Host {
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
 
   std::mutex lock_;  // all below, and every Client
-  std::condition_variable releases_changed_;  // block releases waiting for display progress
+  std::condition_variable replies_changed_;  // waiters_
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
