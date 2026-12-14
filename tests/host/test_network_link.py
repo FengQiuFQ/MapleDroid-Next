@@ -405,8 +405,35 @@ public class Replay {
         if (listener != null) throw new AssertionError("old Android");
         android.os.Build.VERSION.SDK_INT = 33;
         NetworkLink.panel(context);
+        listener.onServiceStateChanged(registered);
+        expect("before-pause-fault", 0x07ed, "via gateway");
+        // Cleanup removes this obstacle. Pause is the last callback: there
+        // need not be a second panel or telephony event to retry withdrawal.
+        Files.createDirectory(blocked);
+        NetworkLink.panel(null);
+        expect("pause-retried", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("listener survived pause fault");
+
+        // A nonempty directory keeps staging unavailable. Preserve the last
+        // complete route; on recovery retire its bit before any new sample.
+        NetworkLink.panel(context);
+        retired = listener;
+        retired.onServiceStateChanged(registered);
+        Files.createDirectory(blocked);
+        Path busy = Files.createFile(blocked.resolve("busy"));
+        NetworkLink.panel(null);
+        if (listener != null || !Files.exists(busy)) throw new AssertionError("persistent pause fault");
+        expect("blocked-last-publication", 0x07ed, "via gateway");
+        Files.delete(busy);
+        Files.delete(blocked);
+        NetworkLink.panel(context);
+        retired.onServiceStateChanged(registered);
+        expect("pause-recovered", 0x076d, "via gateway");
+        if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
+            throw new AssertionError("pause fault touched DNS or Wi-Fi");
         retired = listener;
         listener.onServiceStateChanged(registered);
+        expect("fresh-after-recovery", 0x07ed, "via gateway");
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
         vpn.vpn = true;
         cb.onCapabilitiesChanged(network, vpn);

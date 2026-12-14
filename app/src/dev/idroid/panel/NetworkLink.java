@@ -82,13 +82,21 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (next == cellRoute) return;
         // Only update the last successful cellular route. No DNS or Wi-Fi writes.
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
-        try {
-            Files.write(tmp.toPath(), next);
-            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
-            cellRoute = next;
-        } catch (IOException e) {
-            tmp.delete();
-            Log.w("iDroid", "Cannot refresh packet registration", e);
+        // A withdrawal can be the last event before the listener is gone.
+        // Retry once if cleanup cleared the obstacle. A persistent failure
+        // must leave cellRoute at the last publication for the next refresh.
+        boolean withdrawing = (next[15] & 0x80) == 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                Files.write(tmp.toPath(), next);
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                cellRoute = next;
+                return;
+            } catch (IOException e) {
+                if (tmp.delete() && withdrawing && attempt == 0) continue;
+                Log.w("iDroid", "Cannot refresh packet registration", e);
+                return;
+            }
         }
     }
 
