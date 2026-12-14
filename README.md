@@ -1,7 +1,11 @@
 <h1 align="center">MapleDroid-Next</h1>
 
-<p align="center"><b>让 iOS 应用在 Android 上跑得更快，用得更顺。</b><br>
-High-performance iOS on ARM64 Android · Adreno graphics · Low-latency input · App compatibility</p>
+<p align="center"><strong>打开 Next，进入 iOS。切回桌面，还是你的 Android。</strong></p>
+
+<p align="center">
+  <b>无需 Root · 无需刷机 · 不替换 Android 系统</b><br>
+  Run iOS locally on your Android phone. No root. No flashing.
+</p>
 
 <p align="center">
   <a href="https://github.com/FengQiuFQ/MapleDroid-Next/actions/workflows/next-gate.yml"><img alt="Next checks" src="https://github.com/FengQiuFQ/MapleDroid-Next/actions/workflows/next-gate.yml/badge.svg?branch=Maple-iDroid-Next"></a>
@@ -17,11 +21,35 @@ High-performance iOS on ARM64 Android · Adreno graphics · Low-latency input ·
   <a href="https://github.com/FengQiuFQ/MapleDroid-Next/discussions">讨论</a>
 </p>
 
-**MapleDroid-Next** 是面向 ARM64 Android 的高性能 iOS 运行环境。iOS 用户态代码直接在手机 CPU 上运行，`ikernel` 提供系统调用、Mach IPC 和 IOKit，Metal 通过 Vulkan 使用设备 GPU。日常以普通 Android 应用运行，无需刷机或 Root。
+在兼容的 ARM64 Android 手机上，像打开普通应用一样启动 **MapleDroid-Next**，就能进入 iOS。主屏幕、设置和应用都来自 iOS 本身，在手机上本地运行，无需云端串流。
 
-我们围绕三个实际体验做优化：**点开应用多久能用、滑动时每帧是否连贯、应用能否真正接入手机硬件**。首要验证平台是 vivo V2505A，搭载骁龙 SM8850 和 Adreno 840。
+## Next 的目标：像用 iPhone 一样自然
 
-## Next 的重点
+我们希望你在 Android 手机上也能这样使用 iOS：
+
+> 在「设置」里连上 Wi-Fi，从 **App Store** 下载一款剪辑应用。用「相机」拍一段视频，剪好后在「照片」里轻点「分享」，通过 **隔空投送（AirDrop）** 发给身边的 iPhone 或 Mac。
+
+**从拍摄到分享，全程留在熟悉的 iOS 界面里。** 这就是 Next 衡量兼容性的标准。
+
+**流畅要经得起每一次滑动。** 我们追求的是轻点图标就有响应，松手后列表自然减速，反向滑动时画面立刻跟手。我们在 120 Hz 屏幕上以原画质测试，逐帧检查滚动和应用切换时的停顿与跳步，也测量从轻点图标到内容真正可用的时间。
+
+## 今天能体验什么？
+
+| 功能 | 当前进度 |
+| --- | --- |
+| **Wi-Fi** | 已在实测手机上验证 iOS 设置中的真实网络扫描和状态显示。网络连接仍由 Android 管理。 |
+| **相机与照片** | 已验证取景、录像、保存和相册回放。正在降低[录像时的取景延迟](https://github.com/FengQiuFQ/MapleDroid-Next/issues/11)。 |
+| **蜂窝数据** | 关闭 Wi-Fi 后，iOS 已能通过手机流量解析域名、访问 HTTPS 网站。[原生状态栏、控制中心和设置中的蜂窝状态](https://github.com/FengQiuFQ/MapleDroid-Next/issues/9)仍在开发。 |
+| **定位与蓝牙** | 已接入 Android 前台定位，低功耗蓝牙仍在测试。正在验证 iOS 应用能否获得定位、发现和连接外设。 |
+| **App Store 与音乐** | 正在排查[商店内容加载与音乐联网问题](https://github.com/FengQiuFQ/MapleDroid-Next/issues/10)。商店浏览、登录、下载和首次打开应用将逐项验证。 |
+| **隔空投送与隔空播放** | [路线图](docs/maple-next/feature-matrix.md#sharing-and-hardware)：通过原生分享菜单与 iPhone、Mac 双向传文件，通过 AirPlay 把画面和声音投到电视。两项尚未实现。 |
+
+以上体验以 vivo V2505A 的实测为主，其他机型的表现取决于硬件、驱动和系统版本。查看[设备要求](KNOWN-ISSUES.md)与[完整功能进度](docs/maple-next/feature-matrix.md)。
+
+<details>
+<summary><b>Next 如何提升流畅度与兼容性？查看实现与真机数据</b></summary>
+
+iOS 用户态代码直接在手机 CPU 上运行，无需模拟 CPU 指令。`ikernel` 提供系统调用、Mach IPC 和 IOKit，Metal 通过 Vulkan 调用设备 GPU。下列性能数据来自搭载骁龙 SM8850 和 Adreno 840 的 vivo V2505A。
 
 | 方向 | 我们改了什么 | 如何验证 |
 | --- | --- | --- |
@@ -37,6 +65,8 @@ High-performance iOS on ARM64 Android · Adreno graphics · Low-latency input ·
 - **兼容性** · Wi-Fi 关闭时，客体已经通过蜂窝网络完成 DNS 解析和 HTTPS 访问。[原生蜂窝显示](https://github.com/FengQiuFQ/MapleDroid-Next/issues/9)、[商店下载及首次启动](https://github.com/FengQiuFQ/MapleDroid-Next/issues/10)、[录制时取景延迟](https://github.com/FengQiuFQ/MapleDroid-Next/issues/11) 分别跟踪。
 
 **目标是原画质持续流畅。** 在 120 Hz 面板上，桌面和设置以每秒 118–120 个有效新画面为目标，触控首动 ≤40 ms，连续运动 P99 ≤16.67 ms。我们同时记录超 50 ms 的画面停顿和 30 分钟持续使用表现。[完整目标](AGENTS.md#maple-idroid-next-maintenance) · [已测结果与复测条件](docs/maple-next/README.md#merged-build-comparison)
+
+</details>
 
 ## 使用与开发
 
