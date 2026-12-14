@@ -154,6 +154,10 @@ jobs:
 
       - name: APK
         run: |
+          # The integration branch is not tagged. Keep component checks and release versions intact.
+          if [[ "$GITHUB_BASE_REF" == Maple-iDroid-Next || "$GITHUB_REF" == refs/heads/Maple-iDroid-Next ]]; then
+            export VERSION_NAME="Maple-Next-$(git rev-parse --short=8 HEAD)"
+          fi
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
