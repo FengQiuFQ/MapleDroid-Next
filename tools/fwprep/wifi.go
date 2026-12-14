@@ -34,6 +34,10 @@ func wifiCmd(args []string) error {
 // State:/Network/Service/dev.idroid.en0/IPv4 as en0's primary IPv4 service.
 // On a first boot before iOS creates preferences.plist, this is a no-op.
 func syncWifiService(root string, enable bool) error {
+	return syncNetworkPreferences(root, enable, false)
+}
+
+func syncNetworkPreferences(root string, enable, bluetoothName bool) error {
 	path := filepath.Join(root, scPrefsRelPath)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -46,15 +50,34 @@ func syncWifiService(root string, enable bool) error {
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
 	}
+	changed := updateWifiService(doc, enable)
+	if bluetoothName && doc != nil && syncComputerName(root, doc) {
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", scPrefsRelPath, err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicMode(path, out, st.Mode().Perm())
+}
+
+func updateWifiService(doc map[string]any, enable bool) bool {
 	curSet, _ := doc["CurrentSet"].(string)
 	setID := strings.TrimPrefix(curSet, "/Sets/")
 	if setID == "" {
-		return nil
+		return false
 	}
 	sets, _ := doc["Sets"].(map[string]any)
 	set, _ := sets[setID].(map[string]any)
 	if set == nil {
-		return nil
+		return false
 	}
 
 	changed := false
@@ -174,16 +197,5 @@ func syncWifiService(root string, enable bool) error {
 		}
 	}
 
-	if !changed {
-		return nil
-	}
-	out, err := plist.Marshal(doc, plist.BinaryFormat)
-	if err != nil {
-		return fmt.Errorf("marshal %s: %w", scPrefsRelPath, err)
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomicMode(path, out, st.Mode().Perm())
+	return changed
 }
