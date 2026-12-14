@@ -1342,16 +1342,21 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   free_msg_storage(m);
 }
 
-uint32_t ready_port(uint32_t name, bool* bad) {
+// The IPC lock keeps the member list and every queue stable from lookup
+// through dequeue. If the chosen queue empties, only the suffix can be ready.
+uint32_t next_ready_member(const Port& set, uint32_t& next) {
+  while (next < set.nmembers) {
+    const uint32_t id = set.members[next++];
+    if (g->ports[id].head) return id;
+  }
+  return 0;
+}
+
+uint32_t ready_port(uint32_t name, bool* bad, uint32_t& next) {
   *bad = false;
   Entry* e = entry(name);
   if (!e) { *bad = true; return 0; }
-  if (e->pset) {
-    Port& s = g->ports[e->port];
-    for (uint32_t i = 0; i < s.nmembers; ++i)
-      if (g->ports[s.members[i]].head) return s.members[i];
-    return 0;
-  }
+  if (e->pset) return next_ready_member(g->ports[e->port], next);
   if (!e->recv) { *bad = true; return 0; }
   return g->ports[e->port].head ? e->port : 0;
 }
@@ -1373,7 +1378,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     {
       IpcHold h;
       bool bad;
-      uint32_t id = ready_port(name, &bad);
+      uint32_t next = 0;
+      uint32_t id = ready_port(name, &bad, next);
       if (bad) {
         if (out_more) *out_more = false;
         return MACH_RCV_INVALID_NAME;
@@ -1406,30 +1412,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
-          if (out_more) {
-            bool more = p.head != nullptr;
-            if (!more && e->pset) {
-              const Port& s = g->ports[e->port];
-              for (uint32_t i = 0; i < s.nmembers; ++i)
-                if (g->ports[s.members[i]].head) { more = true; break; }
-            }
-            *out_more = more;
-          }
+          if (out_more) *out_more = p.head || (e->pset && next_ready_member(waitp, next));
           destroy_msg(m);
           return MACH_RCV_TOO_LARGE;
         }
         p.head = m->next;
         if (!p.head) p.tail = nullptr;
         --p.count;
-        if (out_more) {
-          bool more = p.head != nullptr;
-          if (!more && e->pset) {
-            const Port& s = g->ports[e->port];
-            for (uint32_t i = 0; i < s.nmembers; ++i)
-              if (g->ports[s.members[i]].head) { more = true; break; }
-          }
-          *out_more = more;
-        }
+        if (out_more) *out_more = p.head || (e->pset && next_ready_member(waitp, next));
         meta = prepare_copyout_msg(m, id);
         *out_size = meta.size;
         got = m;
@@ -2799,7 +2789,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   IpcHold h;
   bool bad;
-  uint32_t id = ready_port(name, &bad);
+  uint32_t next = 0;
+  uint32_t id = ready_port(name, &bad, next);
   if (!id) return false;
   if (size) *size = msg_size(g->ports[id].head);
   if (member_name) {
