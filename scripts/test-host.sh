@@ -168,7 +168,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
     tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shareabletest
 fi
 # Interleave two event collectors deterministically during a Mach lookup.
-if [ "$TARGET" = local ]; then
+if [ "$TARGET" = local ] && [ ! -x build/host/keventservicetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/keventservicetest.cpp kernel/kevent.cpp -o build/host/keventservicetest
