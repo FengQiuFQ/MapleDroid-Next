@@ -574,9 +574,11 @@ int thread_resume_port(uint32_t port) {
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
-  constexpr uint32_t kWords = 68;  // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
-  if ((flavor != 6 && flavor != 1) || *count < head + kWords) {
+  if (flavor == 17 ? *count < kNeonWords
+                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
@@ -592,6 +594,25 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   }
   if (!uc) return 5;
   auto& m = uc->uc_mcontext;
+  if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
+    fpsimd_context* fp = find_fpsimd(m);
+    if (!fp && uc == &th->fast_uc) {
+      // A fast svc's frame carries no fpsimd record: entry.S saved the registers in fast_q
+      // and the status/control pair beside it.
+      memcpy(out, th->fast_q, sizeof th->fast_q);
+      out[128] = th->fast_fpsr;
+      out[129] = th->fast_fpcr;
+    } else if (!fp) {
+      return 5;
+    } else {
+      memcpy(out, fp->vregs, sizeof fp->vregs);
+      out[128] = fp->fpsr;
+      out[129] = fp->fpcr;
+    }
+    out[130] = out[131] = 0;
+    *count = 132;
+    return 0;
+  }
   // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags (NO_PTRAUTH: plain pointers)
   uint64_t st[34];
   for (int i = 0; i < 29; ++i) st[i] = m.regs[i];

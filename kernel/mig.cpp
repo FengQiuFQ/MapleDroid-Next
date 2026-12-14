@@ -1261,8 +1261,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      uint32_t reply[1 + 70] = {};
-      if (count > 70) count = 70;
+      uint32_t reply[1 + 132] = {};  // flavor 17 (ARM_NEON_STATE64) answers 132 words
+      if (count > 132) count = 132;
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));

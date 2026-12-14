@@ -54,6 +54,10 @@ struct ThreadHost {
   uint64_t restart_pstate;
   // Stable IPC key of this thread's kThread port (restores send rights without leaking ports).
   uint64_t thread_port_key;
+  // The FP/SIMD status and control registers at the last fast svc: entry.S saves them beside
+  // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
+  uint32_t fast_fpsr;
+  uint32_t fast_fpcr;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -64,6 +68,7 @@ static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
 static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
+static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
