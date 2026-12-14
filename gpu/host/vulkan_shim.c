@@ -15,7 +15,7 @@
 // nothing, the system's loader with the vendor's driver, as without --driver.
 //
 // Where IDROID_VULKAN_ADAPT is set (gpu-host --adapt), the loader's functions are answered
-// through vulkan_adapt.c, which shows a driver below Vulkan 1.3 to the runtime as a 1.3 one.
+// through vulkan_adapt.c, which shows a Vulkan 1.1 or 1.2 driver to the runtime as a 1.3 one.
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -93,7 +93,7 @@ static void open_loader(void) {
     if (loader) {
         fprintf(stderr, "libidroid_vulkan: the driver %s%s\n", dir, name);
     } else {
-        fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n", dir ? dir : "", name);
+        if (dir) fprintf(stderr, "libidroid_vulkan: no driver %s%s: the system's\n", dir, name);
         loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
     if (loader) target = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");

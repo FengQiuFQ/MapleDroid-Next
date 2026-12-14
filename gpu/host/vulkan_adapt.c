@@ -22,7 +22,7 @@
 //   one made for the question and destroyed.
 // - Shaders: SPIR-V of a version above 1.4 is given as 1.4 (VK_KHR_spirv_1_4), with the
 //   extensions its capabilities need declared, OpTerminateInvocation as OpKill, and workgroup
-//   variables without their zero initializer (Metal does not zero threadgroup memory).
+//   zero initialization through the native extension or a guarded store and barrier.
 //
 // - shaderInt64 on ARM's driver: Mali-G78's r38p0 does not report it, yet compiles and runs
 //   64-bit integer arithmetic, through 64-bit buffer device addresses too (a compute test of
@@ -1913,6 +1913,11 @@ static int verified_arm_int64_driver(const VkPhysicalDeviceProperties* props) {
            props->driverVersion == (38u << 22); /* r38p0 = 159383552 */
 }
 
+// The adapter relies on Vulkan 1.1 core queries. Leave newer APIs and other variants alone.
+static int adaptable_api(uint32_t api) {
+    return api >= VK_API_VERSION_1_1 && api < VK_API_VERSION_1_3;
+}
+
 static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     Physical* p = map_get(&physicals, H(pd));
     if (p) return p;
@@ -1925,7 +1930,7 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     in->EnumerateDeviceExtensionProperties(pd, NULL, &p->next, NULL);
     p->exts = calloc(p->next + 1, sizeof *p->exts);
     in->EnumerateDeviceExtensionProperties(pd, NULL, &p->next, p->exts);
-    p->adapted = enabled() && VK_API_VERSION_MINOR(p->api) < 3 && VK_API_VERSION_MAJOR(p->api) == 1;
+    p->adapted = enabled() && adaptable_api(p->api);
     if (p->adapted && verified_arm_int64_driver(&props)) {
         VkPhysicalDeviceFeatures f;
         PFN_vkGetPhysicalDeviceFeatures get =
@@ -2690,6 +2695,6 @@ static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const 
 PFN_vkGetInstanceProcAddr vulkan_adapt(PFN_vkGetInstanceProcAddr next) {
     if (!enabled() || !next) return next;
     next_gipa = next;
-    say("on: devices below Vulkan 1.3 are shown as 1.3");
+    say("on: Vulkan 1.1 and 1.2 devices are shown as 1.3");
     return GetInstanceProcAddr;
 }

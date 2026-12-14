@@ -3347,7 +3347,7 @@ static void exit_on_sigterm() {
 // open a device too, preload it (LD_PRELOAD), so they compile with the same driver.
 //
 // --adapt: the same shim, with or without --driver, answering through its Vulkan 1.3 adapter
-// (vulkan_adapt.c): a driver below 1.3 (Mali-G78's r38p0 on the Exynos 2100, 1.1) is shown
+// (vulkan_adapt.c): a 1.1 or 1.2 driver (Mali-G78's r38p0 on the Exynos 2100, 1.1) is shown
 // to the runtime as a 1.3 driver, with what 1.3 made core done through its extensions or by the
 // adapter.
 static bool use_driver(const char* dir, bool adapt) {
@@ -3439,7 +3439,7 @@ int main(int argc, char** argv) {
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
-            "  --adapt          through the same, a driver below Vulkan 1.3 shown as a 1.3 one\n"
+            "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return 2;

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]     (default: lib bundle host)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -172,6 +172,11 @@ logged() {
     }
 }
 
+shim_notices() {
+    echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
+    echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
+}
+
 # libidroid_vulkan.so (vulkan_shim.c, with vulkan_adapt.c) and libadrenotools' hooks, in
 # build/gpu/driver: what gpu-host --driver and --adapt load.
 build_shim() {
@@ -195,6 +200,10 @@ build_shim() {
         -Wl,--exclude-libs,ALL "$A/libadrenotools.a" "$A/lib/linkernsbypass/liblinkernsbypass.a" \
         -landroid -ldl -llog -static-libstdc++
     "$NDK_BIN/llvm-strip" -o "$D/libidroid_vulkan.so" "$A/libidroid_vulkan.so"
+    # Rebuilding just the shim must keep the licenses of an existing Mesa build.
+    if [ ! -f "$D/libvulkan_freedreno.so" ] && [ ! -f "$D/libvulkan_panfrost.so" ]; then
+        shim_notices > "$D/LICENSES.txt"
+    fi
 }
 
 build_driver() {
@@ -231,8 +240,7 @@ build_driver() {
             echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
             cat "$PANVK_NOTICES"; echo
         fi
-        echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
-        echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
+        shim_notices
     } > "$D/LICENSES.txt"
     echo "built $D"
 }
