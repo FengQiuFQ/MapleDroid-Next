@@ -10,9 +10,22 @@ branch. Keep `main` a fast-forward mirror of `tiann/iDroid:main`. Fetch and reco
 the upstream SHA before integrating. If the mirror diverges, preserve both histories
 and investigate. Merge upstream into Next, check for equivalent changes, and retire
 redundant patches without rewriting published history. Keep experiments separate.
-Send portable, independently tested changes upstream on focused `perf/*` branches.
+Keep Next performance work here. Send only separately approved portable fixes upstream.
 Preserve original authors, sign-offs, licenses and source commits. Check the GPU
 patch sequence after every sync. Keep local signing files and raw device data private.
+
+Claim a specific hot path, branch and test on the [Next board](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4#issuecomment-7703090995).
+Work in a separate checkout. When the source establishes redundant work, remove
+it and test the affected behavior without waiting for device access. Build,
+run a targeted regression, sign off the commit and open a focused Next draft.
+Record the before/after evidence or a concrete blocker. Continue with the next
+hot path; route cross-branch review to one owner rather than every developer.
+
+Mark the draft ready when the fix reproduces against the baseline, the relevant
+tests pass and dependencies are clear. State what still needs hardware. The
+integrator batches compatible changes for device testing and keeps separate
+same-base A/B builds for risky rendering or synchronization changes. Review
+readiness is not a claim of real-device improvement.
 
 Prioritize visible stalls during app launch, switching, notification animations and
 rapid scroll reversals on SM8850 / Adreno 840. Investigate CPU waits, memory pressure,
