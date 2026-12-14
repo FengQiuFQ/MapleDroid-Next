@@ -342,10 +342,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 Files.move(tmp.toPath(), dns.toPath(), StandardCopyOption.ATOMIC_MOVE);
                 return;
             } catch (IOException e) {
-                // A skipped write can leave a stale temporary entry. Retry only
-                // after cleanup; never keep the old servers on a failed change.
-                if (tmp.delete() && attempt == 0) continue;
+                // Withdraw the old servers before retrying: the new policy
+                // may forbid plaintext DNS even if publication is interrupted.
                 dns.delete();
+                if (tmp.delete() && attempt == 0) continue;
                 Log.w("iDroid", "Cannot update network-dns", e);
                 return;
             }
