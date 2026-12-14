@@ -300,6 +300,13 @@ jobs:
           (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
+      - name: GPU driver selection
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p build/gpu-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
+          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.NAME }}

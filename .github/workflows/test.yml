@@ -175,6 +175,7 @@ jobs:
             build/host/torchtest
             build/host/iokittest
             build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
 
   scripts:
