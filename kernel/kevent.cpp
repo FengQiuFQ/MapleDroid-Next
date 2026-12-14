@@ -1838,9 +1838,11 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     {
       KevHold h;
       int max = nevents < 64 ? nevents : 64;
+      // A Mach port lookup can drop g_lock. A signal during an empty scan
+      // must invalidate the futex wait just like a signal after the scan.
+      if (timeout_ns != 0) seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
       n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
       if (n == 0 && timeout_ns != 0) {
-        seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         g_kqs[kq].waiters.fetch_add(1, std::memory_order_relaxed);
         will_wait = true;
       }
