@@ -288,6 +288,39 @@ for test in ScrollPacingTest InstallHistoryTest PhoneDisplayTest NetworkReportTe
 done
 ```
 
+### CPU scheduling during a display gap
+
+Compare one change at a time against its parent. The slot cursor, panel
+reader, targeted GPU replies and capped hint session are separate commits.
+Use the same named-thread instrumentation on both sides for attribution.
+The panel receiver is named panel-input and GPU connection threads are
+gpu-channel. Identify the connection carrying each present by thread id.
+
+Capture one active 10-second interval per run with Android Perfetto. Start
+the gesture as capture begins. Keep raw traces local as they can contain
+process names from other apps. Use the Perfetto trace processor on the host.
+
+```sh
+mkdir -p build/gpu
+adb shell -T perfetto --txt -c - -o - <gpu/perf/cpu-gaps.pbtxt >build/gpu/cpu.perfetto-trace
+trace_processor -q gpu/perf/cpu-gaps.sql build/gpu/cpu.perfetto-trace >build/gpu/cpu-gaps.csv
+```
+
+Review the 20 longest gaps above 16.67 ms between display frames carrying
+the same panel layer. Exclude idle periods, thermal transitions, trace loss
+and mixed-rate samples. Compare with the SurfaceFlinger latency run from
+`gpu/perf/drag.sh`. FrameTimeline may omit native layers on some builds.
+An empty result is inconclusive. Check the layer name and scheduler events.
+
+Each row clips one matching thread to a gap. Compare `covered_ms` with
+`gap_ms` before interpreting a row. `running_ms` measures CPU execution.
+`ready_ms` counts runnable time awaiting a CPU, including preemption. The longest individual
+ready slice is shown separately in `max_ready_slice_ms`.
+`sleeping_ms` includes interruptible and uninterruptible sleep. Check the
+specific wakeup or fence before attributing it to the GPU. Threads overlap,
+so their totals cannot be added to obtain frame cost. Inspect the thread
+ids in the trace, especially when several processes use the same names.
+
 ## Next tests
 
 1. Separate input dispatch, first guest composition and texture creation during

@@ -587,6 +587,7 @@ class Host {
 
   // One connection, to its end.
   void serve(int fd) {
+    pthread_setname_np(pthread_self(), "gpu-channel");
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
@@ -811,10 +812,12 @@ class Host {
 
  private:
   struct Waiter {
+    Waiter(uint32_t expected, uint32_t sent) : type(expected), sent_type(sent) {}
     uint32_t type;
     std::vector<uint8_t> reply;
-    bool done;
-    uint32_t sent_type = 0;  // the message's, for the dump
+    bool done = false;
+    uint32_t sent_type;
+    std::condition_variable changed;
   };
 
   using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
@@ -973,8 +976,8 @@ class Host {
             std::lock_guard<std::mutex> hold(present_lock_);
             auto pending = copies_.find(h.seqno);
             if (pending != copies_.end()) {
-              pending->second = CopyState::kDrawn;
-              copy_changed_.notify_all();
+              pending->second.state = CopyState::kDrawn;
+              pending->second.changed.notify_one();
             }
             continue;
           }
@@ -984,6 +987,9 @@ class Host {
           if (it != waiters_.end() && it->second.type == h.type) {
             it->second.reply = std::move(bytes);
             it->second.done = true;
+            // A control reply has one owner. Block releases also use other
+            // replies as progress signals to recheck the displayed surface.
+            it->second.changed.notify_one();
             replies_changed_.notify_all();
           }
         }
@@ -1089,7 +1095,7 @@ class Host {
       produced_ += message.size();
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
-        waiters_[seqno] = Waiter{reply_type, {}, false, h.type};
+        waiters_.try_emplace(seqno, reply_type, h.type);
       }
       store64(ring0_submit() + kProducer, produced_);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1099,19 +1105,24 @@ class Host {
     if (reply_type == 0) return kIOReturnSuccess;
     std::unique_lock<std::mutex> hold(lock_);
     int32_t r = kIOReturnSuccess;
-    while (!waiters_[seqno].done) {
-      replies_changed_.wait_for(hold, std::chrono::milliseconds(200));
-      if (waiters_[seqno].done) break;
+    // Only this caller erases its node, under lock_ after the last wait.
+    // The map keeps the node stable across other posts, including in gone().
+    auto pending = waiters_.find(seqno);
+    Waiter& w = pending->second;
+    auto& changed = w.sent_type == RGFX_CMD_BLOCK_RELEASE ? replies_changed_ : w.changed;
+    while (!w.done) {
+      changed.wait_for(hold, std::chrono::milliseconds(200));
+      if (w.done) break;
       hold.unlock();  // (the caller's question may post)
       const bool is_gone = gone();
       hold.lock();
-      if (is_gone && !waiters_[seqno].done) {
+      if (is_gone && !w.done) {
         r = kIOReturnAborted;
         break;
       }
     }
-    if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
-    waiters_.erase(seqno);
+    if (r == kIOReturnSuccess && reply) *reply = std::move(w.reply);
+    waiters_.erase(pending);
     return r;
   }
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
@@ -1276,6 +1287,7 @@ class Host {
         c->closed = true;
         closer = true;
         c->wakes_changed.notify_all();
+        for (auto& entry : waiters_) entry.second.changed.notify_one();
         replies_changed_.notify_all();
         // Its calls in flight leave first: each sees the close at its next look.
         c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
@@ -3071,11 +3083,12 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
-    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
+    auto pending = copies_.try_emplace(seqno).first;
     display_out_->note_presented();
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
-                           [&] { return pending->second != CopyState::kPending; });
-    const CopyState state = pending->second;
+    auto& copy = pending->second;
+    copy.changed.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+                          [&] { return copy.state != CopyState::kPending; });
+    const CopyState state = copy.state;
     copies_.erase(pending);
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
     const bool drawn = state == CopyState::kDrawn;
@@ -3150,8 +3163,8 @@ class Host {
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
       if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kRefused;
-        copy_changed_.notify_all();
+        pending->second.state = CopyState::kRefused;
+        pending->second.changed.notify_one();
       }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
@@ -3275,8 +3288,11 @@ class Host {
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
-  std::condition_variable copy_changed_;
-  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
+  struct CopyWaiter {
+    CopyState state = CopyState::kPending;
+    std::condition_variable changed;
+  };
+  std::map<uint64_t, CopyWaiter> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;

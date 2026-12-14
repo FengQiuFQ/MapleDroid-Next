@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../kernel/entry_maps.h"
+#include "../../kernel/entry_slots.h"
 #include "../../kernel/maps_reader.h"
 #include "../../kernel/region_notes.h"
 
@@ -93,6 +94,50 @@ void test_reader() {
         same = same && plain(lines, w) == read_in_pieces(text, w, g, piece);
   }
   check(same, "the reader finds what sscanf of each line finds");
+}
+
+void test_entry_slots() {
+  struct Slot {
+    bool used;
+    int value;
+  };
+  constexpr int n = 4096;
+  Slot entries[n]{};
+  EntrySlots slots{};
+  bool same = true;
+  for (int i = 1; i < n; ++i)
+    if (slots.insert(entries, {true, i}) != i) same = false;
+  check(same && slots.insert(entries, {true, 0}) == -1 && !entries[0].used,
+        "entry slots: fill to capacity, reserving zero");
+
+  // Collection can free views before lower-numbered backings. A failed
+  // backing file creation also puts its just-allocated slot straight back.
+  for (int i : {n - 1, 65, 1, 64}) slots.release(entries, i);
+  same = true;
+  for (int i : {1, 64, 65, n - 1})
+    if (slots.insert(entries, {true, i}) != i) same = false;
+  slots.release(entries, n - 1);
+  check(same && slots.insert(entries, {true, n - 1}) == n - 1,
+        "entry slots: reclaim in lowest-id order and retry the last slot");
+
+  std::mt19937 random(71);
+  std::set<int> free;
+  same = true;
+  for (int step = 0; step < 50000; ++step) {
+    int i = 1 + random() % (n - 1);
+    if (random() % 2 && free.insert(i).second) {
+      slots.release(entries, i);
+    } else {
+      int want = free.empty() ? -1 : *free.begin();
+      int got = slots.insert(entries, {true, step});
+      if (got != want || (got > 0 && (!entries[got].used || entries[got].value != step))) {
+        same = false;
+        break;
+      }
+      if (want > 0) free.erase(want);
+    }
+  }
+  check(same && !entries[0].used, "entry slots: random reuse agrees with an ordered set");
 }
 
 void test_entry_maps() {
@@ -194,6 +239,7 @@ void test_threads() {
 int main() {
   printf("regiontest:\n");
   test_reader();
+  test_entry_slots();
   test_entry_maps();
   test_notes();
   test_threads();
