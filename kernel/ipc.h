@@ -4,6 +4,7 @@
 // queues, mk_timer ports. One task for now (P1); everything is reachable through ids
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 #include "mig.h"
@@ -169,9 +170,11 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
+// The optional live cookie is checked only during registration, never retained.
+void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie,
+                    const std::atomic<uint64_t>* live = nullptr);
 void set_ready_batch_hook(ReadyBatchHook hook);
-void clear_ready_hook(uint32_t name);
+void clear_ready_hook(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();
