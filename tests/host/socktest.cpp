@@ -265,10 +265,39 @@ static void necp_monitor() {
   test_root = "/";
 }
 
+// Keep membership local to loopback. No packets are sent.
+static void multicast_options() {
+  auto sock = call(B_socket, {2, SOCK_DGRAM, 0});
+  check("multicast socket", !sock.err);
+  if (sock.err) return;
+  const uint64_t fd = sock.v0;
+  auto set = [&](uint64_t opt, uint64_t size) {
+    return !call(B_setsockopt, {fd, 0, opt, G(kData), size}).err;
+  };
+  auto get = [&](uint64_t opt, uint32_t size) {
+    *P<uint32_t>(kLen) = size;
+    memset(gmem + kData, 0, size);
+    return !call(B_getsockopt, {fd, 0, opt, G(kData), G(kLen)}).err && *P<uint32_t>(kLen) == size;
+  };
+  *P<uint32_t>(kData) = htonl(INADDR_LOOPBACK);
+  check("multicast interface", set(9, 4) && get(9, 4) && *P<uint32_t>(kData) == htonl(INADDR_LOOPBACK));
+  gmem[kData] = 7;
+  check("multicast TTL", set(10, 1) && get(10, 1) && gmem[kData] == 7);
+  gmem[kData] = 1;
+  check("multicast loop", set(11, 1) && get(11, 1) && gmem[kData] == 1);
+  *P<uint32_t>(kData) = htonl(0xe00000fb);
+  *P<uint32_t>(kData + 4) = htonl(INADDR_LOOPBACK);
+  check("multicast rejects bad sizes", !set(9, 12) && !set(10, 2) && !set(12, 4) && !set(12, 12));
+  check("mDNS join and leave", set(12, 8) && set(13, 8));
+  check("membership is write-only", !get(12, 8) && !get(13, 8));
+  close(static_cast<int>(fd));
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   necp_monitor();
+  multicast_options();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
