@@ -121,6 +121,11 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
 uint32_t g_wl_waiters[kMaxKnotes];
 Knote g_knotes[kMaxKnotes];
+// A watcher may have copied a cookie before EV_DELETE. Low 16 bits are slot+1;
+// the generation distinguishes re-registration even for the same Mach name.
+static_assert(kMaxKnotes < (1 << 16));
+uint64_t g_mach_generation;  // under g_lock
+std::atomic<uint64_t> g_mach_cookie[kMaxKnotes];  // also checked under the IPC lock
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
@@ -332,9 +337,13 @@ void signal_kq(int kq) {
   if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
 }
 
-void port_ready_locked(int i) {
-  if (log_on(Log::kTrap) && i >= 0 && i < kMaxKnotes) {
-    Knote& k = g_knotes[i];
+void port_ready_locked(uint64_t cookie) {
+  int i = static_cast<int>(cookie & 0xffff) - 1;
+  if (i < 0 || i >= kMaxKnotes) return;
+  Knote& k = g_knotes[i];
+  if (!k.used || k.dying || k.kev.filter != EVFILT_MACHPORT ||
+      g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) return;
+  if (log_on(Log::kTrap)) {
     Kq& q = g_kqs[k.kq];
     logf("  port ready: knote %d used %d ident %#llx filter %d enabled %d flags %#x kq %d wl %#llx servicing %d (port %#x) requested %d owner %#x",
          i, k.used, (unsigned long long)k.kev.ident, k.kev.filter, k.enabled, k.kev.flags, k.kq,
@@ -346,13 +355,13 @@ void port_ready_locked(int i) {
 void port_ready(uint64_t cookie) {
   // From the IPC watcher thread: do not call back into the IPC layer here.
   KevHold h;
-  port_ready_locked(static_cast<int>(cookie));
+  port_ready_locked(cookie);
 }
 
 void ports_ready(const uint64_t* cookies, int n) {
   // From the IPC watcher thread: do not call back into the IPC layer here.
   KevHold h;
-  for (int idx = 0; idx < n; ++idx) port_ready_locked(static_cast<int>(cookies[idx]));
+  for (int idx = 0; idx < n; ++idx) port_ready_locked(cookies[idx]);
 }
 
 void set_sock_connecting(int fd, bool v) {
@@ -787,8 +796,10 @@ void drop(int i) {
   k.active = false;
   k.dying = true;
   if (k.kev.filter == EVFILT_MACHPORT) {
+    uint32_t name = static_cast<uint32_t>(k.kev.ident);
+    uint64_t cookie = g_mach_cookie[i].exchange(0, std::memory_order_relaxed);
     temp_unlock();
-    ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
+    ipc::clear_ready_hook(name, cookie);
     g_lock.lock();
   }
   if (k.in_epoll) {
@@ -823,6 +834,7 @@ int apply(int kq, const Kev& c) {
     if (i < 0) return d::ENOENT_;
     // A knote being produced by another thread is deleted once that event is out.
     if (g_knotes[i].busy) {
+      uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
         uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
@@ -830,6 +842,8 @@ int apply(int kq, const Kev& c) {
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
         i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+        if (i >= 0 && c.filter == EVFILT_MACHPORT &&
+            g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) i = -1;
       }
       --g_busy_waiters;
     }
@@ -855,12 +869,15 @@ int apply(int kq, const Kev& c) {
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
     switch (c.filter) {
-      case EVFILT_MACHPORT:
+      case EVFILT_MACHPORT: {
+        uint64_t cookie = (++g_mach_generation << 16) | (i + 1);
+        g_mach_cookie[i].store(cookie, std::memory_order_relaxed);
         temp_unlock();
         ipc::set_ready_batch_hook(ports_ready);
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, static_cast<uint64_t>(i));
+        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
         g_lock.lock();
         break;
+      }
       case EVFILT_TIMER:
         timer_list_add(i);
         timer_set(k);
@@ -951,9 +968,11 @@ int apply(int kq, const Kev& c) {
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
+      uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       temp_unlock();
-      bool ready = ipc::peek(static_cast<uint32_t>(k.kev.ident), &sz);
+      bool ready = ipc::peek(static_cast<uint32_t>(c.ident), &sz);
       g_lock.lock();
+      if (g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) return 0;
       if (ready) k.active = true;
     }
     if (k.active) activate(i);

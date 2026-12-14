@@ -320,8 +320,13 @@ int main() {
     uint32_t m2 = ipc::port_allocate(1);
     ipc::port_insert_member(m1, pset);
     ipc::port_insert_member(m2, pset);
-    ipc::set_ready_hook(pset, [](uint64_t) { single_hits.fetch_add(1, std::memory_order_release); },
-                        0xfeedfaceULL);
+    constexpr uint64_t current = 0x1feedfaceULL, stale = 0xfeedfaceULL;
+    std::atomic<uint64_t> live{current};
+    auto hook = [](uint64_t) { single_hits.fetch_add(1, std::memory_order_release); };
+    ipc::set_ready_hook(pset, hook, current, &live);
+    // Late removal and registration for the same slot must not replace the live hook.
+    ipc::clear_ready_hook(pset, stale);
+    ipc::set_ready_hook(pset, hook, stale, &live);
 
     trap::Ctx ctx{};
     for (uint32_t dest : {m1, m1, m2}) {
@@ -342,7 +347,7 @@ int main() {
     }
     for (int w = 0; w < 50 && batch_hits.load(std::memory_order_acquire) == 0; ++w) usleep(2000);
     check(batch_hits.load(std::memory_order_acquire) >= 1 &&
-              last_cookie.load(std::memory_order_acquire) == 0xfeedfaceULL,
+              last_cookie.load(std::memory_order_acquire) == current,
           "batch ready hook delivered port-set readiness");
     check(single_hits.load(std::memory_order_acquire) == 0,
           "single ready hook unused while a batch hook is set");
@@ -362,7 +367,7 @@ int main() {
                             &omore) == 0 &&
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
-    ipc::clear_ready_hook(pset);
+    ipc::clear_ready_hook(pset, current);
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend
