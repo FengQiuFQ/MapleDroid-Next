@@ -29,6 +29,7 @@
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/torch.h"
+#include "../../kernel/wifi.h"
 
 namespace idroid {
 void logf(const char* fmt, ...) {
@@ -55,6 +56,9 @@ void report(const Report&) {}
 namespace sensors {
 void report_location(const Report&) {}
 }  // namespace sensors
+namespace wifi {
+void report(const Report&) {}
+}  // namespace wifi
 }  // namespace idroid
 
 using namespace idroid;

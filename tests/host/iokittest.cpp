@@ -90,6 +90,10 @@ bool current(Report*, int64_t*) { return false; }
 uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
 }  // namespace battery
 
+namespace wifi {
+bool enabled() { return false; }
+}  // namespace wifi
+
 namespace iosurface {
 bool hold(uint32_t, Props*, void**) { return false; }
 void unhold(uint32_t) {}

@@ -37,6 +37,7 @@
 #include "log.h"
 #include "proc.h"
 #include "torch.h"
+#include "wifi.h"
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
@@ -1157,6 +1158,13 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
+    if (wifi::enabled()) {
+      int fd = wifi::open_kev_socket();
+      if (fd >= 0) {
+        set_inert_ctl(fd, false);
+        return Sys::ok(fd);
+      }
+    }
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
@@ -1992,6 +2000,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
+  wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (fd == g_route_source) {

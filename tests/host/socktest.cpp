@@ -83,6 +83,11 @@ namespace torch {
 bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
+namespace wifi {
+bool enabled() { return false; }
+int open_kev_socket() { return -1; }
+void on_fd_closed(int) {}
+}  // namespace wifi
 namespace commpage {
 uint64_t absolute_time() { return 1000; }
 }  // namespace commpage

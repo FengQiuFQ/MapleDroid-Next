@@ -89,6 +89,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             writeDns(properties);
+            WifiLink.refresh();
         } catch (IOException e) {
             tmp.delete();
             file.delete();

@@ -117,6 +117,12 @@ bool serve_torch(const char* path);
 void torch_before_fork();
 void torch_after_fork(bool child);
 
+// Serves the Wi-Fi link from the first process. Live Wi-Fi state goes to kernel/wifi.h.
+bool serve_wifi(const char* path);
+void serve_wifi_client(int fd);
+void wifi_before_fork();
+void wifi_after_fork(bool child);
+
 // Internal poll-loop state for the torch link (exposed for host unit testing).
 struct TorchSession {
   int ls = -1;
