@@ -39,7 +39,10 @@ final class IpaSpace {
             long bytes = 0;
             while (it.hasMoreElements()) {
                 ZipEntry e = it.nextElement();
-                if (e.isDirectory() || !e.getName().startsWith("Payload/")) continue;
+                // Count the same entries as InstallJobs.payloadFile.
+                int start = 0;
+                while (e.getName().startsWith("./", start)) start += 2;
+                if (e.isDirectory() || !e.getName().startsWith("Payload/", start)) continue;
                 long size = e.getSize();
                 if (size < 0) return 0;
                 if (size > Long.MAX_VALUE - bytes) return Long.MAX_VALUE;
