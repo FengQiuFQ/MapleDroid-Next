@@ -5,6 +5,11 @@ Keep native rendering resolution and Android thermal management. Start each
 comparison on the same guest image. See [device measurements](README.md) for
 build identities, workloads and the limits of the current results.
 
+The [Root Enhanced Mode plan](root-enhanced-mode.md) keeps a single APK and
+ordinary access by default. Record the caller (app, shell or enhanced) and
+test each opt-in capability and its rollback independently. No enhanced
+provider has passed device acceptance yet.
+
 ## Which implementation runs where
 
 | Project and input | Runtime and handoff | What this comparison can establish |
