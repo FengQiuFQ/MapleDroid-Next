@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="bt_output">音频输出</string>
+    <string name="bt_output_unavailable">当前无法打开 Android 音频输出选择器。</string>
     <string name="bt_title">iOS 蓝牙桥接</string>
     <string name="bt_detail">管理客体的低功耗蓝牙访问</string>
     <string name="bt_unsupported">需要 Android 12 及以上系统和低功耗蓝牙硬件。</string>

@@ -34,10 +34,10 @@ STUBS = {
     """,
     "bluetooth.BluetoothGatt": """
         public BluetoothGattService service=new BluetoothGattService();
-        public int reads, writes;
+        public int reads, writes, discoveries;
         public boolean closed;
         public void close(){closed=true;}
-        public boolean discoverServices(){return true;}
+        public boolean discoverServices(){discoveries++;return true;}
         public List<BluetoothGattService> getServices(){return Collections.singletonList(service);}
         public boolean readCharacteristic(BluetoothGattCharacteristic c){reads++;return true;}
         public boolean writeCharacteristic(BluetoothGattCharacteristic c){writes++;return true;}
@@ -100,13 +100,44 @@ public class LinkTest {
         link.connect(null,d,new byte[7]);
         check(!link.connected());
         link.onConnectionStateChange(d.link,0,2);
-        check(!link.connected() && events.isEmpty());
+        check(events.remove()[4]==0 && link.connected());
+        link.onConnectionStateChange(d.link,0,2);
+        check(d.link.discoveries==1 && events.isEmpty());
+        send(2,23,0);
+        check((response(3)[1]&255)==185);
+        send(16,1,0,255,255,0,40);
+        check(events.isEmpty()); // not an empty ATT table during discovery
         link.onServicesDiscovered(d.link,0);
-        check(events.remove()[4]==0 && link.connected() && android.os.Handler.timer==null);
+        check(response(17)[4]==4);
+        link.onServicesDiscovered(d.link,0);
+        check(events.isEmpty() && link.connected() && android.os.Handler.timer==null);
         return d.link;
     }
     public static void main(String[] args){
+        BluetoothDevice slow=new BluetoothDevice();
+        link.connect(null,slow,new byte[7]);
+        android.os.Handler.timer.run();
+        check(slow.link.closed && events.remove()[4]==0x3e && events.isEmpty());
+        link.connect(null,slow,new byte[7]);
+        Runnable before=android.os.Handler.timer;
+        link.onConnectionStateChange(slow.link,0,2);
+        check(events.remove()[4]==0);
+        before.run();
+        check(link.connected() && events.isEmpty());
+        send(10,3,0);
+        android.os.Handler.timer.run();
+        check(events.remove()[1]==5 && slow.link.closed && !link.connected());
+        link.onServicesDiscovered(slow.link,0);
+        check(events.isEmpty() && slow.link.reads==0);
+        link.connect(null,slow,new byte[7]);
+        link.onConnectionStateChange(slow.link,0,2);
+        check(events.remove()[4]==0);
+        Runnable discovery=android.os.Handler.timer;
+        link.onServicesDiscovered(slow.link,1);
+        check(events.remove()[1]==5 && slow.link.closed && !link.connected());
         BluetoothGatt g=open();
+        discovery.run();
+        check(link.connected() && events.isEmpty());
         BluetoothGattCharacteristic c=g.service.c;
         send(16,1,0,255,255,3,40);  // Characteristic declaration is not a group type.
         check(response(1)[4]==16);

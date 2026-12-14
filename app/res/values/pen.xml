@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
-    <string name="pad_pen">Stylus pressure</string>
-    <string name="pad_pen_detail">Experimental. Send pressure with touch contacts. Requires a matching kernel. No hover or Pencil pairing.</string>
+    <string name="pad_pen">Stylus touch compatibility</string>
+    <string name="pad_pen_detail">Send tip pressure as a touch instead of Pencil input. This disables hover for the pen tip.</string>
 </resources>

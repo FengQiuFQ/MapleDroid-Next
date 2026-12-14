@@ -106,11 +106,14 @@ jobs:
           build/host/queuewaiterstest
       - name: SurfaceFlinger timestamp tests
         run: python3 -m unittest discover -s gpu/perf
+      - name: Network handover and mDNS receive window
+        run: python3 -B tests/host/test_network_link.py
       - name: Guest BLE transport and permission lifecycle
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only tests/host/bluetooth_acl_test.cpp
           python3 tests/android/test_bluetooth_link.py
           python3 tests/android/test_gatt_link.py
+          python3 tests/android/test_guest_keyboard.py
           mkdir -p build/host/java-classes
           for cls in AttRead AttWrite BluetoothReports; do
             javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
@@ -168,6 +171,9 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java
           java -cp build/host/java-classes dev.idroid.panel.FirmwareRangeTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java
+          java -cp build/host/java-classes dev.idroid.panel.PanelOutboxTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -208,6 +214,7 @@ jobs:
             build/host/iokittest
             build/host/scalertest
             build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
 
   scripts:
