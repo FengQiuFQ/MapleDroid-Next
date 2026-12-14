@@ -315,6 +315,11 @@ jobs:
           xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
             tests/guest/installtxn.m -o build/host/install-transaction
           build/host/install-transaction
+      - name: Notification consumer control (macOS, private notification center)
+        run: |
+          xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
+            tests/guest/ctobserve.m -o build/host/ctobserve
+          build/host/ctobserve
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh
