@@ -256,6 +256,31 @@ int main() {
     expect(same, fmt == k420v ? "420v preview matches general sampler" : "420f preview matches general sampler");
   }
 
+  // Use disjoint planes of one allocation to exercise the general sampler. Compare
+  // both planes of the separate-buffer NV12 path, including untouched row padding.
+  for (uint32_t fmt : {k420v, k420f}) {
+    bool same = true;
+    auto compare = [&](int w, int h, scaler::Rect from, scaler::Box to, uint32_t transform) {
+      const auto s = yuv(w, h, fmt), d = yuv(71, 39, fmt);
+      auto combined = d;
+      combined.alloc_size += s.alloc_size;
+      for (int p = 0; p < 2; ++p) combined.planes[p].offset += s.alloc_size;
+      std::vector<uint8_t> reference(combined.alloc_size, 0xab), actual(d.alloc_size, 0xab);
+      uint32_t seed = 31;
+      for (size_t i = 0; i < s.alloc_size; ++i) reference[i] = (seed = seed * 1664525u + 1013904223u) >> 24;
+      scaler::copy(s, reference.data(), from, d, actual.data(), to, transform);
+      scaler::copy(s, reference.data(), from, combined, reference.data(), to, transform);
+      same = same && std::equal(actual.begin(), actual.end(), reference.begin() + s.alloc_size);
+    };
+    compare(71, 39, {0, 0, 71, 39}, {0, 0, 71, 39}, 0);
+    compare(84, 56, {4, 6, 64, 32}, {2, 4, 64, 32}, 0);
+    for (uint32_t t = 0; t < 8; ++t) {
+      compare(1, 1, {0, 0, 1, 1}, {0, 0, 71, 39}, t);
+      compare(37, 65, {.25f, 0, 36.75f, 65}, {3, 1, 68, 37}, t);
+    }
+    expect(same, fmt == k420v ? "420v copy and transforms match sampler" : "420f copy and transforms match sampler");
+  }
+
   // RGB to Y'CbCr and back keeps a colour.
   {
     const iosurface::Props a = bgra(64, 32), y = yuv(64, 32, k420v);

@@ -431,6 +431,42 @@ void preview_rows(void* ctx, int first, int last) {
 }
 #endif
 
+// NV12 to NV12 with unchanged range. Each plane uses just its own samples,
+// and the colour matrix is the identity. Keep the fixed-point walk and both
+// rounding steps from sample(). One source axis is constant along each row.
+template <int N, bool Turn>
+void nv12_rows(void* ctx, int first, int last) {
+  const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
+  const Plane& src = c.s->pl[c.plane];
+  const Plane& dst = c.d->pl[c.plane];
+  const Walk& w = c.walk[c.plane];
+  for (int row = first; row < last; ++row) {
+    int64_t fx = w.x0 + w.dyx * row, fy = w.y0 + w.dyy * row;
+    uint8_t* q = dst.p + (c.y0 + row) * dst.stride + c.x0 * N;
+    const int count = c.x1 - c.x0;
+    if (!Turn && w.dxx == 65536 && !((fx | fy) & 65535) && fx >= 0 && fy >= 0 &&
+        (fx >> 16) + count <= src.w && (fy >> 16) < src.h) {
+      memmove(q, src.p + (fy >> 16) * src.stride + (fx >> 16) * N, count * N);
+      continue;
+    }
+    for (int i = 0; i < count; ++i, q += N) {
+      const int x = int(fx >> 16), y = int(fy >> 16);
+      const int left = std::clamp(x, 0, src.w - 1) * N;
+      const int right = std::clamp(x + 1, 0, src.w - 1) * N;
+      const uint32_t ax = (uint32_t(fx) >> 8) & 255, ay = (uint32_t(fy) >> 8) & 255;
+      const uint8_t* a = src.p + std::clamp(y, 0, src.h - 1) * src.stride;
+      const uint8_t* b = src.p + std::clamp(y + 1, 0, src.h - 1) * src.stride;
+      auto horizontal = [&](const uint8_t* p) {
+        return (unit8(p[left]) * (256 - ax) + unit8(p[right]) * ax) >> 8;
+      };
+      for (int j = 0; j < N; ++j)
+        q[j] = code8((horizontal(a + j) * (256 - ay) + horizontal(b + j) * ay) >> 8);
+      if constexpr (Turn) fy += w.dxy;
+      else fx += w.dxx;
+    }
+  }
+}
+
 void copy_rows(void* ctx, int first, int last) {
   const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
   const Image& s = *c.s;
@@ -546,7 +582,12 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
       c.walk[spl] = {fixed(sx), fixed(sy), fixed(ex * ax * rx), fixed(ex * ay * ry), fixed(ey * bx * rx),
                      fixed(ey * by * ry)};
     }
-    Pool::run(y1 - c.y0, copy_rows, &c);
+    Pool::Fn rows = copy_rows;
+    if (sp.pixel_format == dp.pixel_format && s.f.kind == Kind::kYuv8 && sbase != dbase) {
+      if (transform & kTurn) rows = dpl ? nv12_rows<2, true> : nv12_rows<1, true>;
+      else rows = dpl ? nv12_rows<2, false> : nv12_rows<1, false>;
+    }
+    Pool::run(y1 - c.y0, rows, &c);
   }
 }
 
