@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:18:08 +0000
+Subject: [PATCH] runtime: keep earlier image releases ahead of later waits
+
+The last holder of an image can queue a release by its original mark while the maker checks a newer wait without the pool lock. Restoring a popped entry at the front then inverts the marks, withholding the older image and its memory until unrelated work finishes.
+
+Leave the entry in the queue and recheck the wait at the front before consuming or advancing it. Exercise the interleaving with a pending event, real samplers and a long memoryless texture; require reuse while the later releases still wait.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     |  50 +++++---
+ .../metal2vulkan-runtime/src/tests/places.rs  | 107 ++++++++++++++++++
+ 2 files changed, 144 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 02bb491b6014879c14be44ddddca8f225926d1af..8759fd432e54af03a5072bf3887a8fb96c8975a6 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -92,7 +92,7 @@ pub(crate) const SPARSE: u64 = 16;
+ /// resource IDs). Such a reader may read another block's bytes by then, as on a Mac, but never
+ /// memory or an object the device freed. Nothing is kept past the work in flight, and no command
+ /// buffer committed after the release is waited for.
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub(crate) enum Wait {
+     /// Every command buffer committed up to this place in the commit order is to be submitted.
+     Commits(u64),
+@@ -1226,6 +1226,19 @@ impl Pool {
+         self.commits.load(Ordering::SeqCst)
+     }
+ 
++    /// For the device tests: the commit marks in release order while the maker checks or
++    /// awaits work. The work lock can hold that check open.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn release_marks(&self) -> Option<Vec<u64>> {
++        self.awaiting.load(Ordering::SeqCst).then(|| {
++            self.lock()
++                .held
++                .iter()
++                .map(|((_, mark), _)| *mark)
++                .collect()
++        })
++    }
++
+     /// For the device tests: whether the class holds a wholly free unit ([`State::whole`]), so
+     /// the block-maker thread makes nothing for it.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2088,18 +2101,29 @@ fn ripe<'a, T>(
+     queue: fn(&mut State) -> &mut VecDeque<(T, Wait)>,
+     held: &mut bool,
+ ) -> (MutexGuard<'a, State>, Option<T>) {
+-    let Some((item, mut wait)) = queue(&mut state).pop_front() else {
+-        return (state, None);
+-    };
+-    core.pool.awaiting.store(true, Ordering::SeqCst);
+-    drop(state);
+-    let over = wait.over(core);
+-    let mut state = core.pool.lock();
+-    if over {
+-        return (state, Some(item));
+-    }
+-    queue(&mut state).push_front((item, wait));
+-    *held = true;
++    while let Some(&(_, seen)) = queue(&mut state).front() {
++        let mut wait = seen;
++        core.pool.awaiting.store(true, Ordering::SeqCst);
++        drop(state);
++        let over = wait.over(core);
++        state = core.pool.lock();
++        // A last image holder can insert an earlier mark during the check. Keep the queue
++        // ordered and apply the result only to a head with the wait we actually checked.
++        let items = queue(&mut state);
++        let Some((_, head)) = items.front_mut() else {
++            break;
++        };
++        if *head != seen {
++            continue;
++        }
++        if over {
++            let item = items.pop_front().map(|(item, _)| item);
++            return (state, item);
++        }
++        *head = wait;
++        *held = true;
++        break;
++    }
+     (state, None)
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
+index bfd89a9a0132c50828a8bbaca494cc0a57514812..5a2faca2394aa2cb3727343a52e0936484f2d9c7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/places.rs
++++ b/crates/metal2vulkan-runtime/src/tests/places.rs
+@@ -107,6 +107,113 @@ mod on_device {
+         }
+     }
+ 
++    /// An upload may let go of an image after a later release is already waiting. Keep the
++    /// later command blocked: the earlier image must still reach the reaper and return its block.
++    #[test]
++    fn every_device_returns_a_late_image_before_a_later_commit_finishes() {
++        use crate::tests::command::on_device::{each_device, finished, shared_event};
++        use crate::{
++            LoadAction, RenderPassDescriptor, SamplerDescriptor, StorageMode, StoreAction,
++            TextureUsage,
++        };
++        use std::sync::Arc;
++
++        struct Resume(crate::SharedEvent);
++        impl Drop for Resume {
++            fn drop(&mut self) {
++                self.0.set_signaled_value(1);
++            }
++        }
++
++        each_device("late image", |name, _, device| {
++            let core = device.core();
++            let pool = &core.pool;
++            let counters = device.counters();
++            let _textures = device.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
++            let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
++            let first = device
++                .new_sampler_state(&SamplerDescriptor::new(), 1)
++                .unwrap();
++            let second = device
++                .new_sampler_state(&SamplerDescriptor::new(), 2)
++                .unwrap();
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA16Float, 1170, 2532);
++            d.storage_mode = StorageMode::Memoryless;
++            d.usage = TextureUsage::RENDER_TARGET;
++            let texture = device.new_texture(&d, Some(4096)).unwrap();
++            let (block, _) = texture.place().expect("a placed long texture");
++            let image = texture.held_image();
++            let queue = device.new_command_queue(2).unwrap();
++            let draw = queue.command_buffer().unwrap();
++            {
++                let mut pass = RenderPassDescriptor::default();
++                let color = &mut pass.color_attachments[0];
++                color.texture = Some(texture.clone());
++                color.load_action = LoadAction::Clear;
++                color.store_action = StoreAction::DontCare;
++                draw.render_command_encoder(&pass).unwrap().end_encoding();
++            }
++            draw.commit().unwrap();
++            finished(name, &draw);
++            assert_eq!(draw.error(), None);
++            drop(draw);
++            wait_until("the draw retired", || pool.in_flight() == 0);
++            drop(texture);
++            wait_until("only the last image holder", || {
++                Arc::strong_count(&image) == 1
++                    && counters.gauges().releases_waiting == 0
++                    && pool.release_marks().is_none()
++            });
++
++            let resume = Resume(shared_event(&device));
++            let later = queue.command_buffer().unwrap();
++            later.encode_wait_for_event(resume.0.as_event(), 1).unwrap();
++            later.commit().unwrap();
++            // The maker drops the pool lock to check the sampler's mark under the work
++            // lock. Leave a second sampler behind it, then release the earlier image.
++            let work = core.work.lock();
++            drop(first);
++            wait_until("the maker checking the first sampler", || {
++                pool.release_marks().is_some()
++            });
++            drop(second);
++            assert!(!pool.holds(block));
++            let released = crate::host_time();
++            drop(image);
++            drop(work);
++            wait_until("the earlier release or a mark inversion", || {
++                pool.holds(block) || pool.release_marks().is_some_and(|marks| !marks.is_sorted())
++            });
++            let returned = pool.holds(block);
++            let before = counters.metrics();
++            let next = device.new_texture(&d, Some(4097)).unwrap();
++            let in_time = crate::host_time() - released < crate::memory::IDLE_AGE_NANOS;
++            let after = counters.metrics();
++            let made =
++                after.texture_block_allocations.count - before.texture_block_allocations.count;
++            let reused = after.private_long_reuses - before.private_long_reuses;
++            let waiting = pool.release_marks().unwrap_or_default();
++            println!(
++                "{name}: returned={returned} waiting={:?} bytes={} made={made} reused={reused}",
++                waiting, before.texture_block_allocations.bytes
++            );
++            drop(resume);
++            finished(name, &later);
++            assert_eq!(later.error(), None);
++            drop(next);
++            assert!(returned, "{name}: earlier image blocked by later samplers");
++            assert!(
++                waiting.len() >= 2 && waiting.is_sorted(),
++                "{name}: later samplers still held"
++            );
++            // A descheduled test thread may miss the ordinary idle deadline.
++            if in_time {
++                assert_eq!((made, reused), (0, 1), "{name}: next texture");
++            }
++        });
++    }
++
+     #[test]
+     fn every_device_places_textures_in_blocks() {
+         const MIB: u64 = 1 << 20;
