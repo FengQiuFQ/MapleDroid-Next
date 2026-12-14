@@ -85,6 +85,11 @@ jobs:
             status=0
             for f in $(find /r/scripts /r/gpu -name "*.sh"); do bash -n "$f" || status=1; done
             exit $status'
+      - name: Workqueue pending order
+        run: |
+          mkdir -p build/host
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/workqueue_pending.cpp -o build/host/workqueue_pending
+          build/host/workqueue_pending
       - name: ikernel
         run: scripts/build.sh
       - name: Host tests
