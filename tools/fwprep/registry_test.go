@@ -107,6 +107,8 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 		{name: "version 2 without a retained tree", stamp: "2\n", hasBattery: true},
 		{name: "version 3 without a retained tree", stamp: "3\n", hasBattery: true},
 		{name: "version 4 without a retained tree", stamp: "4\n", hasBattery: true, motion: []string{"accel", "gyro", "compass"}},
+		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
+			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -521,4 +523,72 @@ func TestRefreshRegistryRebuildsCorruptOrMissing(t *testing.T) {
 	if _, err := readRegistry(regPath); err != nil {
 		t.Fatalf("rebuilt missing registry.bin invalid: %v", err)
 	}
+}
+
+// The framebuffer service says it has one full-frame layer, in a registry made now and in one
+// an older fwprep made without it, which the migration gives it.
+func TestFramebufferHasOneLayer(t *testing.T) {
+	want := serializeRegistry(framebufferLayers())
+	// The framebuffer services under v, with their properties.
+	var shims func(v value) []vDict
+	shims = func(v value) []vDict {
+		node, children, _ := registryNodes(v)
+		var found []vDict
+		if class, _ := node.get("class"); class == vStr("IOMobileFramebufferShim") {
+			props, _ := node.get("props")
+			found = append(found, props.(vDict))
+		}
+		for _, c := range children {
+			found = append(found, shims(c)...)
+		}
+		return found
+	}
+	check := func(what string, v value) {
+		t.Helper()
+		found := shims(v)
+		if len(found) != 1 {
+			t.Fatalf("%s: %d framebuffer services", what, len(found))
+		}
+		got, _ := found[0].get("IOMFBNumLayers")
+		if got == nil || !bytes.Equal(serializeRegistry(got), want) {
+			t.Fatalf("%s: framebuffer layers %v", what, got)
+		}
+		if class, _ := found[0].get("IOClass"); class != vStr("IOMobileFramebufferShim") {
+			t.Fatalf("%s: the framebuffer's other properties are gone: %v", what, found[0])
+		}
+	}
+
+	// A tree with a display pipe, disp0, under its root.
+	dt := &dtNode{props: []dtProp{{name: "name", value: []byte("device-tree\x00")}},
+		children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}}}}
+	reg := buildRegistry(dt, false)
+	check("made", nodeValue(reg))
+
+	// An older registry: the same, with the framebuffer's layers taken away.
+	var strip func(n *regNode)
+	strip = func(n *regNode) {
+		if n.class == "IOMobileFramebufferShim" {
+			n.props.del("IOMFBNumLayers")
+		}
+		for _, c := range n.children {
+			strip(c)
+		}
+	}
+	strip(reg)
+	old, err := readRegistryBytes(serializeRegistry(nodeValue(reg)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found := shims(old); len(found) != 1 {
+		t.Fatalf("old: %d framebuffer services", len(found))
+	} else if v, _ := found[0].get("IOMFBNumLayers"); v != nil {
+		t.Fatal("old registry still has the framebuffer's layers")
+	}
+	singleFramebufferLayer(old)
+	check("migrated", old)
+}
+
+func readRegistryBytes(b []byte) (value, error) {
+	r := registryReader{data: b[4:]}
+	return r.value(0)
 }
