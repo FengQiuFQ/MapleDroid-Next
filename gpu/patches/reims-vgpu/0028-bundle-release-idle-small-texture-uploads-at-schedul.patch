@@ -16,6 +16,7 @@ Exercise idle and busy queues, missing order, cross-queue naming and the explici
 Refs #7
 
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+Upstream-Status: Pending
 ---
  guest/bundle/src/RgfxCommandObjects.h  |   3 +
  guest/bundle/src/RgfxCommandObjects.mm |  17 +++++
