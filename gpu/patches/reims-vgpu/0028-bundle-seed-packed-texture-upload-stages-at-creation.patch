@@ -12,6 +12,7 @@ On a packed single-image upload, pass the caller bytes to the existing Shared bu
 Keep padded rows, multi-image copies and readbacks on the old path. Blit, queue order and completion/error handling stay synchronous. Check both staging paths using the existing tail-device fixture.
 
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+Upstream-Status: Pending
 ---
  guest/bundle/src/RgfxTexture.mm   | 12 +++++++++---
  guest/bundle/tests/shell_tests.mm | 24 ++++++++++++++++++++++++
