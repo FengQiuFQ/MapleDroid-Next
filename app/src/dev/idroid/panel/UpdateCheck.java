@@ -37,6 +37,7 @@ import java.util.Locale;
  */
 final class UpdateCheck {
     static final String REPO = "tiann/iDroid";
+    static final String NEXT = "https://github.com/FengQiuFQ/iDroid/tree/Maple-iDroid-Next";
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/";
     static final String BETA_TAG = "beta";  // the pre-release apk.yml keeps at the latest beta build
     private static final String PREFS = "update", SKIPPED = "skipped", LATER = "later-version", LATER_UNTIL = "later-until",
@@ -75,6 +76,8 @@ final class UpdateCheck {
 
     /** At a start of the app (an activity's onCreate): a newer release the user has not put off is offered. */
     static void onLaunch(Activity a) {
+        // Next builds do not share the upstream release channel or signing key.
+        if (isNext(a)) return;
         showOn = new java.lang.ref.WeakReference<>(a);
         if (launched) {
             showPending();
@@ -196,6 +199,10 @@ final class UpdateCheck {
             b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
         }
         b.show();
+    }
+
+    static boolean isNext(Context c) {
+        return currentVersion(c).startsWith("Maple-Next-");
     }
 
     static String currentVersion(Context c) {

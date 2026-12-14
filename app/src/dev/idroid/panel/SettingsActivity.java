@@ -220,14 +220,19 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
-        updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
-        if (checking) updateDetail.setText(R.string.update_checking);
-        ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
-                (button, checked) -> {
-                    UpdateCheck.setBeta(this, checked);
-                    if (checked) button.post(this::checkUpdate);  // what turning it on is for
-                });
-        ui.footer(g, getString(R.string.settings_beta_note));
+        if (UpdateCheck.isNext(this)) {
+            row(g, "Maple-iDroid-Next", getString(R.string.settings_version, version()),
+                    v -> UpdateCheck.open(this, UpdateCheck.NEXT));
+        } else {
+            updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
+            if (checking) updateDetail.setText(R.string.update_checking);
+            ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
+                    (button, checked) -> {
+                        UpdateCheck.setBeta(this, checked);
+                        if (checked) button.post(this::checkUpdate);  // what turning it on is for
+                    });
+            ui.footer(g, getString(R.string.settings_beta_note));
+        }
         g = group(getString(R.string.settings_device));
         Device current = Device.current(this);
         for (Device d : Device.listed()) {
@@ -1063,8 +1068,12 @@ public final class SettingsActivity extends Activity {
         paragraph(getString(R.string.about_body));
         LinearLayout g = group(null);
         row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
-        row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
-        row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
+        if (UpdateCheck.isNext(this)) {
+            row(g, getString(R.string.about_source), "Maple-iDroid-Next", v -> UpdateCheck.open(this, UpdateCheck.NEXT));
+        } else {
+            row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
+            row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
+        }
         paragraph(getString(R.string.about_firmware));
         paragraph(getString(R.string.about_trademark));
     }

@@ -11,10 +11,10 @@ runtime, hardware requirements, implementation status and same-device results.
 | Change | Origin | Scope |
 | --- | --- | --- |
 | Fling pacing | [#1315](https://github.com/tiann/iDroid/pull/1315) | Already upstream |
-| Drag to fling | [#1616](https://github.com/tiann/iDroid/pull/1616) | Preserve the pending commit for a live, matched-rate drag |
+| Drag to fling | [#1616](https://github.com/tiann/iDroid/pull/1616) | Merged upstream in v0.8 as `9e96643` |
 | Collection | [#1663](https://github.com/tiann/iDroid/pull/1663) | Merged upstream as `1c8ddef`; no remaining Next diff in `kernel/memobj.cpp` |
-| Fragment interpolation | [#1465](https://github.com/tiann/iDroid/pull/1465) | Reuse repeated centered interpolations, now patch 0046 |
-| Attachment reads | [Marne404, #1613](https://github.com/tiann/iDroid/pull/1613/commits/47687637b280054d3b12d20c7c49cc20f8fb0c67) | Restrict rasterization order and keep the barriers, now patch 0047 |
+| Fragment interpolation | [#1465](https://github.com/tiann/iDroid/pull/1465) | Reuse repeated centered interpolations, now patch 0049 |
+| Attachment reads | [Marne404, #1613](https://github.com/tiann/iDroid/pull/1613/commits/47687637b280054d3b12d20c7c49cc20f8fb0c67) | Restrict rasterization order and keep the barriers, now patch 0050 |
 | IPA diagnostics | `3c49ee3` | Localized explanations for incomplete, incompatible and encrypted packages |
 | Location | [ash-iir and wwrrj, #888](https://github.com/tiann/iDroid/pull/888) | Preserve the upstream CPU sysctl number and check IDs for collisions |
 | Guest refresh | `b67ece8` | Offer an explicit 120 Hz cap while preserving Auto |
