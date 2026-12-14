@@ -48,4 +48,35 @@ int main() {
   waiting.wait_until(lock, 2, 42, steady_clock::now() + milliseconds(1));
   assert(waiting.completed(2, 100) == 0);
   waiting.removed();
+
+  // Two clients and a plain CPU lock looking at the same writer. Closing the
+  // reader is neither a completion nor a teardown of the writer.
+  ready = done = 0;
+  bool closing = false, finished = false;
+  workers.clear();
+  for (unsigned id : {7u, 7u, 8u, 0u}) {
+    workers.emplace_back([&, id] {
+      std::unique_lock<std::mutex> guard(mutex);
+      ++ready;
+      changed.notify_one();
+      const auto end = steady_clock::now() + seconds(5);
+      while (!finished && !(id == 7 && closing)) {
+        assert(steady_clock::now() < end);
+        waiting.wait_until(guard, 42, 9, end, id);
+      }
+      ++done;
+      changed.notify_one();
+    });
+  }
+  assert(changed.wait_for(lock, seconds(5), [&] { return ready == 4; }));
+  assert(waiting.cancel(0) == 0 && waiting.cancel(9) == 0);
+  closing = true;
+  assert(waiting.cancel(7) == 2);
+  assert(changed.wait_for(lock, seconds(5), [&] { return done == 2; }));
+  assert(waiting.cancel(7) == 0 && waiting.completed(42, 8) == 0);
+  finished = true;
+  assert(waiting.completed(42, 9) == 2);
+  lock.unlock();
+  for (auto& t : workers) t.join();
+  assert(done == 4);
 }
