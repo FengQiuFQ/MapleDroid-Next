@@ -95,6 +95,7 @@
 #include "gpu_link.h"
 
 #include "control_message.hpp"
+#include "control_wait.hpp"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "surface_writes.hpp"
@@ -1064,7 +1065,7 @@ class Host {
   // posted all the same).
   template <typename Gone>
   int32_t post(ControlMessage message, uint32_t reply_type, std::vector<uint8_t>* reply,
-               uint64_t* out_seqno, Gone gone) {
+               uint64_t* out_seqno, Gone gone, const std::atomic<bool>* closed = nullptr) {
     if (!message.valid<RgfxMsgHeader>(kLifecycleMessageMax)) return kIOReturnBadArgument;
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t seqno;
@@ -1099,26 +1100,15 @@ class Host {
     if (out_seqno) *out_seqno = seqno;
     if (reply_type == 0) return kIOReturnSuccess;
     std::unique_lock<std::mutex> hold(lock_);
-    int32_t r = kIOReturnSuccess;
     // Only this caller erases its node, under lock_ after the last wait.
     // The map keeps the node stable across other posts, including in gone().
     auto pending = waiters_.find(seqno);
     Waiter& w = pending->second;
     auto& changed = w.sent_type == RGFX_CMD_BLOCK_RELEASE ? replies_changed_ : w.changed;
-    while (!w.done) {
-      changed.wait_for(hold, std::chrono::milliseconds(200));
-      if (w.done) break;
-      hold.unlock();  // (the caller's question may post)
-      const bool is_gone = gone();
-      hold.lock();
-      if (is_gone && !w.done) {
-        r = kIOReturnAborted;
-        break;
-      }
-    }
-    if (r == kIOReturnSuccess && reply) *reply = std::move(w.reply);
+    const bool answered = wait_for_control_reply(hold, changed, w.done, closed, gone);
+    if (answered && reply) *reply = std::move(w.reply);
     waiters_.erase(pending);
-    return r;
+    return answered ? kIOReturnSuccess : kIOReturnAborted;
   }
   int32_t post(ControlMessage message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
     return post(message, reply_type, reply, nullptr, [] { return false; });
@@ -1793,7 +1783,7 @@ class Host {
           if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, fd, texture.iosurface_id))
             return kIOReturnAborted;  // nothing posted, so no destroy behind it
         }
-        int32_t r = post({struct_in, size}, reply_type, &reply, &seqno, gone);
+        int32_t r = post({struct_in, size}, reply_type, &reply, &seqno, gone, &c.closed);
         bool closed_since;
         {
           std::lock_guard<std::mutex> hold(lock_);
