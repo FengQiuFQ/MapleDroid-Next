@@ -866,9 +866,14 @@ int apply(int kq, const Kev& c) {
         temp_unlock();
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
-        i = find(kq, c.ident, c.filter, c.udata, udata_specific);
-        if (i >= 0 && c.filter == EVFILT_MACHPORT &&
-            g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) i = -1;
+        if (c.filter == EVFILT_MACHPORT) {
+          // A new udata-specific watch can now be first for the same port.
+          // Check the original slot: drop clears its cookie before unlocking.
+          if (g_mach_cookie[i].load(std::memory_order_relaxed) != cookie ||
+              (udata_specific && g_knotes[i].kev.udata != c.udata)) i = -1;
+        } else {
+          i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+        }
       }
       --g_busy_waiters;
     }
