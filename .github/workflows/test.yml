@@ -89,6 +89,8 @@ jobs:
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/surfacewritestest.cpp -o build/host/surfacewritestest
           build/host/surfacewritestest
+          c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror tests/host/queuewaiterstest.cpp -o build/host/queuewaiterstest
+          build/host/queuewaiterstest
       - name: SurfaceFlinger timestamp tests
         run: python3 -m unittest discover -s gpu/perf
       - name: Java unit tests

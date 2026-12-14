@@ -97,6 +97,7 @@
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "surface_writes.hpp"
+#include "queue_waiters.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -994,7 +995,6 @@ class Host {
       take_display_ring();
       {
         std::lock_guard<std::mutex> hold(lock_);
-        bool completed = false;
         for (auto& [id, c] : clients_) {
           bool client_woke = false;
           for (Queue& q : c->queues) {
@@ -1002,7 +1002,8 @@ class Host {
             uint64_t producer = load64(complete + kProducer);
             if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
-            completed |= note_completed(*c, q, complete, producer);
+            if (note_completed(*c, q, complete, producer))
+              queue_waiters_.completed(q.create.obj_id, q.completed);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -1011,7 +1012,6 @@ class Host {
           }
           if (client_woke) c->wakes_changed.notify_all();
         }
-        if (completed) queues_changed_.notify_all();
       }
     }
   }
@@ -1300,7 +1300,7 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
-      if (!queues.empty()) queues_changed_.notify_all();
+      if (!queues.empty()) queue_waiters_.removed();
       had = c.has_context;
     }
     if (!had) return;
@@ -1389,7 +1389,7 @@ class Host {
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
       c.queues.erase(it);
-      queues_changed_.notify_all();
+      queue_waiters_.removed();
     }
     RgfxObjectDestroy destroy = {};
     destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1587,7 +1587,7 @@ class Host {
           });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
-            queues_changed_.notify_all();
+            queue_waiters_.removed();
           }
         }
         // Given out again once the device has answered its release OK.
@@ -1658,7 +1658,7 @@ class Host {
                                  [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
           if (it != c.queues.end()) {
             c.queues.erase(it);
-            queues_changed_.notify_all();
+            queue_waiters_.removed();
           }
         } else {
           perf_.apply_placement();
@@ -2610,12 +2610,18 @@ class Host {
     }
     if (writes.empty()) return;
     std::unique_lock<std::mutex> queues(lock_);
-    const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
-      return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+      auto pending = std::find_if(writes.begin(), writes.end(), [&](const auto& w) {
         return still_runs(w.first, w.second);
       });
-    });
-    if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+      if (pending == writes.end()) return;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+        return;
+      }
+      queue_waiters_.wait_until(queues, pending->first, pending->second, deadline);
+    }
   }
 
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
@@ -2850,8 +2856,11 @@ class Host {
       constexpr auto kQueuePeerCheck = std::chrono::milliseconds(100);
       auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
       std::unique_lock<std::mutex> queues(lock_);
-      while (result == kIOReturnSuccess &&
-             std::any_of(writes.begin(), writes.end(), [&](const auto& w) { return still_runs(w.first, w.second); })) {
+      while (result == kIOReturnSuccess) {
+        auto pending = std::find_if(writes.begin(), writes.end(), [&](const auto& w) {
+          return still_runs(w.first, w.second);
+        });
+        if (pending == writes.end()) break;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
           if (++surface_waits_out_ <= 8)
@@ -2859,7 +2868,7 @@ class Host {
                 surface);
           break;
         }
-        queues_changed_.wait_until(queues, std::min(deadline, next_qcheck));
+        queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_qcheck));
         if (std::chrono::steady_clock::now() >= next_qcheck) {
           queues.unlock();
           const bool is_gone = peer_gone(fd);
@@ -3226,7 +3235,7 @@ class Host {
 
   std::mutex lock_;  // all below, and every Client
   std::condition_variable replies_changed_;  // waiters_
-  std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
+  QueueWaiters queue_waiters_;  // CPU locks and cross-context reads
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
