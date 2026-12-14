@@ -13,9 +13,25 @@ TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
+
+# Keep the same "done" verdict. Network also prints addresses and gateways:
+# report only fixed subtest names, once each, and only on a failing run.
+passed() {
+  if [ "$1" != network ]; then grep -q '^done$'; return; fi
+  LC_ALL=C awk '
+    /^done$/ { ok = 1; exit }
+    /^network failed: (udp4|udp6|sockopts|listener|listener-replay|dup|dup-edge|interfaces|route|refused|http)$/ {
+      if (!seen[$3]++) failures = failures " " $3
+    }
+    END {
+      if (!ok && failures != "") print "network failed:" failures
+      exit !ok
+    }'
+}
+
 failed=0
 for t in $TESTS; do
-  if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then
+  if scripts/run.sh /usr/local/bin/$t 2>&1 | passed "$t"; then
     echo "ok      $t"
   else
     echo "FAILED  $t"
