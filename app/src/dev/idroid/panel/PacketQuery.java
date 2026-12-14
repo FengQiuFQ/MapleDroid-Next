@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.telephony.AccessNetworkConstants;
+import android.telephony.NetworkRegistrationInfo;
+import android.telephony.ServiceState;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
+
+import java.util.function.IntConsumer;
+
+/** One foreground request, on the main looper. No cache across opens or data subscriptions.
+ * API 34: isNetworkRegistered(), unlike isRegistered(), is independent of display overrides. */
+final class PacketQuery extends TelephonyCallback implements TelephonyCallback.ServiceStateListener {
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable timeout = this::cancel;
+    private IntConsumer reply;
+    private TelephonyManager manager;
+    private int id;
+
+    void start(Context app, IntConsumer result) {
+        reply = result;
+        try {
+            id = SubscriptionManager.getActiveDataSubscriptionId();
+            TelephonyManager tm = app.getSystemService(TelephonyManager.class);
+            if (!SubscriptionManager.isUsableSubscriptionId(id) || tm == null) {
+                cancel();
+                return;
+            }
+            manager = tm.createForSubscriptionId(id);
+            if (!handler.postDelayed(timeout, 1000)) {
+                cancel();
+                return;
+            }
+            manager.registerTelephonyCallback(TelephonyManager.INCLUDE_LOCATION_DATA_NONE,
+                    app.getMainExecutor(), this);
+        } catch (RuntimeException unavailable) {
+            cancel();
+        }
+    }
+
+    private static int sample(ServiceState state) {
+        NetworkRegistrationInfo only = null;
+        for (NetworkRegistrationInfo info : state.getNetworkRegistrationInfoList()) {
+            if ((info.getDomain() & NetworkRegistrationInfo.DOMAIN_PS) == 0 ||
+                    info.getTransportType() != AccessNetworkConstants.TRANSPORT_TYPE_WWAN) continue;
+            if (only != null) return '?';
+            only = info;
+        }
+        return only == null ? '?' : only.isNetworkRegistered() ? '+' : '-';
+    }
+
+    @Override public void onServiceStateChanged(ServiceState state) {
+        if (reply == null) return;
+        int answer;
+        try {
+            answer = state == null ? '?' : sample(state);
+        } catch (RuntimeException unavailable) { answer = '?'; }
+        finish(answer);
+    }
+
+    void cancel() { finish('?'); }
+
+    private void finish(int answer) {
+        if (reply == null) return;
+        IntConsumer result = reply;
+        reply = null;  // Invalidate before unregistering, even if unregister throws.
+        handler.removeCallbacks(timeout);
+        if (manager != null) {
+            try { manager.unregisterTelephonyCallback(this); }
+            catch (RuntimeException unavailable) { /* A retired callback has no recipient. */ }
+        }
+        // The active data SIM may have changed while registration or cleanup ran.
+        if (answer != '?') {
+            try {
+                if (manager.getSubscriptionId() != id || SubscriptionManager.getActiveDataSubscriptionId() != id)
+                    answer = '?';
+            } catch (RuntimeException unavailable) { answer = '?'; }
+        }
+        result.accept(answer);
+    }
+}

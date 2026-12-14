@@ -66,6 +66,30 @@ pending result means there is no same-phone end-to-end pass in this run.
 | P2 · Calls, SMS and hotspot | [OneiOS cellular][cell] is experimental, board and firmware specific. [Hotspot][hotspot] is incomplete. | Android-provided connectivity is distinct from direct modem control. | Pending. Verify voice, messaging and tethering independently. |
 | P1 · Return to Android | [OneiOS recovery][return] restores services after takeover. | Next runs within an Android app. Exercise background, resume and clean shutdown. | Returned to the launcher between test builds. Check audio focus, screen brightness and a subsequent boot. |
 
+### Cellular provider boundary (offline tests only)
+
+The [Next reader](../../guest/cellular/packet_service.h) samples Android's
+[PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())
+once per open, not the default IP route. Only the entitled `/usr/local/bin/psreader`
+test may read it. No SIM, subscription identifier, carrier or location crosses
+the socket. No listener without the test program, foreground phone and API 34+;
+no telephony callback until a request. There is no new permission.
+
+Run `python3 -B tests/host/test_packet_service.py` on Linux for callback and
+packet replay. For later hardware verification, stage the ad-hoc test from
+`scripts/build-guest.sh` before bringing the matching phone APK to the foreground.
+Run the reader separately for loss, recovery, active-data switch and a Wi-Fi
+default. Exit 0/1 means observed registered/not registered, not internet access.
+Exit 2 means unknown (including permission failure, ambiguous PS records, a
+binding mismatch or callback timeout); 3 means no usable transport or response.
+Reopen after each transition. A snapshot is not a persistent session, and
+switches entirely between observations are not detected.
+
+There is still no verified way to bind that observation to a CommCenter
+subscription and deliver withdrawals. The [CoreTelephony getter](../../tests/guest/ctgetter.m)
+is a separate downstream check. Neither reader proves a service reply or a
+change on any of the three native surfaces.
+
 [android]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L237-L254
 [service]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedService.java#L443-L482
 [run]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedRun.java#L152-L174
