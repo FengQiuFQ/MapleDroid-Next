@@ -52,6 +52,8 @@ struct ThreadHost {
   uint64_t restart_x0;
   uint64_t restart_x16;
   uint64_t restart_pstate;
+  // Stable IPC key of this thread's kThread port (restores send rights without leaking ports).
+  uint64_t thread_port_key;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -95,10 +97,16 @@ int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
-// Mach thread_info on a thread port: THREAD_BASIC_INFO, THREAD_IDENTIFIER_INFO,
-// THREAD_EXTENDED_INFO and THREAD_SCHED_TIMESHARE_INFO into `out` (room for `*count`
-// words); `*count` becomes the words written. KERN_* results.
-int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
+// Mach thread_info on a thread of this process named by its thread port:
+// THREAD_BASIC_INFO (3, 10 words), THREAD_IDENTIFIER_INFO (4, 6 words; leaves *count
+// unchanged when >= 6, matching XNU), THREAD_EXTENDED_INFO (5, 28 words), or
+// THREAD_SCHED_TIMESHARE_INFO (10, 5 words). RR (11) and FIFO (12) return
+// KERN_INVALID_POLICY after the buffer check. `*count` is in/out in 32-bit words.
+// A live port awaiting thread registration can report time and policy, not identity.
+// User/system CPU times, run_state, suspend_count, thread_id/handle, and pth_name are
+// sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
+// and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
+int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 

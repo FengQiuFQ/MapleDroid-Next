@@ -85,6 +85,11 @@ uint32_t io_object_port(uint32_t node);
 void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
+// Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
+uint64_t kobject_key(uint32_t name, mig::Kobj kind);
+// Inserts a send right in this task's space to the alive `kind` kernel object identified
+// by `key` (returns its name, or 0 if it is no longer alive in this task).
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind);
 
 // mach_msg return codes.
 enum : uint32_t {

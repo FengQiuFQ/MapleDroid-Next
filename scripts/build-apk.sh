@@ -142,9 +142,8 @@ else
   echo "build-apk.sh: no build/guest-audio-mac: macOS will have no sound device"
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
-# The location daemon is built here, where the iOS SDK is (CI's workflow names the others;
-# this keeps its caches, which hash the workflow, as they are). A build that fails fails the
-# APK's: an old binary, or one without its entitlements, would be packaged otherwise.
+# Local Mac builds can build location directly. Linux CI receives the signed daemon
+# from the same Xcode archive as the DNS and installer daemons.
 if xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
   scripts/build-location.sh
 fi
@@ -164,10 +163,10 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
 fi
-if [ -d build/guest-installer/clip ]; then
-  mkdir -p "$O/assets/clip"
-  cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
-  (cd "$O" && zip -q -r base.apk assets/clip)
+if [ -d build/guest-installer/share ]; then
+  mkdir -p "$O/assets/share"
+  cp -R build/guest-installer/share/Payload "$O/assets/share/"
+  (cd "$O" && zip -q -r base.apk assets/share)
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"

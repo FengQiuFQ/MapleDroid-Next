@@ -21,6 +21,7 @@
 #include "gpu.h"
 #include "ipc.h"
 #include "log.h"
+#include "memobj.h"
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
@@ -190,6 +191,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
+  memobj::bump_maps_gen();
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
   return true;

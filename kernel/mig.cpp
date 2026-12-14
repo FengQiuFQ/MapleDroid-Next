@@ -1269,11 +1269,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_thread_info: {
-      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[thread_info_outCnt]
-      if (kind != Kobj::kThread) { n = r.simple(4 /*KERN_INVALID_ARGUMENT*/); return 0; }
-      uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      uint32_t reply[1 + 32] = {};  // THREAD_INFO_MAX words
-      if (count > 32) count = 32;
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      if (kind != Kobj::kThread || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > 32) count = 32;  // THREAD_INFO_MAX
+      uint32_t reply[1 + 32] = {};
       int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));

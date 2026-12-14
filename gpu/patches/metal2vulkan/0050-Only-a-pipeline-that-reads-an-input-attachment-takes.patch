@@ -66,10 +66,10 @@ index b082a777beefc01af2771dda6e4cab9af9b69ce5..0fad044e02bf6857a0d8dd031bd58043
              blend = blend.flags(
                  vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a884ecd2725 100644
+index a814d2e154c2bd10072deb9acd6bc21ce7c33396..43cffdd73bbc5784d8ec2c454c7bc905c87b9a1b 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -981,6 +981,10 @@ pub struct RenderCommandEncoder {
+@@ -986,6 +986,10 @@ pub struct RenderCommandEncoder {
      /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
      /// after an ordinary draw or mid-pass restart.
      in_place_first_pending: bool,
@@ -80,7 +80,7 @@ index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a88
      /// The pass's set 3, the input attachments, written at its first draw that reads in place.
      inputs: Option<vk::DescriptorSet>,
      /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
-@@ -1091,6 +1095,7 @@ impl CommandBuffer {
+@@ -1098,6 +1102,7 @@ impl CommandBuffer {
                      in_place: InPlace::default(),
                      in_place_owed: false,
                      in_place_first_pending: true,
@@ -88,7 +88,7 @@ index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a88
                      inputs: None,
                      inputs_bound: false,
                      facts: Facts::default(),
-@@ -2859,12 +2864,15 @@ impl RenderCommandEncoder {
+@@ -2886,12 +2891,15 @@ impl RenderCommandEncoder {
          // attachment's load before the draw's input attachment read, and the barrier makes that
          // order explicit on tiled GPUs whose drivers need it. Where
          // `VK_EXT_rasterization_order_attachment_access` is active (`core.raster_order`), the
@@ -108,7 +108,7 @@ index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a88
          } else {
              self.in_place_owed || self.in_place_first_pending
          };
-@@ -2886,6 +2894,7 @@ impl RenderCommandEncoder {
+@@ -2913,6 +2921,7 @@ impl RenderCommandEncoder {
          }
          self.in_place_owed = false;
          self.in_place_first_pending = false;
@@ -116,7 +116,7 @@ index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a88
          building.count(Metric::AttachmentInPlaceReads);
      }
  
-@@ -4263,6 +4272,7 @@ impl RenderCommandEncoder {
+@@ -4306,6 +4315,7 @@ impl RenderCommandEncoder {
          }
          self.wrote |= writes_memory;
          (self.drew, self.pass_drew) = (true, true);
@@ -125,7 +125,7 @@ index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a88
          // Set 2 before the first draw of the command buffer whose pipeline reads it.
          if planes {
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index e8865cd1fda672571cde61b1fcc39d2d1a19e708..bc15595e6e661bb159d20c0d1ffa75856ed3bcba 100644
+index 573e0122fabe4c61151980342306e88a2934dd31..3269581340c63f768f290482f74433983b89172b 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -269,8 +269,8 @@ impl Shape {
@@ -140,11 +140,11 @@ index e8865cd1fda672571cde61b1fcc39d2d1a19e708..bc15595e6e661bb159d20c0d1ffa7585
          if ordered {
              subpass = subpass.flags(
 diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
-index c8a6d776809875a0906a60fd72fe18ce93286a7b..21ef1c2ce7af13cf2dbf854eed5eed7bbb6bbcef 100644
+index 2375ddc001356e7496d69e13c41308e9bcdd1c86..1c661cd5a1b131bfe67eb581415d9996cf8e801c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/draw.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
-@@ -3881,7 +3881,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
-     /// the rendering ends and begins again twice (`Metrics::rendering_interrupts`). In place, on a
+@@ -3883,7 +3883,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+     /// post-barrier read. In place, on a
      /// device without the loop whose target takes the input usage, the read at the fragment's own
      /// pixel goes through the pass's input attachment: nothing ends the rendering or is copied,
 -    /// and the memory barrier's one barrier is inside the subpass. The copies, their bytes and the
@@ -152,7 +152,7 @@ index c8a6d776809875a0906a60fd72fe18ce93286a7b..21ef1c2ce7af13cf2dbf854eed5eed7b
      /// live shadows are printed.
      #[test]
      fn every_device_reads_its_attachment_through_a_texture_after_a_memory_barrier() {
-@@ -3946,11 +3946,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -3948,11 +3948,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                  // around the copy, the segment's end, and the upload's two, which the submission
                  // records ahead of the pass: the one that moves the new shadow home, from
                  // undefined to shader-read-only, where the copies' barriers take it from, and the
@@ -167,7 +167,7 @@ index c8a6d776809875a0906a60fd72fe18ce93286a7b..21ef1c2ce7af13cf2dbf854eed5eed7b
                      (false, false) => 9,
                  };
                  assert_eq!(
-@@ -3980,13 +3980,13 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -3982,13 +3982,13 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                      .collect();
                  let expected = match (looped, in_place) {
                      (true, _) => [1, 1, 0, 0, 1, 0, 2],
@@ -182,7 +182,7 @@ index c8a6d776809875a0906a60fd72fe18ce93286a7b..21ef1c2ce7af13cf2dbf854eed5eed7b
 +                    2 * u64::from(in_place),
                      "{name} {case}: barriers inside the subpass"
                  );
-                 // The rendering ended and began again twice inside the one pass: through the
+                 // The first draw's move or shadow setup runs before the rendering opens, so the
 diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
 index 2881a1bc5ef4eb206a0c61251d283c809c0ec1b7..b041c68b3e0053f9e0157694d63fcdbd27ef1713 100644
 --- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs

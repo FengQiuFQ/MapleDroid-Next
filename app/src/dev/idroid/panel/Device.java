@@ -144,8 +144,9 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
-    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
-    static int[] macPanelGeometry(Context c) {
+    /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
+    @SuppressWarnings("deprecation")
+    static int[] macTargetDisplayMetrics(Context c) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
         android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
@@ -166,8 +167,18 @@ enum Device {
             rawW = dm.widthPixels;
             rawH = dm.heightPixels;
         }
-        int w = Math.max(rawW, rawH);
-        int h = Math.min(rawW, rawH);
+        return new int[] {rawW, rawH, dm.densityDpi};
+    }
+
+    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    static int[] macPanelGeometry(Context c) {
+        int[] dm = macTargetDisplayMetrics(c);
+        MacDesktop.Config cfg = MacDesktopPrefs.load(c);
+        if (cfg.enabled) {
+            return MacDesktop.resolveGeometry(cfg, dm[0], dm[1], dm[2]);
+        }
+        int w = Math.max(dm[0], dm[1]);
+        int h = Math.min(dm[0], dm[1]);
         if (w < 1280 || h < 720) { w = 1920; h = 1080; }
         // Cap width at 2560 while keeping even dimensions and aspect ratio.
         if (w > 2560) {
@@ -176,7 +187,7 @@ enum Device {
         }
         w &= ~1;
         h &= ~1;
-        int ppi = dm.densityDpi >= 120 && dm.densityDpi <= 1000 ? dm.densityDpi : 416;
+        int ppi = dm[2] >= 120 && dm[2] <= 1000 ? dm[2] : 416;
         return new int[] {w, h, ppi};
     }
 

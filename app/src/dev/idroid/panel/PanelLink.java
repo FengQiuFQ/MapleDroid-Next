@@ -57,6 +57,7 @@ final class PanelLink {
     private final android.content.Context context;
     private MotionSensors sensors;
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
+    private static final byte[] STOP = new byte[0];
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
@@ -93,6 +94,10 @@ final class PanelLink {
             r = reader;
             w = writer;
             ms = sensors;
+        }
+        if (s != null && w != null && w.isAlive() && w != Thread.currentThread()) {
+            outgoing.offer(STOP);
+            try { w.join(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
@@ -244,17 +249,22 @@ final class PanelLink {
     }
 
     private void writeLoop() {
-        while (running) {
+        while (true) {
             try {
                 byte[] packet = outgoing.take();
+                if (packet == STOP) return;
                 Socket s = socket;
-                if (s == null) continue;
+                if (s == null) {
+                    if (!running) return;
+                    continue;
+                }
                 OutputStream out = s.getOutputStream();
                 out.write(packet);
                 out.flush();
             } catch (InterruptedException e) {
                 return;
             } catch (IOException e) {
+                if (!running) return;
                 // The reader notices the broken connection and reconnects.
             }
         }
