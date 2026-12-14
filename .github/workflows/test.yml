@@ -97,6 +97,8 @@ jobs:
           build/host/queuewaiterstest
       - name: SurfaceFlinger timestamp tests
         run: python3 -m unittest discover -s gpu/perf
+      - name: Network handover and mDNS receive window
+        run: python3 -B tests/host/test_network_link.py
       - name: Guest BLE transport and permission lifecycle
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only tests/host/bluetooth_acl_test.cpp

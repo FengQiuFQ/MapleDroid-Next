@@ -122,6 +122,11 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 uint32_t net_ipv4_source() { return route_addr; }
+bool copy_in(void* dst, uint64_t src, size_t len) {
+  if (!vm::range_in_guest(src, len)) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), len);
+  return true;
+}
 }
 
 using namespace idroid;

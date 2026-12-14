@@ -27,13 +27,33 @@ import java.nio.file.StandardCopyOption;
  * routing tables. Keep one subscription across panel reconnections and activity recreation. */
 final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static NetworkLink current;
+    private static Context panelApp;
+    private static MdnsWindow mdns;
     private final File file;
     private Network active;
     private LinkProperties properties;
     private int pathFlags;
+    private boolean wifiV4;
 
     private NetworkLink(File home) {
         file = new File(home, "network-v4");
+    }
+
+    static synchronized void mdnsPanel(Context panel) {
+        panelApp = panel == null ? null : panel.getApplicationContext();
+        syncMdns();
+    }
+
+    // All calls under NetworkLink.class. A new default first clears the old
+    // snapshot, even when both networks have the same IPv4 address.
+    private static void syncMdns() {
+        if (panelApp == null || current == null || !current.wifiV4 ||
+                !current.file.getParentFile().equals(Kernel.home(panelApp))) {
+            if (mdns != null) mdns.close();
+            mdns = null;
+        } else if (mdns == null) {
+            mdns = MdnsWindow.watch(panelApp, current.file.getParentFile());
+        }
     }
 
     static synchronized void start(Context context, File home) {
@@ -43,6 +63,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         try {
             if (current != null) cm.unregisterNetworkCallback(current);
             current = null;
+            syncMdns();
             // Register first so a switch during boot is delivered after this snapshot.
             cm.registerDefaultNetworkCallback(next);
             current = next;
@@ -128,6 +149,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // One 16-byte record per IPv4 address. A direct default has no gateway.
     private void write() {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        boolean wifi = false;
         try {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
                 if (properties != null) {
@@ -142,6 +164,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
+                        // Default route, known Wi-Fi only (no VPN or mixed transports).
+                        if ((flags & 31) == 7) wifi = true;
                         out.write(a.getAddress().getAddress());
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
@@ -153,8 +177,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             // Install DNS first. The kernel watches the route rename for handover.
             writeDns(properties);
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            wifiV4 = wifi;
             WifiLink.refresh();
         } catch (IOException e) {
+            wifiV4 = false;
             tmp.delete();
             file.delete();
             // No routes were published, so no DNS servers of this network either:
@@ -162,6 +188,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             writeDns(null);
             Log.w("iDroid", "Cannot update network-v4", e);
         }
+        syncMdns();
     }
 
     // The default network's DNS servers, one per line, for the kernel's UDP resolver

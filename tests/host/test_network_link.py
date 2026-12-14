@@ -13,7 +13,46 @@ STUBS = {
     "android.content.Context": """
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
         public Context getApplicationContext() { return this; }
-        public <T> T getSystemService(Class<T> type) { return type.cast(cm); }
+        public android.net.wifi.WifiManager wifi = new android.net.wifi.WifiManager();
+        public <T> T getSystemService(Class<T> type) {
+            return type.cast(type == android.net.wifi.WifiManager.class ? wifi : cm);
+        }
+    """,
+    "dev.idroid.panel.Kernel": """
+        static java.io.File dir;
+        static java.io.File home(android.content.Context c) { return dir; }
+    """,
+    "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
+    "android.os.Handler": """
+        public static Runnable next, expiry;
+        public Handler(Looper looper) {}
+        public boolean post(Runnable r) { next = r; return true; }
+        public boolean postDelayed(Runnable r, long ms) {
+            if (ms != 10000 || expiry != null) throw new AssertionError("mDNS window");
+            expiry = r;
+            return true;
+        }
+        public void removeCallbacks(Runnable r) { if (expiry == r) expiry = null; }
+    """,
+    "android.os.FileObserver": """
+        public static final int CLOSE_WRITE = 8;
+        public static FileObserver current;
+        public FileObserver(String path, int flags) {
+            if (!path.endsWith("mdns-receive") || flags != CLOSE_WRITE) throw new AssertionError(path);
+        }
+        public void startWatching() { current = this; }
+        public void stopWatching() { if (current == this) current = null; }
+        public void onEvent(int event, String path) {}
+    """,
+    "android.net.wifi.WifiManager": """
+        public boolean held;
+        public MulticastLock createMulticastLock(String tag) { return new MulticastLock(); }
+        public class MulticastLock {
+            public void setReferenceCounted(boolean enabled) { if (enabled) throw new AssertionError(); }
+            public void acquire() { if (held) throw new AssertionError(); held = true; }
+            public void release() { if (!held) throw new AssertionError(); held = false; }
+            public boolean isHeld() { return held; }
+        }
     """,
     "android.os.Build": "public static class VERSION { public static int SDK_INT = 33; }",
     "android.system.Os": """
@@ -85,6 +124,8 @@ STUBS = {
 DRIVER = """package dev.idroid.panel;
 import android.content.Context;
 import android.net.*;
+import android.os.FileObserver;
+import android.os.Handler;
 import static android.net.NetworkCapabilities.*;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
@@ -106,6 +147,7 @@ public class Replay {
     }
     public static void main(String[] args) throws Exception {
         Path home = Paths.get(args[0]);
+        Kernel.dir = home.toFile();
         v4 = home.resolve("network-v4");
         dns = home.resolve("network-dns");
         Context context = new Context();
@@ -117,6 +159,29 @@ public class Replay {
         NetworkLink.start(context, home.toFile());
         ConnectivityManager.NetworkCallback cb = context.cm.callback;
         expect("wifi", 0x0727, "via gateway");
+        if (FileObserver.current != null) throw new AssertionError("background");
+        NetworkLink.mdnsPanel(context);
+        FileObserver observer = FileObserver.current;
+        if (observer == null || context.wifi.held) throw new AssertionError("idle Wi-Fi");
+        observer.onEvent(FileObserver.CLOSE_WRITE, null);
+        Handler.next.run();
+        if (!context.wifi.held) throw new AssertionError("no multicast window");
+        observer.onEvent(FileObserver.CLOSE_WRITE, null);
+        Handler.next.run();
+        Runnable expiry = Handler.expiry;
+        Handler.expiry = null;
+        expiry.run();
+        if (context.wifi.held) throw new AssertionError("expiry");
+        observer.onEvent(FileObserver.CLOSE_WRITE, null);
+        Handler.next.run();
+        observer.onEvent(FileObserver.CLOSE_WRITE, null);
+        NetworkLink.mdnsPanel(null);
+        Handler.next.run();
+        if (context.wifi.held || FileObserver.current != null || Handler.expiry != null)
+            throw new AssertionError("paused with a queued hint");
+        NetworkLink.mdnsPanel(context);
+        FileObserver.current.onEvent(FileObserver.CLOSE_WRITE, null);
+        Handler.next.run();
         if (Files.size(dns) == 0) throw new AssertionError("DNS missing");
         cb.onAvailable(b);
         cb.onCapabilitiesChanged(b, cell);
@@ -129,6 +194,7 @@ public class Replay {
         cb.onCapabilitiesChanged(a, wifi);
         cb.onLost(a);
         expect("mobile", 0x076d, "via gateway");
+        if (context.wifi.held || FileObserver.current != null) throw new AssertionError("cellular");
         int before = WifiLink.refreshes;
         cb.onCapabilitiesChanged(b, cell);
         if (WifiLink.refreshes != before) throw new AssertionError("duplicate");
@@ -147,6 +213,7 @@ public class Replay {
         vpn.vpn = true;
         cb.onCapabilitiesChanged(b, vpn);
         expect("vpn", 0x0765, "via gateway");
+        if (FileObserver.current != null) throw new AssertionError("VPN");
         if (Files.size(dns) != 0) throw new AssertionError("Private DNS");
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_ETHERNET, NET_CAPABILITY_NOT_METERED));
         expect("ethernet", 0x0735, "via gateway");
@@ -155,6 +222,7 @@ public class Replay {
         expect("properties-first", 0x0701, "via gateway");
         cb.onCapabilitiesChanged(a, wifi);
         expect("return", 0x0727, "via gateway");
+        if (FileObserver.current == null || context.wifi.held) throw new AssertionError("stale hint");
         if (Files.size(dns) == 0) throw new AssertionError("DNS not restored");
         link = new LinkProperties();
         link.name = "hidden";
@@ -165,6 +233,7 @@ public class Replay {
         link.routed = false;
         cb.onLinkPropertiesChanged(a, link);
         expect("no-default", 0x26, "none");
+        if (FileObserver.current != null) throw new AssertionError("no default");
         cb.onLost(a);
         cb.onCapabilitiesChanged(a, wifi);
         cb.onLinkPropertiesChanged(a, link);
@@ -186,7 +255,7 @@ def replay(folder):
         (folder / (name + ".java")).write_text(f"package {package}; public class {name} {{{body}}}\n")
     (folder / "Replay.java").write_text(DRIVER)
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
-                    PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java"], check=True)
+                    PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java"], check=True)
     subprocess.run(["java", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
                    check=True)
 
