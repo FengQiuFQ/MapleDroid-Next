@@ -77,15 +77,28 @@ STUBS = {
     """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
-        public static Runnable next, expiry;
+        public static Runnable next, expiry, withdrawal;
         public Handler(Looper looper) {}
         public boolean post(Runnable r) { next = r; return true; }
         public boolean postDelayed(Runnable r, long ms) {
+            if (ms == 5000 && withdrawal == null) {
+                withdrawal = r;
+                return true;
+            }
             if (ms != 10000 || expiry != null) throw new AssertionError("mDNS window");
             expiry = r;
             return true;
         }
-        public void removeCallbacks(Runnable r) { if (expiry == r) expiry = null; }
+        public void removeCallbacks(Runnable r) {
+            if (expiry == r) expiry = null;
+            if (withdrawal == r) withdrawal = null;
+        }
+        public static void retry() {
+            if (withdrawal == null) throw new AssertionError("no pending withdrawal");
+            Runnable task = withdrawal;
+            withdrawal = null;
+            task.run();
+        }
     """,
     "android.os.FileObserver": """
         public static final int CLOSE_WRITE = 8;
@@ -442,16 +455,48 @@ public class Replay {
         NetworkLink.panel(null);
         if (listener != null || !Files.exists(busy)) throw new AssertionError("persistent pause fault");
         expect("blocked-last-publication", 0x07ed, "via gateway");
+        Handler.retry();  // Storage is still blocked, and the panel stays paused.
         Files.delete(busy);
         Files.delete(blocked);
+        Handler.retry();
+        expect("paused-storage-recovered", 0x076d, "via gateway");
+        if (listener != null || Handler.withdrawal != null) throw new AssertionError("retry still active");
         NetworkLink.panel(context);
         retired.onServiceStateChanged(registered);
         expect("pause-recovered", 0x076d, "via gateway");
         if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
             throw new AssertionError("pause fault touched DNS or Wi-Fi");
-        retired = listener;
         listener.onServiceStateChanged(registered);
         expect("fresh-after-recovery", 0x07ed, "via gateway");
+        Files.createDirectory(blocked);
+        busy = Files.createFile(blocked.resolve("busy"));
+        NetworkLink.panel(null);
+        Runnable stale = Handler.withdrawal;
+        Files.delete(busy);
+        Files.delete(blocked);
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        if (stale == null || Handler.withdrawal != null) throw new AssertionError("stale retry");
+        NetworkLink.panel(context);
+        listener.onServiceStateChanged(registered);
+        stale.run();
+        expect("newer-route-kept", 0x07ed, "via gateway");
+
+        // A route change can lose both the full write and its fallback unlink.
+        // Simulate an unremovable target, then expose the old file again.
+        Files.createDirectory(blocked);
+        Path last = Files.move(v4, v4.resolveSibling("saved-route"));
+        Files.createDirectory(v4);
+        Path obstacle = Files.createFile(v4.resolve("busy"));
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        Files.delete(obstacle);
+        Files.delete(v4);
+        Files.move(last, v4);
+        Handler.retry();
+        if (Files.exists(v4)) throw new AssertionError("old route survived failed full update");
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        listener.onServiceStateChanged(registered);
+        expect("after-full-retry", 0x07ed, "via gateway");
+        retired = listener;
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
         vpn.vpn = true;
         cb.onCapabilitiesChanged(network, vpn);
