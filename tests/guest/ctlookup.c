@@ -4,6 +4,21 @@
 // Its presence in the iOS runtime is not assumed. No private SDK header.
 #include "ctprobe.h"
 #include <dlfcn.h>
+#if __has_include(<servers/bootstrap.h>)
+#include <servers/bootstrap.h>
+#endif
+
+// A lookup failure is not evidence of global absence. Never guess SDK codes.
+static const char *no_right_reason(kern_return_t kr) {
+  if (!kr) return "invalid_port";
+#ifdef BOOTSTRAP_UNKNOWN_SERVICE
+  if (kr == BOOTSTRAP_UNKNOWN_SERVICE) return "unknown_in_namespace";
+#endif
+#ifdef BOOTSTRAP_NOT_PRIVILEGED
+  if (kr == BOOTSTRAP_NOT_PRIVILEGED) return "not_privileged";
+#endif
+  return "lookup_error";
+}
 
 int main(int argc, char **argv) {
   if (argc != 2) return 64;
@@ -23,9 +38,10 @@ int main(int argc, char **argv) {
   if (ct_bootstrap(&bp)) return 10;
   printf("ct lookup=%s framework=not_called\n", name);
   kern_return_t kr = lookup(bp, name, &service);
+  printf("ct lookup_return_kr=%d ipc_reply=unproven\n", kr);
   mach_port_deallocate(mach_task_self(), bp);
   if (kr || !MACH_PORT_VALID(service)) {
-    printf("ct lookup=no_right kr=%d ipc_reply=unproven\n", kr);
+    printf("ct lookup=no_right kr=%d ipc_reply=unproven reason=%s\n", kr, no_right_reason(kr));
     return 11;
   }
   mach_port_type_t type = 0;

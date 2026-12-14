@@ -9,7 +9,8 @@
 
 static void ct_timeout(int sig) {
   (void)sig;
-  static const char line[] = "ct timeout ipc_reply=unproven\n";
+  // Covers setup, calls, result inspection and teardown, not just IPC.
+  static const char line[] = "ct timeout ipc_reply=unproven deadline=process\n";
   (void)write(1, line, sizeof(line) - 1);
   _exit(124);
 }

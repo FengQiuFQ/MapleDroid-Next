@@ -32,6 +32,7 @@ int main(int argc, char **argv) {
       if (!legacy) {
         puts("ct call=serviceCurrentRadioAccessTechnology");
         NSDictionary *snapshot = info.serviceCurrentRadioAccessTechnology;
+        puts("ct getter=returned ipc_reply=unproven");
         missing = snapshot == nil;
         empty = snapshot.count == 0;
       } else {
@@ -41,6 +42,7 @@ int main(int argc, char **argv) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         NSString *snapshot = info.currentRadioAccessTechnology;
 #pragma clang diagnostic pop
+        puts("ct getter=returned ipc_reply=unproven");
         missing = snapshot == nil;
         empty = snapshot.length == 0;
       }
