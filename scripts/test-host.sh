@@ -64,6 +64,8 @@ if [ -x "$CXX" ]; then
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/plainformtest.cpp -o build/host/plainformtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/panelreadtest.cpp -o build/host/panelreadtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
@@ -130,6 +132,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/plainformtest.cpp -o build/host/plainformtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/panelreadtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/panelreadtest.cpp -o build/host/panelreadtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
@@ -160,7 +166,7 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/scalertest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/scalertest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/panelreadtest build/host/regiontest build/host/commpagetest build/host/aiotest
   build/host/machotest
   build/host/pathtest
   build/host/fdtest
@@ -180,13 +186,14 @@ if [ "$TARGET" = local ]; then
   build/host/framehinttest
   build/host/iosurfacetest
   build/host/plainformtest
+  build/host/panelreadtest
   build/host/regiontest
   build/host/commpagetest
   build/host/aiotest
   build/host/workqtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/scalertest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/scalertest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/panelreadtest build/host/regiontest build/host/commpagetest build/host/aiotest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
@@ -206,6 +213,7 @@ adb shell /data/local/tmp/idroid/signtest
 adb shell /data/local/tmp/idroid/framehinttest
 adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/plainformtest
+adb shell /data/local/tmp/idroid/panelreadtest
 adb shell /data/local/tmp/idroid/regiontest
 adb shell /data/local/tmp/idroid/commpagetest
 adb shell /data/local/tmp/idroid/aiotest
