@@ -166,8 +166,9 @@ func TestJobRepruneOldRoot(t *testing.T) {
 		if name == "" {
 			name = "unstamped"
 		}
-		t.Run(name, func(t *testing.T) { repruneOldRoot(t, stamp) })
+		t.Run(name, func(t *testing.T) { repruneOldRoot(t, stamp, false) })
 	}
+	t.Run("broken-staged-app", func(t *testing.T) { repruneOldRoot(t, "p1-2-v14\n", true) })
 }
 
 // pruneLaunchdCache alone, as a failure after it would leave the cache: iDroid's jobs are in it.
@@ -194,7 +195,7 @@ func TestPruneKeepsOwnJobs(t *testing.T) {
 	}
 }
 
-func repruneOldRoot(t *testing.T, stamp string) {
+func repruneOldRoot(t *testing.T, stamp string, brokenApp bool) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
 	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
@@ -246,7 +247,18 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	if err := writePlist(filepath.Join(db, "disabled.plist"), overrides); err != nil {
 		t.Fatal(err)
 	}
-	if err := jobCmd([]string{"-root", root}); err != nil {
+	if brokenApp {
+		dir := filepath.Join(root, "private/var/staged_system_apps/Broken.app")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := jobCmd([]string{"-root", root})
+	if brokenApp {
+		if err == nil || !strings.Contains(err.Error(), "Broken.app") {
+			t.Fatalf("lost staging error: %v", err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	var doc map[string]any
