@@ -158,8 +158,49 @@ void test_thread_cap() {
   for (int32_t tid = 146; tid <= 150; ++tid) fake.threads.push_back(tid);
   second(hint);
   second(hint);
-  check(fake.sets == 1 && fake.set_to[0].size() == 32,
-        "a grown set is still capped at 32 through setThreads");
+  check(fake.sets == 0, "background growth outside the selected 32 leaves the session alone");
+  fake.window = {151};
+  fake.threads.push_back(151);
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to[0].size() == 32 && fake.set_to[0][1] == 151,
+        "a new window thread still replaces a lower-ranked thread under the cap");
+}
+
+void test_reporter_moves() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103, 104, 105};
+  fake.window = {105};
+  fake.self = 101;
+  fake.refuse_above = fake.cap = 3;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  fake.self = 104;
+  second(hint);
+  check(fake.sets == 0, "a reporter handoff respects the scan interval");
+  second(hint);
+  check(fake.sets == 1 && fake.set_to.back() == std::vector<int32_t>({104, 105, 101}),
+        "a different reporter joins the capped set without changing the process roster");
+  fake.refuse_above = 0;
+  fake.self = 103;
+  for (int i = 0; i < 6; ++i) second(hint);
+  check(fake.sets == 2 && fake.closes == 0 && fake.reports.size() == 9,
+        "a refused reporter update keeps reporting without retrying every scan");
+}
+
+void test_legacy_cap() {
+  Fake fake;
+  g = &fake;
+  for (int i = 1; i <= 40; ++i) fake.threads.push_back(i);
+  auto seams = test_seams();
+  seams.set_threads = nullptr;
+  FrameHint hint(seam_say, seams, &fake);
+  second(hint);
+  fake.threads.push_back(41);
+  second(hint);
+  second(hint);
+  check(fake.creates == 1 && fake.closes == 0, "unchanged capped set avoids a legacy restart");
 }
 
 void test_refused_then_smaller() {
@@ -278,6 +319,8 @@ void test_frame_threads_prioritized() {
 int main() {
   test_frame_policy();
   test_thread_cap();
+  test_reporter_moves();
+  test_legacy_cap();
   test_cap_after_refusal();
   test_refused_then_smaller();
   test_no_retry_while_threads_stand();

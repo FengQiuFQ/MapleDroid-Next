@@ -36,8 +36,9 @@
 // preferred order is tried truncated, and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
-// retry only when the full set changes, including after a refusal. API 34 can update a live
-// session with setThreads. API 33 needs a new session.
+// retry a refusal when the full set changes. A capped session can also need a new
+// reporter among the same threads. API 34 can update a live session with setThreads.
+// API 33 needs a new session.
 #pragma once
 #include <dirent.h>
 #include <dlfcn.h>
@@ -215,11 +216,10 @@ class FrameHint {
   // draws it, the other frame-critical pipeline threads, the host's other threads, then the
   // library's background workers. Within each group keep current members ahead of new
   // arrivals, so a new host thread can replace a library worker without displacing a peer.
-  std::vector<int32_t> preferred() const {
+  std::vector<int32_t> preferred(int32_t self) const {
     std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_host,
         fresh_host, held_library, fresh_library;
     std::vector<int32_t> chosen;
-    const int32_t self = seams_.self();
     for (int32_t tid : all_) {
       if (tid == self) {
         chosen.push_back(tid);
@@ -267,24 +267,41 @@ class FrameHint {
   void update_threads(int64_t now) {
     threads_at_ = now;
     auto all = seams_.threads();
-    if (all.empty() || all == all_) return;
+    if (all.empty()) return;
+    const int32_t self = seams_.self();
+    const bool same_roster = all == all_;
+    const bool new_reporter = self != reporter_;
+    reporter_ = self;
+    if (same_roster) {
+      if (!session_ || !new_reporter || tids_.size() >= all.size() ||
+          std::binary_search(tids_.begin(), tids_.end(), self)) return;
+      // A different connection may now carry the compositor's presents.
+      // Keep the accepted size and leave the old session intact on refusal.
+      if (seams_.set_threads && std::find(all.begin(), all.end(), self) != all.end())
+        try_threads(preferred(self), tids_.size());
+      return;
+    }
     all_ = std::move(all);
     if (session_ && all_ == tids_) return;
+    size_t n = all_.size();
+    std::vector<int32_t> ranked;
+    if (n > kMaxSessionThreads) {
+      ranked = preferred(self);
+      n = kMaxSessionThreads;
+      // New background workers outside the accepted 32 need no binder call
+      // or session restart. A smaller fallback can still try to grow.
+      if (session_ && tids_.size() == n &&
+          std::is_permutation(tids_.begin(), tids_.end(), ranked.begin())) return;
+    }
     if (session_ && !seams_.set_threads) {
       seams_.close(session_);
       session_ = nullptr;
     }
 
-    size_t n = all_.size();
-    std::vector<int32_t> ranked;
-    if (n > kMaxSessionThreads) {
-      ranked = preferred();
-      n = kMaxSessionThreads;
-      if (try_threads(ranked, n)) return;
-    } else if (try_threads(all_, n)) return;
+    if (try_threads(ranked.empty() ? all_ : ranked, n)) return;
     const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
-      if (ranked.empty()) ranked = preferred();
+      if (ranked.empty()) ranked = preferred(self);
       const size_t cap = platform_limit();
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
@@ -325,6 +342,7 @@ class FrameHint {
   void* session_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   std::vector<int32_t> all_;   // this process's, as last read
+  int32_t reporter_ = 0;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t target_ns_ = 0;
