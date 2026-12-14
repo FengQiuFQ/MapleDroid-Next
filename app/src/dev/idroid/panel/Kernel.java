@@ -126,7 +126,7 @@ final class Kernel {
         }
         java.util.List<String> gpu = Gpu.start(c, home, display, camera);
         cmd.addAll(gpu);
-        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only") || gpu.contains("backboardd");
+        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
@@ -136,7 +136,7 @@ final class Kernel {
                 cmd.add(String.valueOf(limited));
             }
         }
-        if (device.ios() && cpuDisplay) {
+        if (device.ios() && (cpuDisplay || gpu.contains("backboardd"))) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
