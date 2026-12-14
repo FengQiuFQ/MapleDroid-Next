@@ -22,6 +22,14 @@ download, installation, first launch and local IPA import separately. Use ASoftw
 and OneiOS as references. Verify their behavior on comparable workloads before
 claiming parity. Keep source and license provenance for any port.
 
+Maintain the [feature evidence table](docs/maple-next/feature-matrix.md) when
+syncing related changes. Track ASoftware and OneiOS together, pin the app and
+engine separately, and distinguish author reports, code paths and same-device
+results. Record the session mode, required hardware, gaps and next test for each
+feature. Prefer the regular Android app and native resolution. Count local file
+sharing, Android peer sharing and guest AirDrop separately. Keep full-window
+frame intervals alongside active-motion statistics.
+
 The following are **targets** for a 120 Hz device. Report what actually ran.
 
 | Workload | Target |

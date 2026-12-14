@@ -3,6 +3,8 @@
 The maintained branch is [Maple-iDroid-Next](https://github.com/FengQiuFQ/iDroid/tree/Maple-iDroid-Next).
 The first integration starts at `tiann/iDroid` revision `ead5311`. See
 [AGENTS.md](../../AGENTS.md#maple-idroid-next-maintenance) for the acceptance targets.
+The [feature evidence table](feature-matrix.md) tracks ASoftware and OneiOS by
+runtime, hardware requirements, implementation status and same-device results.
 
 ## First integration
 
