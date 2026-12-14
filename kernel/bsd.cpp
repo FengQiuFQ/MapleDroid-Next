@@ -61,8 +61,9 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 int net_lo_closing(int fd);
-bool net_lo_reconnect(int fd);
 void net_lo_closed(int port);
+bool local_dgram(int fd);
+Sys net_dgram_write(int fd, iovec* iov, int count);
 bool net_route_fd(int fd);
 Sys net_route_write(int fd, uint64_t buf, size_t len);
 bool net_ctl_fd(int fd);
@@ -1289,30 +1290,39 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       return transfer(a[0], false, host(r));
     }
-    case B_write: case B_write_nocancel: {
-      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
-      if (net_ctl_fd(static_cast<int>(a[0]))) {
-        if (a[2] > 65536) return Sys::fail(d::EINVAL_);
-        if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
-        return net_ctl_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+    case B_write: case B_write_nocancel: case B_guarded_write_np: {
+      int fd = static_cast<int>(a[0]);
+      if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
+      bool guarded = n == B_guarded_write_np;
+      const uint64_t* args = a + (guarded ? 2 : 1);  // skip guard*
+      void* buf = gp<void>(args[0]);
+      size_t len = args[1];
+      bool dgram = local_dgram(fd);
+      if (dgram && net_route_fd(fd)) return net_route_write(fd, args[0], len);
+      if (dgram && net_ctl_fd(fd)) {
+        if (len > 65536) return Sys::fail(d::EINVAL_);
+        if (len && !vm::range_in_guest(args[0], len)) return Sys::fail(d::EFAULT_);
+        return net_ctl_write(fd, buf, len);
       }
-      if (log_on(Log::kTrap) && a[2] < 1024) {
+      if (!guarded && log_on(Log::kTrap) && len < 1024) {
         char t[200];
-        size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
-        memcpy(t, gp<char>(a[1]), m);
+        size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
+        memcpy(t, buf, m);
         for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
         t[m] = 0;
-        logf("  write fd %d: %s", static_cast<int>(a[0]), t);
+        logf("  write fd %d: %s", fd, t);
       }
-      long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
-      if (r < 0 && net_lo_reconnect(static_cast<int>(a[0]))) r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
-      if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
+      if (dgram) {
+        iovec iov{buf, len};
+        return net_dgram_write(fd, &iov, 1);
+      }
+      long r = write(fd, buf, len);
+      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
-        logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
-             static_cast<int>(a[2] > 900 ? 900 : a[2]), gp<char>(a[1]));
+        logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
+             static_cast<int>(len > 900 ? 900 : len), static_cast<char*>(buf));
       }
-      return transfer(a[0], true, host(r));
+      return transfer(fd, true, host(r));
     }
     case B_pread: case B_pread_nocancel: {
       ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
@@ -1327,14 +1337,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_pwritev: case B_pwritev_nocancel:
       return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3]))));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np:
-      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      return transfer(a[0], true, host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3])));
     case B_guarded_pwrite_np:
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
-    case B_guarded_writev_np:
-      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      return transfer(a[0], true, host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3]))));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -1347,38 +1351,43 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       return transfer(a[0], false, host(r));
     }
-    case B_writev: case B_writev_nocancel: {
-      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
-      if (net_ctl_fd(static_cast<int>(a[0]))) {
-        int cnt = static_cast<int>(a[2]);
-        if (cnt < 0 || cnt > 64 || (cnt > 0 && !vm::range_in_guest(a[1], static_cast<size_t>(cnt) * sizeof(iovec))))
+    case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
+      int fd = static_cast<int>(a[0]);
+      if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
+      bool guarded = n == B_guarded_writev_np;
+      const uint64_t* args = a + (guarded ? 2 : 1);
+      auto* v = gp<iovec>(args[0]);
+      int count = static_cast<int>(args[1]);
+      bool dgram = local_dgram(fd);
+      if (dgram && net_ctl_fd(fd)) {
+        if (count < 0 || count > 64 || (count > 0 && !vm::range_in_guest(args[0], static_cast<size_t>(count) * sizeof(iovec))))
           return Sys::fail(d::EINVAL_);
-        const iovec* v = gp<iovec>(a[1]);
         std::vector<uint8_t> flat;
-        for (int k = 0; k < cnt; ++k) {
+        for (int k = 0; k < count; ++k) {
           if (v[k].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
           uint64_t base = reinterpret_cast<uint64_t>(v[k].iov_base);
           if (v[k].iov_len && !vm::range_in_guest(base, v[k].iov_len)) return Sys::fail(d::EFAULT_);
           const auto* p = static_cast<const uint8_t*>(v[k].iov_base);
           flat.insert(flat.end(), p, p + v[k].iov_len);
         }
-        return net_ctl_write(static_cast<int>(a[0]), flat.data(), flat.size());
+        return net_ctl_write(fd, flat.data(), flat.size());
       }
-      if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
-        const iovec* v = gp<iovec>(a[1]);
-        for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
+      // sendmsg would send an empty datagram for zero vectors and return
+      // EMSGSIZE for too many. Keep writev's count check before either.
+      if (count <= 0 || count > 1024)
+        return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
+        for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
           size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
           memcpy(t, v[k].iov_base, m);
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
-          logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
+          logf("  writev fd %d: %s", fd, t);
         }
       }
-      long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
-      if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))
-        r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
-      return transfer(a[0], true, host(r));
+      if (dgram) return net_dgram_write(fd, v, count);
+      return transfer(fd, true, host(writev(fd, v, count)));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {

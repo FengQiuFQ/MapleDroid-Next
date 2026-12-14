@@ -77,6 +77,7 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
+bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
 // Finds children of this process that died without saying so (see proc.cpp). Returns

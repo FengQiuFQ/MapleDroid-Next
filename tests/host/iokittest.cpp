@@ -37,7 +37,13 @@ namespace idroid {
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { return 0; }
 
 namespace vm {
-int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }
+int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
+  static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
+  static unsigned used;
+  if (size != sizeof queues[0] || used == 2) return 1;
+  *addr = reinterpret_cast<uint64_t>(queues[used++]);
+  return 0;
+}
 int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
@@ -77,8 +83,9 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 
 namespace hostlink {
 int g_refresh_hz = 60;
+static InputSink deliver_input;
 void start() {}
-void set_input_sink(InputSink) {}
+void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
@@ -112,6 +119,7 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
+uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
 }  // namespace ipc
 
@@ -226,6 +234,102 @@ static void expect(const char* what, int32_t got, int32_t want) {
 static constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 static constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
 
+static Val hid_node(const char* name, int id, int page, int usage) {
+  return Val::dictOf({
+      {"name", Val(name)},
+      {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventDriver"), Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(id)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(page)}, {"PrimaryUsage", Val(usage)}})},
+  });
+}
+
+static mig::ReplySpec hid_request(uint32_t routine, mig::Kobj kind, uint64_t obj, uint32_t arg = 0) {
+  mig::Request rq{};
+  rq.id = routine;
+  rq.kobj_data = obj;
+  rq.data = reinterpret_cast<const uint8_t*>(&arg);
+  rq.data_size = sizeof arg;
+  if (routine == 2818) {
+    rq.nports = 1;
+    rq.ports[0] = 42;
+  }
+  mig::ReplySpec out;
+  if (!iokit::serve(kind, rq, out)) out.ret = 0x7fffffff;
+  return out;
+}
+
+static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
+  auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 0x65737563 /* esuc */);
+  if (opened.ret || opened.ports.size() != 1) return nullptr;
+  if (ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kNone) return nullptr;
+  auto mapped = hid_request(2863, mig::Kobj::kIoConnect, conn);
+  if (mapped.ret || mapped.payload.size() < 16) return nullptr;
+  uint64_t addr;
+  memcpy(&addr, mapped.payload.data(), sizeof addr);
+  return reinterpret_cast<uint32_t*>(addr);
+}
+
+static void test_touch_startup() {
+  using Input = hostlink::Input;
+  uint64_t pointer_conn, touch_conn;
+  const auto* pointer = open_hid_queue(2, pointer_conn);
+  if (!pointer || !hostlink::deliver_input || hid_request(2818, mig::Kobj::kIoConnect, pointer_conn).ret) {
+    expect("open and arm pointer queue", 0, 1);
+    return;
+  }
+  auto send = [](Input::Kind kind, int source, uint32_t finger, uint32_t phase, uint64_t time_ns = 0) {
+    hostlink::deliver_input({.kind = kind, .source = source, .a = finger, .b = phase,
+                             .x = .5f, .y = .5f, .time_ns = time_ns});
+  };
+  auto tap_trackpad = [&](uint64_t down_ns) {
+    uint32_t offset = pointer[2];
+    send(Input::kTrackpad, 2, 0, 0, down_ns);
+    const bool quiet_on_down = pointer[2] == offset;
+    send(Input::kTrackpad, 2, 0, 2, down_ns + 50'000'000);
+    if (!quiet_on_down) return false;
+
+    // A queue entry has a size word, a 28-byte event header and a 48-byte pointer report.
+    // Use the entry size to skip the button child when advancing to the next report.
+    constexpr uint32_t kMinReportBytes = 28 + 48;
+    constexpr uint32_t kButtonMaskWord = (28 + 40) / sizeof(uint32_t);
+    const uint32_t end = pointer[2];
+    for (uint32_t mask : {1u, 0u}) {
+      if (end - offset < sizeof(uint32_t) + kMinReportBytes) return false;
+      const uint32_t* entry = pointer + 3 + offset / sizeof(uint32_t);
+      const uint32_t size = entry[0];
+      if (size < kMinReportBytes || size % sizeof(uint32_t) || size > end - offset - sizeof(uint32_t))
+        return false;
+      if (entry[1 + kButtonMaskWord] != mask) return false;
+      offset += sizeof(uint32_t) + size;
+    }
+    return offset == end;
+  };
+
+  // Keep the taps a second apart so the second cannot start a tap-and-drag.
+  send(Input::kTouch, 1, 1, 0);  // touchscreen exists but isn't open yet
+  expect("explicit trackpad tap works before touchscreen opens", tap_trackpad(1'000'000'000), 1);
+  const auto* touch = open_hid_queue(3, touch_conn);
+  if (!touch) {
+    expect("open touchscreen queue", 0, 1);
+    return;
+  }
+  send(Input::kTouch, 1, 0, 0);  // even an open queue is not ready before its notification port
+  expect("arm touchscreen queue", hid_request(2818, mig::Kobj::kIoConnect, touch_conn).ret, 0);
+  send(Input::kTouch, 1, 0, 1);
+  send(Input::kTouch, 1, 0, 2);
+  send(Input::kTouch, 1, 1, 3);
+  expect("discarded direct downs produce no orphan moves, ups or cancels", touch[2], 0);
+  expect("trackpad still emits a left-click after the early touch ends", tap_trackpad(2'000'000'000), 1);
+  uint32_t pointer_tail = pointer[2];
+  send(Input::kTouch, 1, 0, 0);
+  uint32_t touch_down_tail = touch[2];
+  send(Input::kTouch, 1, 0, 2);
+  expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
+  expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -244,8 +348,7 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A registry of two entries: the root and one service with a number, a bool, a string
-  // and data property.
+  // A property fixture and the two desktop HID services, in registry iterator order.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -268,7 +371,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -312,6 +415,8 @@ int main() {
   putCStr(text, "Text");
   put32(text, 2);
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
+
+  test_touch_startup();
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

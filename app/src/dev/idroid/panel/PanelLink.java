@@ -22,6 +22,7 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
@@ -105,18 +106,15 @@ final class PanelLink {
      * A touch change that happened at `nanos` of the monotonic clock (a MotionEvent's time);
      * 0: now, as the server gets it.
      */
-    synchronized void touch(long nanos, int finger, int phase, float x, float y) {
+    synchronized void touch(long nanos, int finger, int phase, float x, float y, boolean trackpad) {
         // iOS can miss the first orientation during startup. Without a fresh sample,
         // AssistiveTouch can wait for the phone to turn before opening its menu.
-        if (firstTouch && phase == DOWN) {
+        if (!trackpad && firstTouch && phase == DOWN) {
             firstTouch = false;
             sensors.refreshOrientation();
         }
-        if (nanos != touchTime) {
-            touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
-        }
-        send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        time(nanos);
+        send(packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */

@@ -49,6 +49,7 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
@@ -118,8 +119,8 @@ void* touch_main(void* arg) {
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
-    if (magic == kTouchMagic) {
-      in.kind = Input::kTouch;
+    if (magic == kTouchMagic || magic == kTrackpadMagic) {
+      in.kind = magic == kTouchMagic ? Input::kTouch : Input::kTrackpad;
       in.a = w[0];
       in.b = w[1];
       memcpy(&in.x, &w[2], 4);

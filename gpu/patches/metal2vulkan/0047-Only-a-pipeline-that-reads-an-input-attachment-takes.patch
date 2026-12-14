@@ -66,7 +66,7 @@ index b082a777beefc01af2771dda6e4cab9af9b69ce5..0fad044e02bf6857a0d8dd031bd58043
              blend = blend.flags(
                  vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 0fa0ca53867fc0c32ee4db26571bea80d1ce466a..c34d3cda233f1556c5208f8817d0859c3c6d3e93 100644
+index a85112000bb494139250344599ebc5dc11555015..e0454d9b35ff0aaafdbb6db7ed3b5a884ecd2725 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -981,6 +981,10 @@ pub struct RenderCommandEncoder {
@@ -121,7 +121,7 @@ index 0fa0ca53867fc0c32ee4db26571bea80d1ce466a..c34d3cda233f1556c5208f8817d0859c
          self.wrote |= writes_memory;
          (self.drew, self.pass_drew) = (true, true);
 +        self.in_place_unflagged |= own_inputs && !inputs;
-         let (bind, first) = building.bind_graphics(pipeline);
+         let (bind, first) = building.bind_graphics(&self.core, pipeline);
          // Set 2 before the first draw of the command buffer whose pipeline reads it.
          if planes {
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs

@@ -716,7 +716,7 @@ func jobCmd(args []string) error {
 	if err := pruneLaunchdCache(*root); err != nil {
 		return err
 	}
-	if err := refreshWatchCachePatches(*root); err != nil {
+	if err := refreshCachePatches(*root); err != nil {
 		return err
 	}
 	if !isWatch(*root) {
@@ -729,5 +729,10 @@ func jobCmd(args []string) error {
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
 	}
-	return saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir))
+	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+		return err
+	}
+	// The app runs this before every boot.
+	clearSetAside(*root)
+	return nil
 }

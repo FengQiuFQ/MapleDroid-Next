@@ -397,6 +397,44 @@ func TestMacChosenSysCfgAndHousingColor(t *testing.T) {
 	}
 }
 
+func TestMacTouchRegistry(t *testing.T) {
+	dt, err := parseDT(tinyMacTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var touch, framebuffer, pointer *regNode
+	var visit func(*regNode)
+	visit = func(n *regNode) {
+		if n.class == "IOMobileFramebufferShim" {
+			framebuffer = n
+		} else if slices.Contains(n.chain, "IOHIDEventService") {
+			switch n.name {
+			case "touchscreen":
+				touch = n
+			case "pointer":
+				pointer = n
+			}
+		}
+		for _, child := range n.children {
+			visit(child)
+		}
+	}
+	visit(buildMacRegistry(dt))
+	if touch == nil || framebuffer == nil || pointer == nil {
+		t.Fatal("macOS requires a touchscreen and pointer alongside the framebuffer")
+	}
+	display, _ := framebuffer.props.get("IOMFBUUID")
+	if display == nil {
+		t.Fatal("framebuffer is missing its display UUID")
+	}
+	for _, want := range (vDict{{"displayUUID", display}, {"DisplayIntegrated", vBool(true)},
+		{"PrimaryUsagePage", vNum(0x0D)}, {"PrimaryUsage", vNum(0x04)}}) {
+		if got, _ := touch.props.get(want.k); got != want.v {
+			t.Errorf("touchscreen %s = %v, want %v", want.k, got, want.v)
+		}
+	}
+}
+
 func tinyMacTree() []byte {
 	prop := func(k string, v []byte) []byte {
 		var p []byte
@@ -410,20 +448,21 @@ func tinyMacTree() []byte {
 		}
 		return p
 	}
-	// Root node: 2 props (name, model), 1 child (chosen).
+	// Root node: 2 props (name, model), 2 children (chosen and disp0).
 	var b []byte
 	b = append(b, u32(2)...)
-	b = append(b, u32(1)...)
+	b = append(b, u32(2)...)
 	b = append(b, prop("name", []byte("device-tree\x00"))...)
 	b = append(b, prop("model", []byte("MacBookAir10,1\x00"))...)
-	// Child node: 1 prop (name=chosen), 0 children.
-	b = append(b, u32(1)...)
-	b = append(b, u32(0)...)
-	b = append(b, prop("name", []byte("chosen\x00"))...)
+	for _, name := range []string{"chosen", "disp0"} {
+		b = append(b, u32(1)...)
+		b = append(b, u32(0)...)
+		b = append(b, prop("name", []byte(name+"\x00"))...)
+	}
 	return b
 }
 
-func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
+func TestRefreshMacRegistryUpgrades(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, registryDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -432,49 +471,38 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, registryTree), tinyMacTree(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("mac-1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte("old-mac-1-registry"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// First refresh upgrades mac-1 -> current macRegistryVersion from the retained DeviceTree without a fallback path.
-	if made, err := refreshRegistry(root, ""); err != nil || !made {
-		t.Fatalf("mac-1 upgrade: made=%v, err=%v", made, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
-		t.Fatalf("stamp = %q (%v), want %q", b, err, macRegistryVersion)
-	}
-	rebuilt, err := os.ReadFile(filepath.Join(dir, registryFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource"} {
-		if !bytes.Contains(rebuilt, []byte(want)) {
-			t.Fatalf("rebuilt macOS registry missing %q", want)
-		}
-	}
-
-	// An existing mac-2 root also upgrades to mac-3 with AppleSmartBattery.
-	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("mac-2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte("old-mac-2-registry"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if made, err := refreshRegistry(root, ""); err != nil || !made {
-		t.Fatalf("mac-2 upgrade: made=%v, err=%v", made, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
-		t.Fatalf("stamp after mac-2 upgrade = %q (%v), want %q", b, err, macRegistryVersion)
-	}
-	rebuilt2, err := os.ReadFile(filepath.Join(dir, registryFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(rebuilt2, []byte("AppleSmartBattery")) || !bytes.Contains(rebuilt2, []byte("IOPMPowerSource")) {
-		t.Fatalf("mac-2 upgraded registry missing AppleSmartBattery or IOPMPowerSource")
+	for _, old := range []struct {
+		version  string
+		registry []byte
+	}{
+		{"mac-1", []byte("old-mac-1-registry")},
+		{"mac-2", []byte("old-mac-2-registry")},
+		// A valid registry with the previous stamp still needs upgrading.
+		{"mac-3", serializeRegistry(nodeValue(&regNode{name: "old-mac-3"}))},
+	} {
+		t.Run(old.version, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte(old.version+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, registryFile), old.registry, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if made, err := refreshRegistry(root, ""); err != nil || !made {
+				t.Fatalf("upgrade from retained device tree: made=%v, err=%v", made, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
+				t.Fatalf("stamp = %q (%v), want %q", b, err, macRegistryVersion)
+			}
+			rebuilt, err := os.ReadFile(filepath.Join(dir, registryFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource", "displayUUID"} {
+				if !bytes.Contains(rebuilt, []byte(want)) {
+					t.Errorf("rebuilt macOS registry missing %q", want)
+				}
+			}
+		})
 	}
 
 	// Second refresh with matching stamp and a valid registry.bin must be a no-op
