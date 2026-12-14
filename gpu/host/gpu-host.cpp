@@ -1677,7 +1677,7 @@ class Host {
         RgfxRegionSpan spans[kRgfxMaxRegionSpans];
         const int span_count = rgfxRegionSpans(type, struct_in, size, spans);
         if (span_count < 0) return kIOReturnBadArgument;
-        {
+        if (span_count) {
           std::lock_guard<std::mutex> hold(lock_);
           for (int i = 0; i < span_count; i++)
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
@@ -1769,12 +1769,8 @@ class Host {
             return kIOReturnAborted;  // nothing posted, so no destroy behind it
         }
         int32_t r = post({struct_in, size}, reply_type, &reply, &seqno, gone, &c.closed);
-        bool closed_since;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
-          closed_since = c.closed;
-        }
-        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, closed_since)) {
+        // As in SubmitBatch, detach waits for this call before closing the context.
+        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, c.closed.load())) {
           // Not answered for an asker that has gone, or made for a context that is closing:
           // destroyed, so the device keeps nothing of it.
           RgfxObjectDestroy destroy = {};
