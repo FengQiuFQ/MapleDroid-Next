@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "bluetooth.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
@@ -293,6 +294,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     }
     return host(fd);
+  }
+  if (!strcmp(host_path, "/dev/idroid-bt-in") || !strcmp(host_path, "/dev/idroid-bt-out")) {
+    if (!bluetooth::enabled()) return Sys::fail(d::ENOENT_);
+    if (strcmp(g_exe_path, "/usr/sbin/bluetoothd")) return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_endpoint(host_path));
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
@@ -1430,6 +1436,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
+        bluetooth::closing(fd);
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
