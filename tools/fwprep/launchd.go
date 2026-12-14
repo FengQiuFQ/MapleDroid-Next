@@ -716,6 +716,11 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
+	// A current prune stamp skips ownJobs. Even on a staging error, reconcile
+	// daemons the app installed after the cache was stamped.
+	if stageErr != nil && jobErr == nil {
+		jobErr = ensureOwnJobs(*root)
+	}
 	if stageErr != nil || jobErr != nil {
 		return errors.Join(stageErr, jobErr)
 	}

@@ -96,6 +96,7 @@
 
 #include "control_message.hpp"
 #include "control_wait.hpp"
+#include "display_events.hpp"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "surface_writes.hpp"
@@ -433,15 +434,6 @@ struct SurfaceBlock {
   bool syncing = false;                 // a CPU lock of it is making its pages current
   bool written = false;                 // a command buffer wrote it since the pages were last made current
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
-};
-
-// A shared event's port, by its name: what the kext keeps of one (RgfxPortName), and the
-// display's event made of it.
-struct EventPort {
-  bool exporting = false;
-  bool exported = false;
-  uint64_t display_obj = 0;  // the display's own event of the name, 0 while it has none
-  uint64_t value = 0;        // the event's value as the display's listen queue told it
 };
 
 // A guest process's client: its context, its blocks and its queues.
@@ -1044,14 +1036,7 @@ class Host {
         store64(ring + kConsumer, display_consumed_);
         if (!s.obj_id) continue;
         std::lock_guard<std::mutex> hold(lock_);
-        bool advanced = false;
-        for (auto& [name, e] : events_) {
-          if (e.display_obj == s.obj_id && e.value < s.value) {
-            e.value = s.value;
-            advanced = true;
-          }
-        }
-        if (advanced) events_changed_.notify_all();
+        if (display_events_.advance(s.obj_id, s.value)) events_changed_.notify_all();
       }
       store32(ring + kArmed, 1);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1692,7 +1677,7 @@ class Host {
         RgfxRegionSpan spans[kRgfxMaxRegionSpans];
         const int span_count = rgfxRegionSpans(type, struct_in, size, spans);
         if (span_count < 0) return kIOReturnBadArgument;
-        {
+        if (span_count) {
           std::lock_guard<std::mutex> hold(lock_);
           for (int i = 0; i < span_count; i++)
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
@@ -1784,12 +1769,8 @@ class Host {
             return kIOReturnAborted;  // nothing posted, so no destroy behind it
         }
         int32_t r = post({struct_in, size}, reply_type, &reply, &seqno, gone, &c.closed);
-        bool closed_since;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
-          closed_since = c.closed;
-        }
-        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, closed_since)) {
+        // As in SubmitBatch, detach waits for this call before closing the context.
+        if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, c.closed.load())) {
           // Not answered for an asker that has gone, or made for a context that is closing:
           // destroyed, so the device keeps nothing of it.
           RgfxObjectDestroy destroy = {};
@@ -2068,6 +2049,7 @@ class Host {
       auto it = events_.find(name);
       if (it == events_.end()) return;
       e = it->second;
+      display_events_.unlink(it->second);
       events_.erase(it);
       events_changed_.notify_all();
     }
@@ -3011,7 +2993,7 @@ class Host {
     {
       // Known before the device has it, so no value of it comes unknown.
       std::lock_guard<std::mutex> hold(lock_);
-      events_[name].display_obj = obj;
+      display_events_.link(events_[name], obj);
     }
     std::vector<uint8_t> reply;
     post(bytes_of(rgfxSharedEventImportMessage(obj, name, display_queue_)), RGFX_EVT_SHARED_EVENT_VALUE,
@@ -3022,7 +3004,7 @@ class Host {
     EventPort& e = events_[name];
     if (reply.size() < sizeof answer || answer.status != RGFX_STATUS_OK) {
       say("the display: no event of port %llu (status %u)", (unsigned long long)name, answer.status);
-      e.display_obj = 0;
+      display_events_.unlink(e);
       return 0;
     }
     if (e.value < answer.value) e.value = answer.value;
@@ -3267,6 +3249,7 @@ class Host {
   uint32_t next_context_ = 1;
   const void* id_owners_[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
+  DisplayEvents display_events_;
   uint64_t event_names_ = 0;              // the last name given
   uint32_t display_context_ = 0;
   uint64_t display_queue_ = 0;  // its listen queue's id, 0 before the display's start
