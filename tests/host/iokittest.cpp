@@ -31,6 +31,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
@@ -103,6 +104,11 @@ namespace battery {
 bool current(Report*, int64_t*) { return false; }
 uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
 }  // namespace battery
+
+namespace trap {
+// No guest memory is mapped by the registry test.
+bool copy_out(uint64_t, const void*, size_t) { return false; }
+}  // namespace trap
 
 namespace wifi {
 bool enabled() { return false; }

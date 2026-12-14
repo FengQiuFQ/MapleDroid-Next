@@ -5,7 +5,7 @@
 
 namespace idroid::bluetooth {
 // Bluetooth Core Vol 4 E 5.4.2 and Vol 3 A 3.1. One active link (handle 1).
-// Only the fixed ATT channel (CID 4) is bridged.
+// Only ATT (CID 4) is bridged. Recognize an SMP Pairing Request locally.
 struct AttAssembler {
   uint8_t bytes[251]{};
   unsigned used = 0;
@@ -25,23 +25,22 @@ struct AttAssembler {
     for (unsigned i = 0; i < n; ++i) bytes[used++] = src[i];
     if (used < 4) return 0;
     const unsigned total = 4 + bytes[0] + (bytes[1] << 8);
-    if (total > sizeof bytes || total == 4 || bytes[2] != 4 || bytes[3] || used > total) {
+    const bool pairing = bytes[2] == 6 && total == 11;
+    if (total > sizeof bytes || total == 4 || (bytes[2] != 4 && !pairing) || bytes[3] || used > total) {
       reset();
       return 0;
     }
     if (used < total) return 0;
     reset();
-    return total;
+    return pairing && bytes[4] != 1 ? 0 : total;
   }
 };
 
 // H4 controller-to-host ACL header. Only the first fragment contains the
 // L2CAP header. The host's ACL packet length excludes the H4/HCI headers.
 template <typename Send>
-constexpr bool send_att(const uint8_t* payload, unsigned size, unsigned limit, Send send) {
-  if (size < 5 || size > 251 || payload[0] + 4u != size || payload[1] ||
-      payload[2] != 4 || payload[3] || limit < 4)
-    return false;
+constexpr bool send_acl(const uint8_t* payload, unsigned size, unsigned limit, Send send) {
+  if (size < 5 || size > 251 || payload[0] + 4u != size || payload[1] || limit < 4) return false;
   uint8_t frame[256] = {2, 1, 0x20, 0, 0};
   for (unsigned pos = 0; pos < size;) {
     const unsigned chunk = size - pos < limit ? size - pos : limit;
@@ -52,5 +51,18 @@ constexpr bool send_att(const uint8_t* payload, unsigned size, unsigned limit, S
     pos += chunk;
   }
   return true;
+}
+
+template <typename Send>
+constexpr bool send_att(const uint8_t* payload, unsigned size, unsigned limit, Send send) {
+  return size >= 5 && payload[2] == 4 && !payload[3] && send_acl(payload, size, limit, send);
+}
+
+// Core Vol 3 H 3.4, 3.5.5: Android owns bonding. The virtual controller
+// cannot exchange keys. End the procedure instead of letting SMP time out.
+template <typename Send>
+constexpr bool pairing_unsupported(unsigned limit, Send send) {
+  constexpr uint8_t failed[] = {2, 0, 6, 0, 5, 5};
+  return send_acl(failed, sizeof failed, limit, send);
 }
 }  // namespace idroid::bluetooth

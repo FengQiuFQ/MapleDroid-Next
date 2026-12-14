@@ -196,7 +196,10 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            ProcessBuilder job = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath());
+            if (Device.current(c) == Device.PHONE && BluetoothLink.enabled(c) && BluetoothLink.allowed(c))
+                job.command().add("-bluetooth-name");
+            Process p = job
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
