@@ -589,12 +589,20 @@ void visit_maps(uint64_t addr, Visit visit) {
     done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
   };
   while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
-    for (ssize_t i = 0; i < got && !done; ++i) {
-      if (g_maps_chunk[i] != '\n') {
-        if (ll < sizeof g_maps_line - 1) g_maps_line[ll++] = g_maps_chunk[i];
-        continue;
+    const char* end = g_maps_chunk + got;
+    for (const char* p = g_maps_chunk; p < end && !done;) {
+      const char* nl = static_cast<const char*>(memchr(p, '\n', end - p));
+      const size_t len = (nl ? nl : end) - p;
+      // Most lines precede addr. Reject complete ones in place; a split line
+      // still needs its saved prefix, even when the path has been truncated.
+      if (ll || !nl || !MapsReader::ends_at_or_before(p, len, addr)) {
+        const size_t n = std::min(len, sizeof g_maps_line - 1 - ll);
+        memcpy(g_maps_line + ll, p, n);
+        ll += n;
+        if (!nl) break;
+        parse_line();
       }
-      parse_line();
+      p = nl + 1;
     }
   }
   if (!done && ll > 0) parse_line();
