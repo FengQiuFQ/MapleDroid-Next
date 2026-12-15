@@ -959,7 +959,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
-      if (p.used && p.pid == pid) p.host_pid = host;
+      if (p.used && p.pid == pid) {
+        p.host_pid = host;
+        kevent::watch_processes();
+      }
     }
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -1127,7 +1130,10 @@ trap::Sys fork() {
   if (host > 0) {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
-    if (p.used && p.pid == pid) p.host_pid = host;
+    if (p.used && p.pid == pid) {
+      p.host_pid = host;
+      kevent::watch_processes();
+    }
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
