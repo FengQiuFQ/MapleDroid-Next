@@ -11,6 +11,7 @@
 //    underlying kThread port so processor_set_counts and port-name usage stay bounded.
 #include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
@@ -408,6 +410,53 @@ bool test_kqueue_replacement() {
   return true;
 }
 
+// Pause dup2 after target cleanup. The marker and EV_CLEAR are in one
+// changelist, so collecting the marker proves the registrar has either
+// blocked on the replacement (dropping the event lock) or finished.
+bool test_watch_replacement() {
+  using namespace idroid;
+  auto q = kevent::kqueue_create();
+  int old[2], next[2];
+  if (q.err || socketpair(AF_UNIX, SOCK_STREAM, 0, old) || socketpair(AF_UNIX, SOCK_STREAM, 0, next))
+    return false;
+  auto receive = [&](int16_t filter, uint64_t ident) {
+    trap::Ctx ctx{};
+    int64_t ts[2] = {2, 0};
+    uint8_t ev[32]{};
+    uint64_t args[6] = {q.v0, 0, 0, reinterpret_cast<uint64_t>(ev), 1, reinterpret_cast<uint64_t>(ts)};
+    auto r = kevent::kevent(ctx, 363, args);
+    uint64_t got;
+    int16_t type;
+    std::memcpy(&got, ev, sizeof got);
+    std::memcpy(&type, ev + 8, sizeof type);
+    return !r.err && r.v0 == 1 && type == filter && got == ident;
+  };
+  std::thread registrar;
+  bool replaced, registered;
+  {
+    kevent::FdChange change(next[0], old[0]);
+    if (kevent::fd_closed(old[0], true)) return false;
+    registrar = std::thread([&] {
+      trap::Ctx ctx{};
+      Event changes[] = {{42, -10, 0x11, 0, 0, 0x01000000, 0, 0, {}},
+                         {uint64_t(old[0]), -1, 0x61, 0, 0, 0, 0, 0, {}}};
+      Event receipt{};
+      uint64_t args[8] = {q.v0, reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(&receipt), 1};
+      auto r = kevent::kevent(ctx, 374, args);
+      registered = !r.err && r.v0 == 1 && receipt.filter == -1 && !receipt.data;
+    });
+    replaced = receive(-10, 42) && dup2(next[0], old[0]) == old[0];
+    if (replaced) kevent::fd_duplicated(next[0], old[0]);
+  }
+  registrar.join();
+  bool ok = replaced && registered && send(old[1], "x", 1, MSG_NOSIGNAL) < 0 &&
+            send(next[1], "y", 1, MSG_NOSIGNAL) == 1 && receive(-1, old[0]);
+  kevent::fd_closed(static_cast<int>(q.v0));
+  close(static_cast<int>(q.v0));
+  for (int fd : {old[0], old[1], next[0], next[1]}) close(fd);
+  return ok;
+}
+
 bool test_kqueue_close_reclaims_slots_and_knotes() {
   using namespace idroid;
   int pfd[2] = {-1, -1};
@@ -708,6 +757,7 @@ int main() {
   if (!run_in_fork(test_workloop_servicer_rebind)) return 1;
   if (!run_in_fork(test_repeated_drop_bounded_ports)) return 1;
   if (!run_in_fork(test_kqueue_replacement)) return 1;
+  if (!run_in_fork(test_watch_replacement)) return 1;
   if (!run_in_fork(test_kqueue_close_reclaims_slots_and_knotes)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 16, 8};
   if (!delivered(1)) return 1;

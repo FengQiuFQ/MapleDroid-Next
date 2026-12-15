@@ -148,6 +148,14 @@ unsigned g_fd_snapshots;  // under g_fd_change, including forks waiting for publ
 unsigned g_fd_execs;      // exec also needs non-queue metadata to settle
 int g_workq_kq = -1;
 
+void wait_fd_change() {
+  uint32_t seq = g_fd_seq.load(std::memory_order_relaxed);
+  g_fd_waiting = true;
+  g_fd_change.unlock();
+  futex_call(&g_fd_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+  g_fd_change.lock();
+}
+
 void wake_fd_changes() {
   if (!g_fd_waiting) return;
   g_fd_waiting = false;
@@ -918,6 +926,15 @@ int apply(int kq, const Kev& c) {
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
+  if ((c.flags & (EV_ADD | EV_DELETE)) == EV_ADD &&
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK)) {
+    // Hold the slot across a possible unlock, including empty workloops.
+    Kq& q = g_kqs[kq];
+    ++q.active_refs;
+    FdChange::prepare_watch(static_cast<int>(c.ident));
+    --q.active_refs;
+    if (q.fd == -2) return d::EBADF_;
+  }
   bool udata_specific = c.flags & EV_UDATA_SPECIFIC;
   int i = find(kq, c.ident, c.filter, c.udata, udata_specific);
   record((c.flags & EV_DELETE) ? (i < 0 ? 'd' : 'D') : 'C', kq, c, i < 0 && (c.flags & EV_DELETE) ? 2 : 0);
@@ -991,7 +1008,6 @@ int apply(int kq, const Kev& c) {
         break;
       case EVFILT_READ:
       case EVFILT_WRITE:
-        mark_tracked_fd(static_cast<int>(c.ident));
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (persistent_edge(c.flags)) {
           int err = watch_edge(i);
@@ -1001,7 +1017,6 @@ int apply(int kq, const Kev& c) {
         epoll_arm(i);
         break;
       case EVFILT_SOCK:
-        mark_tracked_fd(static_cast<int>(c.ident));
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
@@ -1446,7 +1461,7 @@ int reclaim_workloops() {
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used || q.workq || q.fd != -1 || i == g_workq_kq) continue;  // not a workloop
-    if (q.held || q.servicing || q.requested || q.owner || q.knote_head) continue;
+    if (q.held || q.servicing || q.requested || q.owner || q.knote_head || q.active_refs) continue;
     q.used = false;
     q.wl_id = 0;
     ++freed;
@@ -1785,16 +1800,37 @@ FdChange::FdChange(int from, int to, Drain drain)
         break;
       }
     }
-    uint32_t seq = g_fd_seq.load(std::memory_order_relaxed);
-    g_fd_waiting = true;
-    g_fd_change.unlock();
-    futex_call(&g_fd_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
-    g_fd_change.lock();
+    wait_fd_change();
   }
   // close and the implicit close in dup2/3 can sleep in SO_LINGER.
   // Block only operations touching these descriptors, not all other fds.
   next_ = g_fd_inflight;
   g_fd_inflight = this;
+  g_fd_change.unlock();
+}
+
+void FdChange::prepare_watch(int fd) {
+  // Admission precedes g_lock. Never block on it or a pending close with
+  // g_lock held: the replacement needs that lock to publish its result.
+  bool dropped = !g_fd_change.try_lock();
+  if (dropped) {
+    temp_unlock();
+    g_fd_change.lock();
+  }
+  for (;;) {
+    auto* p = g_fd_inflight;
+    while (p && p->to_ != fd) p = p->next_;
+    if (!p) break;
+    if (!dropped) {
+      temp_unlock();
+      dropped = true;
+    }
+    wait_fd_change();
+  }
+  if (dropped) g_lock.lock();
+  // A later fd_closed must see this even on the first registration.
+  // It will then take g_lock and observe the completed watch.
+  mark_tracked_fd(fd);
   g_fd_change.unlock();
 }
 
