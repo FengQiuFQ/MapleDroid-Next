@@ -128,6 +128,18 @@ radio service. The [OneiOS SM8850 experiment](https://github.com/akshaynexus/One
 targets a different handset in exclusive takeover mode. Test the native
 status bar, Control Center and Settings independently on loss and recovery.
 
+For a guest sharing the system bootstrap namespace, run `ctlookup lookup-ct`,
+`ctlookup lookup-cc`, `ctgetter getter` and `ctgetter observe` separately.
+The last command arms the public [CoreTelephony notification](https://developer.apple.com/documentation/coretelephony/ctserviceradioaccesstechnologydidchangenotification)
+before the first read and watches for two seconds. Exit 0 requires local
+delivery and a nonempty second read, not just stale initial data. A nil
+refresh exits 24 and an empty one 26. Exit 27 means a quiet window,
+28 an incomplete observation, 10 no bootstrap and 124 a whole-process timeout.
+Neither a send right nor a notification proves a live reply. Do not infer a
+packet registration failure from silence in this radio technology test.
+The missing link is a provider contract binding real data service state and
+its withdrawal to the guest's subscription context, not a network route flag.
+
 ### Settings scroll
 
 On `b67ece8`, both settings used the same APK, a measured 120 Hz panel and

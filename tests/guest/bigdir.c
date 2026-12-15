@@ -3,6 +3,8 @@
 // A directory with more entries than one getattrlistbulk buffer holds: every record must
 // lie inside the buffer, every name must come back once, and fts (removefile) must be
 // able to walk and delete it.
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
 #include <removefile.h>
@@ -10,14 +12,128 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/fsgetpath.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// The packed getattrlist results below follow Darwin getattrlist(2) and
+// <sys/attr.h>: a uint32_t length, then ATTR_CMN_FSID and ATTR_CMN_FILEID
+// in attribute order at four-byte alignment.
+
+// Resolving one missing bookmark component must not forget the others.
+// Put the target beyond the fallback walk's depth, so only the path learned
+// from getattrlist can answer. The wide directory exercises cache pressure.
+static int bookmark(const char* dir) {
+  char path[256], out[1024];
+  snprintf(path, sizeof path, "%s/deep", dir);
+  for (int i = 0; i < 10; ++i) {
+    if (i) strcat(path, "/d");
+    if (mkdir(path, 0700)) return 0;
+  }
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (getattrlist(path, &al, &r, sizeof r, 0)) return 0;
+  fsid_t fs = r.fsid;
+  if (fsgetpath(out, sizeof out, &fs, r.ino) < 0) return 0;
+  if (fsgetpath(out, sizeof out, &fs, UINT64_MAX) >= 0 || errno != ENOENT) return 0;
+  if (fsgetpath(out, sizeof out, &fs, r.ino) < 0) return 0;
+  // The download service also enumerates unrelated directories between
+  // resolving the temporary file and moving it to the destination.
+  for (int i = 0; i < 8; ++i) {
+    strcat(path, "/d");
+    if (mkdir(path, 0700) || getattrlist(path, &al, &r, sizeof r, 0)) return 0;
+    DIR* d = opendir(dir);
+    if (!d) return 0;
+    while (readdir(d)) {}
+    closedir(d);
+    struct stat st;
+    if (fsgetpath(out, sizeof out, &fs, r.ino) < 0 || stat(out, &st) || st.st_ino != r.ino) return 0;
+  }
+  return 1;
+}
+
+// Pick two of the 700 entries sharing a primary slot. The last one
+// listed must still open under its new name after the other evicts it.
+static int renamed_hint(const char* dir) {
+  int seen[512] = {0}, last = -1, other = -1;
+  DIR* d = opendir(dir);
+  if (!d) return 0;
+  struct dirent* de;
+  while ((de = readdir(d))) {
+    int idx;
+    if (sscanf(de->d_name, "entry-with-a-rather-long-name-%d.lproj", &idx) != 1) continue;
+    int slot = de->d_ino % 512;
+    if (seen[slot]) { last = idx; other = seen[slot] - 1; }
+    seen[slot] = idx + 1;
+  }
+  closedir(d);
+  if (last < 0) return 0;
+  char src[256], dst[256], peer[256];
+  snprintf(src, sizeof src, "%s/entry-with-a-rather-long-name-%04d.lproj", dir, last);
+  snprintf(peer, sizeof peer, "%s/entry-with-a-rather-long-name-%04d.lproj", dir, other);
+  snprintf(dst, sizeof dst, "%s/renamed", dir);
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r, drop;
+  if (rename(src, dst) || getattrlist(dst, &al, &r, sizeof r, 0) ||
+      getattrlist(peer, &al, &drop, sizeof drop, 0)) return 0;
+  fsid_t fs = r.fsid;
+  uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  int fd = syscall(SYS_openbyid_np, &fs, &ino, O_RDONLY);
+#pragma clang diagnostic pop
+  if (fd < 0) return 0;
+  struct stat st;
+  int ok = !fstat(fd, &st) && st.st_ino == r.ino;
+  close(fd);
+  return ok;
+}
+
+// No directory read or new attribute query on the moved file: the only
+// cache hint is its old name. Never truncate a replacement at that name.
+static int stale_hint(const char* dir, int replace) {
+  char src[256], dst[256];
+  snprintf(src, sizeof src, "%s/original", dir);
+  snprintf(dst, sizeof dst, "%s/moved", dir);
+  int fd = open(src, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (fd < 0) return 0;
+  int ok = write(fd, "data", 4) == 4;
+  close(fd);
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (!ok || getattrlist(src, &al, &r, sizeof r, 0) || rename(src, dst)) return 0;
+  if (replace) {
+    fd = open(src, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return 0;
+    ok = write(fd, "keep", 4) == 4;
+    close(fd);
+  }
+  fsid_t fs = r.fsid;
+  uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  fd = syscall(SYS_openbyid_np, &fs, &ino, O_WRONLY | O_TRUNC);
+#pragma clang diagnostic pop
+  struct stat st;
+  ok = ok && fd >= 0 && !fstat(fd, &st) && st.st_ino == ino && st.st_size == 0;
+  if (fd >= 0) close(fd);
+  if (replace) {
+    ok = ok && !stat(src, &st) && st.st_size == 4;
+    unlink(src);
+  }
+  unlink(dst);
+  return ok;
+}
 
 int main(void) {
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };
   removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   mkdir(dir, 0755);
+  int moved = stale_hint(dir, 0) && stale_hint(dir, 1);
+  printf("open by id with stale hints: %s\n", moved ? "found" : "lost");
   char p[512];
   for (int i = 0; i < kFiles; ++i) {
     snprintf(p, sizeof p, "%s/entry-with-a-rather-long-name-%04d.lproj", dir, i);
@@ -58,8 +174,13 @@ int main(void) {
     if (e->fts_info == FTS_F || e->fts_info == FTS_D) ++walked;
   fts_close(f);
   printf("fts: %d of %d\n", walked, kFiles + 1);
+  int kept = bookmark(dir);
+  printf("bookmark after miss: %s\n", kept ? "found" : "lost");
+  int renamed = renamed_hint(dir);
+  printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && rr == 0 ? "done\n" : "FAILED\n");
+  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && moved && rr == 0
+             ? "done\n" : "FAILED\n");
   return 0;
 }

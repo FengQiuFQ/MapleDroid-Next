@@ -39,16 +39,29 @@ jobs:
               exit 1
             fi
           done
+      - name: Check IOConnect reply layout and short destinations
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/methodreplytest.cpp -o "$RUNNER_TEMP/methodreplytest"
+          "$RUNNER_TEMP/methodreplytest"
       - name: Verify translations and frame metrics
         run: |
           python3 -B scripts/check-translations.py
+          python3 -B tests/android/test_panel_draw_lock.py
           python3 -B -m unittest discover -s docs/maple-next/cadence
           python3 -B -m unittest discover -s gpu/perf
+      - name: Check IOSurface shared RAM placement and retirement
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/surfaceramtest.cpp -o "$RUNNER_TEMP/surfaceramtest"
+          "$RUNNER_TEMP/surfaceramtest"
       - name: Check GPU queue and surface synchronization
         shell: bash
         run: |
           set -euo pipefail
-          for t in surfacewritestest queuewaiterstest displayeventstest; do
+          for t in surfacewritestest queuewaiterstest queueownerstest displayeventstest; do
             c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror "tests/host/$t.cpp" -o "$RUNNER_TEMP/$t"
             "$RUNNER_TEMP/$t"
           done
+      - name: Check control ring backpressure
+        run: |
+          c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror tests/host/controlroomtest.cpp -o "$RUNNER_TEMP/controlroomtest"
+          "$RUNNER_TEMP/controlroomtest"

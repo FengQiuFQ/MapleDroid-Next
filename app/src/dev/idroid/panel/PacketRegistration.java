@@ -76,11 +76,13 @@ final class PacketRegistration {
         @Override public void onServiceStateChanged(ServiceState state) {
             synchronized (NetworkLink.class) {
                 if (watch != this) return;
-                refresh();  // The active data SIM can change before the route callback.
-                if (watch == this) {
-                    try { confirmed = registered(state); }
-                    catch (RuntimeException unavailable) { confirmed = false; }
-                }
+                boolean sample;
+                try { sample = registered(state); }
+                catch (RuntimeException unavailable) { sample = false; }
+                // The active subscription may change during the read, before a
+                // route callback. Only the still-bound watch may publish the result.
+                refresh();
+                if (watch == this) confirmed = sample;
                 // Deduplicate against the last successful publication, not the
                 // last callback: an interrupted atomic rename can be retried.
                 changed.run();
