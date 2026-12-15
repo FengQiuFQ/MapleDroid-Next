@@ -268,7 +268,8 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
-  libc lookup can be the first request.
+  libc lookup can be the first request. If the private UDP listener fails to start,
+  the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
   in configd's store. Its entitlement allows writes to those two keys. With a gateway,
   configd can select the primary service. On a direct route, the daemon publishes a
