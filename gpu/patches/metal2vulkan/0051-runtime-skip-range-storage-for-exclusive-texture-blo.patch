@@ -8,6 +8,8 @@ A request longer than a unit fills an allocation of the rounded size, including 
 Take that block without the initial set lock and register it directly. Keep the existing release path, pool policy, spill handling, allocation limits and gauges. Test live isolation, rounded reuse, a failed take and empty range storage.
 
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 1d3fe0171694169afb47a672cd4da2f04a5c6f84 (FengQiuFQ/MapleDroid-Next#40)
+Upstream-Status: Pending
 ---
  crates/metal2vulkan-runtime/src/places.rs     | 62 ++++++++++++++-----
  .../metal2vulkan-runtime/src/tests/places.rs  | 45 ++++++++++++++
