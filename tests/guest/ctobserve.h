@@ -4,6 +4,14 @@
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 
+// Delivery and a usable second read are different outcomes. Never retain
+// the first read when the framework withdrew its data before the refresh.
+static inline int ct_refresh_result(int window, int reads, int present, int nonempty) {
+  if (window) return window;
+  if (reads != 2) return 28;
+  return !present ? 24 : !nonempty ? 26 : 0;
+}
+
 // Run on the main thread. A notification is only an invalidation: its
 // object may be a service identifier. Never retain it or read its fields.
 static int ct_observe(NSNotificationCenter *center, NSString *name, double seconds,

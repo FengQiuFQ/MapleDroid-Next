@@ -9,17 +9,19 @@
 // Observe Apple's public notification; no private selector or XPC payload.
 // A second read proves local delivery, not a change of RAT or an IPC reply.
 static int observe(CTTelephonyNetworkInfo *info) {
-  __block int reads = 0;
+  __block int reads = 0, present = 0, nonempty = 0;
   int status = ct_observe(NSNotificationCenter.defaultCenter,
                           CTServiceRadioAccessTechnologyDidChangeNotification, 2.0, ^{
     puts(reads++ ? "ct notification=received read=refresh" : "ct observer=armed read=initial");
     NSDictionary *snapshot = info.serviceCurrentRadioAccessTechnology;
+    present = snapshot != nil;
+    nonempty = snapshot.count != 0;
     printf("ct read_return=%s ipc_reply=unproven\n",
-           !snapshot ? "nil" : snapshot.count ? "nonempty" : "empty");
+           !present ? "nil" : nonempty ? "nonempty" : "empty");
   });
   if (status == 27) puts("ct notification=not_observed ipc_reply=unproven");
   if (status == 28) puts("ct observer=incomplete ipc_reply=unproven");
-  return status;
+  return ct_refresh_result(status, reads, present, nonempty);
 }
 
 int main(int argc, char **argv) {

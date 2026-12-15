@@ -19,6 +19,10 @@ int main(void) {
       }
     });
     assert(status == 0 && reads == 2);
+    assert(ct_refresh_result(status, reads, 0, 0) == 24);
+    assert(ct_refresh_result(status, reads, 1, 0) == 26);
+    assert(ct_refresh_result(status, reads, 1, 1) == 0);
+    assert(ct_refresh_result(status, 1, 1, 1) == 28);
 
     // A synchronous invalidation during the initial read must not be lost
     // or cause a reentrant getter on the notification's posting thread.
@@ -37,6 +41,8 @@ int main(void) {
       [local postNotificationName:@"dev.idroid.tests.other" object:nil];
     });
     assert(status == 27 && reads == 1);
+    assert(ct_refresh_result(status, reads, 1, 1) == 27);
+    assert(ct_refresh_result(28, reads, 1, 1) == 28);
     assert(ct_observe(nil, name, 0.1, ^{ ++reads; }) == 28 && reads == 1);
     puts("done");
   }
