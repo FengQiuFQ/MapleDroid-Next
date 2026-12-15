@@ -108,6 +108,8 @@ jobs:
         run: python3 -m unittest discover -s gpu/perf
       - name: Network handover and mDNS receive window
         run: python3 -B tests/host/test_network_link.py
+      - name: IPA preflight and staging (offline)
+        run: python3 -B tests/host/test_ipa_preflight.py
       - name: Guest BLE transport and permission lifecycle
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only tests/host/bluetooth_acl_test.cpp
@@ -123,6 +125,9 @@ jobs:
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java
+          java -cp build/host/java-classes dev.idroid.panel.HapticDetectorTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/AmbientLevel.java tests/android/AmbientLevelTest.java
           java -cp build/host/java-classes dev.idroid.panel.AmbientLevelTest
@@ -154,7 +159,7 @@ jobs:
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java
           java -cp build/host/java-classes dev.idroid.panel.FirmwareChunkLogTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
+            app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
           java -cp build/host/java-classes dev.idroid.panel.IpaSpaceTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/IpaPayload.java tests/host/IpaPayloadTest.java
@@ -209,10 +214,12 @@ jobs:
             build/host/locktest
             build/host/pathtest
             build/host/waittest
+            build/host/credtest
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
             build/host/scalertest
+            build/host/semtest
             build/host/threadinfotest
             build/host/vulkanadapttest
           if-no-files-found: error
@@ -259,11 +266,12 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest build/host/scalertest build/host/threadinfotest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/credtest build/host/waittest build/host/torchtest build/host/iokittest build/host/scalertest build/host/semtest build/host/threadinfotest || true
       - name: Host tests
         run: |
+          set -o pipefail
           scripts/test-host.sh 2>&1 | tee locktest.log
-          grep -q '^done$' locktest.log
+          tail -n 1 locktest.log | grep -q '^done$'
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
@@ -315,6 +323,11 @@ jobs:
           xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
             tests/guest/installtxn.m -o build/host/install-transaction
           build/host/install-transaction
+      - name: Notification consumer control (macOS, private notification center)
+        run: |
+          xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
+            tests/guest/ctobserve.m -o build/host/ctobserve
+          build/host/ctobserve
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh
@@ -378,7 +391,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/host/scalertest build/host/threadinfotest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/credtest build/host/waittest build/host/iokittest build/host/scalertest build/host/semtest build/host/threadinfotest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW
@@ -398,6 +411,14 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: Isolated CoreTelephony lookup has no system bootstrap
+        run: |
+          # This is a separate ikernel, not a service availability check.
+          test "$IDROID_TARGET" = local
+          rc=0
+          result=$(scripts/run.sh /usr/local/bin/ctlookup lookup-ct) || rc=$?
+          test "$rc" = 10
+          grep -Fx 'ct bootstrap=unavailable kr=0 ipc_reply=unproven' <<<"$result"
       - name: Wallpaper preview on the CPU
         run: |
           # This job pins the iPhone cache. A missing overlay must fail the test.

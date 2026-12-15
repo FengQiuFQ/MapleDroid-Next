@@ -10,26 +10,55 @@
 
 namespace idroid::kevent {
 
+constexpr int kMaxKqs = 4096;
+
 trap::Sys kqueue_create();
+bool is_kqueue(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
+// Wake timer_main if running (without starting helper threads).
+void wake_timers();
 // A new stream socket: its read and write filters stay quiet until socket_ready (a connect,
 // connectx or listen through any descriptor for it) or socket_connecting. Argument
 // validation failures before connect leave it waiting. A child starts with none.
 void socket_waiting(int fd);
-void socket_duplicated(int from, int to);
 void socket_ready(int fd);
-// fd was closed or replaced behind the guest's back (posix_spawn file actions): another
-// file now, armed as any other.
-void socket_gone(int fd);
+// Track kqueue aliases and socket state across dup, replacement and spawn actions.
+// Reserve both ends through alias publication, even for a first alias.
+// Use -1 for the source of a close or the unknown destination of a dup.
+class FdChange {
+ public:
+  enum class Drain { None, Queues, Exec };
+  FdChange(int from, int to, Drain drain = Drain::None);
+  ~FdChange();
+  // After all close bookkeeping, before the host close can linger.
+  void retired();
+  // Called with the event lock held, before looking up a descriptor watch.
+  // False if exec discarded the entire table while admission was suspended.
+  static bool prepare_watch(int fd);
+  bool source_open() const { return source_open_; }  // For dup2/3 target cleanup.
+  FdChange(const FdChange&) = delete;
+  FdChange& operator=(const FdChange&) = delete;
+
+ private:
+  int from_, to_;
+  int replacing_queue_ = -1;
+  bool source_open_ = false;
+  bool affects_queue_ = false;
+  bool retired_ = false;
+  Drain drain_;
+  FdChange* next_;
+};
+void fd_duplicated(int from, int to);
+void fd_gone(int fd);
 void socket_connecting(int fd);
 // Before close or replacement: leave fd intact if moving an internal watch fails.
-int fd_closed(int fd);
+int fd_closed(int fd, bool replacing = false);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
-void reset_after_fork();
+void reset_after_fork(bool forked = true);
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`
@@ -38,8 +67,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369
 // count and the remaining data bytes in *data_left.
 // `manager`: collect only the knotes registered for the event manager (their qos has
 // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG), else only the others.
+// If requested, snapshot remaining deliverable work before releasing the lock.
+// The exclusive manager must instead recheck after giving up ownership.
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
-                  uint64_t data_size, uint64_t* data_left, bool manager);
+                  uint64_t data_size, uint64_t* data_left, bool manager, bool* pending = nullptr);
 
 // Workloops: a thread serves the workloop `id`. Applies `changes` (from
 // THREAD_WORKLOOP_RETURN when `returning`), then collects its events into list (the id

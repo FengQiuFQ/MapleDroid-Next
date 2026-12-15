@@ -25,6 +25,8 @@
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
+#include "surface_ram.h"
+#include "surface_slots.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -68,6 +70,8 @@ struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
+  SurfaceRam<kMaxSurfaces> ram;
+  SurfaceSlots<kMaxSurfaces> slots;
 };
 
 Table* g;
@@ -428,28 +432,7 @@ bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
 }
 
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
-    if (s.used && !s.dying && s.id == id) return &s;
-  return nullptr;
-}
-
-// Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
-bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-  static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
-  taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
-  std::sort(taken.begin(), taken.end());
-  uint64_t from = 0;
-  for (const auto& [start, bytes] : taken) {
-    if (start >= from && start - from >= len) break;
-    if (start + bytes > from) from = start + bytes;
-  }
-  if (from > size || len > size - from) return false;
-  *at = from;
-  return true;
+  return g->slots.find(g->s, id);
 }
 
 // This process's mapping of surface id, as it is now.
@@ -538,28 +521,32 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   return true;
 }
 
-void detach(uint32_t id) {
+bool detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (size_t i = 0; i < g_local.size(); ++i) {
     if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return;
+    if (--g_local[i].refs > 0) return true;
     vm::release(g_local[i].addr, g_local[i].len);
     g_local.erase(g_local.begin() + static_cast<long>(i));
-    return;
+    return true;
   }
+  return false;
 }
 
 void drop_global(uint32_t id) {
-  bool gone = false, in_ram = false, on_gpu = false;
+  Surface* retiring = nullptr;
+  bool gone = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (s && --s->refs <= 0) {
       gone = true;
-      in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
-      if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+      on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
+      if (s->in_ram) {
+        s->dying = true;  // no new references, and the slot cannot move or be reused
+        retiring = s;
+      } else g->slots.release(g->s, static_cast<uint32_t>(s - g->s));
     }
   }
   if (!gone) return;
@@ -568,7 +555,7 @@ void drop_global(uint32_t id) {
     kv_file_of(id, aux, sizeof aux);
     unlink(aux);
   }
-  if (!in_ram) {
+  if (!retiring) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
     unlink(f);
@@ -587,8 +574,8 @@ void drop_global(uint32_t id) {
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  const auto i = static_cast<uint32_t>(retiring - g->s);
+  if (g->ram.remove(i)) g->slots.release(g->s, i);
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -928,13 +915,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
-        for (auto& s : g->s)
-          if (!s.used) {
+        const uint32_t i = g->slots.available(g->s);
+        if (i < kMaxSurfaces) {
+          Surface& s = g->s[i];
+          id = g->next_id++;
+          if (!id) {
+            g->slots.wrapped = true;
             id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
-            break;
           }
+          s = {true, id, 1, p, false, false, false, 0, ram_len};
+          in_ram = in_ram && g->ram.place(g->s, i, ram_size);
+          s.in_ram = in_ram;
+          ram_at = s.ram_at;
+          g->slots.added(i, id);
+        }
       }
       if (!id) {
         create_failed("surface table full", p, kIOReturnNoMemory);
@@ -981,14 +975,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     case 35: {  // create a mach port(id, options) -> name
       if (in.empty()) return kIOReturnBadArgument;
+      const uint32_t id = static_cast<uint32_t>(in[0]);
       {
         shm::Hold h(g->lock);
-        Surface* s = find(static_cast<uint32_t>(in[0]));
+        Surface* s = find(id);
         if (!s) return kIOReturnNotFound;
         s->refs++;  // held until the last send right goes away
       }
+      const uint32_t port = ipc::kobject_port(mig::Kobj::kIoSurface, id);
+      if (!port) {
+        drop_global(id);
+        return kIOReturnNoMemory;
+      }
       if (out.empty()) out.resize(1);
-      out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
+      out[0] = port;
       return 0;
     }
     case 9: {  // set_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, OSSerializeBinary) -> u32 seed
@@ -1133,8 +1133,13 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
       auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
-      if (index == 0) n->fetch_add(1);
-      else if (n->load()) n->fetch_sub(1);
+      if (index == 0) {
+        n->fetch_add(1);
+      } else {
+        uint64_t cur = n->load(std::memory_order_acquire);
+        while (cur != 0 && !n->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {}
+      }
       return 0;
     }
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
@@ -1159,9 +1164,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // Lets go of one reference (id): the one a create or a lookup gave. The framework
       // keeps one client a surface in a process, and calls this for each lookup that found
       // the client it already had, and once more as that client ends.
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      detach(id);
+      if (!detach(id)) return static_cast<uint32_t>(kIOReturnNotFound);
       drop_global(id);
       return 0;
     }
@@ -1195,8 +1198,7 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
 }
 
 void unhold(uint32_t id) {
-  detach(id);
-  drop_global(id);
+  if (detach(id)) drop_global(id);
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {

@@ -493,6 +493,32 @@ int main() {
     check(all_ok, "32x concurrent 4-thread SIGSEGV first access on distinct remote mappings");
   }
 
+  // VM_COPY uses the rounded length for source CoW eligibility. The last byte of a
+  // three-page request and the first byte on page four must both survive a write.
+  for (uint64_t requested : {3 * vm::kPage, 3 * vm::kPage + 1}) {
+    uint64_t src = 0x400000000ull, dst = 0x400100000ull;
+    uint64_t len = requested;
+    if (vm::map_anon(&src, len, 0, 0, PROT_READ | PROT_WRITE)) fatal("map VM_COPY source failed");
+    auto* byte = reinterpret_cast<volatile uint8_t*>(src + requested - 1);
+    *byte = 0x5a;
+    uint32_t port = 0;
+    uint64_t eid = 0;
+    if (memobj::make_entry(&len, src, PROT_READ | PROT_WRITE | 0x200000u /*VM_COPY*/, 0, &port) ||
+        ipc::kobject_of(port, &eid) != mig::Kobj::kMemEntry ||
+        memobj::map_entry(eid, &dst, len, 0, 0, 0, true, PROT_READ))
+      fatal("map VM_COPY snapshot failed");
+    g_cow_write_faults.store(0, std::memory_order_relaxed);
+    *byte = 0xa5;
+    check(len == vm::round_up(requested) &&
+              g_cow_write_faults.load(std::memory_order_relaxed) == (requested > 3 * vm::kPage),
+          "VM_COPY guards source starting at four rounded pages");
+    check(*byte == 0xa5 && *reinterpret_cast<const uint8_t*>(dst + requested - 1) == 0x5a,
+          "VM_COPY snapshot survives source write");
+    vm::release(dst, len);
+    vm::release(src, len);
+    ipc::port_deallocate(port);
+  }
+
   // 9. CoW snapshot write-fault eligibility and multi-threaded SIGSEGV recovery (exercises
   //    Linux 4.19 CONFIG_SPECULATIVE_PAGE_FAULT, which reports multi-threaded write-protection
   //    SIGSEGV with si_code == SEGV_MAPERR).
@@ -1081,6 +1107,70 @@ int main() {
           "region snapshot: concurrent reader sees final protection after copied remap");
     vm::release(rdst, vm::kPage);
     vm::release(rsrc, vm::kPage);
+  }
+
+  // Unaligned copies stage the bytes even when the range is large enough for a snapshot.
+  {
+    constexpr uint64_t base = 0x401000000ull;
+    constexpr size_t span = 1 << 20;
+    if (mmap(reinterpret_cast<void*>(base), 4 * span, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap copy buffers failed");
+    pthread_barrier_t start;
+    pthread_barrier_init(&start, nullptr, 2);
+    struct Copy {
+      uint64_t src;
+      pthread_barrier_t* start;
+      bool ok = true;
+    } copies[] = {{base + 1, &start}, {base + 2 * span + 1, &start}};
+    auto run = +[](void* arg) -> void* {
+      auto& c = *static_cast<Copy*>(arg);
+      const uint64_t dst = c.src + span;
+      for (int i = 0; i < 32; ++i) {
+        size_t len = (i % 4 == 3 ? 640 : 288) << 10;
+        memset(reinterpret_cast<void*>(c.src), (c.src - base) / span + 4 * i, len);
+        pthread_barrier_wait(c.start);
+        if (memobj::vm_copy(c.src, len, dst) ||
+            memcmp(reinterpret_cast<void*>(c.src), reinterpret_cast<void*>(dst), len)) c.ok = false;
+      }
+      return nullptr;
+    };
+    pthread_t peer;
+    if (pthread_create(&peer, nullptr, run, &copies[1])) fatal("copy thread failed");
+    run(&copies[0]);
+    pthread_join(peer, nullptr);
+    pthread_barrier_destroy(&start);
+    check(copies[0].ok && copies[1].ok, "concurrent vm_copy calls keep staged bytes independent");
+    vm::release(base, 4 * span);
+  }
+
+  // Fork preserves the parent's CoW guards; exec must forget them even when the
+  // new image starts tracking a shorter list at the same virtual addresses.
+  {
+    constexpr uint64_t src = 0x401000000ull, len = 8 * vm::kPage;
+    constexpr uint64_t dst = src + len, old = dst + len;
+    auto map = [&] {
+      if (mmap(reinterpret_cast<void*>(src), 3 * len, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        fatal("mmap exec fixture failed");
+      memobj::bump_maps_gen();
+    };
+    memobj::reset_local();
+    map();
+    if (memobj::vm_copy(src, len, dst) || memobj::vm_copy(src, len, old)) fatal("setup CoW before exec");
+    memobj::reset_lock_after_fork();
+    check(memobj::logical_prot(old, PROT_READ) & PROT_WRITE, "fork keeps inherited CoW guard");
+    memobj::reset_local();
+    map();
+    check(!memobj::on_write_fault(old), "exec drops inherited CoW guard");
+    check(memobj::vm_copy(src, len, dst) == 0 && (memobj::logical_prot(dst, PROT_READ) & PROT_WRITE) &&
+              memobj::logical_prot(old, PROT_READ) == PROT_READ && !memobj::on_write_fault(old),
+          "new CoW guards do not revive the old tail");
+    if (!memobj::on_write_fault(dst)) fatal("finish old-image CoW write");
+    memobj::reset_local();
+    if (mprotect(reinterpret_cast<void*>(dst), len, PROT_READ)) fatal("protect replacement");
+    check(!memobj::on_write_fault(dst), "exec drops completed write retries at reused addresses");
+    vm::release(src, 3 * len);
   }
 
   cleanup_dir(path::g_shm_dir);

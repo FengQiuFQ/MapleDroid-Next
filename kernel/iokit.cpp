@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <set>
 #include <new>
 #include <string>
 #include <utility>
@@ -2338,9 +2340,30 @@ struct ButtonReports {
 ButtonReports* g_buttons;
 pid_t g_button_reader;
 
+// Under g_hid_lock. The ringer is a persistent switch, handled separately.
+std::map<uint32_t, std::set<int>> g_key_sources;
+
+void panel_key(uint32_t key, bool down) {
+  const uint32_t page = key >> 16, usage = key & 0xffff;
+  HidService* d = (page == kUsagePageKeyboard)
+                      ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
+                      : nullptr;
+  if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+  if (d) enqueue_key(*d, page, usage, down);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kDisconnected) {
+    for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
+      it->second.erase(in.source);
+      if (it->second.empty()) {
+        panel_key(it->first, false);
+        it = g_key_sources.erase(it);
+      } else {
+        ++it;
+      }
+    }
     if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
       HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
       if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
@@ -2503,11 +2526,19 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
-    HidService* d = (page == kUsagePageKeyboard)
-                        ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
-                        : nullptr;
-    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d) enqueue_key(*d, page, usage, in.b != 0);
+    // Track the keyboard and consumer ranges sent by panel clients. Keep repeated
+    // downs, but don't release a key still held on another connection.
+    if ((page == kUsagePageKeyboard && usage <= 0xff) ||
+        (page == kUsagePageConsumer && usage <= 0x3ff)) {
+      if (in.b) {
+        g_key_sources[in.a].insert(in.source);
+      } else if (auto it = g_key_sources.find(in.a); it != g_key_sources.end()) {
+        it->second.erase(in.source);
+        if (!it->second.empty()) return;
+        g_key_sources.erase(it);
+      }
+    }
+    panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
@@ -2785,7 +2816,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         battery::Report rep{};
         int64_t fc = 0;
-        if (battery::current(&rep, &fc)) {
+        if (battery::enabled() || battery::current(&rep, &fc)) {
           uint64_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
           if (!notifier) {
             out.ret = kIOReturnBadArgument;
@@ -3139,9 +3170,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
-      const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&
-                                            conforms(g_nodes[conn->node], gpu::kServiceClass))) &&
-                            !log_on(Log::kTrap);
+      const bool gpu_bundle = !event_port && conn && conn->type == gpu::kBundleClient &&
+                              conforms(g_nodes[conn->node], gpu::kServiceClass);
+      const bool gpu_call = (event_port || gpu_bundle) && !log_on(Log::kTrap);
       if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
@@ -3174,10 +3205,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        out.inband(nullptr, 0);
-        out.u32(scalar_out);
-        for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-        out.u64(0);  // ool_output_size
+        out.method_output(nullptr, 0, oscal.data(), scalar_out, 0);
         return true;
       }
       const Connection cn = *conn;
@@ -3200,7 +3228,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
-      std::vector<uint8_t> obytes(inband_out);
+      // gpu::method fills a variable-length reply. The caller's capacity isn't its size.
+      std::vector<uint8_t> obytes(gpu_bundle ? 0 : inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "AppleBluetoothModule" && bluetooth::enabled() && cn.type == 0 && selector == 5 && !async &&
           scalars.empty() && inband.empty() && !scalar_out && !inband_out && !ool_out) {
@@ -3256,26 +3285,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
           }
         }
-      } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
-        std::vector<uint8_t> so;
+      } else if (gpu_bundle || conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
+                                oscal, obytes);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
           return true;
         }
         if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (obytes.size() > ool_out || !vm::range_in_guest(ool_addr, obytes.size())) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
-          ool_written = so.size();
+          if (!obytes.empty()) memcpy(reinterpret_cast<void*>(ool_addr), obytes.data(), obytes.size());
+          ool_written = obytes.size();
           inband_out = 0;
         } else {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
+          inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
         out.ret = scaler::method(selector, inband);
@@ -3538,10 +3565,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      out.inband(obytes.data(), inband_out);
-      out.u32(scalar_out);
-      for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-      out.u64(ool_written);  // ool_output_size
+      out.method_output(obytes.data(), inband_out, oscal.data(), scalar_out, ool_written);
       return true;
     }
     default:

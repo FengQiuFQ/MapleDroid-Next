@@ -39,6 +39,7 @@
 #include "torch.h"
 #include "wifi.h"
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -74,7 +75,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale = nullptr);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -324,6 +325,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
+    if (int error = download::lock_writer(fd, host_path)) {
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+  }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
@@ -476,7 +483,7 @@ int fcntl_flags_from_linux(int l) {
 
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
-    kevent::socket_duplicated(from, to);
+    kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
   }
   return host(to);
@@ -487,8 +494,10 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: case 67: {
+      kevent::FdChange change(fd, -1);
+      return duplicated(fd, fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
@@ -517,7 +526,24 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      size_t len = strnlen(guest, 1023);
+      // XNU reports the last path of an open, unlinked temporary file. Linux
+      // appends a marker in /proc/self/fd. Only trim one, and only for an
+      // unlinked regular file: a live filename can end in the same text.
+      constexpr char marker[] = " (deleted)";
+      constexpr size_t suffix = sizeof(marker) - 1;
+      size_t len = strlen(guest);
+      auto marked = [&] { return len >= suffix && !strcmp(guest + len - suffix, marker); };
+      if (marked()) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0) {
+          // Unlink may have raced the first read of a literal suffix. Only
+          // remove the marker from a path sampled after seeing zero links.
+          if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
+          len = strlen(guest);
+          if (marked()) len -= suffix;
+        }
+      }
+      if (len > 1023) len = 1023;
       memcpy(gp<char>(arg), guest, len);
       gp<char>(arg)[len] = '\0';
       return Sys::ok();
@@ -1115,9 +1141,9 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
-void reset_sync_after_fork() {
+void reset_sync(bool forked) {
   bsd_aio::reset();
-  memobj::reset_lock_after_fork();
+  if (forked) memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
@@ -1434,12 +1460,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      kevent::FdChange change(-1, fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         bluetooth::closing(fd);
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
+      change.retired();
       Sys r = host(close(fd));
       net_lo_closed(lo);
       return r;
@@ -1478,12 +1506,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
     case B_open_extended: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
+    case B_dup: {
+      int fd = static_cast<int>(a[0]);
+      kevent::FdChange change(fd, -1);
+      return duplicated(fd, dup(fd));
+    }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        if (int err = kevent::fd_closed(to)) return Sys::fail(err);
+      kevent::FdChange change(from, to);
+      if (from != to && change.source_open()) {
+        if (int err = kevent::fd_closed(to, /*replacing=*/true)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
@@ -1496,8 +1529,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        if (int err = kevent::fd_closed(to)) return Sys::fail(err);
+      kevent::FdChange change(from, to);
+      if (change.source_open()) {
+        if (int err = kevent::fd_closed(to, /*replacing=*/true)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
@@ -2116,6 +2150,54 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        if (call == 182) {
+          // Process responsibility query (libquarantine responsibility_get_*).
+          // macOS tccd calls this on every request to resolve the responsible audit token
+          // and executable path when building attribution chains (e.g. Dock's
+          // kTCCServiceScreenCapture check for minimized window thumbnails). Without it,
+          // ENOATTR fails every attribution lookup.
+          // Arg layout (10 x uint64_t):
+          //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
+          //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
+          //   [5] uint64_t* flags/id (optional),
+          //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+          uint64_t args[10] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          int32_t pid = static_cast<int32_t>(args[0]);
+          proc::Cred cr{};
+          if (!proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
+          if (args[2]) {
+            int32_t asid = proc::asid_of_pid(pid);
+            int32_t tok[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid),
+                              static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                              static_cast<int32_t>(cr.rgid), pid, asid, 1};
+            if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[3] && args[4]) {
+            uint64_t cap = 0;
+            if (!copy_in(&cap, args[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+            char path[path::kMax] = {};
+            if (proc::path_of(pid, path, sizeof path)) {
+              size_t len = strlen(path) + 1;
+              if (cap < len) return Sys::fail(d::ERANGE_);
+              if (!copy_out(args[4], path, len)) return Sys::fail(d::EFAULT_);
+              uint64_t out_len = len;
+              if (!copy_out(args[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+            } else {
+              uint64_t zero = 0;
+              if (!copy_out(args[3], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
+            }
+          }
+          // Secondary attribute buffers are not populated; report 0 length so callers do
+          // not interpret the input capacity as written bytes.
+          uint64_t zero = 0;
+          if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
+            return Sys::fail(d::EFAULT_);
+          if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+            return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         // macOS xpcproxy sets up process responsibility here. Like call 87 this
         // is a setter, not a query for an existing quarantine attribute.
         if (call == 181) return Sys::ok();
@@ -2259,41 +2341,38 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
       dflags &= ~d::O_EVTONLY_;
       char guest[path::kMax], host[path::kMax];
-      if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
-          !find_inode_path(fsid, ino, guest, sizeof guest)) {
-        ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
-        return Sys::fail(d::ENOENT_);
-      }
-      if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
-      // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
-      int lflags = d::open_flags_to_linux(dflags);
-      if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-          d::is_macos_sealed_host_path(host)) {
-        return Sys::fail(d::EROFS_);
-      }
-      // The descriptor is the call's result, and it is answered only if it is the file that was
-      // named: the volume it is on and its number in it. A cached path that has since been
-      // replaced (the same name, another file) would otherwise hand back the wrong one.
-      //
-      // Nothing that changes the file is asked of open: a path that has been replaced names
-      // another file by now, and O_TRUNC or O_CREAT on it would empty or make that other file
-      // before the identity below could say it is the wrong one. O_CREAT has nothing to make
-      // here in any case - an object number is a file that already exists - so it is dropped
-      // and the truncation is the descriptor's own, once the descriptor is known to be right.
+      const int lflags = d::open_flags_to_linux(dflags);
       const int destructive = lflags & (O_TRUNC | O_APPEND);
-      int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
-      if (fd < 0) return Sys::fail(d::err(errno));
-      // The number must be the file's, and the volume the one asked for. A volume this kernel
-      // does not mount is not answered: XNU's vnode_getfromid, given an id whose mount it
-      // cannot resolve, fails too (bsd/vfs/vfs_syscalls.c), and every id a caller can have
-      // come from a call that answers with one of this kernel's own (stat's st_dev,
-      // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
-      struct stat got;
-      if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
-          volume_dev(host) != fsid) {
-        close(fd);
-        return Sys::fail(d::ENOENT_);
+      auto open_named = [&]() -> Sys {
+        if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
+        if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+            d::is_macos_sealed_host_path(host))
+          return Sys::fail(d::EROFS_);
+        // An object number names an existing file. Never create or truncate a
+        // replacement at a stale path before verifying the descriptor's identity.
+        int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
+        if (fd < 0) return Sys::fail(d::err(errno));
+        struct stat got;
+        if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
+            volume_dev(host) != fsid) {
+          close(fd);
+          return Sys::fail(d::ENOENT_);
+        }
+        return Sys::ok(static_cast<uint64_t>(fd));
+      };
+      // A rename can leave either cache hint stale. Walk the same volume at
+      // most once, only on a miss or a stale name, and recheck the new fd.
+      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
+      Sys opened = cached ? open_named() : Sys::fail(d::ENOENT_);
+      if ((opened.err == d::ENOENT_ || opened.err == d::ENOTDIR_) &&
+          find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr))
+        opened = open_named();
+      if (opened.err) {
+        if (opened.err == d::ENOENT_)
+          ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
+        return opened;
       }
+      int fd = static_cast<int>(opened.v0);
       if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
         const int e2 = errno;
         close(fd);

@@ -44,13 +44,14 @@ bool copy_out(uint64_t dst, const void* src, size_t n);
 Sys bsd(Ctx& c, int num, const uint64_t* a);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
-// In a forked child: forget the parent's psynch mutex handoffs.
-void reset_sync_after_fork();
+// Forget psynch handoffs. Only a fork child may discard other threads' claims.
+void reset_sync(bool forked);
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
 void necp_route_event();
+bool necp_has_route_watch();
 void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);

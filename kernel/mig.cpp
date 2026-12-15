@@ -66,11 +66,15 @@ class Reply {
  public:
   Reply(const Request& rq, uint8_t* out, uint32_t cap) : rq_(rq), out_(out), cap_(cap) {}
 
+  MethodReply method_buffer() const {
+    constexpr uint32_t prefix = 24 + 8 + 4;  // header, NDR, RetCode
+    if (cap_ < prefix) return {};
+    return {out_ + prefix, cap_ - prefix};
+  }
+
   // Simple reply carrying ret and the given payload.
   uint32_t simple(int32_t ret, const void* data = nullptr, uint32_t len = 0) {
-    header(false);
-    put_ndr();
-    put(&ret, 4);
+    begin_simple(ret);
     if (len) put(data, len);
     return finish();
   }
@@ -98,6 +102,12 @@ class Reply {
 
   uint32_t spec(const ReplySpec& sp) {
     bool complex = sp.ret == 0 && (!sp.ports.empty() || sp.has_ool);
+    if (sp.method.written) {
+      // The method already serialized its final result after this prefix.
+      begin_simple(sp.ret);
+      size_ += sp.method.written;
+      return finish();
+    }
     if (!complex) return simple(sp.ret, sp.payload.data(), static_cast<uint32_t>(sp.payload.size()));
     header(true);
     uint32_t count = static_cast<uint32_t>(sp.ports.size()) + (sp.has_ool ? 1 : 0);
@@ -145,6 +155,11 @@ class Reply {
   }
 
  private:
+  void begin_simple(int32_t ret) {
+    header(false);
+    put_ndr();
+    put(&ret, 4);
+  }
   void header(bool complex) {
     size_ = 24;
     complex_ = complex;
@@ -599,7 +614,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     return -1;
   };
   if ((kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user &&
-       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse) ||
+       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse &&
+       rq.id != gen::MIG_mach_vm_deferred_reclamation_buffer_query) ||
       (kind == Kobj::kProcessorSet && rq.id != gen::MIG_processor_set_statistics)) {
     n = r.simple(MIG_BAD_ID);
     return 0;
@@ -964,6 +980,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   }
   if (rq.id >= 2800 && rq.id < 2900) {
     ReplySpec sp;
+    if (rq.id == 2865 || rq.id == 2866) sp.method = r.method_buffer();
     if (iokit::serve(kind, rq, sp)) {
       *reply_notifier = sp.reply_notifier;
       n = r.spec(sp);
@@ -976,6 +993,66 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // fixed mappings into them succeed as long as they are free.
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_allocate: {
+      // (target_task, out address, out sampling_period, len, max_len)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t out[2] = {};
+      int kr = vm::reclaim_allocate(arg<uint32_t>(rq, 0), arg<uint32_t>(rq, 4), &out[0], &out[1]);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_flush: {
+      // (target_task, num_entries_to_reclaim, out bytes_reclaimed)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &bytes);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_resize: {
+      // (target_task, new_len, out bytes_reclaimed)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &bytes);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_query: {
+      // (target: task_read_t, out addr, out size)
+      int target_task = resolve_task();
+      if (target_task < 0) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      uint64_t out[2] = {};
+      if (!ipc::get_reclaim_buffer(target_task, &out[0], &out[1])) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      n = r.simple(KERN_SUCCESS, out, sizeof out);
+      return 0;
+    }
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
@@ -1275,6 +1352,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       int32_t flavor = arg<int32_t>(rq, 0);
+      // Scheduling information is only available through a live send right in this task.
+      if (flavor == 10 && ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8 ||
+                           !ipc::kobject_key(rq.remote, kind))) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint32_t count = arg<uint32_t>(rq, 4);
       if (count > 32) count = 32;  // THREAD_INFO_MAX
       uint32_t reply[1 + 32] = {};

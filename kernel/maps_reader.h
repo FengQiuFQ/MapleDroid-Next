@@ -13,6 +13,18 @@ class MapsReader {
  public:
   MapsReader(uint64_t at, uint64_t guest_lo, uint64_t guest_hi) : at_(at), glo_(guest_lo), ghi_(guest_hi) {}
 
+  // visit_maps needs paths and PROT_NONE too. Only reject a complete LO-HI prefix;
+  // leave unfamiliar or truncated ranges to its full parser.
+  static bool ends_at_or_before(const char* text, size_t n, uint64_t at) {
+    const char* end = text + n;
+    const char* p = text;
+    const uint64_t lo = hex(p, end);
+    if (p == text || p - text > 16 || p == end || *p++ != '-') return false;
+    const char* high = p;
+    const uint64_t hi = hex(p, end);
+    return lo < hi && p - high <= 16 && p != end && *p == ' ' && hi <= at;
+  }
+
   // The next `n` bytes of the text; true once the mapping is found (the fields below).
   bool take(const char* text, size_t n) {
     const char* end = text + n;
