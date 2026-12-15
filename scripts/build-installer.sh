@@ -15,6 +15,12 @@ rm -rf "$O/idroid-installd.dSYM"
 codesign -f -s - --entitlements guest/installer/entitlements.plist "$O/idroid-installd" 2>/dev/null
 ls -l "$O/idroid-installd"
 
+# Package the Maps widget adapter with the other files staged in /usr/libexec.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall \
+  -dynamiclib -install_name /usr/libexec/idroid-map-snapshot.dylib -framework Foundation \
+  guest/maps/MapSnapshot.m -o "$O/idroid-map-snapshot.dylib"
+codesign -f -s - "$O/idroid-map-snapshot.dylib"
+
 app="$O/share/Payload/Install.app"
 ext="$app/PlugIns/Share.appex"
 mkdir -p "$ext"
