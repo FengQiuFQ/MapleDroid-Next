@@ -59,12 +59,21 @@ final class BundleAssets {
                     continue;
                 }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
-                File fresh = new File(f.getPath() + ".new");
-                try (InputStream in = apk.getInputStream(e); OutputStream out = new FileOutputStream(fresh)) {
-                    contents.copy(in, out, e.getSize());
+                File fresh = File.createTempFile(".bundle-", ".new", parent);
+                try {
+                    try (InputStream in = apk.getInputStream(e); OutputStream out = new FileOutputStream(fresh)) {
+                        contents.copy(in, out, e.getSize());
+                    }
+                    chmod.chmod(fresh, contents.mode(executableFiles));
+                    if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
+                } catch (IOException | RuntimeException failure) {
+                    try {
+                        Files.deleteIfExists(fresh.toPath());
+                    } catch (IOException cleanup) {
+                        failure.addSuppressed(cleanup);
+                    }
+                    throw failure;
                 }
-                chmod.chmod(fresh, contents.mode(executableFiles));
-                if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
             }
         }
         return files;

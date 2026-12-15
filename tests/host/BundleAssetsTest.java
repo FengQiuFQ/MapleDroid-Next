@@ -110,6 +110,7 @@ public final class BundleAssetsTest {
             throw new AssertionError();
         } catch (IOException expected) {
             check("chmod".equals(expected.getMessage()) && Arrays.equals(stale, Files.readAllBytes(bin)));
+            check(Arrays.equals(dir.list(), new String[]{"binary"}));
         }
         BundleAssets.install(apk, "assets/gpu/", dir, false);
         check(!Files.isSameFile(bin, previous) && Arrays.equals(stale, Files.readAllBytes(previous)));
