@@ -1613,17 +1613,14 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    MapInfo src_mi{};
-    const bool have_src_mi = want_copy && map_info(addr, &src_mi) && src_mi.lo <= addr;
-    const bool src_is_exec = have_src_mi && (src_mi.prot & PROT_EXEC);
-
     // If making a large VM_COPY snapshot from a private mapping, also CoW-guard src so any
     // repeat VM_COPY on the same unmodified buffer hits zero-copy too.
+    MapInfo src_mi{};
     bool guarded = false;
-    int orig_prot = have_src_mi ? src_mi.prot : (PROT_READ | PROT_WRITE);
-    if (want_copy && len >= kCowMinSize && !src_is_exec &&
-        have_src_mi && addr + len <= src_mi.hi && !src_mi.shared && (src_mi.prot & PROT_READ)) {
-      guarded = begin_cow_guard(addr, len, orig_prot);
+    if (want_copy && len >= kCowMinSize && map_info(addr, &src_mi) &&
+        src_mi.lo <= addr && addr + len <= src_mi.hi && !src_mi.shared &&
+        (src_mi.prot & PROT_READ) && !(src_mi.prot & PROT_EXEC)) {
+      guarded = begin_cow_guard(addr, len, src_mi.prot);
     }
 
     void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1637,7 +1634,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     munmap(tmp, len);
 
     if (want_copy) {
-      if (guarded) commit_cow_guard(addr, len, idx, fd, orig_prot);
+      if (guarded) commit_cow_guard(addr, len, idx, fd, src_mi.prot);
     } else {
       // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
       // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.
