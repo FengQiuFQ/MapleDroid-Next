@@ -5,15 +5,15 @@ Subject: [PATCH] runtime: skip range storage for exclusive texture blocks
 
 A request longer than a unit fills an allocation of the rounded size, including on a pool hit. Its base is zero and the block leaves the texture set with its only place. Neither scanning existing blocks nor allocating a list of holes can find a second place in it.
 
-Take that block without the initial set lock and register it directly. Keep the existing release path, pool policy, spill handling, allocation limits and gauges. Test live isolation, rounded reuse, a failed take and empty range storage.
+Take that block without the initial set lock and register it directly. Keep the existing release path, pool policy, spill handling, allocation limits and gauges. Test live isolation, rounded reuse, a failed take and empty range storage. Race matching long takes and returns in two waves; check distinct live memory and reuse before expiry.
 
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 iDroid: 1d3fe0171694169afb47a672cd4da2f04a5c6f84 (FengQiuFQ/MapleDroid-Next#40)
 Upstream-Status: Pending
 ---
- crates/metal2vulkan-runtime/src/places.rs     | 62 ++++++++++++++-----
- .../metal2vulkan-runtime/src/tests/places.rs  | 45 ++++++++++++++
- 2 files changed, 93 insertions(+), 14 deletions(-)
+ crates/metal2vulkan-runtime/src/places.rs     | 62 ++++++++++---
+ .../metal2vulkan-runtime/src/tests/places.rs  | 89 +++++++++++++++++++
+ 2 files changed, 137 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
 index 137fb5790de850552affd179497df69d9912266a..6cb1f87d965236b5cf85dc3459b68977537398f4 100644
@@ -111,10 +111,10 @@ index 137fb5790de850552affd179497df69d9912266a..6cb1f87d965236b5cf85dc3459b68977
  
  /// A block's free ranges, `start..end` by offset, no two adjacent.
 diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
-index bfd89a9a0132c50828a8bbaca494cc0a57514812..ffa6c9f2fede532e214b966ec7d5117590fef98d 100644
+index bfd89a9a0132c50828a8bbaca494cc0a57514812..99bb008e41a09fa2669a4e24cb593a27bc78a035 100644
 --- a/crates/metal2vulkan-runtime/src/tests/places.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/places.rs
-@@ -264,6 +264,51 @@ mod on_device {
+@@ -264,6 +264,95 @@ mod on_device {
          }
      }
  
@@ -160,6 +160,50 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..ffa6c9f2fede532e214b966ec7d51175
 +            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
 +            assert_eq!(places.blocks(), 0, "{name}");
 +            assert_eq!(slots, 0, "{name}: exclusive blocks own no range storage");
++        });
++    }
++
++    /// Concurrent takes of equal rounded length still need separate live blocks. Return
++    /// them concurrently, then take the same sizes in reverse before the idle deadline.
++    #[test]
++    fn parallel_long_places_reuse_only_returned_blocks() {
++        use crate::tests::command::on_device::each_device;
++
++        each_device("parallel_long_places", |name, _, device| {
++            let core = device.core();
++            let counters = device.counters();
++            let len = 24_248_320;
++            let wave = |sizes: [u64; 4]| {
++                thread::scope(|s| {
++                    let takes = sizes.map(|n| s.spawn(move || core.places.place(core, n, 4096)));
++                    let live = takes.map(|t| t.join().unwrap().unwrap());
++                    for (i, (place, memory)) in live.iter().enumerate() {
++                        assert_eq!(place.offset, 0, "{name}");
++                        for (_, other) in &live[..i] {
++                            assert_ne!(memory.device_memory(), other.device_memory(), "{name}");
++                        }
++                    }
++                    assert_eq!(core.places.range_slots(), 0, "{name}");
++                    let now = crate::host_time();
++                    for (place, _) in live {
++                        s.spawn(move || core.places.release(core, place));
++                    }
++                    now
++                })
++            };
++            let since = wave([len, len - 1, len, len - 1]);
++            let before = counters.metrics();
++            wave([len - 1, len, len - 1, len]);
++            let after = counters.metrics();
++            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
++            assert_eq!(core.places.blocks(), 0, "{name}");
++            if crate::host_time() - since < crate::memory::IDLE_AGE_NANOS {
++                assert_eq!(after.private_long_reuses, before.private_long_reuses + 4);
++                assert_eq!(
++                    after.texture_block_allocations.count,
++                    before.texture_block_allocations.count
++                );
++            }
 +        });
 +    }
 +
