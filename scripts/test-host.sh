@@ -176,7 +176,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/panelreadtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/panelreadtest.cpp -o build/host/panelreadtest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/displaysockettest ]; then
+if [ "$TARGET" = local ] && [ ! -f build/host/displaysockettest ]; then
   "${CXX_HOST:-c++}" -std=gnu++17 -O2 -Wall -Wextra -Werror \
     tests/host/displaysockettest.cpp -o build/host/displaysockettest
 fi
@@ -259,6 +259,7 @@ if [ "$TARGET" = local ]; then
   build/host/iosurfacetest
   build/host/plainformtest
   build/host/panelreadtest
+  chmod 755 build/host/displaysockettest
   build/host/displaysockettest
   build/host/regiontest
   build/host/commpagetest
