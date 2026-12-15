@@ -413,7 +413,7 @@ bool test_kqueue_replacement() {
 // Pause dup2 after target cleanup. The marker and EV_CLEAR are in one
 // changelist, so collecting the marker proves the registrar has either
 // blocked on the replacement (dropping the event lock) or finished.
-bool test_watch_replacement() {
+bool test_watch_replacement(bool reset) {
   using namespace idroid;
   auto q = kevent::kqueue_create();
   int old[2], next[2];
@@ -434,8 +434,9 @@ bool test_watch_replacement() {
   std::thread registrar;
   bool replaced, registered;
   {
-    kevent::FdChange change(next[0], old[0]);
-    if (kevent::fd_closed(old[0], true)) return false;
+    kevent::FdChange change(reset ? -1 : next[0], old[0]);
+    if (kevent::fd_closed(old[0], !reset)) return false;
+    if (reset) change.retired();
     registrar = std::thread([&] {
       trap::Ctx ctx{};
       Event changes[] = {{42, -10, 0x11, 0, 0, 0x01000000, 0, 0, {}},
@@ -443,12 +444,23 @@ bool test_watch_replacement() {
       Event receipt{};
       uint64_t args[8] = {q.v0, reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(&receipt), 1};
       auto r = kevent::kevent(ctx, 374, args);
-      registered = !r.err && r.v0 == 1 && receipt.filter == -1 && !receipt.data;
+      registered = reset ? r.err == darwin::EBADF_ && !receipt.filter
+                         : !r.err && r.v0 == 1 && receipt.filter == -1 && !receipt.data;
     });
-    replaced = receive(-10, 42) && dup2(next[0], old[0]) == old[0];
-    if (replaced) kevent::fd_duplicated(next[0], old[0]);
+    replaced = receive(-10, 42);
+    if (reset) {
+      kevent::reset_after_fork(false);
+      close(old[0]);
+    } else {
+      replaced = replaced && dup2(next[0], old[0]) == old[0];
+      if (replaced) kevent::fd_duplicated(next[0], old[0]);
+    }
   }
   registrar.join();
+  if (reset) {
+    for (int fd : {old[1], next[0], next[1]}) close(fd);
+    return replaced && registered;
+  }
   bool ok = replaced && registered && send(old[1], "x", 1, MSG_NOSIGNAL) < 0 &&
             send(next[1], "y", 1, MSG_NOSIGNAL) == 1 && receive(-1, old[0]);
   kevent::fd_closed(static_cast<int>(q.v0));
@@ -757,7 +769,8 @@ int main() {
   if (!run_in_fork(test_workloop_servicer_rebind)) return 1;
   if (!run_in_fork(test_repeated_drop_bounded_ports)) return 1;
   if (!run_in_fork(test_kqueue_replacement)) return 1;
-  if (!run_in_fork(test_watch_replacement)) return 1;
+  if (!run_in_fork([] { return test_watch_replacement(false); })) return 1;
+  if (!run_in_fork([] { return test_watch_replacement(true); })) return 1;
   if (!run_in_fork(test_kqueue_close_reclaims_slots_and_knotes)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 16, 8};
   if (!delivered(1)) return 1;

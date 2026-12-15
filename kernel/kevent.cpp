@@ -146,6 +146,9 @@ std::atomic<uint32_t> g_fd_seq{0};
 bool g_fd_waiting;
 unsigned g_fd_snapshots;  // under g_fd_change, including forks waiting for publication
 unsigned g_fd_execs;      // exec also needs non-queue metadata to settle
+// An in-place exec can recycle even a referenced slot while its caller
+// has dropped g_lock. References and waiters belong to one table only.
+uint64_t g_queue_epoch;  // under g_lock
 int g_workq_kq = -1;
 
 void wait_fd_change() {
@@ -931,7 +934,7 @@ int apply(int kq, const Kev& c) {
     // Hold the slot across a possible unlock, including empty workloops.
     Kq& q = g_kqs[kq];
     ++q.active_refs;
-    FdChange::prepare_watch(static_cast<int>(c.ident));
+    if (!FdChange::prepare_watch(static_cast<int>(c.ident))) return d::EBADF_;
     --q.active_refs;
     if (q.fd == -2) return d::EBADF_;
   }
@@ -1653,6 +1656,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
                      uint32_t thread) {
   KevHold h;
+  const auto epoch = g_queue_epoch;
   int kq = find_workloop(id, true);
   // One servicer at a time: another thread finds nothing to do. Its request is spent
   // (the servicer rescans for work when it finishes), or later activations would see
@@ -1666,6 +1670,10 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
     int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch);
+    if (epoch != g_queue_epoch) {
+      *data_left = data_size;
+      return 0;
+    }
     if (err && nerr < 16) {
       ch.flags |= EV_ERROR;
       ch.data = err;
@@ -1809,7 +1817,8 @@ FdChange::FdChange(int from, int to, Drain drain)
   g_fd_change.unlock();
 }
 
-void FdChange::prepare_watch(int fd) {
+bool FdChange::prepare_watch(int fd) {
+  const auto epoch = g_queue_epoch;
   // Admission precedes g_lock. Never block on it or a pending close with
   // g_lock held: the replacement needs that lock to publish its result.
   bool dropped = !g_fd_change.try_lock();
@@ -1828,10 +1837,15 @@ void FdChange::prepare_watch(int fd) {
     wait_fd_change();
   }
   if (dropped) g_lock.lock();
+  if (epoch != g_queue_epoch) {
+    g_fd_change.unlock();
+    return false;
+  }
   // A later fd_closed must see this even on the first registration.
   // It will then take g_lock and observe the completed watch.
   mark_tracked_fd(fd);
   g_fd_change.unlock();
+  return true;
 }
 
 void FdChange::retired() {
@@ -2012,6 +2026,7 @@ void reset_after_fork(bool forked) {
   // of stack reservations, including any retired close still in the host.
   FdChange changes(-1, -1, FdChange::Drain::Exec);
   Hold h(g_lock);
+  ++g_queue_epoch;
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   memset(g_sock_connecting, 0, sizeof g_sock_connecting);
@@ -2045,6 +2060,10 @@ void reset_after_fork(bool forked) {
     q.active_refs = 0;
     q.replacements = 0;
     q.deferred_signals = 0;
+    if (!forked && q.waiters.load(std::memory_order_relaxed)) {
+      q.seq.fetch_add(1, std::memory_order_release);
+      queue_wake(&q.seq, true);
+    }
     q.waiters.store(0, std::memory_order_relaxed);
     q.wl_id = 0;
     q.servicing = false;
@@ -2148,11 +2167,13 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
     int out = 0, first_err = 0;
     KevHold h;
+    const auto epoch = g_queue_epoch;
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
       Kev ch = load(a[1] + static_cast<uint64_t>(i) * 72, 374);
       int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch) : apply(wkq, ch);
+      if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
       if (err) {
         // As kevent: an error goes into the event list when there is room.
         if (out < nevents) {
@@ -2179,8 +2200,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
+  uint64_t epoch;
   {
     KevHold h;
+    epoch = g_queue_epoch;
     start_threads();
     if (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) kq = workq_kq();
     else kq = kq_from_fd(static_cast<int>(a[0]));
@@ -2194,6 +2217,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       }
       Kev ch = load(a[1] + static_cast<uint64_t>(i) * stride(which), which);
       int err = apply(kq, ch);
+      if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
       if ((err || (ch.flags & EV_RECEIPT)) && out < nevents) {
         Kev e = ch;
         e.flags = EV_ERROR;
@@ -2239,6 +2263,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     data_top = a[5] + avail;
   }
   Kev evs[64];
+  bool enrolled = false;
   while (true) {
     uint32_t seq = 0;
     int n = 0;
@@ -2246,6 +2271,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     bool will_wait = false;
     {
       KevHold h;
+      if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
+      if (enrolled) g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
       if (g_kqs[kq].fd == -2) {
         is_closed = true;
       } else {
@@ -2253,6 +2280,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         // Mach lookup can drop g_lock; a wake during an empty scan must invalidate the wait.
         if (timeout_ns != 0) seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
+        if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
         if (n == 0) {
           if (g_kqs[kq].fd == -2) {
             is_closed = true;
@@ -2283,8 +2311,9 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       clock_gettime(CLOCK_MONOTONIC, &now);
       int64_t left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
       if (left <= 0) {
-        g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
         KevHold h;
+        if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
+        g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
         --g_kqs[kq].active_refs;
         try_reclaim_closed_kq(kq);
         return trap::Sys::ok(0);
@@ -2293,7 +2322,9 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       tp = &rel;
     }
     futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
-    g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
+    // Remove this waiter under g_lock on the next iteration, after checking
+    // for an exec. Do not take another lock on the normal wake path.
+    enrolled = true;
   }
 }
 
@@ -2312,10 +2343,16 @@ static bool workq_pending_locked(bool manager) {
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
                   uint64_t data_size, uint64_t* data_left, bool manager, bool* pending) {
   KevHold h;
+  const auto epoch = g_queue_epoch;
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
     int err = apply(kq, ch);
+    if (epoch != g_queue_epoch) {
+      if (pending) *pending = false;
+      *data_left = data_size;
+      return 0;
+    }
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }
   uint64_t top = data_buf + data_size;
@@ -2332,10 +2369,12 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 
 void workq_apply(uint64_t changes, int nchanges) {
   KevHold h;
+  const auto epoch = g_queue_epoch;
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
     int err = apply(kq, ch);
+    if (epoch != g_queue_epoch) return;
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }
 }

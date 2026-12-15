@@ -34,7 +34,8 @@ class FdChange {
   // After all close bookkeeping, before the host close can linger.
   void retired();
   // Called with the event lock held, before looking up a descriptor watch.
-  static void prepare_watch(int fd);
+  // False if exec discarded the entire table while admission was suspended.
+  static bool prepare_watch(int fd);
   bool source_open() const { return source_open_; }  // For dup2/3 target cleanup.
   FdChange(const FdChange&) = delete;
   FdChange& operator=(const FdChange&) = delete;
