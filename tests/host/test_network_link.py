@@ -54,8 +54,10 @@ STUBS = {
     """,
     "android.telephony.ServiceState": """
         private final NetworkRegistrationInfo[] entries;
+        public Runnable onRead;
         public ServiceState(NetworkRegistrationInfo... entries) { this.entries = entries; }
         public java.util.List<NetworkRegistrationInfo> getNetworkRegistrationInfoList() {
+            if (onRead != null) onRead.run();
             return java.util.Arrays.asList(entries);
         }
     """,
@@ -449,6 +451,28 @@ public class Replay {
         expect("late-after-aba", 0x076d, "via gateway");
         listener.onServiceStateChanged(registered);
         expect("new-binding", 0x07ed, "via gateway");
+        // Android can switch subscriptions while the old callback is being read.
+        // No new route or callback is needed to withdraw its positive bit.
+        retired = listener;
+        ServiceState switching = new ServiceState(ps);
+        switching.onRead = () -> SubscriptionManager.active = 2;
+        retired.onServiceStateChanged(switching);
+        expect("switched-during-read", 0x076d, "via gateway");
+        if (listener == null || listener == retired) throw new AssertionError("stale data subscription");
+        retired.onServiceStateChanged(registered);
+        expect("retired-after-read", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("fresh-after-switch", 0x07ed, "via gateway");
+        switching.onRead = () -> SubscriptionManager.active = -1;
+        listener.onServiceStateChanged(switching);
+        expect("lost-during-read", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("listener survived subscription loss");
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
+        listener.onServiceStateChanged(registered);
+        expect("rebound-after-loss", 0x07ed, "via gateway");
+        if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
+            throw new AssertionError("rebind touched DNS or Wi-Fi");
         NetworkLink.panel(null);
         expect("paused", 0x076d, "via gateway");
         if (listener != null) throw new AssertionError("background");
