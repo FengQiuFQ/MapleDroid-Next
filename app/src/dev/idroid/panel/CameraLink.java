@@ -122,7 +122,11 @@ final class CameraLink implements Closeable {
                 previous = current;
                 current = client;
             }
-            if (previous != null) disconnect(previous.socket);
+            if (previous != null) {
+                // The replacement may leave before open() releases the old camera.
+                handler.post(() -> releaseCameraIf(previous));
+                disconnect(previous.socket);
+            }
             Client active = client;
             activity.runOnUiThread(() -> {
                 if (closed || current != active) return;
