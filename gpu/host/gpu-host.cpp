@@ -417,6 +417,7 @@ struct GpuPerf {
 
 struct Queue {
   RgfxQueueCreate create;
+  uint64_t registration = 0;  // Host-only identity of this watch, not the reusable object ID.
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
@@ -452,7 +453,7 @@ struct Client {
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::vector<Queue> queues;
-  uint64_t creating_queue = 0;
+  uint64_t next_queue_registration = 1;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
@@ -1654,6 +1655,7 @@ class Host {
         open.priority = static_cast<uint32_t>(in[5]);
         open.vector = RGFX_CONTROL_VECTOR;
         message.tail.flags = granted;
+        uint64_t registration;
         {
           std::lock_guard<std::mutex> hold(lock_);
           // The queue's id is in the context's range, and each of its rings lies in one of
@@ -1665,16 +1667,20 @@ class Host {
           // Watched before the device has it, so no completion comes before the watch.
           Queue q;
           q.create = open;
+          q.registration = c.next_queue_registration;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
           if (!queue_owners_.add(c, q)) return kIOReturnNoMemory;
+          registration = c.next_queue_registration++;
         }
         std::vector<uint8_t> reply;
         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
         const uint32_t status = status_of(reply);
         if (status != RGFX_STATUS_OK) {
           std::lock_guard<std::mutex> hold(lock_);
+          // A concurrent destroy can remove this watch and reuse the ID before the reply.
+          // A refused duplicate must not remove an earlier watch either.
           auto it = std::find_if(c.queues.begin(), c.queues.end(),
-                                 [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
+                                 [&](const Queue& q) { return q.registration == registration; });
           if (it != c.queues.end()) {
             c.queues.erase(it);
             queues_removed(c);
