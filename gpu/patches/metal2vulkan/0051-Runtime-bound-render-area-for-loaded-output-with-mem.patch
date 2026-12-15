@@ -12,6 +12,7 @@ The compositor loads and stores its first colour but starts the others at zero f
 
 Only take this exception for a single layer and sample, with no resolves, depth/stencil, planes, stand-ins, YCbCr or visibility buffer. The wire scan rejects unbounded draws and late store or resolve updates. Exercise the guard, restart loads and fallbacks on device.
 
+Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
  crates/metal2vulkan-runtime/src/pass.rs       | 50 ++++++++++++--
