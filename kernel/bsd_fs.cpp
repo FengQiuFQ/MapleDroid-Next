@@ -326,8 +326,8 @@ struct InoPath {
   char path[256]{};
 };
 // A listing can fill every slot. Keep its hints apart from paths learned
-// for individual objects, but publish both under the same sequence so a
-// renamed object cannot leave an obsolete hint behind.
+// for individual objects. Refresh both on a new observation of the same
+// object; callers must still verify the hint after a rename.
 struct InoCacheSlot {
   std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
   InoPath object, listed;

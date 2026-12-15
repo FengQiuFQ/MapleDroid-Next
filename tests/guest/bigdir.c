@@ -87,11 +87,49 @@ static int renamed_hint(const char* dir) {
   return ok;
 }
 
+// No directory read or new attribute query on the moved file: the only
+// cache hint is its old name. Never truncate a replacement at that name.
+static int stale_hint(const char* dir, int replace) {
+  char src[256], dst[256];
+  snprintf(src, sizeof src, "%s/original", dir);
+  snprintf(dst, sizeof dst, "%s/moved", dir);
+  int fd = open(src, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (fd < 0) return 0;
+  int ok = write(fd, "data", 4) == 4;
+  close(fd);
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (!ok || getattrlist(src, &al, &r, sizeof r, 0) || rename(src, dst)) return 0;
+  if (replace) {
+    fd = open(src, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return 0;
+    ok = write(fd, "keep", 4) == 4;
+    close(fd);
+  }
+  fsid_t fs = r.fsid;
+  uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  fd = syscall(SYS_openbyid_np, &fs, &ino, O_WRONLY | O_TRUNC);
+#pragma clang diagnostic pop
+  struct stat st;
+  ok = ok && fd >= 0 && !fstat(fd, &st) && st.st_ino == ino && st.st_size == 0;
+  if (fd >= 0) close(fd);
+  if (replace) {
+    ok = ok && !stat(src, &st) && st.st_size == 4;
+    unlink(src);
+  }
+  unlink(dst);
+  return ok;
+}
+
 int main(void) {
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };
   removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   mkdir(dir, 0755);
+  int moved = stale_hint(dir, 0) && stale_hint(dir, 1);
+  printf("open by id with stale hints: %s\n", moved ? "found" : "lost");
   char p[512];
   for (int i = 0; i < kFiles; ++i) {
     snprintf(p, sizeof p, "%s/entry-with-a-rather-long-name-%04d.lproj", dir, i);
@@ -138,7 +176,7 @@ int main(void) {
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && moved && rr == 0
              ? "done\n" : "FAILED\n");
   return 0;
 }
