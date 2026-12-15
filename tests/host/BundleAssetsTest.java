@@ -98,6 +98,12 @@ public final class BundleAssetsTest {
             addEntry(zip, "assets/gpu/binary", data);
         }
         check(BundleAssets.install(tmp.toFile(), apk, "assets/gpu/", dir, false) == 1);
+        // First verification after upgrade can have no space for a new
+        // lock inode. Make opening one fail even when the test runs as root.
+        Path blocked = Files.createDirectory(tmp.resolve("no-lock"));
+        Files.createDirectory(blocked.resolve(".bundle-install.lock"));
+        check(BundleAssets.install(blocked.toFile(), apk, "assets/gpu/", dir, false) == 1);
+        check(BundleAssets.install(blocked.toFile(), apk, "assets/missing/", dir, false) == 0);
         // A killed writer left a full slot. Even when the target already
         // matches, reclaim just the private slot, never arbitrary guest files.
         Path staged = tmp.resolve(".bundle-install.new");

@@ -7,7 +7,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
@@ -38,7 +37,6 @@ final class BundleAssets {
      * Copies every file entry under {@code prefix} from {@code archive} into {@code to},
      * returning the number of matching file entries.
      */
-    @SuppressWarnings("try")
     static synchronized int install(File privateDir, File archive, String prefix, File to,
                                     boolean executableFiles, ModeSetter chmod) throws IOException {
         int files = 0;
@@ -46,15 +44,8 @@ final class BundleAssets {
         String rootPrefix = root.getPath() + File.separator;
         Set<File> verifiedDirs = new HashSet<>();
         Contents contents = new Contents();
-        // One staging slot outside every guest tree, on the same filesystem.
-        // Serialize threads here and processes on a stable inode (not the file
-        // we rename). A killed writer drops the lock; even a no-op retry cleans up.
-        File fresh = new File(privateDir, ".bundle-install.new");
-        File lock = new File(privateDir, ".bundle-install.lock");
-        try (FileChannel channel = FileChannel.open(lock.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             FileLock ignored = channel.lock();
-             ZipFile apk = new ZipFile(archive)) {
-            Files.deleteIfExists(fresh.toPath());
+        try (ZipFile apk = new ZipFile(archive); Staging staging = new Staging(privateDir)) {
+            if (staging.file.exists()) staging.acquire();
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
@@ -70,6 +61,7 @@ final class BundleAssets {
                     continue;
                 }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
+                File fresh = staging.acquire();
                 try {
                     try (InputStream in = apk.getInputStream(e);
                          OutputStream out = Files.newOutputStream(fresh.toPath(), StandardOpenOption.CREATE_NEW)) {
@@ -88,6 +80,33 @@ final class BundleAssets {
             }
         }
         return files;
+    }
+
+    // One app-private slot on the same filesystem as the guest. A matching
+    // install needs no new inode. Only writers and crash cleanup take the lock.
+    private static final class Staging implements AutoCloseable {
+        final File file;
+        private FileChannel channel;
+
+        Staging(File privateDir) {
+            file = new File(privateDir, ".bundle-install.new");
+        }
+
+        File acquire() throws IOException {
+            if (channel == null) {
+                // install serializes threads. Across processes, lock a stable
+                // inode, not the file we rename. Closing the channel releases it.
+                File lock = new File(file.getParentFile(), ".bundle-install.lock");
+                channel = FileChannel.open(lock.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                channel.lock();
+                Files.deleteIfExists(file.toPath());
+            }
+            return file;
+        }
+
+        @Override public void close() throws IOException {
+            if (channel != null) channel.close();
+        }
     }
 
     private static void ensureDirModes(File dir, File stopAt, Set<File> verifiedDirs, ModeSetter chmod)
