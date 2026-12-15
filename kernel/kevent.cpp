@@ -139,6 +139,9 @@ int32_t g_wl_hash[kWlHash];
 int g_wl_tombstones;
 Lock g_lock;
 Lock g_fd_change;
+FdChange* g_fd_inflight;  // Stack reservations, under g_fd_change.
+std::atomic<uint32_t> g_fd_seq{0};
+bool g_fd_waiting;
 int g_workq_kq = -1;
 
 // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
@@ -1724,8 +1727,50 @@ void socket_waiting(int fd) {
   }
 }
 
-FdChange::FdChange() { g_fd_change.lock(); }
-FdChange::~FdChange() { g_fd_change.unlock(); }
+FdChange::FdChange(int from, int to, bool drain) : from_(from), to_(to) {
+  g_fd_change.lock();  // admission
+  for (;;) {
+    auto touches = [&](int fd) { return fd >= 0 && (fd == from || fd == to); };
+    auto* p = g_fd_inflight;
+    if (!drain)
+      while (p && !touches(p->from_) && !touches(p->to_)) p = p->next_;
+    if (!p) break;
+    uint32_t seq = g_fd_seq.load(std::memory_order_relaxed);
+    g_fd_waiting = true;
+    g_fd_change.unlock();
+    futex_call(&g_fd_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+    g_fd_change.lock();
+  }
+  // A dup with a kernel-chosen destination may take any vacant number.
+  // Keep admission locked through publication for those calls and for
+  // vacant endpoints. An occupied target cannot be reused until close
+  // detaches it, by which point its old metadata has already been retired.
+  if (to >= 0 && from >= 0) source_open_ = fcntl(from, F_GETFD) >= 0;
+  if (to < 0 || (from >= 0 && !source_open_) || fcntl(to, F_GETFD) < 0) {
+    to_ = -1;
+    return;
+  }
+  // close and the implicit close in dup2/3 can sleep in SO_LINGER.
+  // Block only operations touching these descriptors, not all other fds.
+  next_ = g_fd_inflight;
+  g_fd_inflight = this;
+  g_fd_change.unlock();
+}
+
+FdChange::~FdChange() {
+  if (to_ >= 0) {
+    g_fd_change.lock();
+    auto** p = &g_fd_inflight;
+    while (*p != this) p = &(*p)->next_;
+    *p = next_;
+    if (g_fd_waiting) {
+      g_fd_waiting = false;
+      g_fd_seq.fetch_add(1, std::memory_order_relaxed);
+      futex_call(&g_fd_seq, FUTEX_WAKE_PRIVATE, INT_MAX);
+    }
+  }
+  g_fd_change.unlock();
+}
 
 void fd_duplicated(int from, int to) {
   if (from == to) return;
@@ -1859,8 +1904,12 @@ int fd_closed(int fd, bool replacing) {
 }
 
 void reset_after_fork(bool forked) {
-  if (forked) new (&g_fd_change) Lock();
-  Hold changes(g_fd_change);  // exec in place may still have a dup or close in progress
+  if (forked) {
+    new (&g_fd_change) Lock();
+    g_fd_inflight = nullptr;  // The parent's other threads did not survive.
+    g_fd_waiting = false;
+  }
+  FdChange changes(-1, -1, /*drain=*/true);
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;

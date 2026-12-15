@@ -24,15 +24,20 @@ void wake_timers();
 void socket_waiting(int fd);
 void socket_ready(int fd);
 // Track kqueue aliases and socket state across dup, replacement and spawn actions.
-// Serialize the host syscall and alias publication even for an untracked fd:
-// another thread may be replacing it with its first kqueue or socket alias.
-// Never hold the knote lock over host I/O.
+// Reserve both ends through alias publication, even for a first alias.
+// Use -1 for the source of a close or the unknown destination of a dup.
 class FdChange {
  public:
-  FdChange();
+  FdChange(int from, int to, bool drain = false);
   ~FdChange();
+  bool source_open() const { return source_open_; }  // For dup2/3 target cleanup.
   FdChange(const FdChange&) = delete;
   FdChange& operator=(const FdChange&) = delete;
+
+ private:
+  int from_, to_;
+  bool source_open_ = false;
+  FdChange* next_;
 };
 void fd_duplicated(int from, int to);
 void fd_gone(int fd);
