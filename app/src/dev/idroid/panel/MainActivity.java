@@ -28,6 +28,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
+    private MicLink mic;
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
@@ -599,6 +600,8 @@ public final class MainActivity extends Activity {
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
+        // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
+        if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
@@ -639,6 +642,7 @@ public final class MainActivity extends Activity {
         resumed = true;
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
+        if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
         if (mac && macControls != null) {
             macControls.reloadPrefs();
@@ -656,6 +660,7 @@ public final class MainActivity extends Activity {
         returnKey.cancel();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        if (mic != null) mic.focus(false);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
         super.onPause();
@@ -696,6 +701,7 @@ public final class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
+        if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
@@ -731,6 +737,14 @@ public final class MainActivity extends Activity {
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
             Kernel.State state = Kernel.boot(app);
+            // A reconnect skips GuestFiles.install. Never create input for a running guest.
+            if (state == Kernel.State.RUNNING && MicLink.available(app)) {
+                runOnUiThread(() -> {
+                    if (link != startLink) return;  // onStop retired this connection
+                    mic = new MicLink(this);
+                    mic.focus(resumed && hasWindowFocus() && !isInPictureInPictureMode());
+                });
+            }
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
@@ -872,6 +886,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();
