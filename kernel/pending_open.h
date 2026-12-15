@@ -52,7 +52,23 @@ class PendingOpen {
       }
     }
     int fd = reserve(path, flags, mode);
-    if (fd >= 0 && fcntl(fd, F_SETFL, flags) < 0) return -1;
+    if (fd >= 0 && fcntl(fd, F_SETFL, flags) < 0) {
+      finish(true);  // A failed start must leave no reservation for a retry.
+      return -1;
+    }
+    return fd;
+  }
+
+  // An implicit O_EXCL found a peer's file. If it vanished before we
+  // could pin it, try creating once more. A second collision gets one
+  // last lookup: churn or a dangling symlink must not keep us spinning.
+  int after_exists(const char* path, int flags, mode_t mode, bool& created) {
+    created = false;
+    int fd = start(path, flags & ~O_CREAT);
+    if (fd >= 0 || errno != ENOENT) return fd;
+    fd = start(path, flags | O_EXCL, mode);
+    if (fd < 0 && errno == EEXIST) return start(path, flags & ~O_CREAT);
+    created = fd >= 0;
     return fd;
   }
 

@@ -361,8 +361,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   int fd = locking ? pending.start(host_path, try_create ? lflags | O_EXCL : lflags, perms)
                    : open(host_path, lflags, perms);
   if (try_create && fd < 0 && errno == EEXIST) {
-    creating = narrow = false;
-    fd = pending.start(host_path, lflags & ~O_CREAT);
+    fd = pending.after_exists(host_path, lflags, perms, creating);
+    if (!creating) narrow = false;
   }
   if (fd >= 0 && staging_writer) {
     if (int error = download::lock_writer(fd, host_path)) {

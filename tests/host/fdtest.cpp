@@ -59,6 +59,33 @@ static void check(bool ok, const char* what) {
   }
 }
 
+// Make the unlink between exclusive creation and the existing-file lookup
+// deterministic. Only the opener that creates may publish guest metadata.
+static void locking_create(const char* root, int flags) {
+  char path[600];
+  snprintf(path, sizeof path, "%s/create", root);
+  int peer = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (peer < 0 || close(peer)) exit(2);
+  PendingOpen pending;
+  bool created = false;
+  if (pending.start(path, flags | O_EXCL, 0600) >= 0 || errno != EEXIST || unlink(path)) exit(2);
+  int fd = pending.after_exists(path, flags, 0600, created);
+  check(fd >= 0 && created, "recreating a vanished file marks this opener as its creator");
+  if (fd < 0) exit(2);
+  pending.finish(true);
+  fd = pending.after_exists(path, flags, 0600, created);
+  check(fd >= 0 && !created, "a surviving peer file keeps its metadata");
+  if (fd < 0) exit(2);
+  pending.finish(true);
+  if (unlink(path) || symlink("missing", path)) exit(2);
+  check(pending.after_exists(path, flags, 0600, created) < 0 && errno == ENOENT,
+        "a late dangling symlink does not loop on EEXIST and ENOENT");
+  if (unlink(path)) exit(2);
+  snprintf(path, sizeof path, "%s/missing/leaf", root);
+  check(pending.after_exists(path, flags, 0600, created) < 0 && errno == ENOENT,
+        "a missing parent still reports ENOENT");
+}
+
 // Fork with one published lock and a reader still waiting for it. Keep the
 // child alive until after the parent has dropped its last reader reference.
 static void fork_pending(const char* root) {
@@ -205,6 +232,8 @@ int main() {
     return 2;
   }
   alarm(15);  // Bound a regression that holds fork admission through a blocking wait.
+  locking_create(root, O_CREAT | O_RDWR);
+  locking_create(root, O_CREAT | O_RDWR | O_NONBLOCK);
   fork_pending(root);
   fork_fifo(root);
   alarm(0);
