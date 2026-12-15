@@ -10,6 +10,8 @@
 #pragma once
 #include <cstdint>
 
+#include "cellular.h"
+
 namespace idroid::sensors {
 
 // A location fix (36 bytes), as the battery link carries it after its magic ('IDLC'), with
@@ -35,6 +37,16 @@ static_assert(sizeof(Report) == 44);
 
 // The entitlement that lets a program read net.idroid.location (guest/location's).
 inline constexpr char kReaderEntitlement[] = "dev.idroid.location.read";
+
+// IDPS: a fresh check of active-line ownership, not a new radio measurement.
+// The Android watch serial stays private to this transport.
+struct LineReport {
+  int64_t checked_ms;
+  IDroidCellularLine line;
+};
+static_assert(sizeof(LineReport) == 16);
+void report_line(const LineReport& report);
+bool active_line(IDroidCellularLine* out);
 
 // The shared state: made once, before the first fork.
 void init();

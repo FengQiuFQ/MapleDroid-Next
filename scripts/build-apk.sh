@@ -163,9 +163,11 @@ fi
 # from the same Xcode archive as the DNS and installer daemons.
 if xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
   scripts/build-location.sh
+  scripts/build-cellular.sh
 fi
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-location/idroid-location; do
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-location/idroid-location \
+              build/guest-cellular/idroid-cellular; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else

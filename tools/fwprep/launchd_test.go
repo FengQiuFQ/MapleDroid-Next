@@ -2201,6 +2201,49 @@ func TestRefreshMacDefaultWallpaper(t *testing.T) {
 	})
 }
 
+func TestCellularJob(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "usr/libexec/idroid-cellular")
+	identity := filepath.Join(root, registryDir, identityFile)
+	for _, file := range []string{bin, identity} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jobs := map[string]any{installerJobKey: installerJob(), "other": "unchanged"}
+	if ownJobs(root, jobs) {
+		t.Fatal("changed cache without cellular program")
+	}
+	if err := os.WriteFile(bin, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"Label":            "dev.idroid.cellular",
+		"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
+		"UserName":         "mobile",
+		"MachServices":     map[string]any{"dev.idroid.cellular": true},
+	}
+	if !ownJobs(root, jobs) || !reflect.DeepEqual(jobs[cellularJobKey], want) || ownJobs(root, jobs) {
+		t.Fatalf("expected only the demand job: %#v", jobs)
+	}
+	if err := os.WriteFile(identity, []byte("machine=iPad14,1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !ownJobs(root, jobs) || jobs[cellularJobKey] != nil {
+		t.Fatal("kept job with device override")
+	}
+	if err := os.Remove(identity); err != nil {
+		t.Fatal(err)
+	}
+	ownJobs(root, jobs)
+	if err := os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	if !ownJobs(root, jobs) || len(jobs) != 2 || jobs["other"] != "unchanged" {
+		t.Fatalf("unexpected rollback: %#v", jobs)
+	}
+}
+
 func TestLocationJob(t *testing.T) {
 	root := t.TempDir()
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")

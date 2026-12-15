@@ -623,6 +623,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
@@ -713,6 +714,23 @@ func ownJobs(root string, lds map[string]any) bool {
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		changed = true
+	}
+	// The phone has no identity override (identity.go). Install only our own
+	// on-demand endpoint, without changing any Apple job or booting a radio.
+	bin, binErr := os.Lstat(filepath.Join(root, "usr/libexec/idroid-cellular"))
+	_, identityErr := os.Lstat(filepath.Join(root, registryDir, identityFile))
+	if binErr == nil && bin.Mode().IsRegular() && os.IsNotExist(identityErr) {
+		job := map[string]any{
+			"Label":            "dev.idroid.cellular",
+			"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{"dev.idroid.cellular": true},
+		}
+		changed = changed || !reflect.DeepEqual(lds[cellularJobKey], job)
+		lds[cellularJobKey] = job
+	} else if lds[cellularJobKey] != nil {
+		delete(lds, cellularJobKey)
 		changed = true
 	}
 	// The location daemon (guest/location), where the app has put it there: it runs from the

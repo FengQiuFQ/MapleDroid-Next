@@ -58,6 +58,7 @@ void report(const Report&) {}
 }  // namespace wifi
 namespace sensors {
 void report_location(const Report&) {}
+void report_line(const LineReport&) {}
 }  // namespace sensors
 }  // namespace idroid
 

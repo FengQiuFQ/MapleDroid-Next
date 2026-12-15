@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.os.Build;
+import android.os.SystemClock;
 import android.telephony.AccessNetworkConstants;
 import android.telephony.NetworkRegistrationInfo;
 import android.telephony.ServiceState;
@@ -11,24 +12,53 @@ import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 
-/** Android 13+, foreground phone on a cellular default. Serialized with NetworkLink callbacks.
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/** Android 13+ phone. Only Android 14+ reports raw registration apart from the route.
  * The active data subscription is a local binding only, never part of the route record. */
 final class PacketRegistration {
     private final Context app;
     private final Runnable changed;
     private Watch watch;
-    private boolean confirmed;
+    // One lease per uninterrupted observation, not an Android subscription ID.
+    // Only the foreground watcher writes, under NetworkLink.class.
+    static final int MAGIC = 0x53504449;  // IDPS
+    private static final int UNKNOWN = 0, UNREGISTERED = 1, REGISTERED = 2;
+    private static final int LTE = 1, NR = 2; // kernel/cellular.h
+    private static int nextLease;
+    private long checkedAt;
+    private int lease, packet, radio;
 
     PacketRegistration(Context app, Runnable changed) {
         this.app = app;
         this.changed = changed;
     }
 
-    boolean confirmed() { return confirmed; }
+    boolean confirmed() { return packet == REGISTERED; }
+
+    // Renew ownership, not the age of a radio measurement. A new listener
+    // must have its own callback. Never copy a subscription or SIM identifier.
+    void publish() {
+        if (Build.VERSION.SDK_INT < 34) return;
+        if (packet == UNKNOWN && lease == 0) return;
+        if (packet == UNKNOWN) lease = 0;
+        else if (lease == 0) {
+            if (++nextLease == 0) ++nextLease;
+            lease = nextLease;
+        }
+        checkedAt = SystemClock.elapsedRealtime();
+        BatteryLink.post(app, ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(MAGIC).putLong(checkedAt).putInt(lease)
+                .putShort((short)packet).putShort((short)radio).array());
+    }
 
     void refresh() {
         try {
             int id = PacketLine.current(app);
+            // If the kernel's lease has elapsed, do not resurrect a
+            // pre-suspend sample just because the subscription is unchanged.
+            if (lease != 0 && SystemClock.elapsedRealtime() - checkedAt >= 5000) close();
             if (watch != null && watch.id == id) {
                 if (watch.manager.getSubscriptionId() != id) close();
                 return;
@@ -50,23 +80,23 @@ final class PacketRegistration {
     void close() {
         Watch old = watch;
         watch = null;
-        confirmed = false;
+        packet = radio = 0;
+        publish();
         if (old == null) return;
         try { old.manager.unregisterTelephonyCallback(old); }
         catch (RuntimeException unavailable) { /* Retired callbacks are ignored. */ }
     }
 
-    @SuppressWarnings("deprecation")  // Android 13 only has isRegistered().
-    private static boolean registered(ServiceState state) {
-        if (state == null || state.getState() == ServiceState.STATE_POWER_OFF) return false;
+    private static NetworkRegistrationInfo uniquePacket(ServiceState state) {
+        if (state == null || state.getState() == ServiceState.STATE_POWER_OFF) return null;
         NetworkRegistrationInfo ps = null;
         for (NetworkRegistrationInfo info : state.getNetworkRegistrationInfoList()) {
             if ((info.getDomain() & NetworkRegistrationInfo.DOMAIN_PS) == 0 ||
                     info.getTransportType() != AccessNetworkConstants.TRANSPORT_TYPE_WWAN) continue;
-            if (ps != null) return false;  // ambiguous, even if the entries agree
+            if (ps != null) return null;  // ambiguous, even if the entries agree
             ps = info;
         }
-        return ps != null && (Build.VERSION.SDK_INT >= 34 ? ps.isNetworkRegistered() : ps.isRegistered());
+        return ps;
     }
 
     private final class Watch extends TelephonyCallback implements TelephonyCallback.ServiceStateListener {
@@ -78,20 +108,40 @@ final class PacketRegistration {
             this.manager = manager;
         }
 
+        @SuppressWarnings("deprecation")  // API 33: route hint only.
         @Override public void onServiceStateChanged(ServiceState state) {
             synchronized (NetworkLink.class) {
                 if (watch != this) return;
-                boolean sample;
-                try { sample = registered(state); }
-                catch (SecurityException revoked) {
+                int sample = 0, rat = 0;
+                try {
+                    NetworkRegistrationInfo ps = uniquePacket(state);
+                    if (ps != null) {
+                        if (Build.VERSION.SDK_INT < 34) sample = ps.isRegistered() ? REGISTERED : UNREGISTERED;
+                        else if (!ps.isNetworkRegistered()) sample = UNREGISTERED;
+                        else {
+                            // Same WWAN record, never a display override or another SIM.
+                            int tech = ps.getAccessNetworkTechnology();
+                            if (tech == TelephonyManager.NETWORK_TYPE_LTE) rat = LTE;
+                            if (tech == TelephonyManager.NETWORK_TYPE_NR) rat = NR;
+                            sample = REGISTERED;
+                        }
+                    }
+                } catch (SecurityException revoked) {
                     close();
                     changed.run();
                     return;
-                } catch (RuntimeException unavailable) { sample = false; }
+                } catch (RuntimeException unavailable) { sample = rat = 0; }
                 // The active subscription may change during the read, before a
                 // route callback. Only the still-bound watch may publish the result.
                 refresh();
-                if (watch == this) confirmed = sample;
+                if (watch == this) {
+                    // A rapid loss/recovery can be coalesced by the transport.
+                    // Even then the consumer must retire the old registration.
+                    if (confirmed() && sample == UNREGISTERED) lease = 0;
+                    packet = sample;
+                    radio = rat;
+                    publish();
+                }
                 // Deduplicate against the last successful publication, not the
                 // last callback: an interrupted atomic rename can be retried.
                 changed.run();

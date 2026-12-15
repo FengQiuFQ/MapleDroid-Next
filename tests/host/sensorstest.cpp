@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <ctime>
 
+#include "../../guest/cellular/binding.h"
 #include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 
@@ -57,9 +58,50 @@ static sensors::Report report(double latitude, int64_t at) {
   return r;
 }
 
+static void test_line() {
+  IDroidLineWatch watch{};
+  IDroidCellularLine line{}, events[2]{};
+  int64_t now = boottime_ns() / 1000000;
+  check(!sensors::active_line(&line) && idroid_line_update(&watch, line, events) == 1 &&
+            !events[0].generation, "initial absence explicitly withdraws");
+  auto send = [&](sensors::LineReport report) {
+    sensors::report_line(report);
+    sensors::active_line(&line);
+    return idroid_line_update(&watch, line, events);
+  };
+  sensors::LineReport lte{now, {77, IDROID_PS_REGISTERED, IDROID_RAT_LTE}};
+  check(send(lte) == 1 && line.generation != 0 && line.generation != 77 &&
+            events[0].technology == IDROID_RAT_LTE, "publish without forwarding the watch serial");
+  uint32_t old = line.generation;
+  check(send(lte) == 0, "renewal without duplicate delivery");
+  check(send({now, {77, IDROID_PS_REGISTERED, IDROID_RAT_NR}}) == 1 && line.generation == old &&
+            events[0].technology == IDROID_RAT_NR, "same-line RAT change");
+  check(send({now, {78, IDROID_PS_REGISTERED, IDROID_RAT_NR}}) == 2 && !events[0].generation &&
+            events[1].generation && events[1].generation != old, "same RAT: revoke before rebind");
+  check(send({now, {78, IDROID_PS_REGISTERED, IDROID_RAT_UNKNOWN}}) == 1 &&
+            events[0].registration == IDROID_PS_REGISTERED && !events[0].technology, "unknown RAT");
+  check(send({now, {78, IDROID_PS_UNREGISTERED, 0}}) == 1 && events[0].registration == IDROID_PS_UNREGISTERED,
+        "explicit loss differs from no observation");
+  check(send({now, {78, IDROID_PS_UNREGISTERED, IDROID_RAT_NR}}) == 1 && !events[0].generation,
+        "reject RAT without registration");
+  check(send({now, {0, IDROID_PS_REGISTERED, 0}}) == 0 && send({now, {78, 3, 0}}) == 0 &&
+            send({now, {78, IDROID_PS_REGISTERED, 3}}) == 0, "drop unknown codes and zero serial");
+  check(send(lte) == 1 && send({now - 5000, lte.line}) == 1 && !line.generation, "stale lease withdraws");
+  check(send(lte) == 1 && send({now + 60000, lte.line}) == 1 && !line.generation, "reject future lease");
+  send(lte);
+  old = line.generation;
+  check(send({}) == 1 && !line.generation && send({}) == 0 && send(lte) == 1 &&
+            line.generation && line.generation != old, "EOF and same-serial reconnect");
+  IDroidLineWatch reconnected{};
+  check(idroid_line_update(&reconnected, line, events) == 1 && events[0].generation == line.generation,
+        "new peer gets current snapshot without waiting for a change");
+  sensors::report_line({});
+}
+
 int main() {
   shm::init();
   sensors::init();
+  test_line();
   sensors::Fix f;
   uint32_t generation = 0;
   int64_t age = 0;

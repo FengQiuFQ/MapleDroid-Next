@@ -17,6 +17,8 @@ struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> fix_generation{0};
   Fix fix{};
+  LineReport line{};
+  uint32_t line_generation = 0;
   int64_t fix_at_ns = 0;  // CLOCK_BOOTTIME, when Android made the fix
 };
 Shared* g_shared = nullptr;
@@ -30,6 +32,38 @@ int64_t boottime_ns() {
 }  // namespace
 
 void init() { g_shared = new (shm::alloc(sizeof(Shared))) Shared(); }
+
+// The socket has a single ordered writer. Two missed 2 s ownership checks
+// plus scheduling slack invalidate the lease, including across suspend.
+static bool current(int64_t stamp, int64_t now) {
+  return stamp > 0 && stamp <= now && now - stamp < 5000;
+}
+
+void report_line(const LineReport& report) {
+  if (!g_shared) return;
+  shm::Hold hold(g_shared->lock);
+  auto& last = g_shared->line;
+  const int64_t now = boottime_ns() / 1000000;
+  if (!current(report.checked_ms, now) || !idroid_valid_line(report.line)) {
+    last = {};  // Unknown, expired, malformed or disconnected. Never infer no SIM.
+    return;
+  }
+  if (last.line.generation != report.line.generation || !current(last.checked_ms, now)) {
+    if (++g_shared->line_generation == 0) ++g_shared->line_generation;
+  }
+  last = report;
+}
+
+bool active_line(IDroidCellularLine* out) {
+  *out = {};
+  if (!g_shared) return false;
+  shm::Hold hold(g_shared->lock);
+  const auto& last = g_shared->line;
+  if (!current(last.checked_ms, boottime_ns() / 1000000)) return false;
+  *out = last.line;
+  out->generation = g_shared->line_generation;
+  return true;
+}
 
 void report_location(const Report& r) {
   const Fix& f = r.fix;

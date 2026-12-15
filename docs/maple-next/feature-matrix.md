@@ -74,7 +74,9 @@ pending result means there is no same-phone end-to-end pass in this run.
 Both the phone's [route watcher](../../app/src/dev/idroid/panel/PacketRegistration.java)
 and the opt-in reader follow Android's [active data subscription](https://developer.android.com/reference/android/telephony/SubscriptionManager#getActiveDataSubscriptionId()).
 A temporary switch may leave the preferred SIM and IP route unchanged.
-Only a foreground phone with an eligible cellular route rechecks line
+On Android 13 only a foreground phone with a cellular IPv4 default watches
+the line, for the route hint alone. On 14+ the foreground phone also watches
+under Wi-Fi, VPN and without IPv4, independently of routing. It rechecks
 ownership every two seconds on the main looper. A stable binding keeps its
 listener; no new permission, radio query or route write on a stable positive.
 An unreadable binding or permission denial invalidates the old watch. A new
@@ -82,7 +84,26 @@ watch needs its own callback. This is not a deadline during a looper stall;
 silent callback loss with readable, unchanged IDs and switches entirely
 between observations can still go undetected.
 
-The [Next reader](../../guest/cellular/packet_service.h) samples Android's
+On 14+ one PS/WWAN entry supplies the raw registration predicate and, if
+registered, LTE or NR when known. No display override, signal estimate or
+subscription identifier. IDPS shares the same-UID battery stream. The
+[kernel](../../kernel/cellular.h) expires ownership after five seconds of
+boot time or on disconnect. The lease dates an ownership check, not a radio
+measurement. A new callback is needed after expiration.
+
+The [Next guest service](../../guest/cellular/idroid-cellular.c) is demand
+started, independent of DNS and Apple's services. Only the entitled phone
+program reads net.idroid.cellular. A peer with dev.idroid.cellular.consume
+must subscribe again after interruption. While subscribed, it samples once a
+second and emits the initial snapshot, changes and withdrawals. A zero snapshot
+means unknown/withdrawn, not an absent SIM. A generation change retires the old
+binding first, including a same-RAT switch. These are snapshots, not every
+intervening edge. Run test_network_link.py, sensorstest and TestCellularJob.
+No shipped client holds the consume entitlement. Neither an XPC subscription
+nor a matching RAT establishes the mapping to an Apple data service. No
+CommCenter publisher, CT acknowledgement or native UI result is claimed.
+
+The separate [test reader](../../guest/cellular/packet_service.h) samples Android's
 [PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())
 once per open, not the default IP route. Only the entitled `/usr/local/bin/psreader`
 test may read it. No SIM, subscription identifier, carrier or location crosses

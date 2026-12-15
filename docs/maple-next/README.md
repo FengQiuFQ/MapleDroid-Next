@@ -109,8 +109,10 @@ Android app received packet registration, network technology, data connection
 and signal callbacks and read a known SIM state twice. It was removed without
 restarting Next. No subscriber identity or location is required by that test.
 
-On Android 13+ the foreground phone panel observes packet registration only
-on a cellular IPv4 default. It binds to the active data subscription and
+On Android 13+ the foreground phone panel publishes the route hint only
+on a cellular IPv4 default. Android 14+ also has an independent
+[active-line lease](feature-matrix.md#cellular-provider-boundary-offline-tests-only)
+while Wi-Fi is in use. The watcher binds to the active data subscription and
 requires exactly one PS/WWAN record. Bit 7 in the network-v4 flags records
 positive confirmation; clear also covers missing, ambiguous or retired
 observations. A change refreshes the guest NECP interface generation even
