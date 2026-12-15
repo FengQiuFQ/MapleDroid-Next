@@ -106,7 +106,7 @@ jobs:
                 guest=true; bench=true ;;
               tools/fwprep/*|scripts/build-fwprep.sh)
                 fwprep=true; guest=true ;;
-              tests/guest/*|tests/abi/*|scripts/build-guest.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
+              tests/guest/*|tests/abi/*|guest/panel/*|scripts/build-guest.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
                 guest=true ;;
               scripts/device.sh|guest/installer/*)
                 guest=true; host=true ;;
@@ -387,7 +387,7 @@ jobs:
       # includes a file from elsewhere needs that file named here.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' \
+          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' guest/panel \
             scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py)
           [ -n "$INPUTS" ]
           echo "key=guest-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

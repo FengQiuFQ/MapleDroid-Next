@@ -8,6 +8,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
 #include "torch.h"
@@ -280,6 +281,14 @@ int guest_env(const char* gpath, const char** out) {
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+  }
+  // Leave explicit developer overrides alone, including those used for tracing.
+  if (identity::phone() && panel::motion_client(gpath)) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
   }
   return n;
 }
