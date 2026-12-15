@@ -84,6 +84,7 @@
     <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
 
     <string name="firmware_title">iOS firmware</string>
+    <string name="firmware_http_501">HTTP 501: the server does not support this request. Try another network or a local IPSW.</string>
     <string name="firmware_body">%5$s %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
     <string name="firmware_installed">The firmware is installed.</string>
     <string name="firmware_metered">This is a metered connection (mobile data?). The download is %1$s.</string>

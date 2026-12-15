@@ -82,6 +82,7 @@
     <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
 
     <string name="firmware_title">iOS 固件</string>
+    <string name="firmware_http_501">HTTP 501：服务器不支持此请求。请换个网络重试或使用本地 IPSW 文件。</string>
     <string name="firmware_body">适用于 %3$s 的 %5$s %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
     <string name="firmware_installed">固件已安装。</string>
     <string name="firmware_metered">当前是计费网络（移动数据？），下载量为 %1$s。</string>

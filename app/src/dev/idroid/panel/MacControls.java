@@ -85,7 +85,7 @@ final class MacControls extends FrameLayout {
 
         bar.addView(keyChip("Esc", v -> tapHid(HID_ESCAPE, false)));
         bar.addView(keyChip("Tab", v -> tapHid(HID_TAB, false)));
-        bar.addView(keyChip("Caps Lock", v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false)));
+        bar.addView(keyChip(context.getString(R.string.mac_caps_lock), v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false)));
         ctrlBtn = keyChip("⌃", v -> toggleModifier(HID_LCTRL));
         altBtn = keyChip("⌥", v -> toggleModifier(HID_LALT));
         cmdBtn = keyChip("⌘", v -> toggleModifier(HID_LGUI));

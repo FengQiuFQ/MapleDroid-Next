@@ -662,7 +662,7 @@ final class FirmwareDownload {
             if (code == 416 && !FirmwareRange.unsatisfiedSameArchive(c.getHeaderField("Content-Range"), device.ipswSize))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
             if (code == 501)
-                throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
+                throw new Failed(context.getString(R.string.firmware_http_501), false);
             if (code != 206) throw new IOException("HTTP " + code);
             if (!FirmwareRange.sameArchive(c.getHeaderField("Content-Range"), device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);

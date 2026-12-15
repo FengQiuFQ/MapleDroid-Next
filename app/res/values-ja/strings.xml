@@ -85,6 +85,7 @@
     <string name="vendor_hint">一部端末（Xiaomi、Huawei、OPPO、vivo など）では、システムのアプリ設定から iDroid の自動起動とバックグラウンド実行も許可してください。</string>
 
     <string name="firmware_title">iOS ファームウェア</string>
+    <string name="firmware_http_501">HTTP 501：サーバーはこのリクエストに対応していません。別のネットワークで再試行するか、ローカルの IPSW ファイルを使用してください。</string>
     <string name="firmware_body">%3$s 向け %5$s %1$s (%2$s) を Apple のサーバーから取得します。ダウンロードサイズは %4$s（iDroid が使用する部分のみ）です。</string>
     <string name="firmware_installed">ファームウェアはインストール済みです。</string>
     <string name="firmware_metered">従量制接続（モバイルデータ通信など）です。ダウンロードサイズは %1$s です。</string>

@@ -583,8 +583,8 @@ public final class SettingsActivity extends Activity {
     /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
     private String qualityLabel(PhoneDisplay mode) {
         if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
-        String label = mode.scale + "× · " + mode.mode();
-        return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
+        if (mode.scale == 2) return getString(R.string.phone_quality_no_clock, mode.scale, mode.mode());
+        return mode.scale + "× · " + mode.mode();
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
