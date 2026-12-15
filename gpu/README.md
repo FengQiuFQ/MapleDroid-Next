@@ -286,9 +286,11 @@ leaves the per-pass durations available from their own query pairs. A missing pa
 shows `?` for that interval. Each colour lists its slot, texture index, format, storage,
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
-(slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
-render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
-and reports truncation. Leave the variable unset for frame-rate comparisons.
+(slots 1 and 2), no interruptions. Bits 0–7 are colours, bit 8 depth and bit 9 stencil:
+`~301` omits colour 0, depth and stencil stores, not the resolved output. The mask and
+interruption count apply to the whole render encoder. Each interval includes preceding
+GPU stalls. A sample fits 256 intervals and reports truncation. Leave the variable unset
+for frame-rate comparisons.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -354,13 +356,18 @@ passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
 An uninterrupted colour pass with a stored output can omit the final write-back of
-cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
-pass object path, the first drawing subpass can record into a secondary command buffer.
-This lets the primary choose compatible stores after the draws. A barrier or copy that
+cleared `Memoryless` scratch colours whose Metal store is `DontCare`. A direct
+`MultisampleResolve` can likewise discard the multisample source, keeping the resolved
+image. With depth or stencil, only a single direct colour resolve qualifies. Each
+memoryless depth or stencil aspect can then independently omit a final `DontCare`
+store if it started with `Clear` or `DontCare`. This does not change the sample count.
+
+In the render pass object path, the first drawing subpass can record into a secondary
+command buffer. The primary then chooses compatible stores. A barrier or copy that
 interrupts rendering forces the original stores before the next load. The initial zero
 clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
-depth or stencil, additional planes, resolves, multisampling and layered rendering keep
-their stores. The dynamic rendering path is unchanged.
+depth or stencil resolves, additional planes, indirect resolves and layered rendering
+keep their stores. The dynamic rendering path is unchanged.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
