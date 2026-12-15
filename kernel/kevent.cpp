@@ -137,6 +137,10 @@ int32_t g_wl_hash[kWlHash];
 int g_wl_tombstones;
 Lock g_lock;
 int g_workq_kq = -1;
+// Under g_lock. The initial candidate list can miss work if a knote becomes
+// deliverable during an unlocked Mach lookup: activation, a change (including
+// EV_ENABLE before its own unlocked peek), or another producer dropping busy.
+uint64_t g_workq_revision;
 
 // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
 // threads don't immediately contend on g_lock.
@@ -317,6 +321,7 @@ void activate(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
   k.active = true;
+  if (k.kq == g_workq_kq) ++g_workq_revision;
   k.activations++;
   if (!k.enabled) return;
   Kq& q = g_kqs[k.kq];
@@ -850,6 +855,7 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 
 // Applies one change; returns 0 or a Darwin errno.
 int apply(int kq, const Kev& c) {
+  if (kq == g_workq_kq) ++g_workq_revision;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
@@ -1182,10 +1188,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
 }
 
 int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
-            int manager = -1) {
-  int cands[128];
+            int manager = -1, bool* drained = nullptr) {
+  const uint64_t revision = g_workq_revision;
+  constexpr int kCandidates = 128;
+  int cands[kCandidates];
   int nc = 0;
-  for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
+  for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < kCandidates; cur = g_knotes[cur - 1].kq_next) {
     int i = cur - 1;
     Knote& k = g_knotes[i];
     if (!k.enabled || !k.active || k.busy) continue;
@@ -1202,6 +1210,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
     // must not be delivered twice or deleted under it.
     k.busy = true;
     bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+    if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
     g_knotes[i].busy = false;
     if (g_busy_waiters > 0) {
       g_busy_seq.fetch_add(1, std::memory_order_release);
@@ -1209,6 +1218,9 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
     }
     if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
   }
+  // All candidates were visited if they fit in one delivery and the list
+  // was not truncated. Even a full batch can have emptied the workqueue.
+  if (drained) *drained = kq == g_workq_kq && nc <= max && nc < kCandidates && revision == g_workq_revision;
   return n;
 }
 
@@ -1966,8 +1978,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   }
   uint64_t top = data_buf + data_size;
   Kev evs[16];
-  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
-  if (pending) *pending = workq_pending_locked(manager);
+  bool drained;
+  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0, &drained);
+  if (pending) *pending = !drained && workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
