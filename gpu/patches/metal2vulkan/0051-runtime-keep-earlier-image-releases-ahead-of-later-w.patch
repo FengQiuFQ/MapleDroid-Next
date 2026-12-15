@@ -5,13 +5,15 @@ Subject: [PATCH] runtime: keep earlier image releases ahead of later waits
 
 The last holder of an image can queue a release by its original mark while the maker checks a newer wait without the pool lock. Restoring a popped entry at the front then inverts the marks, withholding the older image and its memory until unrelated work finishes.
 
-Leave the entry in the queue and recheck the wait at the front before consuming or advancing it. Exercise the interleaving with a pending event, real samplers and a long memoryless texture; require reuse while the later releases still wait.
+Leave the entry in the queue and recheck the wait at the front before consuming or advancing it. Exercise the interleaving with a pending event, real samplers and a long memoryless texture; require reuse while the later releases still wait. Cover both an immediately ready release and a commit that finishes before the image is returned.
 
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 65f853e2c951eec006713311e89ddce7a8415a61 (FengQiuFQ/MapleDroid-Next#59)
+Upstream-Status: Pending
 ---
- crates/metal2vulkan-runtime/src/memory.rs     |  50 +++++---
- .../metal2vulkan-runtime/src/tests/places.rs  | 107 ++++++++++++++++++
- 2 files changed, 144 insertions(+), 13 deletions(-)
+ crates/metal2vulkan-runtime/src/memory.rs     |  50 +++++--
+ .../metal2vulkan-runtime/src/tests/places.rs  | 128 ++++++++++++++++++
+ 2 files changed, 165 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
 index 02bb491b6014879c14be44ddddca8f225926d1af..8759fd432e54af03a5072bf3887a8fb96c8975a6 100644
@@ -89,10 +91,10 @@ index 02bb491b6014879c14be44ddddca8f225926d1af..8759fd432e54af03a5072bf3887a8fb9
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
-index bfd89a9a0132c50828a8bbaca494cc0a57514812..5a2faca2394aa2cb3727343a52e0936484f2d9c7 100644
+index bfd89a9a0132c50828a8bbaca494cc0a57514812..b58a58418a21c3e7fe8c99e683ef8ceef8740010 100644
 --- a/crates/metal2vulkan-runtime/src/tests/places.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/places.rs
-@@ -107,6 +107,113 @@ mod on_device {
+@@ -107,6 +107,134 @@ mod on_device {
          }
      }
  
@@ -100,6 +102,11 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..5a2faca2394aa2cb3727343a52e09364
 +    /// later command blocked: the earlier image must still reach the reaper and return its block.
 +    #[test]
 +    fn every_device_returns_a_late_image_before_a_later_commit_finishes() {
++        check_late_image(false);
++        check_late_image(true);
++    }
++
++    fn check_late_image(wait_for_commit: bool) {
 +        use crate::tests::command::on_device::{each_device, finished, shared_event};
 +        use crate::{
 +            LoadAction, RenderPassDescriptor, SamplerDescriptor, StorageMode, StoreAction,
@@ -148,7 +155,23 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..5a2faca2394aa2cb3727343a52e09364
 +            assert_eq!(draw.error(), None);
 +            drop(draw);
 +            wait_until("the draw retired", || pool.in_flight() == 0);
-+            drop(texture);
++            // Cover both a ready mark and a commit mark that becomes ready while the
++            // image still has its last holder. Neither may wait for the later command.
++            if wait_for_commit {
++                let gate = Resume(shared_event(&device));
++                let old = queue.command_buffer().unwrap();
++                old.encode_wait_for_event(gate.0.as_event(), 1).unwrap();
++                old.commit().unwrap();
++                assert!(pool.in_flight() > 0);
++                drop(texture);
++                assert!(!pool.holds(block));
++                drop(gate);
++                finished(name, &old);
++                assert_eq!(old.error(), None);
++                wait_until("the earlier command retired", || pool.in_flight() == 0);
++            } else {
++                drop(texture);
++            }
 +            wait_until("only the last image holder", || {
 +                Arc::strong_count(&image) == 1
 +                    && counters.gauges().releases_waiting == 0
@@ -184,7 +207,7 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..5a2faca2394aa2cb3727343a52e09364
 +            let reused = after.private_long_reuses - before.private_long_reuses;
 +            let waiting = pool.release_marks().unwrap_or_default();
 +            println!(
-+                "{name}: returned={returned} waiting={:?} bytes={} made={made} reused={reused}",
++                "{name}: commit={wait_for_commit} returned={returned} waiting={:?} bytes={} made={made} reused={reused}",
 +                waiting, before.texture_block_allocations.bytes
 +            );
 +            drop(resume);
