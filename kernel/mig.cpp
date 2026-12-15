@@ -1005,11 +1005,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       uint64_t out[2] = {};
       int kr = vm::reclaim_allocate(arg<uint32_t>(rq, 0), arg<uint32_t>(rq, 4), &out[0], &out[1]);
-      if (!kr) {
-        uint64_t raddr = 0, rsize = 0;
-        vm::reclaim_query(&raddr, &rsize);
-        ipc::set_reclaim_buffer(raddr, rsize);
-      }
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
       return 0;
     }

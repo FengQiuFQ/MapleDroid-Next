@@ -377,7 +377,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
-  ipc::set_reclaim_buffer(0, 0);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
   hold_image(path_buf);
@@ -986,7 +985,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
+    // Spawn replaces the image and did not serialize with the parent's ring.
+    vm::reset_reclaim_lock_after_fork();
+    trap::reset_sync(/*forked=*/true);
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
@@ -1081,6 +1082,9 @@ trap::Sys fork() {
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
+  // Reclaim allocation publishes to IPC under this same guard. The child
+  // inherits the guard on the calling thread, and releases its own copy.
+  vm::ReclaimGuard reclaim;
   {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k)
@@ -1135,7 +1139,7 @@ trap::Sys fork() {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync(/*forked=*/true);
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
@@ -1166,7 +1170,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync(/*forked=*/false);
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(path_copy, argv, envp);

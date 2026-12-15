@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -18,6 +19,7 @@
 
 #include "commpage.h"
 #include "identity.h"
+#include "ipc.h"
 #include "log.h"
 #include "memobj.h"
 #include "shm.h"
@@ -192,7 +194,16 @@ void reserve_all() {
   memobj::bump_maps_gen();
 }
 
+ReclaimGuard::ReclaimGuard() {
+  while (g_reclaim_lock.test_and_set(std::memory_order_acquire)) sched_yield();
+}
+
+ReclaimGuard::~ReclaimGuard() { g_reclaim_lock.clear(std::memory_order_release); }
+
 void reset() {
+  ReclaimGuard guard;
+  ipc::set_reclaim_buffer(0, 0);
+  g_reclaim = {};
   memobj::reset_local();
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -202,12 +213,13 @@ void reset() {
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
-  g_reclaim = {};
-  g_reclaim_lock.clear();
   memobj::bump_maps_gen();
 }
 
 void reset_keeping(const Range* kept, int nkept) {
+  ReclaimGuard guard;
+  ipc::set_reclaim_buffer(0, 0);
+  g_reclaim = {};
   memobj::reset_local();
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
@@ -230,8 +242,6 @@ void reset_keeping(const Range* kept, int nkept) {
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
-  g_reclaim = {};
-  g_reclaim_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
@@ -719,11 +729,6 @@ bool write_held(uint64_t addr) {
 
 namespace {
 
-struct ReclaimGuard {
-  ReclaimGuard() { while (g_reclaim_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~ReclaimGuard() { g_reclaim_lock.clear(std::memory_order_release); }
-};
-
 bool all_used(uint64_t addr, uint64_t len) {
   if (!range_in_guest(addr, len) || !len) return false;
   Guard g;
@@ -842,6 +847,7 @@ int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
   int kr = map_anon(&addr, bytes, 0, 1 /*VM_FLAGS_ANYWHERE*/, PROT_READ | PROT_WRITE);
   if (kr) return kr;
   g_reclaim = {addr, bytes, len, max_len};
+  ipc::set_reclaim_buffer(addr, bytes);  // publish before fork or exec can observe the ring
   *addr_out = addr;
   *sampling_period_out = 10ull * commpage::kFrequency;
   return 0;
@@ -863,13 +869,6 @@ int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out) {
   int kr = reclaim_flush_locked(UINT32_MAX, bytes_reclaimed_out);
   if (kr) return kr;
   g_reclaim.len = new_len;
-  return 0;
-}
-
-int reclaim_query(uint64_t* addr_out, uint64_t* size_out) {
-  ReclaimGuard g;
-  *addr_out = g_reclaim.addr;
-  *size_out = g_reclaim.size;
   return 0;
 }
 

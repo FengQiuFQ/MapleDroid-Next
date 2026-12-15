@@ -1295,7 +1295,7 @@ void reset_local() {
   // another parent thread held them at the moment of fork(), matching vm::reset().
   isa_compat::forget_all();
   g_regions.reset(false);
-  g_copy_busy.clear(std::memory_order_relaxed);
+  // Exec does not stop every old thread: only the owner can release g_copy_stage.
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;

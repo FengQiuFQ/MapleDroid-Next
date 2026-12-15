@@ -78,11 +78,17 @@ int deallocate(uint64_t addr, uint64_t size);
 
 // Per-process deferred reclamation ring buffer (mach_vm_deferred_reclamation_buffer_* and
 // mach_vm_reclaim_update_kernel_accounting_trap). Returns a kern_return_t / mach_error_t.
+// Fork holds this across both the IPC task copy and the host VM snapshot.
+struct ReclaimGuard {
+  ReclaimGuard();
+  ~ReclaimGuard();
+  ReclaimGuard(const ReclaimGuard&) = delete;
+  ReclaimGuard& operator=(const ReclaimGuard&) = delete;
+};
 int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
                      uint64_t* sampling_period_out);
 int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out);
 int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out);
-int reclaim_query(uint64_t* addr_out, uint64_t* size_out);
 int reclaim_update_accounting(uint64_t* bytes_reclaimed_out);
 void reset_reclaim_lock_after_fork();
 
