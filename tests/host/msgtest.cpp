@@ -354,7 +354,14 @@ int main() {
     check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
     check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
     uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
+    const uint64_t key = ipc::kobject_key(thread, mig::Kobj::kThread);
+    check(key && !ipc::kobject_key(thread, mig::Kobj::kSemaphore), "worker key requires the right kind");
+    ipc::port_deallocate(thread);
+    check(!ipc::kobject_key(thread, mig::Kobj::kThread), "key lookup did not retain a send right");
+    thread = ipc::kobject_copyout_send(key, mig::Kobj::kThread);
+    check(thread && ipc::kobject_key(thread, mig::Kobj::kThread) == key, "reminted worker keeps its key");
     ipc::kobject_destroy(thread);
+    check(!ipc::kobject_key(thread, mig::Kobj::kThread), "dead worker has no key");
     check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
   }
 
@@ -605,6 +612,31 @@ int main() {
     check(fired && elapsed_ms < 160, "partial-suspend skew wakes on CLOCK_MONOTONIC bound");
     ipc::mk_timer_destroy(t1);
     ipc::mk_timer_destroy(t2);
+  }
+
+  // Fill the small timer list twice. An unarmed survivor must still be
+  // delivered after the overflow scan compacts back to the small list.
+  {
+    auto fire = [](uint32_t name) {
+      if (ipc::mk_timer_arm(name, commpage::absolute_time())) return false;
+      uint32_t size = 0;
+      for (int i = 0; i < 100 && !ipc::peek(name, &size); ++i) usleep(5000);
+      uint8_t buf[128];
+      return !ipc::receive_into(name, 2, reinterpret_cast<uint64_t>(buf), sizeof buf, &size) &&
+             !ipc::peek(name, &size);
+    };
+    uint32_t first = ipc::mk_timer_create();
+    for (int round = 0; round < 2; ++round) {
+      uint32_t burst[256];
+      for (auto& t : burst) t = ipc::mk_timer_create();
+      check(fire(burst[255]), "timer beyond short list fires once");
+      check(fire(first), "first timer survives overflow");
+      for (int i = 0; i < 255; ++i) ipc::mk_timer_destroy(burst[i]);
+      check(fire(burst[255]), "last timer survives compaction");
+      check(fire(first), "unarmed survivor can be rearmed");
+      ipc::mk_timer_destroy(burst[255]);
+    }
+    ipc::mk_timer_destroy(first);
   }
 
   // Without MACH_RCV_LARGE a short receive discards the message. Check the

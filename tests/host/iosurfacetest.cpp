@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -51,7 +52,11 @@ const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
 namespace shm {
 static std::mutex g_shm_lock_mtx;
-void* alloc(size_t n) { return calloc(1, n); }
+void* alloc(size_t n) {
+  void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+  if (p == MAP_FAILED) abort();
+  return p;
+}
 void Lock::lock() { g_shm_lock_mtx.lock(); }
 void Lock::unlock() { g_shm_lock_mtx.unlock(); }
 }  // namespace shm
@@ -71,8 +76,16 @@ namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
 uint32_t g_rows = 64;
 uint32_t surface_row_alignment() { return g_rows; }
-bool surface_ram(int*, uint64_t*) { return false; }
-bool surface_gone(uint32_t) { return true; }
+int ram_fd = -1;
+constexpr uint64_t ram_size = 4 * vm::kPage;
+bool surface_ram(int* fd, uint64_t* size) {
+  if (ram_fd < 0) return false;
+  *fd = ram_fd;
+  *size = ram_size;
+  return true;
+}
+bool (*retire)();
+bool surface_gone(uint32_t) { return !retire || retire(); }
 void surface_lock(uint32_t, bool) {}
 }  // namespace gpu
 }  // namespace idroid
@@ -88,6 +101,64 @@ static void check(bool ok, const char* what) {
   } else {
     printf("ok %s\n", what);
   }
+}
+
+// A 16x16 surface takes exactly one state page and one pixel page.
+// Check the pixel offset for GPU backing, with zero denoting a private
+// file fallback. The test RAM fits two surfaces.
+static uint32_t create_surface(uint64_t expected) {
+  iosurface::Props p{};
+  p.width = p.height = 16;
+  p.pixel_format = 0x42475241;
+  std::vector<uint64_t> out;
+  std::vector<uint8_t> made;
+  if (iosurface::method(0, {}, "", &p, out, made) != 0 || made.size() < 0x1c) abort();
+  uint32_t id;
+  uint64_t base, at = 0, len = 0;
+  memcpy(&id, made.data() + 0x18, 4);
+  memcpy(&base, made.data(), 8);
+  bool mapped = iosurface::pages_for_gpu(id, base, vm::kPage, &at, &len);
+  if (mapped != (expected != 0) || (mapped && (at != expected || len != vm::kPage))) abort();
+  return id;
+}
+
+static void retire_surface(uint32_t id) {
+  const uint64_t args[6] = {id};
+  if (iosurface::trap(5, args)) abort();
+}
+
+static void exercise_ram() {
+  char file[320];
+  snprintf(file, sizeof file, "%s/ram.XXXXXX", path::g_shm_dir);
+  gpu::ram_fd = mkstemp(file);
+  if (gpu::ram_fd < 0 || ftruncate(gpu::ram_fd, gpu::ram_size) || unlink(file)) abort();
+
+  uint32_t first = create_surface(vm::kPage);
+  gpu::retire = [] {
+    // During surface_gone the last client reference has already left.
+    // Another process must still see the first range as occupied. The
+    // parent's table and the child's are shared, with no concurrent writes.
+    pid_t child = fork();
+    if (child < 0) abort();
+    if (!child) {
+      gpu::retire = nullptr;
+      uint32_t second = create_surface(3 * vm::kPage);
+      retire_surface(create_surface(0));
+      retire_surface(second);
+      _exit(0);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) abort();
+    return true;
+  };
+  retire_surface(first);
+  gpu::retire = [] { return false; };  // failed release must pin the range
+  retire_surface(create_surface(vm::kPage));
+  gpu::retire = nullptr;
+  retire_surface(create_surface(3 * vm::kPage));
+  close(gpu::ram_fd);
+  gpu::ram_fd = -1;
+  check(true, "surface RAM across fork, in-flight retirement, failed release and file fallback");
 }
 
 int main() {
@@ -406,6 +477,22 @@ int main() {
               p.planes[0].bytes_per_row == 4736 && p.planes[1].bytes_per_row == 1216 &&
               p.alloc_size == vm::round_up(4736ull * 2097 + 1216ull * 2097),
           "&b38 strips 16x16 tile geometry and serves linear two-plane b3a8");
+  }
+  {
+    // '&20h' as PhotosPosterProvider asks for it (#2131): one plane in 16x16
+    // compressed tiles of 1024 bytes (4 a pixel), the whole alloc the compressed
+    // estimate. Its linear equivalent is 2C0h, two 16-bit half components.
+    iosurface::Props p{};
+    p.width = 1024;
+    p.height = 1536;
+    p.pixel_format = 0x26323068;  // '&20h'
+    p.plane_count = 1;
+    p.planes[0] = {1024, 1536, 0, 0, 0x610900, 1024, 16, 16};
+    p.alloc_size = 0x610900;
+    check(iosurface::layout(p) && p.pixel_format == 0x32433068 && p.plane_count == 0 &&
+              p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
+              p.bytes_per_row == 1024 * 4,
+          "&20h strips 16x16 tile geometry and serves linear 2C0h");
   }
   {
     // Unmapped '&8v0' with an alloc too small for generic layout: method() must answer
@@ -826,6 +913,8 @@ int main() {
         }
       }
     }
+
+    exercise_ram();
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
 

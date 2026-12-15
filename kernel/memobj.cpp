@@ -1291,17 +1291,18 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 
 void reset_local() {
   bump_maps_gen();
-  // Called during exec (single-threaded after fork): clear the spinlocks directly in case
-  // another parent thread held them at the moment of fork(), matching vm::reset().
   isa_compat::forget_all();
   g_regions.reset(false);
-  // Exec does not stop every old thread: only the owner can release g_copy_stage.
-  g_local_lock.clear(std::memory_order_relaxed);
-  memset(g_local, 0, sizeof g_local);
+  // Fork children have already dropped inherited locks in reset_lock_after_fork().
+  // In-place exec must drain old CoW writers before the VM replaces their pages.
+  // Take the locks in the same order as on_write_fault().
+  LocalGuard lg;
+  // Readers stop at g_local_used and insertion overwrites a whole slot. Leave
+  // unused pages shared with the parent rather than dirtying them on every exec.
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
-  g_completed_lock.clear(std::memory_order_relaxed);
+  CompletedGuard cg;
   memset(g_completed, 0, sizeof g_completed);
   g_completed_next = 0;
   g_completed_gen = 0;
@@ -1613,17 +1614,14 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    MapInfo src_mi{};
-    const bool have_src_mi = want_copy && map_info(addr, &src_mi) && src_mi.lo <= addr;
-    const bool src_is_exec = have_src_mi && (src_mi.prot & PROT_EXEC);
-
     // If making a large VM_COPY snapshot from a private mapping, also CoW-guard src so any
     // repeat VM_COPY on the same unmodified buffer hits zero-copy too.
+    MapInfo src_mi{};
     bool guarded = false;
-    int orig_prot = have_src_mi ? src_mi.prot : (PROT_READ | PROT_WRITE);
-    if (want_copy && len >= kCowMinSize && !src_is_exec &&
-        have_src_mi && addr + len <= src_mi.hi && !src_mi.shared && (src_mi.prot & PROT_READ)) {
-      guarded = begin_cow_guard(addr, len, orig_prot);
+    if (want_copy && len >= kCowMinSize && map_info(addr, &src_mi) &&
+        src_mi.lo <= addr && addr + len <= src_mi.hi && !src_mi.shared &&
+        (src_mi.prot & PROT_READ) && !(src_mi.prot & PROT_EXEC)) {
+      guarded = begin_cow_guard(addr, len, src_mi.prot);
     }
 
     void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1637,7 +1635,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     munmap(tmp, len);
 
     if (want_copy) {
-      if (guarded) commit_cow_guard(addr, len, idx, fd, orig_prot);
+      if (guarded) commit_cow_guard(addr, len, idx, fd, src_mi.prot);
     } else {
       // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
       // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.

@@ -322,7 +322,10 @@ void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
-namespace proc { bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; } }
+namespace proc {
+int32_t self_pid() { return 100; }
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+}  // namespace proc
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
 void kevent_request(bool manager) { ++requests[manager]; }
