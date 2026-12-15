@@ -104,8 +104,9 @@ bool ios() { return false; }
 namespace proc {
 void* shared_slot(const char* name, size_t size) {
   // The first listener binds before fork, as the kernel creates its shared slots before fork.
-  static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
+  static const size_t bytes = size;
+  static void* slot = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (slot == MAP_FAILED || strcmp(name, "loopback") || size != bytes) abort();
   return slot;
 }
 Cred& cred() {
@@ -209,23 +210,29 @@ static bool readable(int fd, int ms = 0) {
 // Stop the old owner between the stale probe and unlink. Give the replacement
 // a chance to bind, but release the old owner if the replacement waits for it.
 static int closing_gate = -1;
+static bool wait_for_delivery, delivered_in_time;
 extern "C" int __real_unlink(const char*);
 extern "C" int __wrap_unlink(const char* path) {
   if (closing_gate >= 0) {
     if (write(closing_gate, "x", 1) != 1) _exit(2);
-    readable(closing_gate, 250);
+    if (wait_for_delivery) {
+      char done;
+      delivered_in_time = readable(closing_gate, 3000) && read(closing_gate, &done, 1) == 1 && done == 'p';
+    } else {
+      readable(closing_gate, 250);
+    }
   }
   return __real_unlink(path);
 }
 
-static void loopback_handoff() {
+static void loopback_handoff(bool other_port = false) {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char dir[4096];
   snprintf(dir, sizeof dir, "%s/idroid-loopback-XXXXXX", tmp);
   if (!mkdtemp(dir)) { check("loopback temporary directory", false); return; }
   test_root = dir;
-  darwin_in(kAddr, htons(53), htonl(INADDR_LOOPBACK));
+  darwin_in(kAddr, htons(other_port ? 54 : 53), htonl(INADDR_LOOPBACK));
   auto claim = [](int fd) { return call(B_bind, {uint64_t(fd), G(kAddr), 16}).err; };
   auto retire = [](int fd) {
     int port = trap::net_lo_closing(fd);
@@ -246,18 +253,14 @@ static void loopback_handoff() {
   if (!child) {
     close(gate[0]);
     closing_gate = gate[1];
+    wait_for_delivery = other_port;
     trap::net_lo_closed(port);
-    _exit(0);
+    _exit(other_port && !delivered_in_time ? 1 : 0);
   }
   close(gate[1]);
   char marker;
   check("old UDP owner about to unlink", readable(gate[0], 3000) &&
         recv(gate[0], &marker, 1, MSG_DONTWAIT) == 1 && marker == 'x');
-  check("private UDP retry binds", claim(next) == 0);
-  close(gate[0]);
-  int status;
-  check("old UDP owner finished", waitpid(child, &status, 0) == child && status == 0);
-  trap::net_lo_closed(port);  // duplicate cleanup after replacement
   int client = socket(AF_INET, SOCK_DGRAM, 0);
   auto delivered = [&](char query) {
     gmem[kData] = query;
@@ -265,6 +268,26 @@ static void loopback_handoff() {
     char byte;
     return !sent.err && sent.v0 == 1 && recv(next, &byte, 1, MSG_DONTWAIT) == 1 && byte == query;
   };
+  int status;
+  darwin_in(kAddr, htons(53), htonl(INADDR_LOOPBACK));
+  check("private UDP retry binds", claim(next) == 0);
+  if (other_port) {
+    // Port 54's closer must see the acknowledgement before it unlinks. The
+    // timeout only breaks a deadlock; late delivery after release is a failure.
+    bool received = delivered('P');
+    retire(client);
+    retire(next);
+    if (received) send(gate[0], "p", 1, MSG_NOSIGNAL);
+    close(gate[0]);
+    check("private UDP delivery and close while another port waits",
+          waitpid(child, &status, 0) == child && status == 0 && received);
+    check("private UDP names removed", rmdir(dir) == 0);
+    test_root = "/";
+    return;
+  }
+  close(gate[0]);
+  check("old UDP owner finished", waitpid(child, &status, 0) == child && status == 0);
+  trap::net_lo_closed(port);  // duplicate cleanup after replacement
   check("private UDP retry receives after old cleanup", delivered('Q'));
   retire(next);
 
@@ -603,6 +626,7 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   loopback_handoff();
+  loopback_handoff(true);
   check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
   unsigned lo = if_nametoindex("lo");
   check("named IPv6 DNS scope", lo && trap::dns_scope_id("lo") == lo);

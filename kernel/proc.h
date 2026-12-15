@@ -17,8 +17,10 @@ namespace idroid::proc {
 void init_first(int32_t pid);
 int32_t self_pid();
 
-// A kernel object shared by every process, created in the first one (names are fixed in
-// proc.cpp: "personas").
+// Private UDP clients may keep any existing 16-bit port when converted.
+inline constexpr size_t kLoopbackPorts = 1u << 16;
+
+// A kernel object shared by every process, created in the first one (names in proc.cpp).
 void* shared_slot(const char* name, size_t size);
 
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a

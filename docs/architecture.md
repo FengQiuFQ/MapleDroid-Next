@@ -288,7 +288,9 @@ the app's network access:
 - A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
   bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
   the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing
-  outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends or connects to such a
+  outside an iPhone reaches its `127.0.0.1`. POSIX shared memory uses separate `shm-` names.
+  Private binds and stale-name cleanup serialize per port across processes, not across
+  unrelated ports. A UDP socket that sends or connects to such a
   port becomes one too, even before the port has a server (a datagram for a port with no
   server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
   addresses and ports stay the host's. Such a socket cannot reach the network outside, and
