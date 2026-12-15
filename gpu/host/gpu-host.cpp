@@ -3473,6 +3473,20 @@ static bool use_driver(const char* dir, bool adapt) {
   return true;
 }
 
+// Standalone native processes do not inherit Zygote's Binder thread pool, so Android's
+// BackendUnifiedServiceManager refuses to cache AIDL proxies (SurfaceFlinger, IAllocator,
+// vendor perf/QSPM HALs) and linkToDeath cannot deliver notifications. Keep the handle
+// open because the spawned binder threads run for the lifetime of this process.
+static void start_binder_pool() {
+  void* lib = dlopen("libbinder_ndk.so", RTLD_LAZY);
+  if (!lib) return;
+  auto set_max = reinterpret_cast<bool (*)(uint32_t)>(
+      dlsym(lib, "ABinderProcess_setThreadPoolMaxThreadCount"));
+  auto start = reinterpret_cast<void (*)()>(dlsym(lib, "ABinderProcess_startThreadPool"));
+  if (set_max) set_max(2);
+  if (start) start();
+}
+
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
@@ -3571,6 +3585,7 @@ int main(int argc, char** argv) {
   sigaddset(&dump_set, SIGUSR2);
   pthread_sigmask(SIG_BLOCK, &dump_set, nullptr);
   threads::install();
+  start_binder_pool();
   static Host host;
   static DisplayOut display(say);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;

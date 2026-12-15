@@ -144,6 +144,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; macOS external display when connected
     private int externalWidth, externalHeight;  // guarded by lock
+    private boolean surfaceCleared;    // guarded by lock
     private boolean trackpadDrawn;     // guarded by lock
     private volatile boolean panelOn = true;
     private BootStats stats;
@@ -463,6 +464,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hasExternal;
         synchronized (lock) {
             surfaceReady = true;
+            surfaceCleared = false;
             trackpadDrawn = false;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
             hasExternal = externalHolder != null;
@@ -481,6 +483,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hasExternal;
         synchronized (lock) {
             hasExternal = externalHolder != null;
+            surfaceCleared = false;
             if (hasExternal) trackpadDrawn = false;
         }
         if (!hasExternal) layoutScreen(width, height);
@@ -490,13 +493,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         endFling();
-        boolean hasExternal;
-        synchronized (lock) {
-            surfaceReady = false;
-            trackpadDrawn = false;
-            hasExternal = externalHolder != null;
+        if (ticking) {
+            ticking = false;
+            Choreographer.getInstance().removeFrameCallback(tick);
         }
-        if (!hasExternal) DisplayLink.surface(this, null);
+        boolean hasExternal;
+        synchronized (drawLock) {
+            synchronized (lock) {
+                surfaceReady = false;
+                surfaceCleared = false;
+                trackpadDrawn = false;
+                hasExternal = externalHolder != null;
+            }
+            if (!hasExternal) DisplayLink.surface(this, null);
+        }
     }
 
     /**
@@ -517,6 +527,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 externalHolder = holder;
                 externalWidth = width;
                 externalHeight = height;
+                if (targetChanged) surfaceCleared = false;
                 if (holder != null) {
                     trackpadDrawn = false;
                     activeView = view;
@@ -740,10 +751,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // rectangle was made for makes it again (the first picture comes after the surface's
             // first layout; the app coming back to the front makes one too).
             if (byFrame) layoutByFrameSize();
+            boolean needCanvas;
+            long now;
+            float shown;
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
                 showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
+                now = SystemClock.uptimeMillis();
+                shown = iosShown(now);
+                boolean empty = !failed && frame == null && splashStart == 0;
+                needCanvas = !empty || !surfaceCleared;
+                alpha = shown(now);
+                if (!failed && alpha > 0f && !orientationSynced) {
+                    orientationSynced = true;
+                    if (stats != null) orientationSyncedBoot = stats;
+                    triggerOrientationResync = true;
+                }
+            }
+            if (needCanvas) {
                 Canvas c = null;
                 try {
                     c = target.lockHardwareCanvas();
@@ -752,48 +778,43 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 if (c != null) {
                     try {
-                        c.drawColor(Color.BLACK);
-                        c.save();
-                        boolean turned = canPose();  // under the GPU's layer the panel lies flat
-                        if (posed && turned) c.concat(pose);
-                        if (away && turned) c.clipRect(0, 0, 0, 0);
-                        else if (watch) c.clipPath(outline); else c.clipRect(screen);
-                        long now = SystemClock.uptimeMillis();
-                        float shown = iosShown(now);
-                        if (failed) {
-                            // The boot ended and the Home Screen never came: the reason is the screen,
-                            // whatever the link still sends from a panel that answers but went nowhere.
-                            drawFailure(c);
-                        } else {
-                            // The frames the link brings are under the animation, which fades off them;
-                            // the GPU's layer is over it and fades in instead (placeLayer), the animation
-                            // whole under it.
-                            if (frame != null && panelOn && shown > 0) {
-                                if (quarterTurns == 0) {
-                                    c.drawBitmap(frame, null, screen, bitmapPaint);
-                                } else {
-                                    frameMatrix.reset();
-                                    frameMatrix.postTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
-                                    frameMatrix.postRotate(quarterTurns == 1 ? 270f : (quarterTurns == 2 ? 180f : 90f));
-                                    float rw = (quarterTurns & 1) != 0 ? frame.getHeight() : frame.getWidth();
-                                    float rh = (quarterTurns & 1) != 0 ? frame.getWidth() : frame.getHeight();
-                                    frameMatrix.postScale(screen.width() / rw, screen.height() / rh);
-                                    frameMatrix.postTranslate(screen.centerX(), screen.centerY());
-                                    c.drawBitmap(frame, frameMatrix, bitmapPaint);
+                        synchronized (lock) {
+                            c.drawColor(Color.BLACK);
+                            c.save();
+                            boolean turned = canPose();  // under the GPU's layer the panel lies flat
+                            if (posed && turned) c.concat(pose);
+                            if (away && turned) c.clipRect(0, 0, 0, 0);
+                            else if (watch) c.clipPath(outline); else c.clipRect(screen);
+                            if (failed) {
+                                // The boot ended and the Home Screen never came: the reason is the screen,
+                                // whatever the link still sends from a panel that answers but went nowhere.
+                                drawFailure(c);
+                            } else {
+                                // The frames the link brings are under the animation, which fades off them;
+                                // the GPU's layer is over it and fades in instead (placeLayer), the animation
+                                // whole under it.
+                                if (frame != null && panelOn && shown > 0) {
+                                    if (quarterTurns == 0) {
+                                        c.drawBitmap(frame, null, screen, bitmapPaint);
+                                    } else {
+                                        frameMatrix.reset();
+                                        frameMatrix.postTranslate(-frame.getWidth() / 2f, -frame.getHeight() / 2f);
+                                        frameMatrix.postRotate(quarterTurns == 1 ? 270f : (quarterTurns == 2 ? 180f : 90f));
+                                        float rw = (quarterTurns & 1) != 0 ? frame.getHeight() : frame.getWidth();
+                                        float rh = (quarterTurns & 1) != 0 ? frame.getWidth() : frame.getHeight();
+                                        frameMatrix.postScale(screen.width() / rw, screen.height() / rh);
+                                        frameMatrix.postTranslate(screen.centerX(), screen.centerY());
+                                        c.drawBitmap(frame, frameMatrix, bitmapPaint);
+                                    }
                                 }
+                                if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                             }
-                            if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
+                            c.restore();
+                            surfaceCleared = !failed && frame == null && splashStart == 0;
                         }
-                        c.restore();
                     } finally {
                         try { target.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
                     }
-                }
-                alpha = shown(SystemClock.uptimeMillis());
-                if (!failed && alpha > 0f && !orientationSynced) {
-                    orientationSynced = true;
-                    if (stats != null) orientationSyncedBoot = stats;
-                    triggerOrientationResync = true;
                 }
             }
             if (triggerOrientationResync) {
@@ -1222,8 +1243,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
+            float rate = best.getRefreshRate();
+            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
         });
     }
