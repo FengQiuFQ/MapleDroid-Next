@@ -12,11 +12,14 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
+#include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
@@ -65,26 +68,31 @@ struct AuditSession {
   uint64_t flags;
 };
 struct AuditTable {
+  static constexpr int kCapacity = 128;
+  shm::Lock changes;  // serialize creation, adoption and new port references
   shm::Lock lock;
   int32_t next_asid;
-  AuditSession sessions[128];
+  AuditSession sessions[kCapacity];
 };
-AuditTable* g_audit;
+static_assert(sizeof(AuditTable) <= 16 * 1024);  // preallocated by proc::init_first
+std::atomic<AuditTable*> g_audit;
 
 AuditTable* audit_table() {
-  if (!g_audit) {
-    g_audit = static_cast<AuditTable*>(proc::shared_slot("audit", sizeof(AuditTable)));
-    shm::Hold h(g_audit->lock);
-    if (g_audit->next_asid == 0) {
-      g_audit->next_asid = 100001;
-      auto& s = g_audit->sessions[0];
+  if (auto* t = g_audit.load(std::memory_order_acquire)) return t;
+  auto* t = static_cast<AuditTable*>(proc::shared_slot("audit", sizeof(AuditTable)));
+  {
+    shm::Hold h(t->lock);
+    if (t->next_asid == 0) {
+      t->next_asid = 100001;
+      auto& s = t->sessions[0];
       s.used = true;
       s.asid = 100000;
       s.auid = -1;
       s.flags = 0x1;  // AU_SESSION_FLAG_IS_INITIAL
     }
   }
-  return g_audit;
+  g_audit.store(t, std::memory_order_release);
+  return t;
 }
 
 AuditSession* audit_find_locked(AuditTable* t, int32_t asid) {
@@ -105,6 +113,26 @@ AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
     }
   }
   return nullptr;
+}
+
+// Caller holds changes. IPC message construction reads the audit table
+// with the IPC lock held, so never query ports under the table lock.
+void audit_make_room(AuditTable* t, int32_t requested) {
+  int32_t ids[AuditTable::kCapacity];
+  int n = 0;
+  {
+    shm::Hold h(t->lock);
+    for (const auto& s : t->sessions) {
+      if (!s.used || s.asid == requested) return;
+      if (s.asid != 100000) ids[n++] = s.asid;
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    if (proc::audit_session_in_use(ids[i])) continue;
+    shm::Hold h(t->lock);
+    if (auto* s = audit_find_locked(t, ids[i])) s->used = false;
+    return;
+  }
 }
 
 void audit_write_addr(const AuditSession& s, uint8_t* dst, size_t len) {
@@ -138,7 +166,10 @@ PersonaTable* personas() {
     // (every process runs in it here) and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
+      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
@@ -158,6 +189,8 @@ PersonaTable* personas() {
 Sys fileport_makeport(int fd, uint64_t name_out) {
   if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
   if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  // XNU rejects kqueues, including duplicates, before creating a fileport.
+  if (kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
   uint64_t key = fileport::keep(fd);
   if (!key) {
     int error = errno;
@@ -379,6 +412,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         uint64_t fl = 0;
         memcpy(&fl, gp<uint8_t>(a[1]), 8);
         auto* t = audit_table();
+        shm::Hold change(t->changes);
         shm::Hold h(t->lock);
         auto* s = audit_alloc_locked(t, proc::asid());
         if (s) s->flags = fl;
@@ -402,33 +436,39 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setaudit_addr: {
-      if (!a[0] || a[1] < 48) { *out = Sys::fail(d::EINVAL_); return true; }
-      const uint8_t* src = gp<uint8_t>(a[0]);
-      int32_t auid = -1, req_asid = 0;
-      uint32_t ms = 0, mf = 0;
-      uint64_t flags = 0;
-      memcpy(&auid, src + 0, 4);
-      memcpy(&ms, src + 4, 4);
-      memcpy(&mf, src + 8, 4);
-      memcpy(&req_asid, src + 36, 4);
-      memcpy(&flags, src + 40, 8);
+      uint8_t addr[48];  // auditinfo_addr_t
+      if (!a[0] || a[1] < sizeof addr) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (!copy_in(addr, a[0], sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t asid;
+      memcpy(&asid, addr + 36, 4);
+      const bool assign = asid == -1 /*AU_ASSIGN_ASID*/ || asid == 0 /*AU_DEFAUDITSID*/;
       auto* t = audit_table();
-      int32_t new_asid = 0;
+      shm::Hold change(t->changes);
+      audit_make_room(t, asid);
       {
         shm::Hold h(t->lock);
-        if (req_asid == -1 /*AU_ASSIGN_ASID*/) new_asid = t->next_asid++;
-        else if (req_asid == 0) new_asid = proc::asid();
-        else new_asid = req_asid;
-        auto* s = audit_alloc_locked(t, new_asid);
+        if (assign) {
+          do {
+            asid = t->next_asid;
+            t->next_asid = asid == INT32_MAX ? 100001 : asid + 1;
+          } while (audit_find_locked(t, asid));
+        }
+        auto* s = audit_alloc_locked(t, asid);
         if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
-        s->auid = auid;
-        s->mask_s = ms;
-        s->mask_f = mf;
-        memcpy(s->termid, src + 12, 24);
-        s->flags = flags;
+        memcpy(&s->auid, addr + 0, 4);
+        memcpy(&s->mask_s, addr + 4, 4);
+        memcpy(&s->mask_f, addr + 8, 4);
+        memcpy(s->termid, addr + 12, 24);
+        memcpy(&s->flags, addr + 40, 8);
       }
-      proc::set_asid(new_asid);
-      *out = Sys::ok(0);
+      proc::set_asid(asid);
+      // XNU returns the allocated session to the caller after adopting it. launchd
+      // uses this ASID to pass the new session to the processes it spawns.
+      if (assign) {
+        memcpy(addr + 36, &asid, 4);
+        if (!copy_out(a[0], addr, sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
+      *out = Sys::ok();
       return true;
     }
     case B_identitysvc:
@@ -443,6 +483,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       return true;
     case B_audit_session_join: {
+      shm::Hold change(audit_table()->changes);
       uint64_t asid = 0;
       if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &asid) == mig::Kobj::kAuditSession && asid) {
         proc::set_asid(static_cast<int32_t>(asid));
@@ -545,11 +586,14 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);  // all protections on
       }
       return true;
-    case B_audit_session_self:
+    case B_audit_session_self: {
+      shm::Hold change(audit_table()->changes);
       *out = Sys::ok(ipc::kobject_port(mig::Kobj::kAuditSession, static_cast<uint64_t>(proc::asid())));
       return true;
+    }
     case B_audit_session_port: {
       if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
+      shm::Hold change(audit_table()->changes);
       int32_t req = static_cast<int32_t>(a[0]);
       uint64_t asid = (req > 0) ? static_cast<uint64_t>(req) : static_cast<uint64_t>(proc::asid());
       uint32_t port = ipc::kobject_port(mig::Kobj::kAuditSession, asid);
@@ -568,6 +612,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int32_t auid = -1;
       if (!a[0] || !copy_in(&auid, a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       auto* t = audit_table();
+      shm::Hold change(t->changes);
       shm::Hold h(t->lock);
       auto* s = audit_alloc_locked(t, proc::asid());
       if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
@@ -602,9 +647,20 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
       return true;
-    case B_thread_selfusage:
-      *out = Sys::ok(0);
+    case B_thread_selfusage: {
+      // Calling thread's CPU time in Mach timebase ticks. Darwin's
+      // clock_gettime(CLOCK_THREAD_CPUTIME_ID) treats 0 as an error (-1), which
+      // trips WTF::CPUTime::forCurrentThread()'s RELEASE_ASSERT in WebKit.
+      struct timespec ts {};
+      uint64_t ticks = 0;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        ticks = static_cast<uint64_t>(ts.tv_sec) * commpage::kFrequency +
+                static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
+                    commpage::kTimebaseNumer;
+      }
+      *out = Sys::ok(ticks ? ticks : 1);
       return true;
+    }
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();

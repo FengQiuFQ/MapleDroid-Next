@@ -39,6 +39,9 @@ import java.util.Locale;
 public final class SetupActivity extends Activity {
     private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, NOTICE, FIRST_BOOT }
 
+    /** An extra: the guide starts at the firmware step (a device whose system Settings deleted). */
+    static final String FIRMWARE_STEP = "dev.idroid.panel.setup.FIRMWARE";
+
     private Ui ui;
     private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
 
@@ -110,7 +113,7 @@ public final class SetupActivity extends Activity {
         setContentView(root);
 
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
-        else if (DownloadService.running()) step = Step.FIRMWARE;
+        else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog

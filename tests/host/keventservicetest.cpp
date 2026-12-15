@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Link the real event collector with a synchronous IPC double. Run the competing
 // collector exactly where a Mach lookup releases the event lock, without sleeps.
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
@@ -149,6 +154,43 @@ void workq() {
   check(drain(false) == 16 && kevent::workq_pending(false), "full batch with work remaining");
   check(drain(false) == 1 && !kevent::workq_pending(false), "last worker drains remainder");
 }
+// Hold a close at the point where the host can block in SO_LINGER. A
+// different descriptor must proceed before the close returns. No network I/O.
+void independent_close() {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) std::abort();
+  linger option{1, 30};
+  if (setsockopt(pair[0], SOL_SOCKET, SO_LINGER, &option, sizeof option)) std::abort();
+  std::thread worker;
+  {
+    kevent::FdChange closing(-1, pair[0]);
+    if (kevent::fd_closed(pair[0])) std::abort();
+    closing.retired();
+    worker = std::thread([&] {
+      { kevent::FdChange invalid(-1, -1); }  // Not an exec barrier.
+      int copy;
+      {
+        kevent::FdChange duplicate(pair[1], -1);
+        copy = dup(pair[1]);
+        if (copy < 0) std::abort();
+        kevent::fd_duplicated(pair[1], copy);
+      }
+      {
+        kevent::FdChange other(-1, copy);
+        if (kevent::fd_closed(copy) || close(copy)) std::abort();
+      }
+      // In-place exec must not wait for the host close or discard the
+      // still-live reservation that the closing thread will unlink.
+      kevent::reset_after_fork(/*forked=*/false);
+      send(pair[1], "x", 1, MSG_NOSIGNAL);
+    });
+    pollfd ready{pair[0], POLLIN, 0};
+    check(poll(&ready, 1, 2000) == 1 && (ready.revents & POLLIN), "dup/close and exec reset during linger");
+    close(pair[0]);
+  }
+  worker.join();
+  close(pair[1]);
+}
 }  // namespace
 
 namespace idroid {
@@ -190,6 +232,7 @@ uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_
 }  // namespace idroid
 
 int main() {
+  independent_close();
   ownership(kSelf, false, true);
   ownership(kSelf, true, true);
   ownership(kOther, true, false);
