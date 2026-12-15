@@ -1341,6 +1341,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       int32_t flavor = arg<int32_t>(rq, 0);
+      // Scheduling information is only available through a live send right in this task.
+      if (flavor == 10 && ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8 ||
+                           !ipc::kobject_key(rq.remote, kind))) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint32_t count = arg<uint32_t>(rq, 4);
       if (count > 32) count = 32;  // THREAD_INFO_MAX
       uint32_t reply[1 + 32] = {};

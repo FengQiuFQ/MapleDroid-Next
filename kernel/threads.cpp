@@ -4,6 +4,7 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -81,6 +82,7 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -112,6 +114,7 @@ void* host_thread_main(void* arg) {
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
+  if (s.ready) sem_post(s.ready);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -465,16 +468,30 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-void spawn(const GuestRegs& r, uint32_t port) {
+int spawn(const GuestRegs& r, uint32_t port) {
+  sem_t ready;
+  if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->ready = &ready;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  create_host_thread(&t, &attr, host_thread_main, s);
+  int err = create_host_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
+  if (err) {
+    delete s;
+  } else {
+    // A decoder may query the port as soon as pthread_create returns. The host pthread
+    // existing is not enough: thread_prepare must have registered it and the child must
+    // have published both its port and the TSD slot pthread_join reads.
+    while (sem_wait(&ready))
+      if (errno != EINTR) fatal("waiting for guest thread");
+  }
+  sem_destroy(&ready);
+  return err;
 }
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -494,12 +511,13 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x[5] = flags;
   r.sp = a[2];
   r.x18 = a[3] + g_reg.tsd_offset;
-  // The port is in the new thread's TSD before the call returns: pthread_join reads it
-  // to tell a running thread from an exited one.
-  *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = port;
-  spawn(r, port);
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
+  if (int err = spawn(r, port)) {
+    ipc::kobject_destroy(port);
+    ipc::port_deallocate(port);
+    return trap::Sys::fail(darwin::err(err));
+  }
   return trap::Sys::ok(a[3]);
 }
 
