@@ -115,7 +115,7 @@ final class Gpu {
             log.delete();
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
-                // host of another user (the development boot's): for this one it only connects.
+                // host of another user (the development boot's), unless the host connects directly.
                 // Opt in to -v or --trace in gpu-host.args. Otherwise the completion
                 // thread would walk posted draw commands under the host lock just to count them.
                 List<String> cmd = a.command(c, host);

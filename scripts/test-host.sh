@@ -82,6 +82,8 @@ if [ -x "$CXX" ]; then
     tests/host/plainformtest.cpp -o build/host/plainformtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/panelreadtest.cpp -o build/host/panelreadtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++17 -O2 -static -Wall -Wextra -Werror \
+    tests/host/displaysockettest.cpp -o build/host/displaysockettest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
@@ -174,6 +176,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/panelreadtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/panelreadtest.cpp -o build/host/panelreadtest
 fi
+if [ "$TARGET" = local ] && [ ! -f build/host/displaysockettest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++17 -O2 -Wall -Wextra -Werror \
+    tests/host/displaysockettest.cpp -o build/host/displaysockettest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
@@ -253,6 +259,8 @@ if [ "$TARGET" = local ]; then
   build/host/iosurfacetest
   build/host/plainformtest
   build/host/panelreadtest
+  chmod 755 build/host/displaysockettest
+  build/host/displaysockettest
   build/host/regiontest
   build/host/commpagetest
   build/host/aiotest
