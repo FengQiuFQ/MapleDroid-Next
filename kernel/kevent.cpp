@@ -150,6 +150,10 @@ unsigned g_fd_execs;      // exec also needs non-queue metadata to settle
 // has dropped g_lock. References and waiters belong to one table only.
 uint64_t g_queue_epoch;  // under g_lock
 int g_workq_kq = -1;
+// Under g_lock. The initial candidate list can miss work if a knote becomes
+// deliverable during an unlocked Mach lookup: activation, a change (including
+// EV_ENABLE before its own unlocked peek), or another producer dropping busy.
+uint64_t g_workq_revision;
 
 void wait_fd_change() {
   uint32_t seq = g_fd_seq.load(std::memory_order_relaxed);
@@ -354,6 +358,7 @@ void activate(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
   k.active = true;
+  if (k.kq == g_workq_kq) ++g_workq_revision;
   k.activations++;
   if (!k.enabled) return;
   Kq& q = g_kqs[k.kq];
@@ -926,6 +931,7 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 
 // Applies one change; returns 0 or a Darwin errno.
 int apply(int kq, const Kev& c) {
+  if (kq == g_workq_kq) ++g_workq_revision;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
@@ -1290,26 +1296,35 @@ void try_reclaim_closed_kq(int kq) {
 }
 
 int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
-            int manager = -1) {
-  int cands[128];
+            int manager = -1, bool* drained = nullptr) {
+  const uint64_t revision = g_workq_revision;
+  // A foreign owner defers the workloop's thread requests, not its other
+  // events. Filter this collection only: a Mach lookup can unlock and let
+  // a different queue reuse the slot, so never restore enabled by index.
+  const Kq& q = g_kqs[kq];
+  const bool defer_requests = q.wl_id && q.owner && q.owner != q.servicer;
+  auto eligible = [&](const Knote& k) {
+    return k.enabled && k.active && !k.busy &&
+           !(defer_requests && k.kev.filter == EVFILT_WORKLOOP) &&
+           (manager < 0 || is_manager(k.kev.qos) == (manager == 1));
+  };
+  constexpr int kCandidates = 128;
+  int cands[kCandidates];
   int nc = 0;
-  for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
+  for (uint16_t cur = q.knote_head; cur && nc < kCandidates; cur = g_knotes[cur - 1].kq_next) {
     int i = cur - 1;
-    Knote& k = g_knotes[i];
-    if (!k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    cands[nc++] = i;
+    if (eligible(g_knotes[i])) cands[nc++] = i;
   }
   int n = 0;
   for (int ci = 0; ci < nc && n < max; ++ci) {
     int i = cands[ci];
     Knote& k = g_knotes[i];
-    if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+    if (!k.used || k.kq != kq || !eligible(k)) continue;
     // Busy while produced: produce may drop g_lock (to receive a message), and the knote
     // must not be delivered twice or deleted under it.
     k.busy = true;
     bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+    if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
     g_knotes[i].busy = false;
     if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
     if (g_knotes[i].used && g_knotes[i].dying) {
@@ -1321,6 +1336,9 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       queue_wake(&g_busy_seq, true);
     }
   }
+  // All candidates were visited if they fit in one delivery and the list
+  // was not truncated. Even a full batch can have emptied the workqueue.
+  if (drained) *drained = kq == g_workq_kq && nc <= max && nc < kCandidates && revision == g_workq_revision;
   return n;
 }
 
@@ -1701,21 +1719,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   // second thread must not start serving the queue meanwhile.
   q.servicing = true;
   q.servicer = thread;
-  // Owned by another thread: its thread request waits for the owner (XNU binds no
-  // servicer then); other events still go to this thread.
-  int held[64], nheld = 0;
-  if (q.owner && q.owner != thread) {
-    for (uint16_t cur = q.knote_head; cur && nheld < 64; cur = g_knotes[cur - 1].kq_next) {
-      int j = cur - 1;
-      Knote& k = g_knotes[j];
-      if (k.enabled && k.kev.filter == EVFILT_WORKLOOP) {
-        k.enabled = false;
-        held[nheld++] = j;
-      }
-    }
-  }
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
-  for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
   if (q.servicing) arm_wl_watchdog();
@@ -2357,8 +2361,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   }
   uint64_t top = data_buf + data_size;
   Kev evs[16];
-  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
-  if (pending) *pending = workq_pending_locked(manager);
+  bool drained;
+  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0, &drained);
+  if (pending) *pending = !drained && workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
