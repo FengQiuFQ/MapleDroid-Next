@@ -26,7 +26,12 @@ STUBS = {
     "android.telephony.AccessNetworkConstants": "public static final int TRANSPORT_TYPE_WWAN = 1;",
     "android.telephony.SubscriptionManager": """
         public static int active = -1;
-        public static int getActiveDataSubscriptionId() { return active; }
+        public static Runnable afterRead;
+        public static int getActiveDataSubscriptionId() {
+            int id = active;
+            if (afterRead != null) afterRead.run();
+            return id;
+        }
         public static boolean isUsableSubscriptionId(int id) { return id >= 0; }
     """,
     "android.telephony.TelephonyCallback": """
@@ -183,6 +188,7 @@ STUBS = {
     "android.net.LinkProperties": """
         public String name = "7";
         public boolean routed = true, strict;
+        public Runnable onDns;
         public String getInterfaceName() { return name; }
         public final LinkAddress local = new LinkAddress();
         public LinkAddress secondary;
@@ -193,6 +199,7 @@ STUBS = {
             return routed ? java.util.Arrays.asList(new RouteInfo()) : java.util.Collections.emptyList();
         }
         public java.util.List<java.net.InetAddress> getDnsServers() {
+            if (onDns != null) onDns.run();
             byte[] addr = new byte[16];
             addr[0] = (byte)0xfe; addr[1] = (byte)0x80; addr[15] = 1;
             try {
@@ -449,6 +456,15 @@ public class Replay {
         if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
             throw new AssertionError("PS callback changed DNS or refreshed Wi-Fi");
 
+        // Losing the line after the callback checked it must not commit a
+        // stale positive on the PS-only path, even with no next route event.
+        SubscriptionManager.afterRead = () -> SubscriptionManager.active = -1;
+        listener.onServiceStateChanged(registered);
+        SubscriptionManager.afterRead = null;
+        expect("line-lost-before-ps-rename", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("published without a line");
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
         TelephonyCallback.ServiceStateListener retired = listener;
         listener.onServiceStateChanged(registered);
         SubscriptionManager.active = 2;
@@ -559,6 +575,21 @@ public class Replay {
         cb.onLinkPropertiesChanged(network, new LinkProperties());
         listener.onServiceStateChanged(registered);
         expect("after-full-retry", 0x07ed, "via gateway");
+        // A failed withdrawal leaves the last positive on disk. The old
+        // line can recover and disappear again before the pending retry.
+        Files.createDirectory(blocked);
+        busy = Files.createFile(blocked.resolve("busy"));
+        listener.onServiceStateChanged(null);
+        listener.onServiceStateChanged(registered);
+        Files.delete(busy);
+        Files.delete(blocked);
+        SubscriptionManager.active = -1;
+        Handler.retry();
+        expect("line-lost-before-retry", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("retry kept a lost line");
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
+        listener.onServiceStateChanged(registered);
         retired = listener;
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
         vpn.vpn = true;
@@ -574,6 +605,21 @@ public class Replay {
         listener.onServiceStateChanged(registered);
         ByteBuffer both = ByteBuffer.wrap(Files.readAllBytes(v4));
         if (both.getInt(12) != 0x07ed || both.getInt(28) != 0x07ed) throw new AssertionError("second address");
+        // Same default Network, addresses and cost. Only the active line
+        // changes while DNS is prepared, before the route wakes the guest.
+        retired = listener;
+        two.onDns = () -> SubscriptionManager.active = 2;
+        cb.onLinkPropertiesChanged(network, two);
+        two.onDns = null;
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (both.getInt(12) != 0x076d || both.getInt(28) != 0x076d ||
+                listener == null || listener == retired) throw new AssertionError("line changed before rename");
+        retired.onServiceStateChanged(registered);
+        if (!java.util.Arrays.equals(both.array(), Files.readAllBytes(v4)))
+            throw new AssertionError("retired line republished");
+        listener.onServiceStateChanged(registered);
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (both.getInt(12) != 0x07ed || both.getInt(28) != 0x07ed) throw new AssertionError("new line");
         SubscriptionManager.active = -1;
         cb.onCapabilitiesChanged(network, cell);
         both = ByteBuffer.wrap(Files.readAllBytes(v4));

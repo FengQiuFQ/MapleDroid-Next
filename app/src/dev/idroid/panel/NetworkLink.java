@@ -63,7 +63,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (link == null) return;
         pendingWithdrawal = null;
         if (link.cellRoute != null) {
-            link.publishRegistration();  // Re-evaluate, never replay an old sample.
+            link.refreshRegistration();  // The active line may have changed since the failed write.
         } else if (!link.file.delete() && link.file.exists()) {
             // A failed full update invalidated the route, not just its bit.
             link.deferWithdrawal();
@@ -109,6 +109,19 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return next;
     }
 
+    private void installRoute(File tmp, byte[] staged) throws IOException {
+        // Staging the route (and possibly DNS) can outlast the active line.
+        // Recheck before publishing a positive, never transfer it to a new watch.
+        if (registration != null && (staged[15] & 0x80) != 0) {
+            registration.refresh();
+            if (!registration.confirmed()) {
+                for (int i = 15; i < staged.length; i += 16) staged[i] &= ~0x80;
+                Files.write(tmp.toPath(), staged);
+            }
+        }
+        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+    }
+
     private void publishRegistration() {
         byte[] next = withRegistration();
         if (next == cellRoute) return;
@@ -121,7 +134,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
                 Files.write(tmp.toPath(), next);
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                installRoute(tmp, next);
                 cellRoute = next;
                 cancelWithdrawal();
                 return;
@@ -293,7 +306,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             wifiRoute = next;
             syncMdns();
-            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            installRoute(tmp, records);
             cancelWithdrawal();
             WifiLink.refresh();
         } catch (IOException e) {
