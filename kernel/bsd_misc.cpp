@@ -138,7 +138,10 @@ PersonaTable* personas() {
     // (every process runs in it here) and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
+      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
