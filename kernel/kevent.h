@@ -24,16 +24,27 @@ void wake_timers();
 void socket_waiting(int fd);
 void socket_ready(int fd);
 // Track kqueue aliases and socket state across dup, replacement and spawn actions.
+// Keep a potentially tracked descriptor stable through the host syscall
+// and publication of its alias. Never hold the knote lock over host I/O.
+class FdChange {
+ public:
+  explicit FdChange(int fd, int other = -1);
+  ~FdChange();
+  FdChange(const FdChange&) = delete;
+  FdChange& operator=(const FdChange&) = delete;
+ private:
+  bool locked_;
+};
 void fd_duplicated(int from, int to);
 void fd_gone(int fd);
 void socket_connecting(int fd);
 // Before close or replacement: leave fd intact if moving an internal watch fails.
-int fd_closed(int fd);
+int fd_closed(int fd, bool replacing = false);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // In a new process: no knotes, kqueues or helper threads.
-void reset_after_fork();
+void reset_after_fork(bool forked = true);
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`

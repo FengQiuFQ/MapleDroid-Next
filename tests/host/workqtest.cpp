@@ -443,7 +443,8 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     int kq;
     int err;
     uint64_t took_ms;
-  } ws[2]{{static_cast<int>(kr.v0), 0, 0}, {static_cast<int>(kr.v0), 0, 0}};
+    uint8_t marker[32];
+  } ws[2]{};
   pthread_t wt[2];
   auto waiter_fn = [](void* arg) -> void* {
     auto* w = static_cast<WaitState*>(arg);
@@ -451,7 +452,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     idroid::trap::Ctx wctx{&wuc, nullptr};
     int64_t ts[2] = {5, 0};
     uint8_t ev[32]{};
-    uint64_t args[6] = {static_cast<uint64_t>(w->kq), 0, 0,
+    uint64_t args[6] = {static_cast<uint64_t>(w->kq), reinterpret_cast<uint64_t>(w->marker), 1,
                         reinterpret_cast<uint64_t>(ev), 1, reinterpret_cast<uint64_t>(ts)};
     struct timespec t0 {}, t1{};
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -463,6 +464,8 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
     return nullptr;
   };
   for (int i = 0; i < 2; ++i) {
+    ws[i].kq = static_cast<int>(kr.v0);
+    fill_kev(ws[i].marker, i + 1, -10 /* EVFILT_USER */, 0x9 /* EV_ADD | EV_DISABLE */, 0, 0, 0);
     if (pthread_create(&wt[i], nullptr, waiter_fn, &ws[i]) != 0) {
       kevent::fd_closed(ws[0].kq);
       close(ws[0].kq);
@@ -470,7 +473,31 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
       return false;
     }
   }
-  usleep(30000);
+  // Each marker is installed in the waiting call, after resolving the fd
+  // and acquiring the old queue reference. A receipt for EV_DISABLE alone
+  // proves enrollment without triggering an event or creating a new knote.
+  for (int i = 0; i < 2; ++i) {
+    uint8_t ch[32], ev[32];
+    fill_kev(ch, i + 1, -10, 0x48 /* EV_DISABLE | EV_RECEIPT */, 0, 0, 0);
+    uint64_t probe[6] = {kr.v0, reinterpret_cast<uint64_t>(ch), 1, reinterpret_cast<uint64_t>(ev), 1, 0};
+    bool enrolled = false;
+    for (int tries = 0; tries < 500; ++tries) {
+      auto receipt = kevent::kevent(ctx, 363, probe);
+      if (receipt.err || receipt.v0 != 1) break;
+      int64_t error;
+      std::memcpy(&error, ev + 16, sizeof error);
+      if (!error) { enrolled = true; break; }
+      if (error != darwin::ENOENT_) break;
+      usleep(1000);
+    }
+    if (!enrolled) {
+      fprintf(stderr, "kevent waiter %d did not enroll\n", i);
+      kevent::fd_closed(ws[0].kq);
+      close(ws[0].kq);
+      for (auto& t : wt) pthread_join(t, nullptr);
+      return false;
+    }
+  }
   kevent::fd_closed(ws[0].kq);
   close(ws[0].kq);
   // Immediately create a replacement kqueue and post a ready event to verify neither

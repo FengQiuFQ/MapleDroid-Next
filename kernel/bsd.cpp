@@ -494,8 +494,10 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: case 67: {
+      kevent::FdChange change(fd);
+      return duplicated(fd, fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
@@ -1458,6 +1460,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd)) return Sys::fail(d::EBADF_);
+      kevent::FdChange change(fd);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         bluetooth::closing(fd);
@@ -1502,12 +1505,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
     case B_open_extended: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
+    case B_dup: {
+      int fd = static_cast<int>(a[0]);
+      kevent::FdChange change(fd);
+      return duplicated(fd, dup(fd));
+    }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
+      kevent::FdChange change(from, to);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        if (int err = kevent::fd_closed(to)) return Sys::fail(err);
+        if (int err = kevent::fd_closed(to, /*replacing=*/true)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
@@ -1520,8 +1528,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
+      kevent::FdChange change(from, to);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        if (int err = kevent::fd_closed(to)) return Sys::fail(err);
+        if (int err = kevent::fd_closed(to, /*replacing=*/true)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }

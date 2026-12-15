@@ -138,6 +138,7 @@ int g_kq_end;
 int32_t g_wl_hash[kWlHash];
 int g_wl_tombstones;
 Lock g_lock;
+Lock g_fd_change;
 int g_workq_kq = -1;
 
 // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
@@ -1723,6 +1724,15 @@ void socket_waiting(int fd) {
   }
 }
 
+FdChange::FdChange(int fd, int other)
+    : locked_(fd >= kSockBits || other >= kSockBits || ever_tracked_fd(fd) || ever_tracked_fd(other)) {
+  if (locked_) g_fd_change.lock();
+}
+
+FdChange::~FdChange() {
+  if (locked_) g_fd_change.unlock();
+}
+
 void fd_duplicated(int from, int to) {
   if (from == to) return;
   // A nonblocking connect has already left g_waiting, even before it has a peer.
@@ -1815,7 +1825,7 @@ void fd_replaced(int fd) {
   }
 }
 
-int fd_closed(int fd) {
+int fd_closed(int fd, bool replacing) {
   if (fd < 0) return 0;
   if (fd < kEdgeFdMin && fd < kSockBits && !ever_tracked_fd(fd)) return 0;
   KevHold h;
@@ -1830,7 +1840,9 @@ int fd_closed(int fd) {
       break;
     }
   }
-  release_queue_fd(fd);
+  // dup2/dup3 keep the target on failure. On success fd_duplicated
+  // retires the old target and publishes the new alias under one lock.
+  if (!replacing) release_queue_fd(fd);
   set_sock_connecting(fd, false);
   forget_socket(fd);
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1852,7 +1864,9 @@ int fd_closed(int fd) {
   return 0;
 }
 
-void reset_after_fork() {
+void reset_after_fork(bool forked) {
+  if (forked) new (&g_fd_change) Lock();
+  Hold changes(g_fd_change);  // exec in place may still have a dup or close in progress
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
