@@ -463,6 +463,7 @@ final class Kernel {
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
         BackgroundService.stop();
+        WifiLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
@@ -471,6 +472,17 @@ final class Kernel {
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();
+    }
+
+    /**
+     * Settings' "Shut down all instances": ends every running iDroid process, including
+     * guests left by an earlier boot, the GPU host and its helpers, and stops the background
+     * service. The caller then removes the app's tasks and ends this process, so Android can
+     * reclaim all of iDroid's memory.
+     */
+    static synchronized void shutdownAll() {
+        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        shutdown();
     }
 
     /**

@@ -109,7 +109,7 @@ public final class SettingsActivity extends Activity {
         if (crashes != null) crashes.dismiss();
         super.onStop();
     }
-    private boolean checking, collecting;
+    private boolean checking, collecting, shuttingDown;
 
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
@@ -366,6 +366,9 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+        g = group(null);
+        row(g, getString(R.string.settings_shutdown_all), getString(R.string.settings_shutdown_all_detail),
+                v -> confirmShutdownAll());
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
@@ -386,6 +389,41 @@ public final class SettingsActivity extends Activity {
             modes[which].save(this);
             render();
         });
+    }
+
+    /**
+     * Stops every running iDroid system and closes the app so Android can reclaim all of its
+     * memory. Not while a firmware is downloaded or installed, as for a switch.
+     */
+    private void confirmShutdownAll() {
+        if (shuttingDown) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_shutdown_all_confirm)
+                .setMessage(R.string.settings_shutdown_all_confirm_detail)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_shutdown_all_action, (dialog, which) -> shutdownAll())
+                .show();
+    }
+
+    private void shutdownAll() {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        LocationLink.stop(this);
+        new Thread(() -> {
+            Kernel.shutdownAll();
+            runOnUiThread(() -> {
+                MainActivity.closeTask();
+                if (!isFinishing() && !isDestroyed()) finishAndRemoveTask();
+                // finishAndRemoveTask removes the tasks, but Android may keep the process
+                // cached; end it after the activities are gone so no iDroid memory stays.
+                new Handler(Looper.getMainLooper()).postDelayed(
+                        () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+            });
+        }, "shutdown-all").start();
     }
 
     /**
