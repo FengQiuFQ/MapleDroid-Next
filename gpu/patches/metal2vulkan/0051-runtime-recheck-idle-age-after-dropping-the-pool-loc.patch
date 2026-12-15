@@ -8,6 +8,8 @@ A take and return can complete while the block-maker checks the old retirement w
 Exercise the race through Places on a long texture block, counting foreground allocations and checking eventual reclamation at the original idle age.
 
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: a90ef0de90518eeae4a1ac4d7250e267548ba601 (FengQiuFQ/MapleDroid-Next#46)
+Upstream-Status: Pending
 ---
  crates/metal2vulkan-runtime/src/memory.rs     | 34 +++++++++----
  .../metal2vulkan-runtime/src/tests/memory.rs  | 51 +++++++++++++++++++
