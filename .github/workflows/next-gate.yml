@@ -61,3 +61,7 @@ jobs:
             c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror "tests/host/$t.cpp" -o "$RUNNER_TEMP/$t"
             "$RUNNER_TEMP/$t"
           done
+      - name: Check control ring backpressure
+        run: |
+          c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror tests/host/controlroomtest.cpp -o "$RUNNER_TEMP/controlroomtest"
+          "$RUNNER_TEMP/controlroomtest"

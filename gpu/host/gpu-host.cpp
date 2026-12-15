@@ -95,6 +95,7 @@
 #include "gpu_link.h"
 
 #include "control_message.hpp"
+#include "control_room.hpp"
 #include "control_wait.hpp"
 #include "queue_owners.hpp"
 #include "display_events.hpp"
@@ -1065,6 +1066,20 @@ class Host {
     }
   }
 
+  // post_lock_ held. A batch may have written messages the consumer has
+  // not seen yet. Publish that prefix before asking the device to drain it.
+  void wait_for_room(uint64_t needed, bool batch) {
+    auto consumer = [this] { return load64(ring0_submit() + kConsumer); };
+    auto kick = [this, batch] {
+      if (batch) {
+        store64(ring0_submit() + kProducer, produced_);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+    };
+    wait_for_control_room(irq_lock_, irq_changed_, RGFX_CONTROL_RING_DATA_SIZE, produced_, needed, consumer, kick);
+  }
+
   // Posts `message` (its header's type set) on the control ring as the kext's postLifecycle
   // does, stamping its size and seqno, and waits for its answer of `reply_type` where that is
   // not 0: until it comes, or `gone` says the asker has (kIOReturnAborted; the message is
@@ -1080,12 +1095,7 @@ class Host {
       seqno = ++seqno_;
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < message.size ? left : 0;
-      // Room for it: the host takes the ring as it is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size;
-           spins++) {
-        if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-        std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
-      }
+      wait_for_room(pad + message.size, false);
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
         memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data), words,
@@ -1136,13 +1146,7 @@ class Host {
       h.seqno = ++seqno_;
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < h.size ? left : 0;
-      // Room for it: the host takes what is published so far as the ring is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + h.size; spins++) {
-        store64(ring0_submit() + kProducer, produced_);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-        std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
-      }
+      wait_for_room(pad + h.size, true);
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
         memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data), words,
