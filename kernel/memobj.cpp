@@ -1297,7 +1297,8 @@ void reset_local() {
   g_regions.reset(false);
   // Exec does not stop every old thread: only the owner can release g_copy_stage.
   g_local_lock.clear(std::memory_order_relaxed);
-  memset(g_local, 0, sizeof g_local);
+  // Readers stop at g_local_used and insertion overwrites a whole slot. Leave
+  // unused pages shared with the parent rather than dirtying them on every exec.
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
