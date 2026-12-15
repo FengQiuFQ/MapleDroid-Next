@@ -411,6 +411,12 @@ bool is_sock_connecting(int fd) {
 // XNU bsd/sys/event_private.h, EVFILT_SOCK. A peer FIN closes only the read side.
 constexpr uint32_t kReadClosed = 0x2, kWriteClosed = 0x4, kConnected = 0x800, kDisconnected = 0x1000;
 
+// Once an accepted socket has reported a connection, getpeername can already
+// fail on reset. Re-arm to collect the terminal event even in that case.
+bool sock_can_arm(const Knote& k) {
+  return (k.sock_state & kConnected) || is_sock_connecting(static_cast<int>(k.kev.ident));
+}
+
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
@@ -1007,7 +1013,7 @@ int apply(int kq, const Kev& c) {
   if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-        (k.kev.filter == EVFILT_SOCK && !k.active && is_sock_connecting(static_cast<int>(k.kev.ident))))
+        (k.kev.filter == EVFILT_SOCK && !k.active && sock_can_arm(k)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
@@ -1177,7 +1183,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
     k.enabled = false;
   } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-             (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident)))) {
+             (k.kev.filter == EVFILT_SOCK && sock_can_arm(k))) {
     epoll_arm(i);
   }
   return true;
