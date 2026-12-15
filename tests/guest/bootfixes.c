@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -184,6 +185,49 @@ int main(void) {
     for (int i = 0; i < 4; ++i) pthread_join(th[i], NULL);
     int ok = !(fails[0] || fails[1] || fails[2] || fails[3]);
     printf("proc_pidpathinfo: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // Two independent readers, a contending writer, and a plain flock on the same inode.
+  {
+    char path[] = "/tmp/open-lock-XXXXXX";
+    int seed = mkstemp(path);
+    if (seed < 0) return 1;
+    int ok = write(seed, "old", 3) == 3;
+    close(seed);
+    int reader = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
+    int peer = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
+    ok &= reader >= 0 && peer >= 0;
+    if (peer >= 0) close(peer);
+    int flags = O_EXLOCK | O_NONBLOCK | O_TRUNC;
+    int writer = open(path, O_WRONLY | flags);
+    ok &= writer < 0 && errno == EWOULDBLOCK;
+    if (writer >= 0) close(writer);
+    char buf[3];
+    ok &= read(reader, buf, 3) == 3 && !memcmp(buf, "old", 3);
+    if (reader >= 0) close(reader);
+
+    // A deferred truncate must not turn a read-only open into a writable one.
+    writer = open(path, O_RDONLY | flags);
+    struct stat st;
+    ok &= writer >= 0 && fstat(writer, &st) == 0 && st.st_size == 0;
+    ok &= writer >= 0 && (fcntl(writer, F_GETFL) & O_ACCMODE) == O_RDONLY;
+    peer = open(path, O_RDONLY);
+    ok &= peer >= 0 && flock(peer, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+    if (writer >= 0) close(writer);
+    ok &= peer >= 0 && flock(peer, LOCK_SH | LOCK_NB) == 0;
+    if (peer >= 0) close(peer);
+    if (unlink(path)) return 1;
+
+    // A locked create still publishes the requested guest mode and owner.
+    int made = open(path, O_CREAT | O_EXCL | O_WRONLY | O_EXLOCK | O_NONBLOCK, 0400);
+    ok &= made >= 0 && fstat(made, &st) == 0 && (st.st_mode & 0777) == 0400 &&
+          st.st_uid == geteuid() && st.st_gid == getegid();
+    if (made >= 0) {
+      close(made);
+      unlink(path);
+    }
+    printf("open locks before truncate: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

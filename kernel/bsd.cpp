@@ -6,6 +6,7 @@
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -233,6 +234,25 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+// Open-time locks use the same open description as flock(2), not fcntl record locks.
+// Return a host errno. Only regular files need the deferred truncate.
+int lock_on_open(int fd, int flags, bool trunc) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  if (!S_ISREG(st.st_mode)) return trunc && S_ISDIR(st.st_mode) ? EISDIR : 0;
+  int op = (flags & d::O_EXLOCK_) ? LOCK_EX : LOCK_SH;
+  if (flags & d::O_NONBLOCK_) op |= LOCK_NB;
+  if (flock(fd, op) < 0) return errno;
+  if (!trunc) return 0;
+  if ((flags & d::O_ACCMODE_) != d::O_RDONLY_) return ftruncate(fd, 0) < 0 ? errno : 0;
+
+  // O_RDONLY | O_TRUNC must still return a read-only descriptor. Truncate
+  // the locked inode, not a replacement at the original name after a wait.
+  char proc[64];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  return truncate(proc, 0) < 0 ? errno : 0;
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
@@ -323,7 +343,18 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
+  // A failed nonblocking open must not truncate somebody else's locked file.
+  const bool locking = (dflags & (d::O_SHLOCK_ | d::O_EXLOCK_)) &&
+                       !(dflags & d::O_EVTONLY_) && !(lflags & O_PATH);
+  const bool trunc = locking && (lflags & O_TRUNC);
+  if (trunc) lflags &= ~O_TRUNC;
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0 && locking) {
+    if (int error = lock_on_open(fd, dflags, trunc)) {
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+  }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
