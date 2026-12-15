@@ -1091,29 +1091,19 @@ int control_to_host(int fd, uint64_t addr, uint32_t len, std::vector<uint8_t>& o
 // that do not fit are closed and the message marked truncated. Returns the bytes written.
 uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
-  auto ipv4 = [&](int type, const void* data, uint32_t size) {
-    uint32_t len = kDarwinCmsgHeader + size;
-    if (len > room - at) { *truncated = true; return; }
-    const uint32_t header[] = {len, IPPROTO_IP, static_cast<uint32_t>(type)};
-    memcpy(dst + at, header, sizeof header);
-    memcpy(dst + at + sizeof header, data, size);
-    at += len;  // both payloads are multiples of four
-  };
+  // Linux may deliver IP_PKTINFO and IP_TOS before IP_ORIGDSTADDR.
+  // Save the IPv4 fields so the guest always sees XNU's ip_savecontrol order.
+  sockaddr_in addr{};
+  uint8_t link[20]{};
+  int tos = -1;
   for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS && c->cmsg_len == CMSG_LEN(1)) {
-      // One byte on receive, with three zero pad bytes outside cmsg_len.
-      const uint32_t mark[] = {kDarwinCmsgHeader + 1, IPPROTO_IP, kIpRecvTos, *CMSG_DATA(c)};
-      uint32_t n = std::min<uint32_t>(room - at, sizeof mark);
-      if (n < sizeof mark) *truncated = true;
-      memcpy(dst + at, mark, n);
-      at += n;
+      tos = *CMSG_DATA(c);
       continue;
     }
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_ORIGDSTADDR &&
         c->cmsg_len == CMSG_LEN(sizeof(sockaddr_in))) {
-      sockaddr_in addr;
       memcpy(&addr, CMSG_DATA(c), sizeof addr);
-      if (addr.sin_family == AF_INET) ipv4(kIpRecvDstAddr, &addr.sin_addr, sizeof addr.sin_addr);
       continue;
     }
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
@@ -1132,11 +1122,12 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
       }
       // Darwin net/if_dl.h: sockaddr_dl, AF_LINK, name only. Use the
       // guest indices and types from net_rt_iflist, not Linux's ifindex.
-      uint8_t link[20] = {20, 18, 0, 0, 0, 3};
+      link[0] = sizeof link;
+      link[1] = 18;
       link[2] = loop ? 1 : kInterfaceIndex;
       link[4] = loop ? 0x18 : 0x06;
+      link[5] = 3;
       memcpy(link + 8, loop ? "lo0" : "en0", 3);
-      ipv4(kIpRecvIf, link, sizeof link);
       continue;
     }
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -1155,6 +1146,28 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
     memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
     for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
     at = std::min(room, darwin_cmsg_align(clen) + at);
+  }
+  // Copy a prefix, never skip a larger record to fit a later one. Descriptors
+  // above still require whole slots and must be closed if they don't fit.
+  auto append = [&](const void* data, uint32_t size) {
+    uint32_t n = std::min(room - at, size);
+    if (n < size) *truncated = true;
+    memcpy(dst + at, data, n);
+    at += n;
+  };
+  if (addr.sin_family == AF_INET) {
+    const uint32_t dest[] = {16, IPPROTO_IP, kIpRecvDstAddr, addr.sin_addr.s_addr};
+    append(dest, sizeof dest);
+  }
+  if (link[0]) {
+    const uint32_t header[] = {kDarwinCmsgHeader + sizeof link, IPPROTO_IP, kIpRecvIf};
+    append(header, sizeof header);
+    append(link, sizeof link);
+  }
+  if (tos >= 0) {
+    // One byte on receive, with three zero pad bytes outside cmsg_len.
+    const uint32_t mark[] = {kDarwinCmsgHeader + 1, IPPROTO_IP, kIpRecvTos, static_cast<uint32_t>(tos)};
+    append(mark, sizeof mark);
   }
   return at;
 }

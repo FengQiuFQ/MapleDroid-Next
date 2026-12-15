@@ -473,7 +473,7 @@ static void ipv4_metadata() {
     return !call(B_getsockopt, {fd, 0, opt, G(kData), G(kLen)}).err &&
            *P<uint32_t>(kLen) == 4 && *P<int>(kData) == on;
   };
-  auto receive = [&](bool dst, bool iface, uint32_t room = 48, uint32_t flags = 0) {
+  auto receive = [&](bool dst, bool iface, uint32_t room = 48, bool tos = false) {
     struct Header {  // Darwin arm64 msghdr
       uint64_t name;
       uint32_t name_len;
@@ -485,29 +485,38 @@ static void ipv4_metadata() {
     auto& msg = *P<Header>(kAddr);
     *P<iovec>(kPeer) = {gmem + kLen, 1};
     msg = {0, 0, P<iovec>(kPeer), 1, G(kData), room, 0};
-    memset(gmem + kData, 0xa5, 49);
+    memset(gmem + kData, 0xa5, 65);
     if (sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(&addr), size) != 1) return false;
     auto result = call(B_recvmsg, {fd, G(kAddr), 0x80});  // MSG_DONTWAIT
     if (result.err || result.v0 != 1 || gmem[kLen] != 'x' || gmem[kData + room] != 0xa5) return false;
-    if (msg.flags != flags || msg.control_len != (dst ? 16u : 0u) + (iface ? 32u : 0u)) return false;
-    for (uint32_t at = 0; at < msg.control_len;) {
-      auto* c = P<uint32_t>(kData + at);
-      auto* p = gmem + kData + at + 12;
-      if (c[1] != 0 || c[0] > msg.control_len - at) return false;
-      if (dst && c[2] == 7 && c[0] == 16 && !memcmp(p, &addr.sin_addr, 4)) dst = false;
-      else if (iface && c[2] == 20 && c[0] == 32 && p[0] == 20 && p[1] == 18 && p[2] == 1 &&
-               !p[3] && p[4] == 0x18 && p[5] == 3 && !memcmp(p + 8, "lo0", 3)) iface = false;
-      else return false;
-      at += c[0];
-    }
-    return !dst && !iface;
+    // Check the exact guest order, including a short final record. A small
+    // TOS record must not displace the larger interface record.
+    const uint32_t dest[] = {16, IPPROTO_IP, 7, addr.sin_addr.s_addr};
+    const uint32_t header[] = {32, IPPROTO_IP, 20};
+    const uint8_t link[20] = {20, 18, 1, 0, 0x18, 3, 0, 0, 'l', 'o', '0'};
+    const uint32_t mark[] = {13, IPPROTO_IP, 27, 0x2a};
+    uint8_t expected[64];
+    uint32_t n = 0;
+    auto add = [&](const auto& part) {
+      memcpy(expected + n, part, sizeof part);
+      n += sizeof part;
+    };
+    if (dst) add(dest);
+    if (iface) { add(header); add(link); }
+    if (tos) add(mark);
+    return msg.flags == (n > room ? 0x20u : 0u) && msg.control_len == std::min(n, room) &&
+           !memcmp(gmem + kData, expected, msg.control_len);
   };
   check("IPv4 metadata opt-in", receive(false, false));
   check("IP_RECVIF", enable(20, 1) && receive(false, true, 32));
-  check("IP_RECVDSTADDR and IP_RECVIF", enable(7, 1) && receive(true, true));
-  constexpr uint32_t ctrunc = 0x20;  // Darwin MSG_CTRUNC
-  check("IPv4 destination still fits", receive(true, false, 16, ctrunc));
-  check("IPv4 metadata truncated", receive(false, false, 15, ctrunc) && receive(false, false, 0, ctrunc));
+  bool dst = enable(7, 1);
+  check("IP_RECVDSTADDR and IP_RECVIF", dst && receive(true, true));
+  check("IPv4 destination still fits", receive(true, true, 16));
+  check("IPv4 metadata truncated", receive(dst, true, 15) && receive(dst, true, 0));
+  check("IPv4 metadata order with TOS", enable(27, 1) && enable(3, 0x2a) && receive(dst, true, 64, true));
+  check("IPv4 short prefix with TOS", receive(dst, true, 7, true) && receive(dst, true, 16, true) &&
+        receive(dst, true, 31, true) && receive(dst, true, 45, true));
+  check("IPv4 TOS off", enable(27, 0) && receive(dst, true));
   check("IP_RECVDSTADDR alone", enable(20, 0) && receive(true, false, 16));
   check("IPv4 metadata off", enable(7, 0) && receive(false, false));
   check("IPv4 metadata requires int", call(B_setsockopt, {fd, 0, 7, G(kData), 1}).err == darwin::EINVAL_ &&
