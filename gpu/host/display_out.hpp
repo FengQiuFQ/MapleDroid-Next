@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "display_link.h"
+#include "display_socket.hpp"
 
 class DisplayOut {
  public:
@@ -52,7 +53,8 @@ class DisplayOut {
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
     reader_ = make_reader(&window_);
     if (!reader_) return false;
-    std::thread([this] { link_loop(); }).detach();
+    const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
+    std::thread([this, parent] { link_loop(parent); }).detach();
     return true;
   }
 
@@ -66,10 +68,24 @@ class DisplayOut {
     return link_ >= 0 && showing_ && !retired_;
   }
 
-  // A second's count, for the log: frames sent, and since the start.
+  // A second's count, for the log: frames sent, and since the start. A present shows the
+  // layer again.
   void note_presented() {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
+    hidden_ = false;
+  }
+
+  // The layer hides until the next present: the screen is the panel link's (a picture the CPU
+  // made, which the device holds no texture of). A frame of an earlier present that comes after
+  // this is not sent: it would show the layer again.
+  void hide() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (hidden_) return;
+    hidden_ = true;
+    if (link_ < 0 || !showing_) return;
+    DisplayPacket p = {kDisplayFrame, 0, 0, 0, 0};
+    if (send(link_, &p, sizeof p, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof p)) shutdown(link_, SHUT_RDWR);
   }
 
  private:
@@ -144,6 +160,11 @@ class DisplayOut {
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  void reset_counts_locked(double since) {
+    since_ = since;
+    frames_ = presented_ = released_ = dropped_ = waited_ = 0;
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -230,7 +251,7 @@ class DisplayOut {
       fence = -1;
     }
     AHardwareBuffer* buffer = nullptr;
-    if (link_ < 0 || !showing_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
+    if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
@@ -290,37 +311,74 @@ class DisplayOut {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
           "for release, %zu held)",
           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
-      since_ = t, frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+      reset_counts_locked(t);
     }
   }
 
-  // The relay, for as long as it lives, again and again: the app may come and go.
-  void link_loop() {
+  pid_t start_relay(int& fd) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+      say_("the display: no socket pair (%s)", strerror(errno));
+      return -1;
+    }
+    const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      fcntl(sv[1], F_SETFD, 0);
+      for (int fd = 3; fd < 1024; ++fd)
+        if (fd != sv[1]) close(fd);
+      execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    close(sv[1]);
+    if (pid < 0) {
+      close(sv[0]);
+      say_("the display: no relay (%s)", strerror(errno));
+      return -1;
+    }
+    fd = sv[0];
+    return pid;
+  }
+
+  bool wait_relay(pid_t pid) {
+    int status = 0;
+    pid_t ended;
+    do ended = waitpid(pid, &status, 0);
+    while (ended < 0 && errno == EINTR);
+    // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
+    // that cannot run, or run-as refusing the package.
+    if (ended < 0) {
+      say_("the display: waiting for the relay failed (%s)", strerror(errno));
+      return false;
+    }
+    if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
+      say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
+          status);
+      return false;
+    }
+    return true;
+  }
+
+  // One transport per connection. A disconnect retires held images on either path.
+  void link_loop(pid_t parent) {
     pthread_setname_np(pthread_self(), "display-link");
     for (;;) {
-      int sv[2];
-      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
-        say_("the display: no socket pair (%s)", strerror(errno));
-        return;
+      auto link = display_socket::connect_parent(parent, IDROID_DISPLAY_LINK_NAME);
+      if (link.retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        continue;
       }
-      const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
-      const pid_t pid = fork();
-      if (pid == 0) {
-        fcntl(sv[1], F_SETFD, 0);
-        for (int fd = 3; fd < 1024; ++fd)
-          if (fd != sv[1]) close(fd);
-        execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-      }
-      close(sv[1]);
-      if (pid < 0) {
-        close(sv[0]);
-        say_("the display: no relay (%s)", strerror(errno));
-        return;
+      int socket_fd = link.fd;
+      pid_t pid = 0;
+      if (socket_fd < 0) {
+        pid = start_relay(socket_fd);
+        if (pid < 0) return;
+      } else {
+        say_("the display: direct app link");
       }
       {
         std::lock_guard<std::mutex> hold(lock_);
-        link_ = sv[0];
+        link_ = socket_fd;
       }
       for (;;) {
         DisplayPacket p;
@@ -332,7 +390,7 @@ class DisplayOut {
         msg.msg_control = control;
         msg.msg_controllen = sizeof control;
         ssize_t n;
-        do n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
+        do n = recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC);
         while (n < 0 && errno == EINTR);
         int fence = -1;
         size_t descriptors = 0;
@@ -372,12 +430,14 @@ class DisplayOut {
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
+          // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
+          if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
         }
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
-      shutdown(sv[0], SHUT_RDWR);
+      shutdown(socket_fd, SHUT_RDWR);
       std::vector<AHardwareBuffer*> drop;
       bool retired;
       {
@@ -393,22 +453,8 @@ class DisplayOut {
         image_released_.notify_one();
       }
       release_buffers(drop);
-      close(sv[0]);
-      int status = 0;
-      pid_t ended;
-      do ended = waitpid(pid, &status, 0);
-      while (ended < 0 && errno == EINTR);
-      // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
-      // that cannot run, or run-as refusing the package.
-      if (ended < 0) {
-        say_("the display: waiting for the relay failed (%s)", strerror(errno));
-        return;
-      }
-      if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
-        say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
-            status);
-        return;
-      }
+      close(socket_fd);
+      if (pid > 0 && !wait_relay(pid)) return;
       if (retired && !replace_reader()) {
         say_("the display: cannot replace the retired queue; frames go the panel link's way");
         return;
@@ -431,6 +477,7 @@ class DisplayOut {
   bool showing_ = false;
   bool release_fences_ = false;
   bool retired_ = false;
+  bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;

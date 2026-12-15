@@ -29,6 +29,16 @@ static int ct_bootstrap(mach_port_t *bp) {
     printf("ct bootstrap=unavailable kr=%d ipc_reply=unproven\n", kr);
     return 10;
   }
+  // MACH_PORT_VALID only excludes sentinel names. The right can already
+  // have died. A send right alone still says nothing about its server.
+  mach_port_type_t type = 0;
+  kr = mach_port_type(mach_task_self(), *bp, &type);
+  if (kr || !(type & MACH_PORT_TYPE_SEND)) {
+    mach_port_deallocate(mach_task_self(), *bp);
+    *bp = MACH_PORT_NULL;
+    printf("ct bootstrap=unconfirmed type_kr=%d ipc_reply=unproven\n", kr);
+    return 10;
+  }
   puts("ct bootstrap=present");
   return 0;
 }
