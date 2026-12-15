@@ -23,6 +23,8 @@ func TestAccountAndMediaCacheRetry(t *testing.T) {
 	}{
 		{"missing", map[string]any{}, plist.XMLFormat},
 		{"wrong-type", map[string]any{"LaunchDaemons": []any{}}, plist.BinaryFormat},
+		{"empty", map[string]any{"LaunchDaemons": map[string]any{}}, plist.BinaryFormat},
+		{"own-only", map[string]any{"LaunchDaemons": map[string]any{installerJobKey: installerJob()}}, plist.BinaryFormat},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkAccountRetry(t, tc.bad, tc.format) })
 	}

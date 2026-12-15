@@ -517,7 +517,7 @@ func pruneLaunchdCache(root string) error {
 	// replacing live jobs. A pruned cache cannot stand in for a broken original.
 	watch := isWatch(root)
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
-	if !watch && (!ok || (source == origPath && !hasNativeJobs(lds))) {
+	if !watch && (!ok || !hasNativeJobs(lds)) {
 		return fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source))
 	}
 	if source == cachePath {
