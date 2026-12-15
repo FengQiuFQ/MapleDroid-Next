@@ -316,12 +316,18 @@ and malformed names. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 
-- **Panel link (`kernel/hostlink.h`).** A TCP socket on `127.0.0.1:27042` served by the
-  guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
-  most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
-  touches, button events and sensor samples come in. Serves multiple clients simultaneously
-  (both the Android app and `tools/panel.py`).
-- **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
+- **Panel link (`kernel/hostlink.h`).** Served by the guest process owning the framebuffer
+  (`backboardd`). The app's system serves it on a Unix socket in the app's private
+  directory (`--panel-socket`, `files/panel.sock` for the phone), which only the app's own
+  processes can reach, and checks each client's user (`SO_PEERCRED`). A system booted from
+  the shell serves it on `127.0.0.1:27042` (`--panel-port`) for `tools/panel.py`; the app
+  passes `--panel-port 0`, as a TCP port on the loopback interface is open to every program
+  on the phone (#1521) and may be taken by another (#114). Frames (when the picture
+  changes, at most 30 FPS on the CPU path), panel power state and the motion sensors' rates
+  go out; touches, button events and sensor samples come in. Serves multiple clients
+  simultaneously.
+- **Audio link.** A second socket: `--audio-socket` (`files/audio.sock`), or TCP on the
+  port after the panel's (`127.0.0.1:27043`). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
   `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo

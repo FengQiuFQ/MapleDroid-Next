@@ -962,3 +962,32 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIE
   pthread_mutex_unlock(&g_lock);
   return shown;
 }
+
+// Whether a system listens at the panel link's socket (Kernel.panelAnswers): it takes the
+// connection, or its queue is full (EAGAIN: a nonblocking connect to a Unix socket never
+// waits for one). The socket is in the app's private directory; a peer that answers is
+// checked to be this app's user all the same.
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
+                                                                            jstring path) {
+  (void)cls;
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  const char* chars = (*env)->GetStringUTFChars(env, path, NULL);
+  if (!chars) return JNI_FALSE;
+  const size_t n = strlen(chars);
+  const int fits = n < sizeof addr.sun_path;
+  if (fits) memcpy(addr.sun_path, chars, n + 1);
+  (*env)->ReleaseStringUTFChars(env, path, chars);
+  if (!fits) return JNI_FALSE;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return JNI_FALSE;
+  jboolean answers = JNI_FALSE;
+  if (connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0) {
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) answers = JNI_TRUE;
+  } else if (errno == EAGAIN) {
+    answers = JNI_TRUE;
+  }
+  close(fd);
+  return answers;
+}

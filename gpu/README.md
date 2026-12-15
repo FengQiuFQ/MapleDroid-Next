@@ -227,8 +227,8 @@ gpu/perf/drag.sh                # Home Screen pages; `drag.sh settings` scrolls 
 ```
 
 All three take `IDROID_TARGET`: with `app`, `boot-wait.sh` has the app boot its own
-system anew (the frame log through `files/ikernel.args`, for that boot), and the other
-two read the app's log and processes.
+system anew (the frame log, and the panel link on TCP for `scripts/panel.sh`, through
+`files/ikernel.args`, for that boot), and the other two read the app's log and processes.
 
 `drag.sh` prints ikernel's swaps a second and the frames on the glass. It needs root on
 the phone, and its coordinates are one phone's. It saves overlapping snapshots of the
@@ -327,7 +327,8 @@ one per line, which replaces the host's `-v` for that boot.
 - With frames on the display link, a panel link client's `shot` gets a picture only once
   the screen stands still.
 - Some phones refuse `adb shell input` (no INJECT_EVENTS for the shell): drive iOS with
-  `scripts/panel.sh`, look at the screen with `adb exec-out screencap -p`.
+  `scripts/panel.sh`, look at the screen with `adb exec-out screencap -p`. The app's system
+  serves the panel link on TCP only with `--panel-port 27042` in its `files/ikernel.args`.
 - Where a boot ends at a lock screen: `scripts/panel.sh wake sleep 1.5 swipe 0.5 0.995
   0.5 0.35 0.2` unlocks.
 
