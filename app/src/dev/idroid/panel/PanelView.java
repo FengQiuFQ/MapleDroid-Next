@@ -735,7 +735,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
                 if (layerOnScreen) frame = null;
-                showTrackpad = externalHolder != null && surfaceReady;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
             }
             // The link's frames give the shape once they come; under hardware rendering none do,
@@ -746,15 +745,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
-                showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
-                Canvas c = null;
+            }
+            // Buffer acquisition and posting can both block on the display. Keep
+            // drawLock for draw order and surface routing, but let the input thread
+            // take lock for touch mapping while the holder waits for a buffer.
+            Canvas c = null;
+            try {
+                c = target.lockHardwareCanvas();
+            } catch (IllegalStateException | IllegalArgumentException ignored) {
+                // Surface torn down concurrently.
+            }
+            if (c != null) {
                 try {
-                    c = target.lockHardwareCanvas();
-                } catch (IllegalStateException | IllegalArgumentException ignored) {
-                    // Surface torn down concurrently.
-                }
-                if (c != null) {
-                    try {
+                    synchronized (lock) {
                         c.drawColor(Color.BLACK);
                         c.save();
                         boolean turned = canPose();  // under the GPU's layer the panel lies flat
@@ -788,10 +791,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                         }
                         c.restore();
-                    } finally {
-                        try { target.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
                     }
+                } finally {
+                    try { target.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
                 }
+            }
+            synchronized (lock) {
+                showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
                 alpha = shown(SystemClock.uptimeMillis());
                 if (!failed && alpha > 0f && !orientationSynced) {
                     orientationSynced = true;
@@ -1106,26 +1112,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- the link (its reader thread) ----
 
+    private boolean skipLinkFrame() {
+        if (!DisplayLink.onScreen(this)) return false;
+        boolean hadFrame;
+        synchronized (lock) {
+            hadFrame = frame != null;
+            frame = null;
+            ++linkFrames;
+        }
+        if (hadFrame) draw();
+        return true;
+    }
+
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
-        if (DisplayLink.onScreen(this)) {
-            boolean hadFrame;
+        if (skipLinkFrame()) return;
+        boolean resized = false;
+        // Keep the bitmap unchanged until a hardware canvas referencing it
+        // has been posted. Touch mapping never acquires drawLock.
+        synchronized (drawLock) {
+            // The GPU may have taken over while a previous canvas was posting.
+            if (skipLinkFrame()) return;
             synchronized (lock) {
-                hadFrame = frame != null;
-                frame = null;
+                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    resized = true;
+                }
+                frame.copyPixelsFromBuffer(pixels);
                 ++linkFrames;
             }
-            if (hadFrame) draw();
-            return;
-        }
-        boolean resized = false;
-        synchronized (lock) {
-            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                resized = true;
-            }
-            frame.copyPixelsFromBuffer(pixels);
-            ++linkFrames;
         }
         if (resized) {
             int lw, lh;
