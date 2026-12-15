@@ -5,45 +5,45 @@ Subject: [PATCH] Runtime: keep a ready prefix within the queue budget
 
 With two submissions outstanding and 8 ms behind the oldest, a
 6 ms command buffer has room. It can take a second 6 ms buffer by
-the per-group rule, but that puts 20 ms behind the oldest. The
-combined group waits for completion or, if the new segment signals
-an event, goes immediately and exceeds the queue's estimate.
+the per-group rule, but that puts 20 ms behind the oldest. If the
+new command signals an event, staging it sends the group at once,
+exceeding the estimate and delaying independent work.
 
-Close the ready prefix before staging another lead that would cost
-it its slot. Check at the point the run is charged, including work
-already scheduled while held. Keep forced sends, presents, partial
-commands and groups already waiting for room on their usual paths.
+Close the ready prefix before staging such a signal. Keep plain
+work together: a held group lets independent queues pass both
+members. Keep forced sends, presents and partial commands on
+their usual paths.
 
-Exercise the boundary on the host and add a gated two-queue test
-for both plain and signalling commands. The host test and Android
-arm64 build pass. The device test builds but needs a capable ICD.
+Exercise the exact boundary on the host and use a gated two-queue
+test to distinguish plain work from signalling commands.
 
 Upstream-Status: Pending
 Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/README.md         |  4 +-
- crates/metal2vulkan-runtime/src/submit.rs     | 19 +++++
- .../metal2vulkan-runtime/src/tests/command.rs | 76 +++++++++++++++++++
+ crates/metal2vulkan-runtime/README.md         |  5 +-
+ crates/metal2vulkan-runtime/src/submit.rs     | 21 +++++
+ .../metal2vulkan-runtime/src/tests/command.rs | 78 +++++++++++++++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
- 4 files changed, 99 insertions(+), 1 deletion(-)
+ 4 files changed, 104 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index db7edfea95cfae4b19eafc3ffcf816ea047869c0..2a4e03c0d551a0a89dfb2acbbc8d86c88b6d685a 100644
+index db7edfea95cfae4b19eafc3ffcf816ea047869c0..3a500b06e7d8e9d38f010dde2849dd9f06bae5ef 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -3486,7 +3486,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+@@ -3486,7 +3486,10 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
    each of its command buffers goes at once, in one submission with the command buffers of its
    queue already committed behind it whose waits are all met, each the next in commit order over
    every queue, as many as a group takes (below; no more than four while none of the queue's
 -  command buffers retires); none waits for a commit that has not come. It has room while fewer than
-+  command buffers retires). A join that would take away the room the group already has starts
-+  the next group instead, except on a forced send or a present. None waits for a commit that
-+  has not come. A queue has room while fewer than
++  command buffers retires). An event signal that would take away the room the group already
++  has starts the next group instead, except on a forced send or a present. Plain work may join
++  and wait, so another queue can pass it. None waits for a commit that has not come. A queue
++  has room while fewer than
    two of its submissions are not yet seen complete, and while fewer than three are whose expected
    GPU runs (below) behind the oldest, with the next's, sum to 16 ms or less; a run not yet known
    counts as past 16 ms. So a queue whose run is not yet known (none of its command buffers has
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 0cb7cfb57675636e21127be4e91a2d939bf42b09..55072122aa10a001e30d0375fee49f6008a6c867 100644
+index 0cb7cfb57675636e21127be4e91a2d939bf42b09..3cdd96df047c21865a35eeed7e364ddc6fd881cf 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -139,6 +139,16 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
@@ -63,25 +63,27 @@ index 0cb7cfb57675636e21127be4e91a2d939bf42b09..55072122aa10a001e30d0375fee49f60
  /// The submissions of a queue not yet seen complete at which its command buffers are held in a
  /// group ([`room`]). Three, not two: with two, the GPU idles between a group's end and the next
  /// submission's start whenever the completion that sends the held group comes late. Behind three,
-@@ -2448,7 +2458,16 @@ impl WorkState {
+@@ -2448,7 +2458,18 @@ impl WorkState {
          let leads = pending.next == 0;
          if let (true, Some(group)) = (leads, &fifo.group) {
              let after = group.leads.last().copied().unwrap_or(0);
 +            // Recheck here, where the lead is charged, including a head
 +            // scheduled while held. A join can fit the group but consume
 +            // more room than the queue has behind its oldest submission.
-+            // It would hold a ready group or, at a signal, send it over
-+            // budget. Close the ready prefix before staging that lead.
++            // A signal sends that group immediately, over budget. Close
++            // the prefix first in that case. Plain work can stay grouped
++            // and held, leaving other queues free to pass it.
              if !group.takes(run, retired)
 +                || (!stop
 +                    && fifo.send_through < group.first
 +                    && !pending.gpu.presents()
-+                    && loses_room(&fifo.in_flight, group.run, run.unwrap_or(u64::MAX)))
++                    && loses_room(&fifo.in_flight, group.run, run.unwrap_or(u64::MAX))
++                    && pending.gpu.segments.iter().any(|s| !s.signals.is_empty()))
                  || (!group.wrote.is_empty()
                      && (self.changes.captured).names_written(
                          after,
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
-index 2cbf0725e194504349b92ad1aa0c40512d2cd06a..74d6f8a1a2aa8c064b10741a2cba3cde23d768bc 100644
+index 2cbf0725e194504349b92ad1aa0c40512d2cd06a..61700c27b27eee5c66188218c73b9a27960cbde0 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
 @@ -184,6 +184,37 @@ fn a_command_buffer_joins_a_group_only_within_the_bound_tested_again_at_the_send
@@ -122,14 +124,15 @@ index 2cbf0725e194504349b92ad1aa0c40512d2cd06a..74d6f8a1a2aa8c064b10741a2cba3cde
  /// A queue's expected GPU run: its first command buffer's run; a longer run raises it at once, a
  /// shorter one halves the way toward it, and the "none yet" mark (`u64::MAX`) is never a run.
  #[test]
-@@ -2820,6 +2851,51 @@ pub(crate) mod on_device {
+@@ -2820,6 +2851,53 @@ pub(crate) mod on_device {
          });
      }
  
 +    /// Two submissions are stuck behind a gate. Of two ready fills on
 +    /// their queue only the first fits behind the oldest. A third fill
 +    /// on a different queue marks the end of the staging pass without
-+    /// forcing the first queue through a host wait.
++    /// forcing the first queue through a host wait. With no signal it
++    /// can pass both fills, which wait together as before.
 +    #[test]
 +    fn every_device_sends_only_the_ready_prefix_that_fits() {
 +        each_device(Label::CommandReadyPrefix, |name, _, device| {
@@ -164,7 +167,8 @@ index 2cbf0725e194504349b92ad1aa0c40512d2cd06a..74d6f8a1a2aa8c064b10741a2cba3cde
 +                    finished(name, cb);
 +                    assert_eq!(cb.error(), None, "{name}");
 +                }
-+                assert_eq!(early, 2, "{name}: first and marker only, signal={signal}");
++                let expected = if signal { 2 } else { 1 };
++                assert_eq!(early, expected, "{name}: signal={signal}");
 +                assert_eq!(word(&output), 4, "{name}");
 +                assert_eq!(word(&marker), 5, "{name}");
 +            }
