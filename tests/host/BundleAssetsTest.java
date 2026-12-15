@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.Set;
@@ -27,6 +32,88 @@ public final class BundleAssetsTest {
         zos.putNextEntry(new ZipEntry(name));
         zos.write(data);
         zos.closeEntry();
+    }
+
+    private static InputStream shortReads(byte[] data, int limit) {
+        return new ByteArrayInputStream(data) {
+            private boolean zero = true;
+
+            @Override public int read(byte[] buf, int off, int len) {
+                if (zero) {
+                    zero = false;
+                    return 0;
+                }
+                return super.read(buf, off, Math.min(limit, len));
+            }
+        };
+    }
+
+    private static void streamChecks() throws IOException {
+        BundleAssets.Contents contents = new BundleAssets.Contents();
+        for (int size : new int[]{4, 0, 1, 3, 32767, 32768, 32769, 65539}) {
+            byte[] data = Arrays.copyOf(MACHO_64, size);
+            int mode = size < 4 ? 0644 : 0755;
+            check(contents.matches(shortReads(data, 3), shortReads(data, 7), size));
+            check(contents.mode(false) == mode);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            contents.copy(shortReads(data, 1), out, size);
+            check(contents.mode(false) == mode && Arrays.equals(data, out.toByteArray()));
+            byte[] other = Arrays.copyOf(data, size + 1);
+            check(!contents.matches(shortReads(data, 7), shortReads(other, 2), size));
+            check(!contents.matches(shortReads(other, 2), shortReads(data, 7), size + 1));
+            if (size > 0) {
+                data[size - 1] ^= 1;
+                check(!contents.matches(shortReads(data, 3), new ByteArrayInputStream(other, 0, size), size));
+            }
+        }
+        // Even an early mismatch must not hide a read failure at the other end.
+        IOException failure = new IOException("late failure");
+        InputStream old = new FilterInputStream(new ByteArrayInputStream(new byte[65536])) {
+            @Override public int read(byte[] buf, int off, int len) throws IOException {
+                int n = super.read(buf, off, len);
+                if (n < 0) throw failure;
+                return n;
+            }
+        };
+        try {
+            contents.matches(new ByteArrayInputStream(Arrays.copyOf(MACHO_64, 65536)), old, 65536);
+            throw new AssertionError();
+        } catch (IOException expected) {
+            check(expected == failure);
+        }
+        try {
+            contents.copy(shortReads(MACHO_64, 2), new ByteArrayOutputStream(), MACHO_64.length + 1);
+            throw new AssertionError();
+        } catch (IOException expected) { /* short ZIP entry */ }
+    }
+
+    private static void replaceChecks(Path tmp) throws IOException {
+        File apk = tmp.resolve("update.apk").toFile();
+        File dir = tmp.resolve("update").toFile();
+        Path bin = dir.toPath().resolve("binary");
+        byte[] data = Arrays.copyOf(MACHO_64, 65537);
+        try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(apk))) {
+            addEntry(zip, "assets/gpu/binary", data);
+        }
+        check(BundleAssets.install(apk, "assets/gpu/", dir, false) == 1);
+        Path previous = Files.createLink(tmp.resolve("previous"), bin);
+        chmod(bin.toFile(), EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+        BundleAssets.install(apk, "assets/gpu/", dir, false);
+        check(Files.isSameFile(bin, previous) && perms(bin.toFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
+        byte[] stale = data.clone();
+        stale[stale.length - 1] ^= 1;
+        Files.write(bin, stale);
+        try {
+            BundleAssets.install(apk, "assets/gpu/", dir, false, (f, mode) -> {
+                if (f.isFile()) throw new IOException("chmod");
+            });
+            throw new AssertionError();
+        } catch (IOException expected) {
+            check("chmod".equals(expected.getMessage()) && Arrays.equals(stale, Files.readAllBytes(bin)));
+        }
+        BundleAssets.install(apk, "assets/gpu/", dir, false);
+        check(!Files.isSameFile(bin, previous) && Arrays.equals(stale, Files.readAllBytes(previous)));
+        check(Arrays.equals(data, Files.readAllBytes(bin)) && perms(bin.toFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
     }
 
     private static Set<PosixFilePermission> perms(File f) throws IOException {
@@ -111,7 +198,9 @@ public final class BundleAssetsTest {
             check(BundleAssets.install(apk, "assets/does-not-exist/", missing, false) == 0);
             check(!missing.exists());
 
-            System.out.println("BundleAssetsTest passed: fresh, upgrade 0700/0600 repair, macOS layout, clip exec, traversal");
+            streamChecks();
+            replaceChecks(tmp);
+            System.out.println("BundleAssetsTest passed: fresh, permissions, macOS, clip, traversal, short reads, atomic replacement");
         } finally {
             deleteTree(tmp);
         }
