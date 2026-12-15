@@ -3174,10 +3174,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        out.inband(nullptr, 0);
-        out.u32(scalar_out);
-        for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-        out.u64(0);  // ool_output_size
+        out.method_output(nullptr, 0, oscal.data(), scalar_out, 0);
         return true;
       }
       const Connection cn = *conn;
@@ -3537,12 +3534,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      // Two counts, word-padded bytes, scalar values and the out-of-line size.
-      out.payload.reserve(16 + ((inband_out + 3) & ~3u) + 8 * scalar_out);
-      out.inband(obytes.data(), inband_out);
-      out.u32(scalar_out);
-      for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-      out.u64(ool_written);  // ool_output_size
+      out.method_output(obytes.data(), inband_out, oscal.data(), scalar_out, ool_written);
       return true;
     }
     default:

@@ -39,6 +39,10 @@ jobs:
               exit 1
             fi
           done
+      - name: Check IOConnect reply layout and short destinations
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/methodreplytest.cpp -o "$RUNNER_TEMP/methodreplytest"
+          "$RUNNER_TEMP/methodreplytest"
       - name: Verify translations and frame metrics
         run: |
           python3 -B scripts/check-translations.py
