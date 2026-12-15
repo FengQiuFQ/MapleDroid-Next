@@ -1166,6 +1166,10 @@ int main() {
     check(memobj::vm_copy(src, len, dst) == 0 && (memobj::logical_prot(dst, PROT_READ) & PROT_WRITE) &&
               memobj::logical_prot(old, PROT_READ) == PROT_READ && !memobj::on_write_fault(old),
           "new CoW guards do not revive the old tail");
+    if (!memobj::on_write_fault(dst)) fatal("finish old-image CoW write");
+    memobj::reset_local();
+    if (mprotect(reinterpret_cast<void*>(dst), len, PROT_READ)) fatal("protect replacement");
+    check(!memobj::on_write_fault(dst), "exec drops completed write retries at reused addresses");
     vm::release(src, 3 * len);
   }
 
