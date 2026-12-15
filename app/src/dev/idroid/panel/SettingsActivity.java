@@ -431,6 +431,10 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
+        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
+            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         java.util.List<Device> installed = new java.util.ArrayList<>();
         for (Device d : Device.listed()) if (d.installed(this)) installed.add(d);
         String[] names = new String[installed.size()];
@@ -454,22 +458,39 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
+                    if (Installer.busy()) {  // an IPA came while the dialog was open
+                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     deleting = true;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {
-                        boolean moved = Kernel.deleteSystem(app, d);
+                        // Between the IPA worker's tasks: none is unpacking into this root as it
+                        // goes, and the ones after leave it alone.
+                        boolean moved;
+                        try {
+                            moved = Installer.between(() -> Kernel.deleteSystem(app, d));
+                        } catch (Exception e) {
+                            android.util.Log.e("iDroid", "cannot delete the system of " + d.name, e);
+                            moved = false;
+                        }
+                        final boolean all = moved;
                         runOnUiThread(() -> {
                             if (now) {
-                                // As after a switch: the app opens again, at the guide's firmware step.
-                                startActivity(new android.content.Intent(app, MainActivity.class)
-                                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                                // The app opens again at the guide's firmware step: this device went
+                                // through the steps before it already. A root that could not be moved
+                                // is still there to boot, as after a switch.
+                                android.content.Intent open = d.installed(app)
+                                        ? new android.content.Intent(app, MainActivity.class)
+                                        : new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.FIRMWARE_STEP, true);
+                                startActivity(open.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
                                 finish();
                             } else if (!isFinishing() && !isDestroyed()) {
                                 render();
                             }
                             deleting = false;
-                            finishDeleting(moved ? null : app.getString(R.string.settings_delete_system_failed));
+                            finishDeleting(all ? null : app.getString(R.string.settings_delete_system_failed));
                         });
                     }, "delete system").start();
                 })
