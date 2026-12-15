@@ -573,7 +573,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
-        NetworkLink.mdnsPanel(resumed && !small && Device.current(this).ios() ? this : null);
+        NetworkLink.panel(resumed && !small && Device.current(this).ios() ? this : null);
         if (panel == null) return;
         if (small) ambient.stop(this);
         else if (resumed) ambient.start(this);
@@ -623,7 +623,7 @@ public final class MainActivity extends Activity {
         }
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
-        NetworkLink.mdnsPanel(!isInPictureInPictureMode() && Device.current(this).ios() ? this : null);
+        NetworkLink.panel(!isInPictureInPictureMode() && Device.current(this).ios() ? this : null);
         if (!isInPictureInPictureMode()) ambient.start(this);
         applyImmersiveMode();
     }
@@ -633,7 +633,7 @@ public final class MainActivity extends Activity {
         resumed = false;
         if (!mac && !watch) getSystemService(InputManager.class).unregisterInputDeviceListener(guestKeyboard);
         guestKeyboard.release();
-        NetworkLink.mdnsPanel(null);
+        NetworkLink.panel(null);
         ambient.stop(this);
         returnKey.cancel();
         View decor = getWindow().peekDecorView();

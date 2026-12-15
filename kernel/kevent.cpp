@@ -111,7 +111,6 @@ struct Kq {
 };
 
 constexpr int kMaxKnotes = 16384;
-constexpr int kMaxKqs = 4096;
 constexpr int kWlHash = 8192;  // power of 2, >= 2 * kMaxKqs
 constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_WL_SYNC_WAKE = 0x8,
                    NOTE_WL_END_OWNERSHIP = 0x20, NOTE_WL_DISCOVER_OWNER = 0x80,
@@ -121,6 +120,11 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
 uint32_t g_wl_waiters[kMaxKnotes];
 Knote g_knotes[kMaxKnotes];
+// A watcher may have copied a cookie before EV_DELETE. Low 16 bits are slot+1;
+// the generation distinguishes re-registration even for the same Mach name.
+static_assert(kMaxKnotes < (1 << 16));
+uint64_t g_mach_generation;  // under g_lock
+std::atomic<uint64_t> g_mach_cookie[kMaxKnotes];  // also checked under the IPC lock
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
@@ -322,7 +326,9 @@ void activate(int i) {
       threads::workloop_request(q.wl_id, q.wl_qos);
     }
   } else if (q.workq) {
-    threads::kevent_request(is_manager(k.kev.qos));
+    // An in-flight Mach lookup owns this knote. The collector checks for
+    // remaining work after clearing busy, including this activation.
+    if (!k.busy) threads::kevent_request(is_manager(k.kev.qos));
   } else {
     signal_kq(k.kq);
   }
@@ -337,9 +343,13 @@ void signal_kq(int kq) {
   if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
 }
 
-void port_ready_locked(int i) {
-  if (log_on(Log::kTrap) && i >= 0 && i < kMaxKnotes) {
-    Knote& k = g_knotes[i];
+void port_ready_locked(uint64_t cookie) {
+  int i = static_cast<int>(cookie & 0xffff) - 1;
+  if (i < 0 || i >= kMaxKnotes) return;
+  Knote& k = g_knotes[i];
+  if (!k.used || k.dying || k.kev.filter != EVFILT_MACHPORT ||
+      g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) return;
+  if (log_on(Log::kTrap)) {
     Kq& q = g_kqs[k.kq];
     logf("  port ready: knote %d used %d ident %#llx filter %d enabled %d flags %#x kq %d wl %#llx servicing %d (port %#x) requested %d owner %#x",
          i, k.used, (unsigned long long)k.kev.ident, k.kev.filter, k.enabled, k.kev.flags, k.kq,
@@ -351,13 +361,13 @@ void port_ready_locked(int i) {
 void port_ready(uint64_t cookie) {
   // From the IPC watcher thread: do not call back into the IPC layer here.
   KevHold h;
-  port_ready_locked(static_cast<int>(cookie));
+  port_ready_locked(cookie);
 }
 
 void ports_ready(const uint64_t* cookies, int n) {
   // From the IPC watcher thread: do not call back into the IPC layer here.
   KevHold h;
-  for (int idx = 0; idx < n; ++idx) port_ready_locked(static_cast<int>(cookies[idx]));
+  for (int idx = 0; idx < n; ++idx) port_ready_locked(cookies[idx]);
 }
 
 void set_sock_connecting(int fd, bool v) {
@@ -813,8 +823,10 @@ void drop(int i) {
   k.active = false;
   k.dying = true;
   if (k.kev.filter == EVFILT_MACHPORT) {
+    uint32_t name = static_cast<uint32_t>(k.kev.ident);
+    uint64_t cookie = g_mach_cookie[i].exchange(0, std::memory_order_relaxed);
     temp_unlock();
-    ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
+    ipc::clear_ready_hook(name, cookie);
     g_lock.lock();
   }
   if (k.in_epoll) {
@@ -830,7 +842,6 @@ constexpr int kRecs = 160;
 Rec g_recs[kRecs];
 std::atomic<uint32_t> g_busy_seq{0};
 uint32_t g_busy_waiters = 0;
-uint32_t g_collecting_thread = 0;  // the workloop thread collecting now (under g_lock)
 std::atomic<uint32_t> g_rec_next{0};
 void record(char what, int kq, const Kev& k, int err = 0) {
   uint32_t i = g_rec_next.fetch_add(1) % kRecs;
@@ -849,13 +860,21 @@ int apply(int kq, const Kev& c) {
     if (i < 0) return d::ENOENT_;
     // A knote being produced by another thread is deleted once that event is out.
     if (g_knotes[i].busy) {
+      uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
         uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
         temp_unlock();
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
-        i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+        if (c.filter == EVFILT_MACHPORT) {
+          // A new udata-specific watch can now be first for the same port.
+          // Check the original slot: drop clears its cookie before unlocking.
+          if (g_mach_cookie[i].load(std::memory_order_relaxed) != cookie ||
+              (udata_specific && g_knotes[i].kev.udata != c.udata)) i = -1;
+        } else {
+          i = find(kq, c.ident, c.filter, c.udata, udata_specific);
+        }
       }
       --g_busy_waiters;
     }
@@ -881,12 +900,15 @@ int apply(int kq, const Kev& c) {
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
     switch (c.filter) {
-      case EVFILT_MACHPORT:
+      case EVFILT_MACHPORT: {
+        uint64_t cookie = (++g_mach_generation << 16) | (i + 1);
+        g_mach_cookie[i].store(cookie, std::memory_order_relaxed);
         temp_unlock();
         ipc::set_ready_batch_hook(ports_ready);
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, static_cast<uint64_t>(i));
+        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
         g_lock.lock();
         break;
+      }
       case EVFILT_TIMER:
         timer_list_add(i);
         timer_set(k);
@@ -988,9 +1010,11 @@ int apply(int kq, const Kev& c) {
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
+      uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       temp_unlock();
-      bool ready = ipc::peek(static_cast<uint32_t>(k.kev.ident), &sz);
+      bool ready = ipc::peek(static_cast<uint32_t>(c.ident), &sz);
       g_lock.lock();
+      if (g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) return 0;
       if (ready) k.active = true;
     }
     if (k.active) activate(i);
@@ -1129,7 +1153,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint64_t cur;
         memcpy(&cur, reinterpret_cast<void*>(k.kev.ext[1]), 8);
         uint32_t lock_owner = static_cast<uint32_t>(cur) & ~3u;
-        if (lock_owner && (lock_owner | 3u) != g_collecting_thread) {
+        // A preceding Mach receive can drop g_lock and let another workloop
+        // collect. Only this queue's servicer can already own its drain lock.
+        if (lock_owner && (lock_owner | 3u) != g_kqs[k.kq].servicer) {
           k.active = true;  // looked at again when the workloop changes (the unlock pokes it)
           ILOG(kTrap, "  wl thread request %#llx held: queue owned by %#x", (unsigned long long)k.kev.ident,
                lock_owner | 3u);
@@ -1453,7 +1479,6 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   // (the servicer rescans for work when it finishes), or later activations would see
   // a request outstanding forever and never ask for a thread. Its changes still apply:
   // a thread that served the queue earlier returns with the re-enables of what it handled.
-  bool other_servicer = g_kqs[kq].servicing && g_kqs[kq].servicer != thread;
   if (!returning) g_kqs[kq].requested = false;
   // Changes that fail come back to the thread as EV_ERROR events (libdispatch redrives
   // ESTALE ones), ahead of the ready events.
@@ -1476,7 +1501,9 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   uint64_t top = data_buf + data_size;
   Kev evs[16];
   for (int i = 0; i < nerr; ++i) evs[i] = errs[i];
-  if (other_servicer) {
+  // Applying a change can drop g_lock (e.g. EV_ENABLE checks a Mach port).
+  // Check the current servicer now, not the one observed before the changes.
+  if (q.servicing && q.servicer != thread) {
     // Only the failed changes go back; the servicer picks up what the changes enabled.
     memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(nerr) * 72);
     memcpy(reinterpret_cast<void*>(list - 8), &id, 8);
@@ -1500,9 +1527,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
       }
     }
   }
-  g_collecting_thread = thread;
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
-  g_collecting_thread = 0;
   for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
@@ -1883,9 +1908,11 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     {
       KevHold h;
       int max = nevents < 64 ? nevents : 64;
+      // A Mach port lookup can drop g_lock. A signal during an empty scan
+      // must invalidate the futex wait just like a signal after the scan.
+      if (timeout_ns != 0) seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
       n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
       if (n == 0 && timeout_ns != 0) {
-        seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         g_kqs[kq].waiters.fetch_add(1, std::memory_order_relaxed);
         will_wait = true;
       }
@@ -1916,8 +1943,20 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
 }
 
+static bool workq_pending_locked(bool manager) {
+  if (g_workq_kq < 0) return false;
+  for (uint16_t cur = g_kqs[g_workq_kq].knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
+    Knote& k = g_knotes[cur - 1];
+    // Match collect(): a second worker cannot produce a busy knote. Asking
+    // for one here can chain empty requests until the first lookup returns.
+    if (k.enabled && k.active && !k.busy && is_manager(k.kev.qos) == manager)
+      return true;
+  }
+  return false;
+}
+
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
-                  uint64_t data_size, uint64_t* data_left, bool manager) {
+                  uint64_t data_size, uint64_t* data_left, bool manager, bool* pending) {
   KevHold h;
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
@@ -1928,6 +1967,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   uint64_t top = data_buf + data_size;
   Kev evs[16];
   int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
+  if (pending) *pending = workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
@@ -1948,13 +1988,7 @@ void workq_apply(uint64_t changes, int nchanges) {
 
 bool workq_pending(bool manager) {
   KevHold h;
-  if (g_workq_kq < 0) return false;
-  for (uint16_t cur = g_kqs[g_workq_kq].knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
-    Knote& k = g_knotes[cur - 1];
-    if (k.enabled && k.active && is_manager(k.kev.qos) == manager)
-      return true;
-  }
-  return false;
+  return workq_pending_locked(manager);
 }
 
 // Every kqueue of this process with its workloop state and its knotes (crash reports).

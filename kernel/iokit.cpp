@@ -3139,9 +3139,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
-      const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&
-                                            conforms(g_nodes[conn->node], gpu::kServiceClass))) &&
-                            !log_on(Log::kTrap);
+      const bool gpu_bundle = !event_port && conn && conn->type == gpu::kBundleClient &&
+                              conforms(g_nodes[conn->node], gpu::kServiceClass);
+      const bool gpu_call = (event_port || gpu_bundle) && !log_on(Log::kTrap);
       if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
@@ -3200,7 +3200,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
-      std::vector<uint8_t> obytes(inband_out);
+      // gpu::method fills a variable-length reply. The caller's capacity isn't its size.
+      std::vector<uint8_t> obytes(gpu_bundle ? 0 : inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "AppleBluetoothModule" && bluetooth::enabled() && cn.type == 0 && selector == 5 && !async &&
           scalars.empty() && inband.empty() && !scalar_out && !inband_out && !ool_out) {
@@ -3256,26 +3257,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
           }
         }
-      } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
-        std::vector<uint8_t> so;
+      } else if (gpu_bundle || conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
+                                oscal, obytes);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
           return true;
         }
         if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (obytes.size() > ool_out || !vm::range_in_guest(ool_addr, obytes.size())) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
-          ool_written = so.size();
+          if (!obytes.empty()) memcpy(reinterpret_cast<void*>(ool_addr), obytes.data(), obytes.size());
+          ool_written = obytes.size();
           inband_out = 0;
         } else {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
+          inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
         out.ret = scaler::method(selector, inband);
@@ -3538,6 +3537,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
+      // Two counts, word-padded bytes, scalar values and the out-of-line size.
+      out.payload.reserve(16 + ((inband_out + 3) & ~3u) + 8 * scalar_out);
       out.inband(obytes.data(), inband_out);
       out.u32(scalar_out);
       for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
