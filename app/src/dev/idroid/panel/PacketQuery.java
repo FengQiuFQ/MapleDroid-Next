@@ -6,7 +6,6 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.provider.Settings;
 import android.telephony.AccessNetworkConstants;
 import android.telephony.NetworkRegistrationInfo;
 import android.telephony.ServiceState;
@@ -27,17 +26,13 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
     private int id;
     private long deadline;
 
-    private static boolean airplaneModeOff(Context app) {
-        return Settings.Global.getInt(app.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, -1) == 0;
-    }
-
     void start(Context app, IntConsumer result) {
         reply = result;
         deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS;
         try {
-            id = SubscriptionManager.getActiveDataSubscriptionId();
+            id = PacketLine.current(app);
             TelephonyManager tm = app.getSystemService(TelephonyManager.class);
-            if (!SubscriptionManager.isUsableSubscriptionId(id) || tm == null || !airplaneModeOff(app)) {
+            if (!SubscriptionManager.isUsableSubscriptionId(id) || tm == null) {
                 cancel();
                 return;
             }
@@ -93,8 +88,7 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
         if (answer != '?') {
             try {
                 // A queued registration can predate airplane mode or a data-line change.
-                if (!airplaneModeOff(app) || manager.getSubscriptionId() != id ||
-                        SubscriptionManager.getActiveDataSubscriptionId() != id)
+                if (manager.getSubscriptionId() != id || PacketLine.current(app) != id)
                     answer = '?';
             } catch (RuntimeException unavailable) { answer = '?'; }
         }

@@ -47,6 +47,21 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static final Handler handler = new Handler(Looper.getMainLooper());
     private static final Runnable RETRY = NetworkLink::retryWithdrawal;
 
+    // An active-data switch need not change the default Network or cause
+    // a ServiceState event on the old SIM. Revalidate ownership only, never
+    // poll the radio or replace a healthy listener. No READ_PHONE_STATE.
+    private static final long LINE_CHECK_MS = 2000;
+    private final Runnable checkLine = this::recheckLine;
+
+    private void recheckLine() {
+        synchronized (NetworkLink.class) {
+            // A new route may have rearmed the timer while this one waited for the lock.
+            if (current != this || registration == null || handler.hasCallbacks(checkLine)) return;
+            refreshRegistration();
+            if (registration != null) handler.postDelayed(checkLine, LINE_CHECK_MS);
+        }
+    }
+
     private void deferWithdrawal() {
         if (pendingWithdrawal == null) handler.postDelayed(RETRY, 5000);
         pendingWithdrawal = this;
@@ -85,10 +100,13 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (Build.VERSION.SDK_INT >= 33 && panelApp != null && cellRoute != null &&
                 current == this && file.getParentFile().equals(panelApp.getFilesDir()) &&
                 file.getParentFile().equals(Kernel.home(panelApp))) {
-            if (registration == null)
+            if (registration == null) {
                 registration = new PacketRegistration(panelApp, this::publishRegistration);
+                handler.postDelayed(checkLine, LINE_CHECK_MS);
+            }
             registration.refresh();
         } else if (registration != null) {
+            handler.removeCallbacks(checkLine);
             registration.close();
             registration = null;
         }

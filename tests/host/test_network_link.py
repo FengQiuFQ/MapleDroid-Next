@@ -40,6 +40,9 @@ STUBS = {
     "android.telephony.AccessNetworkConstants": "public static final int TRANSPORT_TYPE_WWAN = 1;",
     "android.telephony.SubscriptionManager": """
         public static int active = -1;
+        public static final int INVALID_SUBSCRIPTION_ID = -1;
+        public static Integer preferred;
+        public static int getDefaultDataSubscriptionId() { return preferred == null ? active : preferred; }
         public static Runnable afterRead;
         public static int getActiveDataSubscriptionId() {
             int id = active;
@@ -103,10 +106,16 @@ STUBS = {
     """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
-        public static Runnable next, expiry, withdrawal;
+        public static Runnable next, expiry, withdrawal, line;
         public Handler(Looper looper) {}
+        public boolean hasCallbacks(Runnable r) { return line == r; }
         public boolean post(Runnable r) { next = r; return true; }
         public boolean postDelayed(Runnable r, long ms) {
+            if (ms == 2000) {
+                if (line != null) throw new AssertionError("duplicate line recheck");
+                line = r;
+                return true;
+            }
             if (ms == 5000 && withdrawal == null) {
                 withdrawal = r;
                 return true;
@@ -116,6 +125,7 @@ STUBS = {
             return true;
         }
         public void removeCallbacks(Runnable r) {
+            if (line == r) line = null;
             if (expiry == r) expiry = null;
             if (withdrawal == r) withdrawal = null;
         }
@@ -123,6 +133,12 @@ STUBS = {
             if (withdrawal == null) throw new AssertionError("no pending withdrawal");
             Runnable task = withdrawal;
             withdrawal = null;
+            task.run();
+        }
+        public static void checkLine() {
+            if (line == null) throw new AssertionError("no line recheck");
+            Runnable task = line;
+            line = null;
             task.run();
         }
     """,
@@ -469,6 +485,48 @@ public class Replay {
         listener.onServiceStateChanged(registered);
         expect("rebound", 0x07ed, "via gateway");
 
+        // A temporary data switch can preserve the default network, preferred
+        // SIM and the previous SIM's service state. Only the active owner counts.
+        oldWatch = listener;
+        SubscriptionManager.preferred = 1;
+        SubscriptionManager.active = 2;
+        Handler.checkLine();
+        expect("silent-switch", 0x076d, "via gateway");
+        if (listener == null || listener == oldWatch) throw new AssertionError("missed active line");
+        oldWatch.onServiceStateChanged(registered);
+        expect("active-retired", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("active-bound", 0x07ed, "via gateway");
+        Path stable = Files.createLink(v4.resolveSibling("stable-active"), v4);
+        oldWatch = listener;
+        Handler.checkLine();
+        if (listener != oldWatch || !Files.isSameFile(stable, v4))
+            throw new AssertionError("recheck replaced stable watch or route");
+        SubscriptionManager.active = -1;
+        Handler.checkLine();
+        expect("active-gone", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("retained old line");
+        SubscriptionManager.preferred = null;
+        SubscriptionManager.active = 1;
+        Handler.checkLine();
+        listener.onServiceStateChanged(registered);
+        oldWatch = listener;
+        ServiceState revoked = new ServiceState(ps);
+        revoked.onRead = () -> { throw new SecurityException(); };
+        oldWatch.onServiceStateChanged(revoked);
+        oldWatch.onServiceStateChanged(registered);
+        expect("revoked-watch", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("revoked watch still bound");
+        Handler.checkLine();
+        listener.onServiceStateChanged(registered);
+        Settings.Global.denied = true;
+        Handler.checkLine();
+        expect("silent-denial", 0x076d, "via gateway");
+        Settings.Global.denied = false;
+        Handler.checkLine();
+        listener.onServiceStateChanged(registered);
+        expect("silent-recovery", 0x07ed, "via gateway");
+
         // A radio-off callback may be delayed. Require a fresh sample
         // after airplane mode or an unreadable setting, even on the same ID.
         for (int mode : new int[] {1, -1, 0}) {
@@ -550,7 +608,7 @@ public class Replay {
             throw new AssertionError("rebind touched DNS or Wi-Fi");
         NetworkLink.panel(null);
         expect("paused", 0x076d, "via gateway");
-        if (listener != null) throw new AssertionError("background");
+        if (listener != null || Handler.line != null) throw new AssertionError("background");
         // The iPad panel may resume before boot switches the route writer.
         Kernel.dir = v4.getParent().resolve("pad").toFile();
         NetworkLink.panel(context);
@@ -645,7 +703,7 @@ public class Replay {
         cb.onCapabilitiesChanged(network, vpn);
         retired.onServiceStateChanged(registered);
         expect("overlaid-vpn", 0x0765, "via gateway");
-        if (listener != null) throw new AssertionError("VPN");
+        if (listener != null || Handler.line != null) throw new AssertionError("VPN");
         cb.onCapabilitiesChanged(network, cell);
         LinkProperties two = new LinkProperties();
         two.secondary = new LinkAddress();
@@ -684,9 +742,17 @@ public class Replay {
         SubscriptionManager.active = 2;
         cb.onCapabilitiesChanged(network, cell);
         if (listener == null) throw new AssertionError("did not rebind");
+        // A main-loop timer may already have been dequeued when the
+        // connectivity thread replaces a route and arms a new check.
+        Runnable inFlight = Handler.line;
+        Handler.line = null;
+        cb.onCapabilitiesChanged(network, new NetworkCapabilities(TRANSPORT_ETHERNET, -1));
+        cb.onCapabilitiesChanged(network, cell);
+        inFlight.run();
+        Handler.checkLine();
         cb.onLost(network);
         expect("lost", 0, "no IPv4 records");
-        if (listener != null) throw new AssertionError("lost route");
+        if (listener != null || Handler.line != null) throw new AssertionError("lost route");
     }
 }
 """
@@ -702,7 +768,7 @@ def replay(folder, sdk):
     (folder / "Replay.java").write_text(DRIVER)
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
                     PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java",
-                    PANEL / "PacketRegistration.java"], check=True)
+                    PANEL / "PacketRegistration.java", PANEL / "PacketLine.java"], check=True)
     if sdk == 33:
         # Compile against the modern SDK, then run with the actual API 33 method set.
         source = folder / "NetworkRegistrationInfo.java"

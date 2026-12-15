@@ -140,6 +140,9 @@ APIS = {
     """,
     "android.telephony.SubscriptionManager": """
         public static int active = -1;
+        public static final int INVALID_SUBSCRIPTION_ID = -1;
+        public static Integer preferred;
+        public static int getDefaultDataSubscriptionId() { return preferred == null ? active : preferred; }
         public static boolean denied;
         public static int getActiveDataSubscriptionId() {
             if (denied) throw new SecurityException();
@@ -345,6 +348,16 @@ public class Replay {
         a = open(1);
         listener.onServiceStateChanged(off);
         expect(a, "?");
+        // The temporary active line need not be the preferred data SIM.
+        SubscriptionManager.preferred = 5;
+        a = open(1);
+        assert binding == 4 && listener != null;
+        listener.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "+");
+        SubscriptionManager.active = -1;
+        expect(open(1), "?");
+        SubscriptionManager.preferred = null;
+        SubscriptionManager.active = 4;
         a = open(1);
         listener.onServiceStateChanged(new ServiceState(yes));
         expect(a, "+");
@@ -363,7 +376,7 @@ public class Replay {
 
 
 def replay(work):
-    files = [PANEL / "PacketSource.java", PANEL / "PacketQuery.java"]
+    files = [PANEL / "PacketSource.java", PANEL / "PacketQuery.java", PANEL / "PacketLine.java"]
     for name, body in APIS.items():
         package, _, cls = name.rpartition(".")
         parent = (" extends Exception" if cls == "ErrnoException" else
@@ -381,7 +394,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         records = replay(work)
-        assert records == b"???-+???????-++????-???????+", records
+        assert records == b"???-+???????-++????-???????+?+", records
         print("PASS: switch, loss, ambiguity, permission, timeout, cancellation, user isolation, airplane and recovery")
         if sys.platform.startswith("linux"):
             run = work / "packet-test"

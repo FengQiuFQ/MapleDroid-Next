@@ -4,7 +4,6 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.os.Build;
-import android.provider.Settings;
 import android.telephony.AccessNetworkConstants;
 import android.telephony.NetworkRegistrationInfo;
 import android.telephony.ServiceState;
@@ -29,13 +28,7 @@ final class PacketRegistration {
 
     void refresh() {
         try {
-            // Match PacketQuery's final checks. A queued WWAN report and
-            // the same active ID may outlive the radio or its binding.
-            if (Settings.Global.getInt(app.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, -1) != 0) {
-                close();
-                return;
-            }
-            int id = SubscriptionManager.getActiveDataSubscriptionId();
+            int id = PacketLine.current(app);
             if (watch != null && watch.id == id) {
                 if (watch.manager.getSubscriptionId() != id) close();
                 return;
@@ -90,7 +83,11 @@ final class PacketRegistration {
                 if (watch != this) return;
                 boolean sample;
                 try { sample = registered(state); }
-                catch (RuntimeException unavailable) { sample = false; }
+                catch (SecurityException revoked) {
+                    close();
+                    changed.run();
+                    return;
+                } catch (RuntimeException unavailable) { sample = false; }
                 // The active subscription may change during the read, before a
                 // route callback. Only the still-bound watch may publish the result.
                 refresh();
