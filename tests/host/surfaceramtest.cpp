@@ -13,6 +13,7 @@
 
 #include "../../kernel/iosurface.h"
 #include "../../kernel/surface_ram.h"
+#include "../../kernel/surface_slots.h"
 
 namespace {
 constexpr uint32_t capacity = 4096;
@@ -47,6 +48,38 @@ bool reference(uint64_t len, uint64_t size, uint64_t* at) {
   if (from > size || len > size - from) return false;
   *at = from;
   return true;
+}
+
+void check_slots() {
+  idroid::iosurface::SurfaceSlots<capacity> hints{};
+  auto add = [&](uint32_t i, uint32_t id) {
+    require(hints.available(slots) == i);
+    slots[i] = {};
+    slots[i].used = true;
+    slots[i].id = id;
+    hints.added(i, id);
+    require(hints.find(slots, id) == &slots[i]);
+  };
+  for (uint32_t i = 0; i < capacity; ++i) add(i, i + 1);
+  require(hints.available(slots) == capacity);
+  slots[1].dying = true;
+  require(!hints.find(slots, 2) && hints.available(slots) == capacity);
+  hints.release(slots, 91);
+  hints.release(slots, 13);
+  add(13, capacity + 1);
+  require(hints.find(slots, 1) == &slots[0]);  // same index, different IDs
+  require(!hints.find(slots, 14));           // reused slot, stale ID
+  add(91, UINT32_MAX);
+  slots[10].used = false;                   // missing release hint
+  add(10, capacity + 2);
+  require(!hints.find(slots, 2));
+  hints.wrapped = true;
+  hints.release(slots, 13);
+  add(13, 3 + capacity * 2);
+  slots[13].id = 3;
+  hints.added(13, 3);
+  require(hints.find(slots, 3) == &slots[2]);  // wrap preserves first match
+  for (auto& s : slots) s = {};
 }
 
 void differential() {
@@ -88,6 +121,46 @@ void differential() {
   require(!ram.place(slots, 91, 2 * capacity * page));
   slots[91].ram_len--;
   require(ram.place(slots, 91, 2 * capacity * page) && slots[91].ram_at == (capacity - 92) * 2 * page);
+}
+
+// Time only free-slot selection and one live ID lookup. Keep a dense
+// prefix and rotate the queried ID. Do not include GPU or mapping time.
+void bench_slots() {
+  idroid::iosurface::SurfaceSlots<capacity> hints{};
+  unsigned filled = 0;
+  for (unsigned n : {1u, 32u, 256u, 1024u, 4095u}) {
+    while (filled < n) {
+      slots[filled].used = true;
+      slots[filled].id = filled + 1;
+      hints.added(filled, filled + 1);
+      ++filled;
+    }
+    constexpr unsigned loops = 20000;
+    for (bool old : {true, false, false, true}) {
+      auto start = std::chrono::steady_clock::now();
+      for (unsigned j = 0; j < loops; ++j) {
+        const unsigned id = 1 + (j * 197) % n;
+        asm volatile("" ::: "memory");
+        unsigned free = 0;
+        const Slot* match = nullptr;
+        if (old) {
+          while (free < capacity && slots[free].used) ++free;
+          for (const auto& s : slots) {
+            if (s.used && !s.dying && s.id == id) {
+              match = &s;
+              break;
+            }
+          }
+        } else {
+          free = hints.available(slots);
+          match = hints.find(slots, id);
+        }
+        require(free == n && match == &slots[id - 1]);
+      }
+      double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+      printf("%u,%s,%u,%.2f\n", n, old ? "linear" : "hint", loops, ns / loops);
+    }
+  }
 }
 
 void bench() {
@@ -132,10 +205,15 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--bench-slots")) {
+    bench_slots();
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--bench")) {
     bench();
     return 0;
   }
+  check_slots();
   differential();
   puts("surface RAM: first fit, deferred retirement, file fallback and slot reuse passed");
 }
