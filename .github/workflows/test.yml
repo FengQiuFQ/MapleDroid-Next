@@ -316,6 +316,11 @@ jobs:
           xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
             tests/guest/installtxn.m -o build/host/install-transaction
           build/host/install-transaction
+      - name: Notification consumer control (macOS, private notification center)
+        run: |
+          xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
+            tests/guest/ctobserve.m -o build/host/ctobserve
+          build/host/ctobserve
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh
@@ -399,6 +404,14 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: Isolated CoreTelephony lookup has no system bootstrap
+        run: |
+          # This is a separate ikernel, not a service availability check.
+          test "$IDROID_TARGET" = local
+          rc=0
+          result=$(scripts/run.sh /usr/local/bin/ctlookup lookup-ct) || rc=$?
+          test "$rc" = 10
+          grep -Fx 'ct bootstrap=unavailable kr=0 ipc_reply=unproven' <<<"$result"
       - name: Wallpaper preview on the CPU
         run: |
           # This job pins the iPhone cache. A missing overlay must fail the test.
