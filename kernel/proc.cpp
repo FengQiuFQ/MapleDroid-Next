@@ -42,6 +42,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "fairplay.h"
 #include "sensors.h"
 #include "shm.h"
 #include "signals.h"
@@ -474,6 +475,25 @@ int record_exec_image(const char* gpath, char* host_out) {
   return error ? -error : fd;
 }
 
+static bool trace_boot_proc(const char* path) {
+  if (!path || !*path) return false;
+  const char* s = strrchr(path, '/');
+  const char* b = s ? s + 1 : path;
+  static const char* const kNames[] = {
+      "SpringBoard", "backboardd", "runningboardd", "securityd",
+      "keybagd", "lsd", "containermanagerd", "trustd",
+      "iconservicesagent", "idroid-installd", "chronod", "mobileactivationd",
+      "fairplayd.H2", "sapd-ios", "fairplayd.A2", "adid", "akd", "appleaccountd",
+      "amsaccountsd", "amsengagementd", "appstored", "itunesstored",
+      "devicecheckd", "apsd", "cloudd", "AppStore", "Weather", "WeatherWidget"
+  };
+  for (const char* n : kNames) {
+    if (strcmp(b, n) == 0) return true;
+  }
+  return false;
+}
+
+
 const char* spawn_home(const char* explicit_path, const char* const* envp) {
   if (explicit_path[0]) return explicit_path;
   auto container = [](std::string_view v) {
@@ -513,6 +533,11 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     log_program(base ? base + 1 : resolved);
   }
 
+  if (trace_boot_proc(resolved)) {
+    const char* b = strrchr(resolved, '/');
+    if (!b || strcmp(b + 1, "xpcproxy") != 0)
+      logf("ikernel: start pid %d %s", self().pid, b ? b + 1 : resolved);
+  }
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
@@ -561,8 +586,40 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     // Filter the full snapshot, including entries inherited across another exec.
     std::vector<const char*> filtered;
     const char* const* active = envp;
+    std::string inject_libs;
+    std::vector<std::string> injected_strings;
+    std::vector<const char*> injected_env;
+    if (fairplay::find_dyld_inject(resolved, &inject_libs)) {
+      const char* b = strrchr(resolved, '/');
+      logf("ikernel: dyld-inject pid=%d (%s) -> %s", self().pid, b ? b + 1 : resolved, inject_libs.c_str());
+      size_t nenv = 0;
+      while (envp && envp[nenv]) ++nenv;
+      injected_strings.reserve(nenv + 1);
+      injected_env.reserve(nenv + 5);
+      bool merged = false;
+      for (size_t i = 0; i < nenv; ++i) {
+        if (!strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22)) {
+          injected_strings.push_back("DYLD_INSERT_LIBRARIES=" + inject_libs + ":" + (envp[i] + 22));
+          injected_env.push_back(injected_strings.back().c_str());
+          merged = true;
+        } else {
+          injected_env.push_back(envp[i]);
+        }
+      }
+      if (!merged) {
+        injected_strings.push_back("DYLD_INSERT_LIBRARIES=" + inject_libs);
+        injected_env.push_back(injected_strings.back().c_str());
+      }
+      if (inject_libs.find("libhakios-store.dylib") != std::string::npos) {
+        injected_env.push_back("HAKIOS_GRANT_ACCOUNT_ACCESS=1");
+        injected_env.push_back("HAKIOS_BYPASS_ACCOUNT_FILTER=1");
+        injected_env.push_back("HAKIOS_FEED_LOCAL_ACCOUNT=1");
+      }
+      injected_env.push_back(nullptr);
+      active = injected_env.data();
+    }
     if (g_bili_profile)
-      active = panel::bili_profile(g_bili_profile, path::root(), resolved, envp, identity::phone(),
+      active = panel::bili_profile(g_bili_profile, path::root(), resolved, active, identity::phone(),
                                    g_image_fd, exe, filtered);
     sp = loader::build_stack(exe, resolved, argc, argv, active, &lo, &hi, th->thread_port);
   }
@@ -606,8 +663,9 @@ void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (g) {
-    if (self().pid == 1 || log_on(Log::kLoad))
-      logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+    const char* exit_base = strrchr(self().path, '/');
+    if (self().pid == 1 || log_on(Log::kLoad) || trace_boot_proc(self().path))
+      logf("ikernel: pid %d (%s) exits, status %#x", self().pid, exit_base ? exit_base + 1 : self().path, status);
     {
       shm::Hold h(g->lock);
       self().status = status;
