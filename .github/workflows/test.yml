@@ -178,6 +178,7 @@ jobs:
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
+            build/host/semtest
             build/host/threadinfotest
             build/host/vulkanadapttest
           if-no-files-found: error

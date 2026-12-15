@@ -43,6 +43,7 @@ add_executable(ikernel
   kernel/iosurface.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
+  kernel/sem.cpp
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
