@@ -197,6 +197,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         updateControls();
     };
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private Bitmap cursorBitmap;  // guarded by lock (CPU fallback)
+    private byte[] cursorRgba;    // guarded by lock
+    private int cursorImgW, cursorImgH;  // guarded by lock
+    private int cursorX, cursorY, cursorW, cursorH, cursorPanelW, cursorPanelH;  // guarded by lock
+    private boolean cursorVisible;  // guarded by lock
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     static final String MAC_TRACKPAD = "mac_trackpad";
     private final SharedPreferences macTouchPrefs;
@@ -503,6 +508,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (!hasExternal) {
             DisplayLink.surface(this, holder.getSurface());
+            syncCursorLayer();
             placeLayer();
             applyRateNow();
         }
@@ -577,7 +583,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 cancelTouches();
                 relativeTouch = wantsRelativeTouch();
             }
-            if (targetChanged) DisplayLink.surface(this, activeView, activeSurface);
+            if (targetChanged) {
+                DisplayLink.surface(this, activeView, activeSurface);
+                if (activeSurface != null) syncCursorLayer();
+            }
         }
         if (layoutW > 0 && layoutH > 0) layoutScreen(layoutW, layoutH);
         placeLayer();
@@ -844,6 +853,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                                         frameMatrix.postScale(screen.width() / rw, screen.height() / rh);
                                         frameMatrix.postTranslate(screen.centerX(), screen.centerY());
                                         c.drawBitmap(frame, frameMatrix, bitmapPaint);
+                                    }
+                                }
+                                if (frame != null && panelOn && shown > 0 && canPose() && cursorVisible && cursorBitmap != null
+                                        && cursorPanelW > 0 && cursorPanelH > 0 && cursorW > 0 && cursorH > 0) {
+                                    float sx = screen.width() / cursorPanelW;
+                                    float sy = screen.height() / cursorPanelH;
+                                    RectF dst = new RectF(
+                                            screen.left + cursorX * sx,
+                                            screen.top + cursorY * sy,
+                                            screen.left + (cursorX + cursorW) * sx,
+                                            screen.top + (cursorY + cursorH) * sy);
+                                    if (shown < 1f) {
+                                        Paint cp = new Paint(bitmapPaint);
+                                        cp.setAlpha((int) (255 * shown));
+                                        c.drawBitmap(cursorBitmap, null, dst, cp);
+                                    } else {
+                                        c.drawBitmap(cursorBitmap, null, dst, bitmapPaint);
                                     }
                                 }
                                 if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
@@ -1195,6 +1221,64 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
+    private void syncCursorLayer() {
+        byte[] rgba;
+        int imgW, imgH, x, y, w, h, pw, ph;
+        boolean vis;
+        synchronized (lock) {
+            rgba = cursorRgba;
+            imgW = cursorImgW;
+            imgH = cursorImgH;
+            x = cursorX;
+            y = cursorY;
+            w = cursorW;
+            h = cursorH;
+            pw = cursorPanelW;
+            ph = cursorPanelH;
+            vis = cursorVisible;
+        }
+        if (rgba != null && imgW > 0 && imgH > 0) {
+            DisplayLink.cursorImage(this, imgW, imgH, rgba);
+        }
+        DisplayLink.cursorPos(this, x, y, w, h, pw, ph, vis);
+    }
+
+    @Override
+    public void onCursorImage(int width, int height, ByteBuffer pixels) {
+        byte[] rgba = java.util.Arrays.copyOf(pixels.array(), width * height * 4);
+        boolean cpu;
+        synchronized (lock) {
+            cursorRgba = rgba;
+            cursorImgW = width;
+            cursorImgH = height;
+            if (cursorBitmap == null || cursorBitmap.getWidth() != width || cursorBitmap.getHeight() != height) {
+                cursorBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            }
+            pixels.rewind();
+            cursorBitmap.copyPixelsFromBuffer(pixels);
+            cpu = frame != null && canPose();
+        }
+        DisplayLink.cursorImage(this, width, height, rgba);
+        if (cpu) draw();
+    }
+
+    @Override
+    public void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {
+        boolean cpu;
+        synchronized (lock) {
+            cursorX = x;
+            cursorY = y;
+            cursorW = w;
+            cursorH = h;
+            cursorPanelW = panelW;
+            cursorPanelH = panelH;
+            cursorVisible = visible;
+            cpu = frame != null && canPose();
+        }
+        DisplayLink.cursorPos(this, x, y, w, h, panelW, panelH, visible);
+        if (cpu) draw();
+    }
+
     @Override
     public void onPower(PanelLink source, boolean on, int hz) {
         // A stopped reader may finish a packet after the replacement has sent its state.
@@ -1299,6 +1383,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
             connectedAt = now;
+            if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
         if (isConnected) {
@@ -1308,6 +1393,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
         }
         if (!isConnected) {
+            DisplayLink.cursorPos(this, 0, 0, 0, 0, 0, 0, false);
             java.util.Arrays.fill(pointerOfFinger, -1);
             stylusPointerId = -1;
             mouseHasLast = false;

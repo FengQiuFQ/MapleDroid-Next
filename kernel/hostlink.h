@@ -18,6 +18,11 @@
 //     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
 //     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
 //     a client that connects.
+//   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
+//     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
+//   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
+//     u32 (w_u16 | h_u16 << 16), u32 ((visible ? 0x80000000 : 0) | panel_w | (panel_h << 16))
+//     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap).
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
@@ -49,7 +54,10 @@
 //     gravity, as the accelerometer's), u32 0;
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
-//     no use for. With u32 0, every picture again.
+//     no use for. With u32 0, every picture again;
+//   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
+//     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
+//     do not receive cursor packets.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
@@ -181,6 +189,9 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);
+void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
+void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
+                bool visible);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
