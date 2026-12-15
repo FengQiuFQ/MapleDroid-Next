@@ -42,6 +42,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n);
 
 // Implemented per family.
 Sys bsd(Ctx& c, int num, const uint64_t* a);
+void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.
@@ -56,6 +57,7 @@ void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+bool net_is_internal_fd(int fd);
 void necp_before_fork();
 void necp_after_fork();
 enum class NecpReset { Fork, Spawn, Exec };
