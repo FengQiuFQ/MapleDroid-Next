@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:03:38 +0900
+Subject: [PATCH] Runtime: keep a ready prefix within the queue budget
+
+With two submissions outstanding and 8 ms behind the oldest, a
+6 ms command buffer has room. It can take a second 6 ms buffer by
+the per-group rule, but that puts 20 ms behind the oldest. The
+combined group waits for completion or, if the new segment signals
+an event, goes immediately and exceeds the queue's estimate.
+
+Close the ready prefix before staging another lead that would cost
+it its slot. Check at the point the run is charged, including work
+already scheduled while held. Keep forced sends, presents, partial
+commands and groups already waiting for room on their usual paths.
+
+Exercise the boundary on the host and add a gated two-queue test
+for both plain and signalling commands. The host test and Android
+arm64 build pass. The device test builds but needs a capable ICD.
+
+Upstream-Status: Pending
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  4 +-
+ crates/metal2vulkan-runtime/src/submit.rs     | 19 +++++
+ .../metal2vulkan-runtime/src/tests/command.rs | 76 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ 4 files changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index db7edfea95cfae4b19eafc3ffcf816ea047869c0..2a4e03c0d551a0a89dfb2acbbc8d86c88b6d685a 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3486,7 +3486,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   each of its command buffers goes at once, in one submission with the command buffers of its
+   queue already committed behind it whose waits are all met, each the next in commit order over
+   every queue, as many as a group takes (below; no more than four while none of the queue's
+-  command buffers retires); none waits for a commit that has not come. It has room while fewer than
++  command buffers retires). A join that would take away the room the group already has starts
++  the next group instead, except on a forced send or a present. None waits for a commit that
++  has not come. A queue has room while fewer than
+   two of its submissions are not yet seen complete, and while fewer than three are whose expected
+   GPU runs (below) behind the oldest, with the next's, sum to 16 ms or less; a run not yet known
+   counts as past 16 ms. So a queue whose run is not yet known (none of its command buffers has
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 0cb7cfb57675636e21127be4e91a2d939bf42b09..55072122aa10a001e30d0375fee49f6008a6c867 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -139,6 +139,16 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
+     members > 1 && run.is_none_or(|run| run.saturating_mul(members) > GROUP_RUN)
+ }
+ 
++/// Does an optional join take away the room a group already has? If the
++/// group is held anyway, it can keep collecting work as before. Only the
++/// length between the unconditional slot and the count limit can change
++/// the answer. A forced send or a present does not need room.
++pub(crate) fn loses_room(in_flight: &VecDeque<(u64, u64)>, held: u64, next: u64) -> bool {
++    (2..IN_FLIGHT).contains(&in_flight.len())
++        && room(in_flight, held)
++        && !room(in_flight, held.saturating_add(next))
++}
++
+ /// The submissions of a queue not yet seen complete at which its command buffers are held in a
+ /// group ([`room`]). Three, not two: with two, the GPU idles between a group's end and the next
+ /// submission's start whenever the completion that sends the held group comes late. Behind three,
+@@ -2448,7 +2458,16 @@ impl WorkState {
+         let leads = pending.next == 0;
+         if let (true, Some(group)) = (leads, &fifo.group) {
+             let after = group.leads.last().copied().unwrap_or(0);
++            // Recheck here, where the lead is charged, including a head
++            // scheduled while held. A join can fit the group but consume
++            // more room than the queue has behind its oldest submission.
++            // It would hold a ready group or, at a signal, send it over
++            // budget. Close the ready prefix before staging that lead.
+             if !group.takes(run, retired)
++                || (!stop
++                    && fifo.send_through < group.first
++                    && !pending.gpu.presents()
++                    && loses_room(&fifo.in_flight, group.run, run.unwrap_or(u64::MAX)))
+                 || (!group.wrote.is_empty()
+                     && (self.changes.captured).names_written(
+                         after,
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 2cbf0725e194504349b92ad1aa0c40512d2cd06a..74d6f8a1a2aa8c064b10741a2cba3cde23d768bc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -184,6 +184,37 @@ fn a_command_buffer_joins_a_group_only_within_the_bound_tested_again_at_the_send
+     );
+ }
+ 
++/// An opportunistic join has two bounds: the group itself, and all
++/// expected runs after the oldest submission. Keep the sendable prefix
++/// even if the next lead would end its group with an event signal.
++#[test]
++fn an_optional_join_preserves_room_for_the_ready_prefix() {
++    use crate::submit::{loses_room, room, IN_FLIGHT};
++    use std::collections::VecDeque;
++    let ms = 1_000_000;
++    let mut flight = VecDeque::from([(11, u64::MAX), (12, 8 * ms)]);
++    assert!(joins(6 * ms, 1, Some(6 * ms)));
++    assert!(room(&flight, 6 * ms));
++    assert!(loses_room(&flight, 6 * ms, 6 * ms));
++    assert!(!loses_room(&flight, 6 * ms, 2 * ms));
++    assert!(loses_room(&flight, 6 * ms, 2 * ms + 1));
++    assert!(!loses_room(&flight, 9 * ms, ms));
++    assert!(loses_room(&flight, 6 * ms, u64::MAX));
++    // A wait, a teardown or an earlier forced send can leave more
++    // submissions in flight than normal admission allows.
++    for n in 0..=IN_FLIGHT + 1 {
++        flight.resize(n, (15, 8 * ms));
++        for held in [0, ms, 8 * ms, GROUP_RUN, u64::MAX] {
++            for next in [0, 1, ms, 8 * ms, GROUP_RUN, u64::MAX] {
++                assert_eq!(
++                    loses_room(&flight, held, next),
++                    room(&flight, held) && !room(&flight, held.saturating_add(next))
++                );
++            }
++        }
++    }
++}
++
+ /// A queue's expected GPU run: its first command buffer's run; a longer run raises it at once, a
+ /// shorter one halves the way toward it, and the "none yet" mark (`u64::MAX`) is never a run.
+ #[test]
+@@ -2820,6 +2851,51 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Two submissions are stuck behind a gate. Of two ready fills on
++    /// their queue only the first fits behind the oldest. A third fill
++    /// on a different queue marks the end of the staging pass without
++    /// forcing the first queue through a host wait.
++    #[test]
++    fn every_device_sends_only_the_ready_prefix_that_fits() {
++        each_device(Label::CommandReadyPrefix, |name, _, device| {
++            let mut arena = Arena::new(&device);
++            for signal in [false, true] {
++                let (producer, observer) = (queue(&device), queue(&device));
++                let (output, marker) = (arena.buffer(), arena.buffer());
++                let first = producer.command_buffer().expect("first");
++                let last = producer.command_buffer().expect("last");
++                fill(&first, &output, 3);
++                fill(&last, &output, 4);
++                let event = device.new_event().expect("event");
++                if signal {
++                    last.encode_signal_event(&event, 1).expect("signal");
++                }
++                let mut busy = Busy::new(&device);
++                first.queue().set_run_for_test(8_000_000);
++                busy.commit(name, &producer);
++                busy.commit(name, &producer);
++                first.queue().set_run_for_test(6_000_000);
++                let work = &device.core().work;
++                let given = work.assigned().len();
++                work.pause();
++                first.commit().expect("first commit");
++                last.commit().expect("last commit");
++                let other = queue_fill(&observer, &marker, 5);
++                work.resume();
++                within(name, || work.in_flight(other.queue()).0 == 1);
++                let early = work.assigned().len() - given;
++                busy.open();
++                for cb in [&first, &last, &other] {
++                    finished(name, cb);
++                    assert_eq!(cb.error(), None, "{name}");
++                }
++                assert_eq!(early, 2, "{name}: first and marker only, signal={signal}");
++                assert_eq!(word(&output), 4, "{name}");
++                assert_eq!(word(&marker), 5, "{name}");
++            }
++        });
++    }
++
+     /// A commit's wait for the submission lock is counted: one made while another thread holds
+     /// the lock counts at least the time from the start of its count to the lock's release, here
+     /// 20 ms or more. No clock of the test's bounds it from above.
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 78168c045c3da6a112d6b83a89c322c46bd36c93..eec2061b465e44a4289c190cc215b01cb1dfd7da 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -229,6 +229,7 @@ labels! {
+     CommandRelease = "command_release",
+     CommandRoomInARound = "command_room_in_a_round",
+     CommandReadyJoin = "command_ready_join",
++    CommandReadyPrefix = "command_ready_prefix",
+     CommandSendNow = "command_send_now",
+     CommandSignalParts = "command_signal_parts",
+     CommandStageHistograms = "command_stage_histograms",
