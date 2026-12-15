@@ -1723,11 +1723,20 @@ class Host {
         if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign)) {
           SizeDescKey key;
           memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
-          RgfxSizeAndAlign cached = {};
-          if (lookup_size_cache(key, &cached)) {
-            cached.header.seqno = 0;
-            const auto* raw = reinterpret_cast<const uint8_t*>(&cached);
-            const size_t n = std::min<size_t>({sizeof(cached), rq.struct_out_max, kLifecycleReplyMax});
+          RgfxSizeAndAlign ans = {};
+          bool answered = lookup_size_cache(key, &ans);
+          if (!answered &&
+              rvg_graphics_device_heap_texture_size(device_, struct_in, size,
+                                                    reinterpret_cast<uint8_t*>(&ans), sizeof(ans)) == RVG_OK &&
+              ans.header.type == RGFX_EVT_SIZE_AND_ALIGN) {
+            ans.header.seqno = 0;
+            if (ans.status == RGFX_STATUS_OK) store_size_cache(key, ans);
+            answered = true;
+          }
+          if (answered) {
+            ans.header.seqno = 0;
+            const auto* raw = reinterpret_cast<const uint8_t*>(&ans);
+            const size_t n = std::min<size_t>({sizeof(ans), rq.struct_out_max, kLifecycleReplyMax});
             out[0] = 0;
             struct_out.assign(raw, raw + n);
             return kIOReturnSuccess;
@@ -3097,7 +3106,7 @@ class Host {
       display_events_.unlink(e);
       return 0;
     }
-    if (e.value < answer.value) e.value = answer.value;
+    e.imported(answer.value);
     VERBOSE("the display: event %#llx of port %llu, at %llu", (unsigned long long)obj,
             (unsigned long long)name, (unsigned long long)answer.value);
     return obj;
@@ -3105,11 +3114,17 @@ class Host {
 
   int32_t display_wait(int fd, const PeerWatcher::Watch* peer, uint64_t name, uint64_t value,
                        uint64_t timeout_ms, uint64_t* now) {
-    if (!display_event(name)) return kIOReturnNotReady;
+    // An unrelated import can hold display_lock_ across a control-ring reply.
+    // Once imported, both the value and the port's lifetime are covered by lock_.
+    std::unique_lock<std::mutex> hold(lock_);
+    if (auto it = events_.find(name); it == events_.end() || !it->second.display_ready) {
+      hold.unlock();  // display_event takes display_lock_ before lock_
+      if (!display_event(name)) return kIOReturnNotReady;
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     constexpr auto kEventPeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kEventPeerCheck;
-    std::unique_lock<std::mutex> hold(lock_);
+    if (!hold.owns_lock()) hold.lock();
     for (;;) {
       auto it = events_.find(name);
       if (it == events_.end()) return kIOReturnAborted;
