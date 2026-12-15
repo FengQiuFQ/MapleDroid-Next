@@ -7,6 +7,14 @@
 
 int main(void) {
   @autoreleasepool {
+    // Only the numeric contract; no system notification or subscription.
+    assert(ct_active_result(1, 1, 1, 1, 1) == 0);
+    assert(ct_active_result(0, 1, 1, 1, 1) == 29);
+    assert(ct_active_result(1, 0, 1, 1, 0) == 30);
+    assert(ct_active_result(1, 1, 0, 0, 0) == 24);
+    assert(ct_active_result(1, 1, 1, 0, 0) == 26);
+    assert(ct_active_result(1, 1, 1, 1, 0) == 31);
+
     NSNotificationCenter *local = [[NSNotificationCenter alloc] init];
     NSString *name = @"dev.idroid.tests.invalidation";
     __block int reads = 0;

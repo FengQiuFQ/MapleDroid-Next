@@ -12,6 +12,15 @@ static inline int ct_refresh_result(int window, int reads, int present, int none
   return !present ? 24 : !nonempty ? 26 : 0;
 }
 
+// A nonempty dictionary can belong entirely to a different line.
+static inline int ct_active_result(int same, int active, int present, int nonempty, int matched) {
+  if (!same) return 29;
+  if (!active) return 30;
+  if (!present) return 24;
+  if (!nonempty) return 26;
+  return matched ? 0 : 31;
+}
+
 // Run on the main thread. A notification is only an invalidation: its
 // object may be a service identifier. Never retain it or read its fields.
 static int ct_observe(NSNotificationCenter *center, NSString *name, double seconds,

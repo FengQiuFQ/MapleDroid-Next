@@ -98,6 +98,18 @@ subscription and deliver withdrawals. The [CoreTelephony getter](../../tests/gue
 is a separate downstream check. Neither reader proves a service reply or a
 change on any of the three native surfaces.
 
+In a booted guest with a bootstrap port, run `/usr/local/bin/ctgetter active`
+from the matching guest test build. This mode reads public CoreTelephony
+properties only. It reads the active key before and after one RAT dictionary
+lookup. It reports the result code, never keys, counts, carrier or RAT values.
+Exit 0 means both keys were nonempty and equal and the lookup yielded a
+nonempty value, not that an Android subscription was bound. Exit 10 means no
+usable bootstrap, 22 failed initialization, 24/26 a nil/empty dictionary,
+25 an exception, 29 a changed key, 30 no active key, 31 no usable matching
+entry, and 124 a timeout. Repeat after each real
+switch, loss and recovery. This one-shot check cannot detect an intervening
+switch back or distinguish two stable keys across separate runs.
+
 [android]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L237-L254
 [service]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedService.java#L443-L482
 [run]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedRun.java#L152-L174
