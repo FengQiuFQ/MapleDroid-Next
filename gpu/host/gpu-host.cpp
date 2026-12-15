@@ -955,11 +955,11 @@ class Host {
           volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
           RgfxMsgHeader h = {};
           memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
-          if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data) {
+          if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data ||
+              !snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied, bytes)) {
             say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
             abort();
           }
-          snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied, bytes);
           consumed_ += h.size;
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;

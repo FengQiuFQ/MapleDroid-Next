@@ -93,7 +93,7 @@ void test_control_snapshot() {
       std::memcpy(slot, &sent, std::min<size_t>(n, sizeof sent));
       const std::vector<uint8_t> before(slot, slot + n);
       Header h{kind, n, 0};
-      idroid::snapshot_control_reply(h, slot, pad, notice, bytes);
+      check(idroid::snapshot_control_reply(h, slot, pad, notice, bytes));
       // The producer can reuse the entire slot as soon as the consumer advances.
       std::fill_n(slot, n, 0x77);
       if (kind != pad && n >= sizeof h) check(h.seqno == sent.seqno);
@@ -102,6 +102,26 @@ void test_control_snapshot() {
       } else {
         check(bytes.empty());
       }
+    }
+  }
+
+  // The prefix used to bound the slot is not the reply used for routing.
+  // Model a different same-size answer at copy time without racing threads.
+  {
+    Header prefix{answer, 24, 0}, sent{answer + 1, 24, 47};
+    uint8_t slot[24] = {};
+    std::memcpy(slot, &sent, sizeof sent);
+    check(idroid::snapshot_control_reply(prefix, slot, pad, notice, bytes));
+    check(bytes.size() == sizeof slot);
+    Header delivered;
+    std::memcpy(&delivered, bytes.data(), sizeof delivered);
+    check(prefix.type == delivered.type && prefix.seqno == delivered.seqno);
+    // A new length must not change the validated consumer advance.
+    for (uint32_t size : {16u, 32u}) {
+      prefix = {answer, 24, 0};
+      sent.size = size;
+      std::memcpy(slot, &sent, sizeof sent);
+      check(!idroid::snapshot_control_reply(prefix, slot, pad, notice, bytes));
     }
   }
 
@@ -117,7 +137,7 @@ void test_control_snapshot() {
     std::vector<uint8_t> pending;
     pending.swap(output);
     auto* previous = bytes.data();
-    idroid::snapshot_control_reply(h, slot, pad, notice, bytes);
+    check(idroid::snapshot_control_reply(h, slot, pad, notice, bytes));
     if (seq >= 2) check(bytes.data() == previous);
     pending.swap(bytes);
     output = std::move(pending);

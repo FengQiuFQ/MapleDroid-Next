@@ -12,12 +12,19 @@ namespace idroid {
 // Snapshot a validated record before publishing the consumer offset. A copy
 // notice only needs its header. Padding can be shorter than that header.
 template <class Header>
-void snapshot_control_reply(Header& h, const uint8_t* record, uint32_t pad, uint32_t notice,
+bool snapshot_control_reply(Header& h, const uint8_t* record, uint32_t pad, uint32_t notice,
                             std::vector<uint8_t>& bytes) {
   bytes.clear();
-  if (h.type == pad || h.size < sizeof h) return;
-  std::memcpy(&h.seqno, record + offsetof(Header, seqno), sizeof h.seqno);
-  if (h.type != notice) bytes.assign(record, record + h.size);
+  if (h.type == pad || h.size < sizeof h) return true;
+  if (h.type == notice) {
+    std::memcpy(&h.seqno, record + offsetof(Header, seqno), sizeof h.seqno);
+    return true;
+  }
+  // Route by the private reply, not a separate read of the shared slot.
+  // Its length must still agree with the validated extent before advancing.
+  bytes.assign(record, record + h.size);
+  std::memcpy(&h, bytes.data(), sizeof h);
+  return h.size == bytes.size();
 }
 
 // Borrow the connection's receive packet or the caller's wire struct only
