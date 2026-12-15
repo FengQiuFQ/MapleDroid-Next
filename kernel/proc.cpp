@@ -37,6 +37,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "pending_open.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -65,7 +66,7 @@ pid_t fork_guest() {
   hostlink::wifi_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
-  pid_t child = ::fork();
+  pid_t child = PendingOpen::fork();
   const int saved_errno = errno;
   if (child == 0) path::fork_child();
   trap::necp_after_fork();
