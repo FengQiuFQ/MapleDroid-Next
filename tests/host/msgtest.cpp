@@ -70,10 +70,14 @@ int deallocate(uint64_t addr, uint64_t size) {
 namespace proc {
 Cred g_cred{};
 Cred& cred() { return g_cred; }
-int32_t asid() { return 100000; }
+int32_t asid() { return g_cred.euid ? 100011 : 100000; }
 }  // namespace proc
 namespace trap {
-int32_t audit_auid_of(int32_t) { return -1; }
+std::atomic<unsigned> queries{0};
+int32_t audit_auid_of(int32_t asid) {
+  ++queries;
+  return asid == 100011 ? 71 : -1;
+}
 }  // namespace trap
 namespace gpu {
 void event_port_gone(uint64_t) {}
@@ -153,13 +157,21 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   check(r == ipc::MACH_MSG_SUCCESS, "send");
 
   uint8_t rcv[512 + 68] = {};
+  // A short receive includes the requested audit trailer in the required
+  // capacity. Retry the same complex message with just the basic trailer.
+  constexpr uint64_t large_audit = 2 | 4 | (3ull << 24);  // RCV_MSG | RCV_LARGE | TRAILER_AUDIT
+  uint32_t required = 0;
+  r = ipc::receive_into(port, large_audit, reinterpret_cast<uint64_t>(rcv), size + 52 - 1, &required);
+  check(r == ipc::MACH_RCV_TOO_LARGE && required == size + 52, "complex receive needs audit trailer");
+
   ipc::MsgArgs b{};
-  b.options = 2;  // MACH_RCV_MSG
+  b.options = 2 | 0x100;  // MACH_RCV_MSG | MACH_RCV_TIMEOUT (no wait if the retry was lost)
   b.buf = reinterpret_cast<uint64_t>(rcv);
-  b.rcv_size = sizeof rcv;
+  b.rcv_size = size + 8;
   b.rcv_name = port;
   r = ipc::mach_msg(ctx, b);
   check(r == ipc::MACH_MSG_SUCCESS, "receive");
+  if (r) return {};
 
   Received got{};
   uint32_t rbits, rsize, rndesc;
@@ -218,6 +230,44 @@ static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int
   check(bad == 0, what);
 }
 
+// Synthetic messages only. The first case is exactly the HID wake header.
+static void sender_test(uint32_t port) {
+  const auto saved = proc::g_cred;
+  proc::g_cred = {41, 42, 0, 51, 52, 0};
+  const int32_t kernel_token[8] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+  const int32_t task_token[8] = {71, 42, 52, 41, 51, getpid(), 100011, 1};
+  for (int n = 0; n < 4; ++n) {
+    const bool task = n & 1;
+    const uint32_t size = n < 2 ? 24 : 32;
+    uint32_t msg[] = {20, size, port, 0, 0, n < 2 ? 0u : 5u, 123, 456};
+    const auto prior = trap::queries.load();
+    uint64_t result;
+    if (task) {
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 1;
+      a.bits = msg[0];
+      a.send_size = size;
+      a.remote = port;
+      a.id = msg[5];
+      a.buf = reinterpret_cast<uint64_t>(msg);
+      result = ipc::mach_msg(ctx, a);
+    } else {
+      result = ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), size);
+    }
+    check(!result, "sender: send");
+    check(trap::queries.load() - prior == (task ? 1u : 0u), task ? "task queries session" : "no kernel lookup");
+    uint32_t out[32] = {}, got = 0;
+    result = ipc::receive_into(port, 3ull << 24, reinterpret_cast<uint64_t>(out), sizeof out, &got);
+    check(!result && got == size && out[1] == size && out[3] == port && out[5] == msg[5] &&
+          !memcmp(out + 6, msg + 6, size - 24), "sender: header and body");
+    check(out[size / 4 + 1] == 52 &&
+          !memcmp(out + size / 4 + 5, task ? task_token : kernel_token, sizeof kernel_token),
+          task ? "task audit trailer" : "kernel audit trailer");
+  }
+  proc::g_cred = saved;
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -242,6 +292,7 @@ int main() {
   }
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
+  sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
   check(virt.deallocate == 1, "virtual copy: receiver deallocates");
 
@@ -326,6 +377,7 @@ int main() {
 
   // Batched port-ready notification and receive_into queue state.
   {
+    constexpr uint32_t message_size = 32;
     // The two hooks count apart: with a batch hook set, watch_main must not fall back to
     // the single hook, and the port set is empty at registration, so no direct call either.
     static std::atomic<int> batch_hits{0}, single_hits{0};
@@ -339,12 +391,17 @@ int main() {
     uint32_t m2 = ipc::port_allocate(1);
     ipc::port_insert_member(m1, pset);
     ipc::port_insert_member(m2, pset);
-    ipc::set_ready_hook(pset, [](uint64_t) { single_hits.fetch_add(1, std::memory_order_release); },
-                        0xfeedfaceULL);
+    constexpr uint64_t current = 0x1feedfaceULL, stale = 0xfeedfaceULL;
+    std::atomic<uint64_t> live{current};
+    auto hook = [](uint64_t) { single_hits.fetch_add(1, std::memory_order_release); };
+    ipc::set_ready_hook(pset, hook, current, &live);
+    // Late removal and registration for the same slot must not replace the live hook.
+    ipc::clear_ready_hook(pset, stale);
+    ipc::set_ready_hook(pset, hook, stale, &live);
 
     trap::Ctx ctx{};
     for (uint32_t dest : {m1, m1, m2}) {
-      uint8_t msg[24] = {};
+      uint8_t msg[message_size] = {};
       uint32_t bits = 20, sz = sizeof msg, id = 0x1111;
       memcpy(msg, &bits, 4);
       memcpy(msg + 4, &sz, 4);
@@ -361,7 +418,7 @@ int main() {
     }
     for (int w = 0; w < 50 && batch_hits.load(std::memory_order_acquire) == 0; ++w) usleep(2000);
     check(batch_hits.load(std::memory_order_acquire) >= 1 &&
-              last_cookie.load(std::memory_order_acquire) == 0xfeedfaceULL,
+              last_cookie.load(std::memory_order_acquire) == current,
           "batch ready hook delivered port-set readiness");
     check(single_hits.load(std::memory_order_acquire) == 0,
           "single ready hook unused while a batch hook is set");
@@ -377,11 +434,21 @@ int main() {
                             &omore) == 0 &&
               omember == m1 && omore,
           "receive_into reports second member and remaining queue state");
+
+    // A short kevent receive must leave the last message ready for retry. There is
+    // no other queued message or new send to make the port set ready again.
+    uint32_t header[6] = {}, needed = 0;
+    constexpr uint64_t large = 2 | 4 | 8;  // MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY
+    omore = false;
+    check(ipc::receive_into(pset, large, reinterpret_cast<uint64_t>(header), sizeof header, &needed,
+                            &omember, &omore) == ipc::MACH_RCV_TOO_LARGE &&
+              omore && omember == m2 && header[3] == m2 && header[1] == needed && needed >= message_size,
+          "short receive reports required size and keeps the last port-set member ready");
     check(ipc::receive_into(pset, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz, &omember,
                             &omore) == 0 &&
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
-    ipc::clear_ready_hook(pset);
+    ipc::clear_ready_hook(pset, current);
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend
@@ -438,6 +505,29 @@ int main() {
     check(fired && elapsed_ms < 160, "partial-suspend skew wakes on CLOCK_MONOTONIC bound");
     ipc::mk_timer_destroy(t1);
     ipc::mk_timer_destroy(t2);
+  }
+
+  // Without MACH_RCV_LARGE a short receive discards the message. Check the
+  // suffix now, but not at the expense of earlier members on the next call.
+  {
+    uint32_t set = ipc::port_allocate(3);
+    uint32_t a = ipc::port_allocate(1), b = ipc::port_allocate(1), c = ipc::port_allocate(1);
+    for (uint32_t p : {a, b, c}) check(!ipc::port_insert_member(p, set), "add port-set member");
+    auto send = [&](uint32_t p) {
+      uint32_t msg[6] = {20, 24, p, 0, 0, 71};
+      check(!ipc::kernel_send(p, 20, reinterpret_cast<uint8_t*>(msg), sizeof msg), "queue port-set message");
+    };
+    uint32_t buf[16]{}, size = 0, member = 0;
+    bool more = false;
+    auto receive = [&](uint32_t cap) {
+      return ipc::receive_into(set, 2, reinterpret_cast<uint64_t>(buf), cap, &size, &member, &more);
+    };
+    send(c);
+    send(b);
+    check(receive(16) == ipc::MACH_RCV_TOO_LARGE && member == b && more, "discard finds next member");
+    send(a);
+    check(!receive(sizeof buf) && member == a && more, "new receive rechecks earlier members");
+    check(!receive(sizeof buf) && member == c && !more, "last member drains set");
   }
 
   if (failures) {

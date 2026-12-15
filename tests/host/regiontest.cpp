@@ -91,6 +91,7 @@ void test_reader() {
   std::mt19937 g(7);
   const char* perms[] = {"rw-p", "r--p", "r-xp", "---p", "rw-s", "---s", "-w-p"};
   bool same = true;
+  bool prefix = true;
   for (int round = 0; round < 30; ++round) {
     std::vector<std::string> lines;
     std::string text;
@@ -106,6 +107,9 @@ void test_reader() {
                static_cast<unsigned long long>(b), perms[g() % 7], static_cast<unsigned>(g() % 1000) * 4096,
                static_cast<unsigned>(g() % 99999), path.c_str());
       lines.push_back(l);
+      const size_t len = lines.back().size();
+      prefix = prefix && !MapsReader::ends_at_or_before(l, len, b - 1) &&
+               MapsReader::ends_at_or_before(l, len, b) && MapsReader::ends_at_or_before(l, len, b + 1);
       text += l;
       at.insert(at.end(), {a, b - 1, b});
       a = b;
@@ -119,6 +123,11 @@ void test_reader() {
     }
   }
   check(same, "the reader and full-snapshot binary search match sscanf");
+  check(prefix, "skip a mapping at its exclusive end, not its last byte");
+  bool fallback = true;
+  for (const char* s : {"1000- ", "1000-2000", "1000-2000x ", "1000-10000000000002000 "})
+    fallback = fallback && !MapsReader::ends_at_or_before(s, strlen(s), 0x2000);
+  check(fallback, "incomplete or overflowing map ranges fall back");
 }
 
 void test_entry_slots() {
