@@ -279,9 +279,11 @@ leaves the per-pass durations available from their own query pairs. A missing pa
 shows `?` for that interval. Each colour lists its slot, texture index, format, storage,
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
-(slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
-render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
-and reports truncation. Leave the variable unset for frame-rate comparisons.
+(slots 1 and 2), no interruptions. Bits 0–7 are colours, bit 8 depth and bit 9 stencil:
+`~301` omits colour 0, depth and stencil stores, not the resolved output. The mask and
+interruption count apply to the whole render encoder. Each interval includes preceding
+GPU stalls. A sample fits 256 intervals and reports truncation. Leave the variable unset
+for frame-rate comparisons.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -347,13 +349,18 @@ passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
 An uninterrupted colour pass with a stored output can omit the final write-back of
-cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
-pass object path, the first drawing subpass can record into a secondary command buffer.
-This lets the primary choose compatible stores after the draws. A barrier or copy that
+cleared `Memoryless` scratch colours whose Metal store is `DontCare`. A direct
+`MultisampleResolve` can likewise discard the multisample source, keeping the resolved
+image. With depth or stencil, only a single direct colour resolve qualifies. Each
+memoryless depth or stencil aspect can then independently omit a final `DontCare`
+store if it started with `Clear` or `DontCare`. This does not change the sample count.
+
+In the render pass object path, the first drawing subpass can record into a secondary
+command buffer. The primary then chooses compatible stores. A barrier or copy that
 interrupts rendering forces the original stores before the next load. The initial zero
 clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
-depth or stencil, additional planes, resolves, multisampling and layered rendering keep
-their stores. The dynamic rendering path is unchanged.
+depth or stencil resolves, additional planes, indirect resolves and layered rendering
+keep their stores. The dynamic rendering path is unchanged.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
@@ -468,3 +475,44 @@ Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass a
 under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
 them, and `scripts/build-apk.sh` adds their licenses to the package's notices
 (`build/gpu/driver/LICENSES.txt`).
+
+## Render state checks
+
+After applying the series, run these in `work/src/metal2vulkan` with its pinned Rust toolchain.
+
+```sh
+cargo test -p metal2vulkan-runtime --lib -- \
+  tests::pass::discard_before_clear_requires_every_aspect_and_texel \
+  render_encoder::scissor_tests:: render_encoder::resume_tests:: command::index_tests::
+```
+
+- 0057 changes only the old layout on an existing transition before the first
+  rendering. The actual render area must cover the selected level and every
+  aspect of that image must clear. A packed depth/stencil view has one barrier.
+  Loading either aspect or leaving one unattached keeps both. Render-only images
+  already at the required layout take no new barrier. Resumed loads and final
+  stores are unchanged. See [Metal load actions](https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/LoadandStoreActions.html)
+  and [Vulkan image transitions](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageMemoryBarrier2.html).
+- 0058 separates scissor changes from viewport changes. A sequence of 32 moving
+  scissors each set twice before 64 draws needs one viewport and 32 scissor
+  updates instead of 64 of each. A viewport change still updates both.
+- 0059 compares the actual Vulkan buffer, 64-bit offset and index type. In four
+  independent recordings of 64 matching indexed draws it needs four binds
+  instead of 256. A segment change, secondary boundary or generated command
+  execution invalidates the binding.
+
+- 0060 and 0061 keep each barrier and copy in order but avoid an empty
+  LOAD/STORE between consecutive interruptions. For an already stored pass
+  without a resolve or visibility results, ending before another draw needs
+  no reload. The initial clear of a drawless pass still runs. Sixteen groups
+  of four consecutive outside operations require 16 interruptions instead
+  of 64 in the state test. See the [Khronos render pass sample](https://docs.vulkan.org/samples/latest/samples/performance/render_passes/README.html).
+  The GPU test `adjacent_interruptions_preserve_pixels_and_all_barriers`
+  checks the barrier count and both halves of the output, with and without a
+  trailing interruption.
+
+These are counts from state tests. They do not measure bandwidth or frame time.
+For a device run, use the existing depth/stencil copy test under `--cfg m2v_gpu`
+to check both planes after mixed loads and interruption. Compare the same wallpaper,
+notification shade and app transitions at fixed resolution, MSAA, refresh rate and
+thermal conditions. Check pixels first, then GPU queue overlap and frame tails.

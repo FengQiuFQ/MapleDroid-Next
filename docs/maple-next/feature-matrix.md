@@ -24,6 +24,10 @@ provider has passed device acceptance yet.
 
 ## Performance and application delivery
 
+[Render state checks](../../gpu/README.md#render-state-checks) cover the initial
+depth/stencil transition, viewport and scissor updates, and indexed draws.
+The command counts below that heading are synthetic. Device timings remain open.
+
 Each observation in the last column is local to the vivo unless marked pending.
 A module test exercises only the named component. The reference projects have
 not been booted on this handset in this round. P0 covers motion and app use,
