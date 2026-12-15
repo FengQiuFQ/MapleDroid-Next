@@ -601,7 +601,7 @@ final class Gpu {
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
     private static boolean installBundle(Context c, String from, File to) throws IOException {
         return BundleAssets.install(
-                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
+                c.getFilesDir(), new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
