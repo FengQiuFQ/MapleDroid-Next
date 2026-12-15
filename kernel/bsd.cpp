@@ -275,13 +275,8 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     lflags &= ~O_TRUNC;
   }
   uint32_t want = static_cast<uint32_t>(mode) & 07777;
-  bool locking = (dflags & (d::O_SHLOCK_ | d::O_EXLOCK_)) &&
-                 !(dflags & d::O_EVTONLY_) && !(lflags & O_PATH);
-  if (locking && !(lflags & O_NONBLOCK)) {
-    // A FIFO needs no flock and its open may wait for the child itself.
-    struct stat st;
-    if (lstat(host_path, &st) == 0 && S_ISFIFO(st.st_mode)) locking = false;
-  }
+  const bool locking = (dflags & (d::O_SHLOCK_ | d::O_EXLOCK_)) &&
+                       !(dflags & d::O_EVTONLY_) && !(lflags & O_PATH);
   bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
   bool creating = (lflags & O_CREAT) && (locking || access(host_path, F_OK) != 0);
   bool raw;
@@ -359,14 +354,14 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   // Only the creator may publish guest metadata. An access check can race
   // another creator, and a later lock failure still leaves a new file behind.
   const bool try_create = locking && creating && !(lflags & O_EXCL);
-  auto open_file = [&] {
-    int fd = open(host_path, try_create ? lflags | O_EXCL : lflags, narrow ? (want | 0600) : want);
-    if (!try_create || fd >= 0 || errno != EEXIST) return fd;
-    creating = narrow = false;
-    return open(host_path, lflags & ~O_CREAT);
-  };
+  mode_t perms = narrow ? (want | 0600) : want;
   PendingOpen pending;
-  int fd = locking ? pending.start(open_file) : open_file();
+  int fd = locking ? pending.start(host_path, try_create ? lflags | O_EXCL : lflags, perms)
+                   : open(host_path, lflags, perms);
+  if (try_create && fd < 0 && errno == EEXIST) {
+    creating = narrow = false;
+    fd = pending.start(host_path, lflags & ~O_CREAT);
+  }
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   if (fd >= 0 && locking) {
