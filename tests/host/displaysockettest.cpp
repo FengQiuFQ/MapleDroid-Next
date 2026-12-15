@@ -61,6 +61,7 @@ int main() {
   alarm(10);
   const char* relay = "/app/libidroidrelay.so";
   assert(!direct_parent(nullptr, relay) && !direct_parent("0", relay));
+  assert(!direct_parent("01", relay) && !direct_parent("1", "libidroidrelay.so"));
   assert(!direct_parent("1", "run-as package relay") && !direct_parent("1", "/bin/sh /libidroidrelay.so"));
   char name[80];
   snprintf(name, sizeof name, "display-test-%d", getpid());
@@ -71,6 +72,9 @@ int main() {
     close(server);
     const pid_t owner = direct_parent("1", relay);
     assert(owner == getppid());
+    // Disabling the opt-in must still select the relay with a matching listener.
+    const auto disabled = connect_parent(direct_parent("0", relay), name);
+    assert(disabled.fd == -1 && !disabled.retry);
     const auto retired = connect_parent(getpid(), name);
     assert(retired.fd == -1 && !retired.retry);  // Original parent gone: legacy relay.
 
@@ -101,6 +105,8 @@ int main() {
       assert(recv(link.fd, &b, 1, 0) == 0);
       close(link.fd);
     }
+    const auto rollback = connect_parent(direct_parent(nullptr, relay), name);
+    assert(rollback.fd == -1 && !rollback.retry);
     _exit(0);
   }
   for (unsigned i = 1; i <= 2; ++i) {

@@ -98,6 +98,7 @@ directions. To try a single hop on a normal app boot, put two lines in gpu-host.
 host log. The host connects only to the app process that launched it, not another
 listener with the same UID. An app restart with a surviving guest uses the usual relay,
 as do development boots. The display protocol and Vulkan driver selection are unchanged.
+Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
 Where the device's own driver is below the floor and the package carries Turnip
 (`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
