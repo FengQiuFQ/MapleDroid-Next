@@ -481,21 +481,22 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 		}
 	}
 
-	// An existing phone or pad already stamped for display gamut must
-	// still get the display query change on its first boot after upgrade.
+	// An existing installation must pick up new patches on upgrade.
 	root := mk("iPhone OS", true)
 	old := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	if err := os.MkdirAll(filepath.Dir(old), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(old, []byte("phone-1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := refreshCachePatches(root); err != nil {
-		t.Fatal(err)
-	}
-	if got := stamp(root); got == "phone-1\n" || got != phoneCachePatchVersion {
-		t.Fatalf("old phone cache stamp after refresh: %q", got)
+	for _, previous := range []string{"phone-1\n", "phone-2\n"} {
+		if err := os.WriteFile(old, []byte(previous), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshCachePatches(root); err != nil {
+			t.Fatal(err)
+		}
+		if got := stamp(root); got == previous || got != phoneCachePatchVersion {
+			t.Fatalf("phone cache stamp after refresh from %q: %q", previous, got)
+		}
 	}
 
 	// macOS roots refresh cache patches under System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld.
