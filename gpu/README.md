@@ -239,6 +239,14 @@ including stops between swipes. The first presentation of a ready buffer counts 
 as does a refresh. A changing period or a lost window invalidates the run. This measures
 presentation cadence. Timing from finger down to lift also needs the input timestamps.
 
+Run `python3 gpu/perf/gaps.py build/gpu/latency.txt --min-ms 50` to count gaps at least
+50 ms long and locate the five longest. The offsets start at the first presentation.
+The final timestamp is the next frame's actual presentation in nanoseconds. Its
+ready-to-present time can start before the gap. It is unknown when several buffers
+share that refresh or the reported ready time follows presentation. Those frames still
+count towards cadence. A pause between gestures also produces a gap, so compare with
+the input or rendering trace before attributing one to the GPU.
+
 For a sustained 120 Hz check, keep the app in front, confirm the actual period in each
 snapshot (about 8.33 ms) and keep the same guest size and scale across builds. Record the
 temperature at both ends. Compare a drag between pages separately from a drag past the
