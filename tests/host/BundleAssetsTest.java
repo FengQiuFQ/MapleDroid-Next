@@ -8,6 +8,8 @@ import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -103,6 +105,22 @@ public final class BundleAssetsTest {
         byte[] stale = data.clone();
         stale[stale.length - 1] ^= 1;
         Files.write(bin, stale);
+
+        // The sole entry inflates normally but its central directory promises one
+        // extra byte. The size check fails only after all 65537 bytes were staged.
+        ByteBuffer bad = ByteBuffer.wrap(Files.readAllBytes(apk.toPath())).order(ByteOrder.LITTLE_ENDIAN);
+        int central = bad.getInt(bad.capacity() - ZipEntry.ENDHDR + ZipEntry.ENDOFF);
+        bad.putInt(central + ZipEntry.CENLEN, data.length + 1);
+        File broken = Files.write(tmp.resolve("short.apk"), bad.array()).toFile();
+        try {
+            BundleAssets.install(broken, "assets/gpu/", dir, false);
+            throw new AssertionError();
+        } catch (IOException expected) {
+            check("wrong bundle entry size".equals(expected.getMessage()));
+            check(Files.isSameFile(bin, previous) && Arrays.equals(stale, Files.readAllBytes(bin)));
+            check(Arrays.equals(dir.list(), new String[]{"binary"}));
+        }
+
         try {
             BundleAssets.install(apk, "assets/gpu/", dir, false, (f, mode) -> {
                 if (f.isFile()) throw new IOException("chmod");
