@@ -34,6 +34,20 @@ done
 cp build/guest/location build/guest/location-reader
 codesign -f -s - --entitlements tests/guest/location-reader.entitlements build/guest/location-reader
 codesign -f -s - --entitlements tests/guest/psreader.entitlements build/guest/psreader
+# CT line QA only. Leave the ordinary guest installer and its APK inputs untouched.
+# A manually invoked ctline runs under /usr/local/bin; the Q entry is for a
+# matching, already booted guest, where the installer has a system bootstrap.
+for probe in ctlookup ctgetter; do
+  cp "build/guest/$probe" "build/guest/idroid-$probe"
+  codesign -f -s - "build/guest/idroid-$probe"
+done
+codesign -f -s - build/guest/ctline
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall -fobjc-arc \
+  -DIDROID_CELL_QA=1 -framework Foundation guest/installer/idroid-installd.m -o build/guest/idroid-installd
+codesign -f -s - --entitlements guest/installer/entitlements.plist build/guest/idroid-installd
+for tool in ctline idroid-ctlookup idroid-ctgetter idroid-installd; do
+  codesign --verify "build/guest/$tool"
+done
 # The ABI tests (tests/abi), each built twice from the one source: for iOS, as abi-NAME beside
 # the others, to run under ikernel; and for this Mac itself (build/abi/xnu), whose XNU says
 # what they have to record (scripts/test-abi.sh).

@@ -39,6 +39,9 @@
 #import "install_transaction.h"
 #import "install_registration.h"
 #import "network_check.h"
+#if IDROID_CELL_QA
+#include "cell_qa.h"
+#endif
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -477,6 +480,18 @@ static void scan(void) {
 
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+#if IDROID_CELL_QA
+  if (command == 'Q') {
+    if (access(kHomeReady, F_OK) != 0) return;
+    // One explicit run per empty QA slot. Never reuse an old report.
+    int fd = open("/private/var/idroid/ct-line.result",
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      cellRun(fd);
+    });
+    return;
+  }
+#endif
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.
