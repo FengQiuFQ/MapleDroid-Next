@@ -280,20 +280,16 @@ static void* release_after_fence(void* context) {
   return NULL;
 }
 
-static void on_buffer_release(void* context, int fence) {
-  struct FrameRelease* frame = context;
-  if (!frame) {
-    if (fence >= 0) close(fence);
-    return;
-  }
-  frame->fence = fence;
-  if (fence < 0 || frame->forward_fence) {
-    int error = acknowledge(frame, fence);
-    if (error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS)) {
-      free_release(frame);
-      return;
-    }
-  }
+// A successful or terminal ACK has nothing left for a worker to do.
+static int release_now(const struct FrameRelease* frame) {
+  const int fence = frame->fence;
+  if (fence >= 0 && !frame->forward_fence) return 0;
+  const int error = acknowledge(frame, fence);
+  return error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS);
+}
+
+// Takes ownership of both the heap context and the frame's release fence.
+static void defer_release(struct FrameRelease* frame) {
   // At most the image reader's in-flight frames can be waiting on this path.
   pthread_t worker;
   if (pthread_create(&worker, NULL, release_after_fence, frame) == 0) {
@@ -304,17 +300,34 @@ static void on_buffer_release(void* context, int fence) {
   free_release(frame);
 }
 
-// Use the same release path for a fence collected from a transaction or a skipped frame.
-static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
-  struct FrameRelease* frame = malloc(sizeof *frame);
+static void on_buffer_release(void* context, int fence) {
+  struct FrameRelease* frame = context;
   if (!frame) {
-    const struct FrameRelease failed = {.generation = generation};
-    abort_release(&failed);
     if (fence >= 0) close(fence);
     return;
   }
-  *frame = (struct FrameRelease){.generation = generation, .seq = seq, .forward_fence = forward};
-  on_buffer_release(frame, fence);
+  frame->fence = fence;
+  if (release_now(frame)) free_release(frame);
+  else defer_release(frame);
+}
+
+// A skipped frame or a legacy transaction already has its fence. Allocate
+// only if it must outlive this call, not for a synchronous acknowledgement.
+static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
+  const struct FrameRelease request = {.generation = generation, .seq = seq,
+                                       .forward_fence = forward, .fence = fence};
+  if (release_now(&request)) {
+    if (fence >= 0) close(fence);
+    return;
+  }
+  struct FrameRelease* frame = malloc(sizeof *frame);
+  if (!frame) {
+    abort_release(&request);
+    if (fence >= 0) close(fence);
+    return;
+  }
+  *frame = request;
+  defer_release(frame);
 }
 
 // The app's end of a link notification: invokes a static void DisplayLink method from a
