@@ -31,7 +31,8 @@ def run(snapshots, mode="short", stubs=STUBS, socket_dir=True):
         for i, (time, roles) in enumerate(snapshots):
             folder = root / str(i)
             folder.mkdir()
-            (folder / "uptime").write_text(f"{91000 + time}.00 0\n")
+            if time is not None:
+                (folder / "uptime").write_text(f"{91000 + time}.00 0\n")
             (folder / "list").write_text(" ".join(str(p[0]) for p in roles) + "\n")
             for pid, stat, io in roles:
                 proc = folder / str(pid)
@@ -44,6 +45,28 @@ def run(snapshots, mode="short", stubs=STUBS, socket_dir=True):
 
 
 class StoreWindowTest(unittest.TestCase):
+    def test_unreadable_uptime(self):
+        dates = STUBS + """
+date() {
+    case "$i" in
+        0) echo 1797299999.980000000 ;;
+        1) echo 1797300000.030000000 ;;
+        2) echo 1797300011.980000000 ;;
+    esac
+}
+"""
+        r = run([(None, [BOARD]), (4, [BOARD]), (8, [BOARD])], stubs=dates)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual([s.split()[:2] for s in r.stdout.splitlines()],
+                         [["0", "0"], ["5", "5"], ["1200", "1200"]])
+        backward = dates.replace("1797300000", "1797299998")
+        self.assertEqual(run([(None, [BOARD])] * 3, stubs=backward).returncode, 2)
+        self.assertEqual(run([(None, [BOARD])], stubs=STUBS + "date() { return 1; }\n").returncode, 2)
+        # Do not combine uptime and wall-clock readings, or turn a literal %N into zero.
+        self.assertEqual(run([(0, [BOARD]), (None, [BOARD])], stubs=dates).returncode, 2)
+        bad_nsec = dates.replace("980000000", "%N")
+        self.assertEqual(run([(None, [BOARD])], stubs=bad_nsec).returncode, 2)
+
     def test_counters_and_identity(self):
         other = process(39825, "private-name")
         jet = process(39824, "jetpackassetd", state="Z", threads=2)

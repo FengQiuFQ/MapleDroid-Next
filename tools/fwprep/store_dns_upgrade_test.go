@@ -14,8 +14,18 @@ import (
 )
 
 // GuestFiles can add the bridge on a later boot than the Store job migration.
-// An unrelated staging error must survive, but not freeze service ownership.
+// Unrelated staging and shared-cache errors must survive, but not freeze service ownership.
 func TestStoreDNSUpgrade(t *testing.T) {
+	t.Run("staging", func(t *testing.T) {
+		checkStoreDNSUpgrade(t, "private/var/staged_system_apps/Broken.app")
+	})
+	t.Run("shared-cache", func(t *testing.T) {
+		// A directory at the cache path makes patchCache fail to open it for writing.
+		checkStoreDNSUpgrade(t, "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
+	})
+}
+
+func checkStoreDNSUpgrade(t *testing.T, failurePath string) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
 	cache := filepath.Join(xpc, "launchd.plist")
@@ -23,7 +33,7 @@ func TestStoreDNSUpgrade(t *testing.T) {
 	disabled := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
 	dns := filepath.Join(root, "usr/libexec/idroid-dns")
 	data := filepath.Join(root, "private/var/mobile/Containers/Data/Application/Fixture/Documents/keep")
-	broken := filepath.Join(root, "private/var/staged_system_apps/Broken.app")
+	broken := filepath.Join(root, failurePath)
 	for _, dir := range []string{xpc, filepath.Dir(disabled), filepath.Dir(dns), filepath.Dir(data), broken} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -94,8 +104,8 @@ func TestStoreDNSUpgrade(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), "Broken.app") {
-			t.Fatalf("%s lost the staging error: %v", step, err)
+		if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), filepath.Base(broken)) {
+			t.Fatalf("%s lost the error for %s: %v", step, failurePath, err)
 		}
 		active := doc(cache)["LaunchDaemons"].(map[string]any)
 		flags := doc(disabled)

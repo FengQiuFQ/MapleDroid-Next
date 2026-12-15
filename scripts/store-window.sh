@@ -18,10 +18,29 @@ case "$uid" in ''|*[!0-9]*) exit 2 ;; esac
 [ "$((uid % 100000))" -ge 10000 ] && [ -d files/root ] || exit 2
 case "${1:-short}" in short) limit=1200 ;; long) limit=12000 ;; *) exit 2 ;; esac
 
+# Some Android app UIDs cannot read uptime. Select one clock for the
+# whole window and subtract whole seconds before mksh's 32-bit arithmetic.
+source_clock=
+epoch=
+now=0
 clock() {
-    read -r up rest < /proc/uptime || exit 2
-    case "$up" in *.[0-9][0-9]) ;; *) exit 2 ;; esac
-    now=$(( ${up%.*} * 100 + 1${up#*.} - 100 ))
+    if [ "$source_clock" != date ] && read -r up rest < /proc/uptime; then
+        source_clock=uptime
+    else
+        [ "$source_clock" != uptime ] || exit 2
+        source_clock=date
+        up=$(date +%s.%N) || exit 2
+    fi
+    sec=${up%.*}
+    frac=${up#*.}
+    case "$sec" in ''|*[!0-9]*) exit 2 ;; esac
+    case "$frac" in ''|?|*[!0-9]*) exit 2 ;; esac
+    [ "$sec" != "$up" ] || exit 2
+    cs=${frac%"${frac#??}"}
+    if [ -z "$epoch" ]; then epoch=$sec; fi
+    last_time=$now
+    now=$(( (sec - epoch) * 100 + 1$cs - 100 ))
+    [ "$now" -ge "$last_time" ] || exit 2
 }
 
 sample() {

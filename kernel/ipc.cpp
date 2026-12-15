@@ -175,11 +175,17 @@ struct Task {
   bool fileports_pending;       // another task released a fileport we hold
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
+  uint64_t reclaim_addr;        // guest VA of deferred reclamation ring (0 if none)
+  uint64_t reclaim_size;        // mapped byte size of deferred reclamation ring
   bool ever_used;               // slot has been allocated at least once
 };
 
-// Registry entries that have one port each (an iPhone's registry has a few thousand).
-constexpr uint32_t kMaxIoObjects = 8192;
+// Registry entries that have one port each. A node id is an index into the registry, and
+// the table is the port table's size: a registry with more entries than the port space
+// could ever give ports is not one this kernel can serve anyway. Every entry must be
+// here, not just the first few thousand: an entry past the table gets a new port at
+// every lookup, which is the leak of #1524 over again.
+constexpr uint32_t kMaxIoObjects = kMaxPorts;
 
 struct Ipc {
   shm::Lock lock;
@@ -349,15 +355,17 @@ uint32_t alloc_port(Kind kind) {
     return id;
   }
   // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
-  uint32_t by[4][16] = {}, orphans = 0;
+  constexpr int kKobjCount = static_cast<int>(mig::Kobj::kProcessorSet) + 1;
+  uint32_t by[4][kKobjCount] = {}, orphans = 0;
   for (uint32_t pid = 1; pid < kMaxPorts; ++pid) {
     const Port& p = g->ports[pid];
     if (!p.used) continue;
-    by[static_cast<int>(p.kind) & 3][static_cast<int>(p.kobj) & 15]++;
+    const int o = static_cast<int>(p.kobj);
+    if (o >= 0 && o < kKobjCount) by[static_cast<int>(p.kind) & 3][o]++;
     if (p.srights == 0 && p.recv_task < 0) ++orphans;
   }
   for (int k = 0; k < 4; ++k)
-    for (int o = 0; o < 16; ++o)
+    for (int o = 0; o < kKobjCount; ++o)
       if (by[k][o]) logf("ikernel: ports kind %d kobj %d: %u", k, o, by[k][o]);
   logf("ikernel: ports without a receiver or send rights: %u", orphans);
   fatal("ipc: out of ports");
@@ -623,10 +631,33 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
-  return k == mig::Kobj::kProcessorSet || k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
-         k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport || k == mig::Kobj::kTaskInfo ||
-         k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
-         k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
+  switch (k) {
+    case mig::Kobj::kNone:
+    case mig::Kobj::kTask:
+    case mig::Kobj::kHost:
+    case mig::Kobj::kHostPriv:
+    case mig::Kobj::kThread:
+    case mig::Kobj::kClock:
+    case mig::Kobj::kSemaphore:
+      return false;
+    case mig::Kobj::kIoMain:
+    case mig::Kobj::kMemEntry:
+    case mig::Kobj::kIoObject:
+    case mig::Kobj::kIoIterator:
+    case mig::Kobj::kIoConnect:
+    case mig::Kobj::kFileport:
+    case mig::Kobj::kIoSurface:
+    case mig::Kobj::kVoucher:
+    case mig::Kobj::kWorkInterval:
+    case mig::Kobj::kIoInterest:
+    case mig::Kobj::kEventlink:
+    case mig::Kobj::kTaskIdentityToken:
+    case mig::Kobj::kAuditSession:
+    case mig::Kobj::kTaskInfo:
+    case mig::Kobj::kProcessorSet:
+      return true;
+  }
+  return false;
 }
 
 // The other end of eventlink end `p`, while it is alive.
@@ -892,12 +923,26 @@ void kill_port(uint32_t id, bool wake_self) {
 // This process's timer ports, by id: the timer thread looks at these and not at the whole
 // port table, which it would walk with the lock held at every arming (a run loop arms
 // its timer at every turn; the table is megabytes). Under g->lock. A port that ended, or
-// that is another's by now, leaves the list when the thread next meets it. Past the
-// array's end the thread walks the table as before.
+// that is another's by now, leaves the list when the thread next meets it. On overflow
+// remember candidate ids in a bitmap, still visiting them in ascending port order.
 constexpr uint32_t kTimerList = 256;
 uint32_t g_timers[kTimerList];
-uint32_t g_ntimers = 0;
-bool g_timers_all = false;
+uint32_t g_ntimers = 0;  // Above kTimerList, the bitmap is authoritative.
+uint64_t g_timer_bits[(kMaxPorts + 63) / 64];  // Only touched on overflow.
+
+void track_timer(uint32_t id) {
+  if (g_ntimers < kTimerList) {
+    g_timers[g_ntimers++] = id;
+    return;
+  }
+  auto mark = [](uint32_t p) { g_timer_bits[p / 64] |= 1ull << (p % 64); };
+  if (g_ntimers == kTimerList) {
+    memset(g_timer_bits, 0, sizeof(g_timer_bits));
+    for (uint32_t p : g_timers) mark(p);
+    ++g_ntimers;
+  }
+  mark(id);
+}
 
 // Inserts a right to port `id` into task t; returns the name.
 uint32_t insert_in(int t, uint32_t id, uint8_t right) {
@@ -926,10 +971,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   else if (right == R_RECEIVE) {
     e->recv = true;
     p.recv_task = t;
-    if (p.kind == Kind::kTimer && t == g_task) {
-      if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
-      else g_timers_all = true;
-    }
+    if (p.kind == Kind::kTimer && t == g_task) track_timer(id);
     ILOG(kLoad, "ipc: receive right of port %u arrives in task %d (pid %d) as %#x (queued %u)", id, t,
          g->tasks[t].pid, n, p.count);
   }
@@ -1118,7 +1160,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.copy = p[9];
         d.size = sz;
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc(sz));
+          d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
           memcpy(d.data, reinterpret_cast<void*>(addr), sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
@@ -1159,7 +1201,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   }
   m->body_len = static_cast<uint32_t>(end - p);
   if (m->body_len) {
-    m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
+    m->body = static_cast<uint8_t*>(shm::alloc_raw(m->body_len));
     memcpy(m->body, p, m->body_len);
   }
   *out = m;
@@ -1515,14 +1557,27 @@ void* timer_main(void*) {
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
-      if (g_timers_all) {
-        for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
+      uint32_t kept = 0;
+      if (g_ntimers > kTimerList) {
+        // Rebuild the short list when the burst ends. An unarmed timer is
+        // still owned and must remain visible to a later mk_timer_arm.
+        for (uint32_t i = 0; i < (g->port_hi + 63) / 64; ++i) {
+          for (uint64_t bits = g_timer_bits[i]; bits; bits &= bits - 1) {
+            uint32_t bit = __builtin_ctzll(bits);
+            uint32_t id = 64 * i + bit;
+            if (!timer_look(id, now, &next)) {
+              g_timer_bits[i] &= ~(1ull << bit);
+              continue;
+            }
+            if (kept < kTimerList) g_timers[kept] = id;
+            ++kept;
+          }
+        }
       } else {
-        uint32_t kept = 0;
         for (uint32_t k = 0; k < g_ntimers; ++k)
           if (timer_look(g_timers[k], now, &next)) g_timers[kept++] = g_timers[k];
-        g_ntimers = kept;
       }
+      g_ntimers = kept;
       g_timer_next_deadline = next;
       if (next != UINT64_MAX) {
         has_next = true;
@@ -1534,8 +1589,8 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (has_next) {
-      // The scan above (a whole port table under g_timers_all) or preemption may have taken
-      // time: sleep only for what is left now, and look again at once if nothing is.
+      // The scan or preemption may have taken time: sleep only for what is left now,
+      // and look again at once if nothing is.
       uint64_t now = commpage::absolute_time();
       if (next <= now) continue;
       ns = abs_to_ns(next - now);
@@ -1693,7 +1748,7 @@ void notify_fileport_drop(int task) {
   wake_watch(t);
 }
 
-int task_create_for_spawn(int32_t pid, int parent) {
+int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
   IpcHold h;
   int t = new_task(pid);
   if (t < 0) return -1;
@@ -1712,6 +1767,10 @@ int task_create_for_spawn(int32_t pid, int parent) {
       g->ports[id].srights++;
     }
   }
+  if (inherit_vm) {
+    g->tasks[t].reclaim_addr = g->tasks[parent].reclaim_addr;
+    g->tasks[t].reclaim_size = g->tasks[parent].reclaim_size;
+  }
   return t;
 }
 
@@ -1725,7 +1784,6 @@ void become_task(int t) {
   g_timer_wake_mono_ns = UINT64_MAX;
   g_watch_started = false;
   g_ntimers = 0;
-  g_timers_all = false;
 }
 
 void task_destroy(int t, int32_t pid) {
@@ -1780,9 +1838,32 @@ void task_destroy(int t, int32_t pid) {
     kill_port(id);
   }
   tk.owned = 0;
+  tk.reclaim_addr = 0;
+  tk.reclaim_size = 0;
   kill_port(tk.task_port);
   tk.used = false;
   memobj::task_gone(t);
+}
+
+void set_reclaim_buffer(uint64_t addr, uint64_t size) {
+  if (!g || g_task < 0 || g_task >= kMaxTasks) return;
+  IpcHold h;
+  Task& tk = g->tasks[g_task];
+  if (!tk.used) return;
+  tk.reclaim_addr = addr;
+  tk.reclaim_size = size;
+}
+
+bool get_reclaim_buffer(int t, uint64_t* addr, uint64_t* size) {
+  *addr = 0;
+  *size = 0;
+  if (!g || t < 0 || t >= kMaxTasks) return false;
+  IpcHold h;
+  const Task& tk = g->tasks[t];
+  if (!tk.used) return false;
+  *addr = tk.reclaim_addr;
+  *size = tk.reclaim_size;
+  return true;
 }
 
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) {
@@ -1911,6 +1992,18 @@ int registered_set(int t, int which, uint32_t name) {
   return 0;
 }
 
+// Count live objects, not just names: a send right may be in transit.
+bool audit_session_has_port(int32_t asid) {
+  IpcHold h;
+  for (uint32_t i = 1; i < g->port_hi; ++i) {
+    const Port& p = g->ports[i];
+    if (p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kAuditSession &&
+        static_cast<int32_t>(p.kobj_data) == asid)
+      return true;
+  }
+  return false;
+}
+
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
   uint32_t id = alloc_port(Kind::kKobj);
@@ -1943,14 +2036,17 @@ uint32_t io_object_port(uint32_t node) {
   return insert(io_object_id(node), R_SEND);
 }
 
-// The kernel object `name` stands for is gone (a thread ended, a semaphore was destroyed):
-// its port dies, and the names tasks have for it become dead names.
+// The thread `name` stands for ended: its port dies, and the names tasks have for it become
+// dead names. Only a thread's port: bsdthread_terminate passes the name the guest gives it,
+// and once a thread's name has been let go of it can come to name something else, such as a
+// semaphore. XNU only drops a reference on it there; killing a semaphore ends its waiters
+// with KERN_TERMINATED, which libdispatch aborts on.
 void kobject_destroy(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
   if (!e || e->dead_urefs || e->port == kDead) return;
   Port& p = g->ports[e->port];
-  if (p.kind != Kind::kKobj || p.owner_task != g_task) return;
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread || p.owner_task != g_task) return;
   kill_port(e->port);
 }
 
@@ -2699,7 +2795,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->descs[0].port = service;
   m->descs[0].right = R_SEND;
   m->body_len = size;
-  m->body = static_cast<uint8_t*>(shm::alloc(size));
+  m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
   memcpy(m->body, body, size);
   if (notifier.interest_active) {
     notifier.interest_queued = true;

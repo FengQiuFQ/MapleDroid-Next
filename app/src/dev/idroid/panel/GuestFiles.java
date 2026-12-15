@@ -5,13 +5,11 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
@@ -166,7 +164,8 @@ final class GuestFiles {
         File f = new File(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
         String key = "CAEnableDeepFramebuffer";
         try {
-            if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
+            if (f.exists() && new String(Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                     + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -228,7 +227,7 @@ final class GuestFiles {
     static int copy(Context c, String prefix, File to) {
         try {
             return BundleAssets.install(
-                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
+                    c.getFilesDir(), new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;
@@ -237,30 +236,15 @@ final class GuestFiles {
 
     // An APK built without the iOS SDK has no bundled files to update.
     static boolean differs(Context c, String prefix, File installed) throws IOException {
+        BundleAssets.Contents contents = new BundleAssets.Contents();
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
                 File file = new File(installed, e.getName().substring(prefix.length()));
-                if (!file.isFile() || file.length() != e.getSize()) return true;
-                try (InputStream in = apk.getInputStream(e)) {
-                    if (!Arrays.equals(readAll(in), readAll(file))) return true;
-                }
+                if (!file.isFile() || file.length() != e.getSize() || !contents.matches(apk, e, file)) return true;
             }
         }
         return false;
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream all = new ByteArrayOutputStream();
-        byte[] buf = new byte[65536];
-        for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
-        return all.toByteArray();
-    }
-
-    private static byte[] readAll(File f) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            return readAll(in);
-        }
     }
 }

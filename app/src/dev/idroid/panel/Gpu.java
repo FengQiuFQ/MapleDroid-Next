@@ -115,7 +115,7 @@ final class Gpu {
             log.delete();
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
-                // host of another user (the development boot's): for this one it only connects.
+                // host of another user (the development boot's), unless the host connects directly.
                 // Opt in to -v or --trace in gpu-host.args. Otherwise the completion
                 // thread would walk posted draw commands under the host lock just to count them.
                 List<String> cmd = a.command(c, host);
@@ -141,9 +141,11 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a.driver);
-                    if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS)) {
+                    if (device == Device.PHONE) {
                         try {
-                            PosterCache.refresh(new File(home, "root"));
+                            File root = new File(home, "root");
+                            if (a.probe == Probe.SERVICES || a.probe == Probe.APPS) PosterCache.refresh(root);
+                            else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
@@ -599,7 +601,7 @@ final class Gpu {
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
     private static boolean installBundle(Context c, String from, File to) throws IOException {
         return BundleAssets.install(
-                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
+                c.getFilesDir(), new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
