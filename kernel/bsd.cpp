@@ -74,7 +74,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale = nullptr);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -517,7 +517,24 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      size_t len = strnlen(guest, 1023);
+      // XNU reports the last path of an open, unlinked temporary file. Linux
+      // appends a marker in /proc/self/fd. Only trim one, and only for an
+      // unlinked regular file: a live filename can end in the same text.
+      constexpr char marker[] = " (deleted)";
+      constexpr size_t suffix = sizeof(marker) - 1;
+      size_t len = strlen(guest);
+      auto marked = [&] { return len >= suffix && !strcmp(guest + len - suffix, marker); };
+      if (marked()) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0) {
+          // Unlink may have raced the first read of a literal suffix. Only
+          // remove the marker from a path sampled after seeing zero links.
+          if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
+          len = strlen(guest);
+          if (marked()) len -= suffix;
+        }
+      }
+      if (len > 1023) len = 1023;
       memcpy(gp<char>(arg), guest, len);
       gp<char>(arg)[len] = '\0';
       return Sys::ok();
@@ -2259,41 +2276,38 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
       dflags &= ~d::O_EVTONLY_;
       char guest[path::kMax], host[path::kMax];
-      if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
-          !find_inode_path(fsid, ino, guest, sizeof guest)) {
-        ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
-        return Sys::fail(d::ENOENT_);
-      }
-      if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
-      // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
-      int lflags = d::open_flags_to_linux(dflags);
-      if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-          d::is_macos_sealed_host_path(host)) {
-        return Sys::fail(d::EROFS_);
-      }
-      // The descriptor is the call's result, and it is answered only if it is the file that was
-      // named: the volume it is on and its number in it. A cached path that has since been
-      // replaced (the same name, another file) would otherwise hand back the wrong one.
-      //
-      // Nothing that changes the file is asked of open: a path that has been replaced names
-      // another file by now, and O_TRUNC or O_CREAT on it would empty or make that other file
-      // before the identity below could say it is the wrong one. O_CREAT has nothing to make
-      // here in any case - an object number is a file that already exists - so it is dropped
-      // and the truncation is the descriptor's own, once the descriptor is known to be right.
+      const int lflags = d::open_flags_to_linux(dflags);
       const int destructive = lflags & (O_TRUNC | O_APPEND);
-      int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
-      if (fd < 0) return Sys::fail(d::err(errno));
-      // The number must be the file's, and the volume the one asked for. A volume this kernel
-      // does not mount is not answered: XNU's vnode_getfromid, given an id whose mount it
-      // cannot resolve, fails too (bsd/vfs/vfs_syscalls.c), and every id a caller can have
-      // come from a call that answers with one of this kernel's own (stat's st_dev,
-      // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
-      struct stat got;
-      if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
-          volume_dev(host) != fsid) {
-        close(fd);
-        return Sys::fail(d::ENOENT_);
+      auto open_named = [&]() -> Sys {
+        if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
+        if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+            d::is_macos_sealed_host_path(host))
+          return Sys::fail(d::EROFS_);
+        // An object number names an existing file. Never create or truncate a
+        // replacement at a stale path before verifying the descriptor's identity.
+        int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
+        if (fd < 0) return Sys::fail(d::err(errno));
+        struct stat got;
+        if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
+            volume_dev(host) != fsid) {
+          close(fd);
+          return Sys::fail(d::ENOENT_);
+        }
+        return Sys::ok(static_cast<uint64_t>(fd));
+      };
+      // A rename can leave either cache hint stale. Walk the same volume at
+      // most once, only on a miss or a stale name, and recheck the new fd.
+      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
+      Sys opened = cached ? open_named() : Sys::fail(d::ENOENT_);
+      if ((opened.err == d::ENOENT_ || opened.err == d::ENOTDIR_) &&
+          find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr))
+        opened = open_named();
+      if (opened.err) {
+        if (opened.err == d::ENOENT_)
+          ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
+        return opened;
       }
+      int fd = static_cast<int>(opened.v0);
       if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
         const int e2 = errno;
         close(fd);

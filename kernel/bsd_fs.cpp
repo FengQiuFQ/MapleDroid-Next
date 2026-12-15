@@ -278,6 +278,10 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
         break;
       }
     }
+    // APFS clones keep a regular file's access and modification times. Use the
+    // snapshot from before the fallback copy read the source and wrote the clone.
+    const timespec times[] = {st.st_atim, st.st_mtim};
+    if (!e && futimens(out, times) != 0) e = d::err(errno);
     close(in);
     close(out);
     if (e) { unlink(dst); return e; }
@@ -317,10 +321,16 @@ uint32_t vnode_type(mode_t m) {
 // Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
 // fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
 constexpr size_t kInoCacheSize = 512;
-struct InoCacheSlot {
-  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+struct InoPath {
   uint64_t key = 0;
   char path[256]{};
+};
+// A listing can fill every slot. Keep its hints apart from paths learned
+// for individual objects. Refresh both on a new observation of the same
+// object; callers must still verify the hint after a rename.
+struct InoCacheSlot {
+  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+  InoPath object, listed;
 };
 InoCacheSlot g_ino_cache[kInoCacheSize];
 
@@ -328,17 +338,21 @@ uint64_t ino_key(int32_t fsid, uint64_t ino) {
   return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
 }
 
-void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false) {
   if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
   size_t len = strlen(guest_path);
-  if (len >= sizeof(InoCacheSlot::path)) return;
+  if (len >= sizeof(InoPath::path)) return;
   uint64_t k = ino_key(fsid, ino);
   InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
   uint32_t v = s.seq.load(std::memory_order_relaxed);
   if (v & 1) return;  // another thread is writing this slot
   if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
-  s.key = k;
-  memcpy(s.path, guest_path, len + 1);
+  auto remember = [&](InoPath& entry) {
+    entry.key = k;
+    memcpy(entry.path, guest_path, len + 1);
+  };
+  if (!listed || s.object.key == k) remember(s.object);
+  if (listed || s.listed.key == k) remember(s.listed);
   s.seq.store(v + 2, std::memory_order_release);
 }
 
@@ -792,7 +806,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  record_inode_path(fsid, ino, guest_path);
+  record_inode_path(fsid, ino, guest_path, true);
 }
 
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
@@ -802,9 +816,10 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
 const char* mount_point(int32_t fsid);
 
 namespace {
+constexpr int kInodeWalkDepth = 8;
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
                    char* out, size_t cap, int depth, int* budget) {
-  if (depth > 8 || *budget <= 0) return false;
+  if (depth > kInodeWalkDepth || *budget <= 0) return false;
   // One volume's tree only: an object number names a file within the volume it was given for,
   // and the same number names another file on another volume. A mount met below a root is
   // another volume's, and neither what is found in it nor what is kept from it may be named
@@ -824,8 +839,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       continue;
     struct stat st;
     if (lstat(h, &st) != 0) continue;
-    record_inode_path(fsid, st.st_ino, g);
     if (static_cast<uint64_t>(st.st_ino) == ino) {
+      // A single miss can visit 4096 entries and evict the entire 512-slot
+      // cache, including the rest of a bookmark's path. Keep only the hit.
+      record_inode_path(fsid, st.st_ino, g);
       snprintf(out, cap, "%s", g);
       found = true;
       break;
@@ -840,7 +857,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
 }
 }  // namespace
 
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale) {
   // A caller names the volume with the fsid it was given, and only that volume's tree is
   // searched: an answer from another volume is a path to a different file that happens to
   // carry the same number, which is worse than no answer at all. A number that names no mount
@@ -854,6 +871,19 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
                                        "/private/var/db", "/private/var/tmp", "/private/tmp"};
   int budget = 4096;  // entries looked at, so that a miss is not a stall
+  // A rename usually keeps the parent. Look at its direct entries first:
+  // the fixed roots may not reach it. Charge them to the same walk budget.
+  const char* slash = stale ? strrchr(stale, '/') : nullptr;
+  size_t len = slash ? static_cast<size_t>(slash - stale) : 0;
+  if (len && len < path::kMax) {
+    char parent[path::kMax], h[path::kMax];
+    memcpy(parent, stale, len);
+    parent[len] = 0;
+    if (!path::resolve(parent, true, h) &&
+        find_inode_at(h, parent, fsid, ino, out, cap, kInodeWalkDepth, &budget))
+      return true;
+    if (budget <= 0) return false;
+  }
   for (const char* r : kRoots) {
     char h[path::kMax];
     if (path::resolve(r, true, h) != 0) continue;
@@ -878,9 +908,11 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   uint64_t k = ino_key(fsid, ino);
   const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
-  if ((v1 & 1) || s.key != k) return false;
-  char tmp[sizeof(InoCacheSlot::path)];
-  memcpy(tmp, s.path, sizeof tmp);
+  if (v1 & 1) return false;
+  const InoPath& entry = s.object.key == k ? s.object : s.listed;
+  if (entry.key != k) return false;
+  char tmp[sizeof(InoPath::path)];
+  memcpy(tmp, entry.path, sizeof tmp);
   std::atomic_thread_fence(std::memory_order_acquire);
   if (s.seq.load(std::memory_order_relaxed) != v1) return false;
   size_t len = strnlen(tmp, sizeof tmp - 1);
