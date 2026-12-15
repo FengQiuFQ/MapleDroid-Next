@@ -101,6 +101,7 @@
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "surface_writes.hpp"
+#include "ordered_import.hpp"
 #include "queue_waiters.hpp"
 #include "peer_watch.hpp"
 
@@ -220,6 +221,7 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_ordered_imports = false;  // --ordered-imports: opt in with a matching Metal bundle
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
@@ -437,6 +439,7 @@ struct SurfaceBlock {
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
   bool syncing = false;                 // a CPU lock of it is making its pages current
   bool written = false;                 // a command buffer wrote it since the pages were last made current
+  ImportShape shape;
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
 
@@ -1497,6 +1500,8 @@ class Host {
         if (surfaces_in_place_) out[0] |= RGFX_FEATURE_SURFACE_CACHE_EVERY;
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
                  (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
+        if (g_ordered_imports && import_order_supported(taken_, surfaces_in_place_))
+          out[1] |= kRgfxImportOrder;
         out[2] = kRgfxSelectorMap;
         return kIOReturnSuccess;
       case kRgfxAccelMethodDeviceInfo: {
@@ -1692,7 +1697,7 @@ class Host {
       case kRgfxAccelMethodSubmit: {
         // No flag: the deferred, shared and answered posts are features this kext's word lacks.
         if (n_in > 1 || (n_in == 1 && in[0] != 0) || n_out != 1) return kIOReturnBadArgument;
-        const uint64_t size = rq.struct_in_size;
+        uint64_t size = rq.struct_in_size;
         if (size < sizeof(RgfxMsgHeader) + sizeof(uint64_t) || size % 8 || size > kLifecycleMessageMax)
           return kIOReturnBadArgument;
         uint32_t type = 0;
@@ -1702,6 +1707,9 @@ class Host {
         // Creates and destroys of the client's own objects only.
         if (!c.has_context || !rgfxSubmitAdmitted(type) || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
           return kIOReturnBadArgument;
+        RgfxImportOrder order{};
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE)
+          order = take_import_order(struct_in, size);
         // A destroy of one of the client's queues goes the way QueueDestroy does.
         if (rgfxSubmitRoutesQueueDestroy(type) && destroy_queue_if_tracked(c, obj_id)) {
           out[0] = 0;
@@ -1798,8 +1806,13 @@ class Host {
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
+          if (g_ordered_imports) {
+            std::lock_guard<std::mutex> hold(surface_lock_);
+            auto it = surfaces_.find(texture.iosurface_id);
+            if (it != surfaces_.end()) it->second.shape.observe(texture, struct_in, size);
+          }
           constexpr uint32_t kShaderRead = 1;
-          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, fd, texture.iosurface_id))
+          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, fd, texture.iosurface_id, order))
             return kIOReturnAborted;  // nothing posted, so no destroy behind it
         }
         int32_t r = post({struct_in, size}, reply_type, &reply, &seqno, gone, &c.closed);
@@ -2618,16 +2631,23 @@ class Host {
     return queue_owners_.still_runs(queue >> RGFX_CONTEXT_OBJ_ID_SHIFT, queue, seqno);
   }
 
-  // A read-only IOSurface view can reach the compositor before another context's
-  // render pass finishes. The two queues do not order the first sample after that write.
+  // Without a dependency pinned by the importing bundle, preserve the
+  // conservative wait before creating a read-only view.
   // False only if the reader went away. Never let a live reader skip another
   // context's pending write just because an unrelated connection closed.
-  bool wait_for_surface_writers(const Client& c, int fd, uint32_t surface) {
+  bool wait_for_surface_writers(const Client& c, int fd, uint32_t surface, const RgfxImportOrder& order) {
     SurfaceWrites::Targets targets;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it == surfaces_.end()) return true;
+      if (g_ordered_imports && import_order_supported(taken_, surfaces_in_place_) &&
+          import_covers(it->second, c.id, c.context, order)) {
+        if (c.closed) return false;
+        VERBOSE("surface %u: import ordered at GPU use after %#llx/%llu", surface,
+                (unsigned long long)order.writer.queue_obj_id, (unsigned long long)order.writer.seqno);
+        return true;
+      }
       for (const auto& w : it->second.writes)
         if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) targets.add(w);
     }
@@ -3517,6 +3537,8 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--adapt")) {
       adapt = true;
+    } else if (!strcmp(argv[arg], "--ordered-imports")) {
+      g_ordered_imports = true;
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
@@ -3528,7 +3550,7 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--no-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
+            "                [--no-frame-hint] [--ordered-imports] [--driver DIR] [--adapt] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3538,6 +3560,7 @@ int main(int argc, char** argv) {
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
+            "  --ordered-imports  experimental GPU waits for eligible shared colour views\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
