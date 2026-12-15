@@ -41,6 +41,18 @@ class QueueOwners {
     return true;
   }
 
+  // A refused duplicate must not remove an older watch. A destroy may
+  // also have removed this registration and reused its ID before the reply.
+  // Tell the caller whether readers need to recheck their pending writes.
+  [[nodiscard]] bool rejected(Client& c, uint64_t registration) {
+    auto it = std::find_if(c.queues.begin(), c.queues.end(),
+                           [&](const auto& q) { return q.registration == registration; });
+    if (it == c.queues.end()) return false;
+    c.queues.erase(it);
+    removed(c);
+    return true;
+  }
+
   void removed(Client& c) {
     if (!c.queues.empty()) return;
     erase(clients_, c, by_id);

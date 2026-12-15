@@ -18,6 +18,7 @@ namespace {
 struct Queue {
   struct { uint64_t obj_id; } create;
   uint64_t completed;
+  uint64_t registration = 0;
 };
 
 struct Client {
@@ -104,6 +105,30 @@ void failure() {
   check(owners.add(c, q));
   check(*owners.begin() == &c && owners.still_runs(3, 42, 2));
   check(!owners.still_runs(2, 42, 2) && owners.still_runs(1, 42, 2));
+}
+
+void rejected_create(bool recreated) {
+  State s;
+  auto& c = s.open(1, 7);
+  const uint64_t id = (uint64_t{7} << 40) | 1;
+  auto watch = [&](uint64_t registration, uint64_t completed) {
+    if (!s.owners.add(c, Queue{{id}, completed, registration})) std::abort();
+  };
+
+  if (recreated) {
+    watch(1, 0);
+    c.queues.clear();  // destroyed while waiting for the create reply
+    s.owners.removed(c);
+    watch(2, 19);
+    if (s.owners.rejected(c, 1)) std::abort();  // late reply must not wake readers
+  } else {
+    watch(1, 19);
+    watch(2, 0);
+    if (!s.owners.rejected(c, 2)) std::abort();  // only the duplicate failed
+  }
+  s.check();
+  assert(c.queues.size() == 1 && c.queues.front().completed == 19);
+  assert(!s.owners.still_runs(7, id, 19) && s.owners.still_runs(7, id, 20));
 }
 
 void lifecycle() {
@@ -227,6 +252,8 @@ void bench(unsigned total, unsigned active) {
 
 int main(int argc, char** argv) {
   failure();
+  rejected_create(false);
+  rejected_create(true);
   lifecycle();
   if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
     for (unsigned total : {1u, 8u, 64u}) {

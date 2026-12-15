@@ -1677,14 +1677,7 @@ class Host {
         const uint32_t status = status_of(reply);
         if (status != RGFX_STATUS_OK) {
           std::lock_guard<std::mutex> hold(lock_);
-          // A concurrent destroy can remove this watch and reuse the ID before the reply.
-          // A refused duplicate must not remove an earlier watch either.
-          auto it = std::find_if(c.queues.begin(), c.queues.end(),
-                                 [&](const Queue& q) { return q.registration == registration; });
-          if (it != c.queues.end()) {
-            c.queues.erase(it);
-            queues_removed(c);
-          }
+          if (queue_owners_.rejected(c, registration)) queue_waiters_.removed();
         } else {
           perf_.apply_placement();
         }
