@@ -19,6 +19,7 @@ and a resolve used two Rust allocation requests (424 bytes) during
 Pass::check instead of three (1004 bytes). Readbacks matched at
 2x and 4x with zero through three interruptions.
 
+Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
  crates/metal2vulkan-runtime/src/pass.rs       | 31 ++++++++++---------
