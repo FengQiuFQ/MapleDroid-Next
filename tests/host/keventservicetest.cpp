@@ -43,16 +43,42 @@ void check(bool ok, const char* what) {
   }
 }
 
-int serve(uint64_t id, uint32_t thread, Event* changes, int count, Batch& batch) {
+int serve(uint64_t id, uint32_t thread, Event* changes, int count, Batch& batch, bool returning = false) {
   uint64_t left;
   return kevent::workloop_collect(id, reinterpret_cast<uint64_t>(changes), count,
-      reinterpret_cast<uint64_t>(batch.events), 0, 0, &left, false, thread);
+      reinterpret_cast<uint64_t>(batch.events), 0, 0, &left, returning, thread);
 }
 
 void interleave() {
   Batch other{};
   Event trigger{99, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
   check(serve(2, kOther, &trigger, 1, other) == 1 && other.events[0].id == 99, "other workloop");
+}
+
+void handoff() {
+  Batch batch{};
+  Event changes[] = {{69, -8, 1, 0x400, 0, 0, 0, 0, {}},
+                     {71, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}}};
+  check(serve(3, kSelf, changes, 1, batch) == 0, "register empty port");
+  changes[0].flags = 4;
+  // EV_ENABLE drops the lock to check the port before collection starts.
+  // Another worker takes this very queue and keeps it across the upcall.
+  on_peek = [] {
+    Batch other{};
+    Event first{70, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+    check(serve(3, kOther, &first, 1, other) == 1 && other.events[0].id == 70, "new servicer");
+  };
+  check(serve(3, kSelf, changes, 2, batch) == 0 && !on_peek, "respect servicer acquired during changes");
+  constexpr uint32_t rebound = 0x30b;
+  kevent::workloop_rebind_thread(3, kOther, rebound);
+  check(serve(3, kOther, nullptr, 0, batch) == 0, "old port cannot drain after rebind");
+  check(serve(3, rebound, nullptr, 0, batch, true) == 1 && batch.events[0].id == 71,
+        "rebound servicer drains pending work");
+  changes[0].flags = 2;
+  check(serve(3, rebound, changes, 1, batch, true) == 0, "empty return releases service");
+  check(serve(3, kSelf, changes + 1, 1, batch) == 1 && batch.events[0].id == 71,
+        "another worker can take the idle queue");
+  check(serve(3, kSelf, nullptr, 0, batch, true) == 0, "release final servicer");
 }
 
 void ownership(uint32_t owner, bool overlap, bool expected) {
@@ -168,6 +194,7 @@ int main() {
   ownership(kSelf, true, true);
   ownership(kOther, true, false);
   ownership(0, true, true);
+  handoff();
   workq();
   if (failures) return 1;
   puts("kevent: workloop ownership and workqueue rescan passed");
