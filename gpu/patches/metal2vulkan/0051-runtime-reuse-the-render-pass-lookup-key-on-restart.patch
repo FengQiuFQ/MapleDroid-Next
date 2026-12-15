@@ -21,6 +21,7 @@ case and an idempotent restart. A forced render pass fixture at
 per pass on the recording thread, with matching outputs through
 zero to three interruptions on two desktop devices.
 
+Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
  .../metal2vulkan-runtime/src/render_pass.rs   | 52 +++++++++++--------
