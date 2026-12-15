@@ -410,33 +410,34 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setaudit_addr: {
-      if (!a[0] || a[1] < 48) { *out = Sys::fail(d::EINVAL_); return true; }
-      const uint8_t* src = gp<uint8_t>(a[0]);
-      int32_t auid = -1, req_asid = 0;
-      uint32_t ms = 0, mf = 0;
-      uint64_t flags = 0;
-      memcpy(&auid, src + 0, 4);
-      memcpy(&ms, src + 4, 4);
-      memcpy(&mf, src + 8, 4);
-      memcpy(&req_asid, src + 36, 4);
-      memcpy(&flags, src + 40, 8);
+      uint8_t addr[48];  // auditinfo_addr_t
+      if (!a[0] || a[1] < sizeof addr) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (!copy_in(addr, a[0], sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t asid;
+      memcpy(&asid, addr + 36, 4);
+      const bool assign = asid == -1 /*AU_ASSIGN_ASID*/ || asid == 0 /*AU_DEFAUDITSID*/;
       auto* t = audit_table();
-      int32_t new_asid = 0;
       {
         shm::Hold h(t->lock);
-        if (req_asid == -1 /*AU_ASSIGN_ASID*/) new_asid = t->next_asid++;
-        else if (req_asid == 0) new_asid = proc::asid();
-        else new_asid = req_asid;
-        auto* s = audit_alloc_locked(t, new_asid);
+        if (assign) {
+          do { asid = t->next_asid++; } while (audit_find_locked(t, asid));
+        }
+        auto* s = audit_alloc_locked(t, asid);
         if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
-        s->auid = auid;
-        s->mask_s = ms;
-        s->mask_f = mf;
-        memcpy(s->termid, src + 12, 24);
-        s->flags = flags;
+        memcpy(&s->auid, addr + 0, 4);
+        memcpy(&s->mask_s, addr + 4, 4);
+        memcpy(&s->mask_f, addr + 8, 4);
+        memcpy(s->termid, addr + 12, 24);
+        memcpy(&s->flags, addr + 40, 8);
       }
-      proc::set_asid(new_asid);
-      *out = Sys::ok(0);
+      proc::set_asid(asid);
+      // XNU returns the allocated session to the caller after adopting it. launchd
+      // uses this ASID to pass the new session to the processes it spawns.
+      if (assign) {
+        memcpy(addr + 36, &asid, 4);
+        if (!copy_out(a[0], addr, sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
+      *out = Sys::ok();
       return true;
     }
     case B_identitysvc:
