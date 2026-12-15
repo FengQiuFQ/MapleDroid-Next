@@ -94,17 +94,27 @@ subscription identifier. IDPS shares the same-UID battery stream. The
 boot time or on disconnect. The lease dates an ownership check, not a radio
 measurement. A new callback is needed after expiration.
 
-The [Next guest service](../../guest/cellular/idroid-cellular.c) is demand
-started, independent of DNS and Apple's services. Only the entitled phone
-program reads net.idroid.cellular. A peer with dev.idroid.cellular.consume
-must subscribe again after interruption. While subscribed, it samples once a
-second and emits the initial snapshot, changes and withdrawals. A zero snapshot
-means unknown/withdrawn, not an absent SIM. A generation change retires the old
-binding first, including a same-RAT switch. These are snapshots, not every
-intervening edge. Run test_network_link.py, sensorstest and TestCellularJob.
-No shipped client holds the consume entitlement. Neither an XPC subscription
-nor a matching RAT establishes the mapping to an Apple data service. No
-CommCenter publisher, CT acknowledgement or native UI result is claimed.
+The [Next guest service](../../guest/cellular/idroid-cellular.c) starts on
+demand, independently of DNS and Apple services. Only its entitled phone
+binary reads net.idroid.cellular. The [native subscriber](../../guest/cellular/subscribe.c)
+and provider require each other's Next-only entitlement. The provider dates a
+full snapshot each second while watched. The client suppresses duplicates and
+retires the previous binding before a replacement, even on a same-RAT switch.
+An all-zero snapshot withdraws, not "no SIM". On interruption, malformed
+data or three seconds of silence, discard the session and resubscribe. Queued
+callbacks from the retired session are ignored. This is not a lossless event log.
+
+Build both programs with scripts/build-cellular.sh. In the matching phone
+bootstrap domain, explicitly start /usr/libexec/idroid-ctwatch --follow.
+There is no client launch job. Only a registered observation arms the
+[read-only CT observer](../../guest/cellular/idroid-ctwatch.m). Check for
+feed=withdrawn on ambiguity, feed=not-registered for an explicit negative
+and feed=lost on transport failure. Reconnect must deliver a fresh snapshot.
+CT callbacks invalidate reads; no service key is logged. ct=entry-unmapped
+means only that CT returned an entry for its own active key. It does not
+bind an Android subscription. No CommCenter publisher, Apple entitlement
+change or native UI result is claimed. Run test_network_link.py, sensorstest
+and TestCellularJob. Actual XPC admission and CT delivery still need a guest.
 
 The separate [test reader](../../guest/cellular/packet_service.h) samples Android's
 [PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())

@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <ctime>
 
-#include "../../guest/cellular/binding.h"
+#include "../../guest/cellular/subscription.h"
 #include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 
@@ -58,6 +58,35 @@ static sensors::Report report(double latitude, int64_t at) {
   return r;
 }
 
+static void test_subscription() {
+  IDroidSubscription sub{};
+  IDroidCellularLine events[2]{}, line{7, IDROID_PS_REGISTERED, IDROID_RAT_LTE};
+  auto receive = [&](uint64_t sent, uint64_t now) {
+    return idroid_receive_line(&sub, &line, sizeof line, sent, now, events);
+  };
+  sub.opened = 1;
+  check(receive(3000000001ULL, 3000000001ULL) < 0 && !sub.sampled,
+        "a late first response cannot revive a timed-out session");
+  check(receive(1, 1) == 1 && receive(2, 2) == 0 && sub.sampled == 2,
+        "a stable subscriber sees a single event but renews liveness");
+  check(receive(2, 3) < 0 && receive(4, 3) < 0 && receive(3, 3000000003ULL) < 0 && sub.sampled == 2,
+        "replay, future and late packets cannot renew");
+  check(receive(3000000002ULL, 3000000002ULL) < 0 && !idroid_line_fresh(sub.sampled, 3000000002ULL),
+        "three seconds of silence requires a new connection even on a fresh arrival");
+  sub = {};
+  sub.opened = 4;
+  check(receive(3, 4) < 0 && !sub.sampled, "pre-connect sample rejected");
+  check(receive(4, 4) == 1 && events[0].generation == 7, "reconnect re-delivers unchanged line");
+  ++line.generation;
+  check(receive(5, 5) == 2 && !events[0].generation && events[1].generation == 8,
+        "same-RAT subscription switch revokes first");
+  line.registration = IDROID_PS_UNREGISTERED;
+  check(receive(6, 6) < 0 && idroid_receive_line(&sub, &line, sizeof line - 1, 6, 6, events) < 0,
+        "bad or truncated record retires transport");
+  line = {};
+  check(receive(7, 7) == 1 && !events[0].generation && receive(8, 8) == 0, "withdrawal is not an error");
+}
+
 static void test_line() {
   IDroidLineWatch watch{};
   IDroidCellularLine line{}, events[2]{};
@@ -102,6 +131,7 @@ int main() {
   shm::init();
   sensors::init();
   test_line();
+  test_subscription();
   sensors::Fix f;
   uint32_t generation = 0;
   int64_t age = 0;
