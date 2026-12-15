@@ -96,6 +96,7 @@
 
 #include "control_message.hpp"
 #include "control_wait.hpp"
+#include "queue_owners.hpp"
 #include "display_events.hpp"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
@@ -990,7 +991,7 @@ class Host {
       take_display_ring();
       {
         std::lock_guard<std::mutex> hold(lock_);
-        for (auto& [id, c] : clients_) {
+        for (Client* c : queue_owners_.clients()) {
           bool client_woke = false;
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
@@ -1285,7 +1286,7 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
-      if (!queues.empty()) queue_waiters_.removed();
+      if (!queues.empty()) queues_removed(c);
       had = c.has_context;
     }
     if (!had) return;
@@ -1365,6 +1366,13 @@ class Host {
 
   // ---- a client's calls ----------------------------------------------------------------------
 
+  // After erasing one or more queues, under lock_. Unlink the last one
+  // before a closing client can leave clients_.
+  void queues_removed(Client& c) {
+    queue_owners_.removed(c);
+    queue_waiters_.removed();
+  }
+
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
   // queues (the kext's destroyQueueIfTracked).
   bool destroy_queue_if_tracked(Client& c, uint64_t obj_id) {
@@ -1374,7 +1382,7 @@ class Host {
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
       c.queues.erase(it);
-      queue_waiters_.removed();
+      queues_removed(c);
     }
     RgfxObjectDestroy destroy = {};
     destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1576,7 +1584,7 @@ class Host {
           });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
-            queue_waiters_.removed();
+            queues_removed(c);
           }
         }
         // Given out again once the device has answered its release OK.
@@ -1635,6 +1643,7 @@ class Host {
           q.create = open;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
           c.queues.push_back(q);
+          queue_owners_.added(c);
         }
         std::vector<uint8_t> reply;
         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
@@ -1645,7 +1654,7 @@ class Host {
                                  [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
           if (it != c.queues.end()) {
             c.queues.erase(it);
-            queue_waiters_.removed();
+            queues_removed(c);
           }
         } else {
           perf_.apply_placement();
@@ -2579,13 +2588,7 @@ class Host {
   // is gone.
   bool still_runs(uint64_t queue, uint64_t seqno) {
     // QueueCreate admits only IDs in the owning context's range.
-    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
-    for (auto& [id, c] : clients_) {
-      if (c->context != context) continue;
-      for (const Queue& q : c->queues)
-        if (q.create.obj_id == queue) return q.completed < seqno;
-    }
-    return false;
+    return queue_owners_.still_runs(queue >> RGFX_CONTEXT_OBJ_ID_SHIFT, queue, seqno);
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
@@ -3249,6 +3252,7 @@ class Host {
   static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
+  QueueOwners<Client> queue_owners_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
