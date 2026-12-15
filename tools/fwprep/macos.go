@@ -1888,6 +1888,22 @@ func prepareMacOSData(root string) error {
 	}
 	_ = os.Chmod(dockPlist, 0o600)
 
+	// Reduce Transparency, as Accessibility > Display writes it. WindowServer's blurs behind
+	// the menu bar, the Dock, sidebars and menus cost it several render passes each through
+	// metal2vulkan: on a Galaxy Z Fold 7 (Adreno 830) turning it on brought the swap-to-picture
+	// median from 20-40 ms to 3-6 ms and the frames shown from 12-30 to 40-50 a second. Only
+	// a new user's default: System Settings turns it off again.
+	for name, v := range map[string]map[string]any{
+		"com.apple.universalaccess.plist": {"reduceTransparency": true},
+		"com.apple.Accessibility.plist":   {"EnhancedBackgroundContrastEnabled": 1},
+	} {
+		p := filepath.Join(prefsDir, name)
+		if err := writePlistIfMissing(p, v); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, 0o600)
+	}
+
 	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
 	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
 		"MenuBarQFA": map[string]any{"Enabled": false},
