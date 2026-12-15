@@ -473,7 +473,7 @@ static void ipv4_metadata() {
     return !call(B_getsockopt, {fd, 0, opt, G(kData), G(kLen)}).err &&
            *P<uint32_t>(kLen) == 4 && *P<int>(kData) == on;
   };
-  auto receive = [&](bool dst, bool iface, uint32_t room = 48, uint32_t flags = 0) {
+  auto receive = [&](bool dst, bool iface, uint32_t room = 48, bool tos = false) {
     struct Header {  // Darwin arm64 msghdr
       uint64_t name;
       uint32_t name_len;
@@ -485,29 +485,38 @@ static void ipv4_metadata() {
     auto& msg = *P<Header>(kAddr);
     *P<iovec>(kPeer) = {gmem + kLen, 1};
     msg = {0, 0, P<iovec>(kPeer), 1, G(kData), room, 0};
-    memset(gmem + kData, 0xa5, 49);
+    memset(gmem + kData, 0xa5, 65);
     if (sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(&addr), size) != 1) return false;
     auto result = call(B_recvmsg, {fd, G(kAddr), 0x80});  // MSG_DONTWAIT
     if (result.err || result.v0 != 1 || gmem[kLen] != 'x' || gmem[kData + room] != 0xa5) return false;
-    if (msg.flags != flags || msg.control_len != (dst ? 16u : 0u) + (iface ? 32u : 0u)) return false;
-    for (uint32_t at = 0; at < msg.control_len;) {
-      auto* c = P<uint32_t>(kData + at);
-      auto* p = gmem + kData + at + 12;
-      if (c[1] != 0 || c[0] > msg.control_len - at) return false;
-      if (dst && c[2] == 7 && c[0] == 16 && !memcmp(p, &addr.sin_addr, 4)) dst = false;
-      else if (iface && c[2] == 20 && c[0] == 32 && p[0] == 20 && p[1] == 18 && p[2] == 1 &&
-               !p[3] && p[4] == 0x18 && p[5] == 3 && !memcmp(p + 8, "lo0", 3)) iface = false;
-      else return false;
-      at += c[0];
-    }
-    return !dst && !iface;
+    // Check the exact guest order, including a short final record. A small
+    // TOS record must not displace the larger interface record.
+    const uint32_t dest[] = {16, IPPROTO_IP, 7, addr.sin_addr.s_addr};
+    const uint32_t header[] = {32, IPPROTO_IP, 20};
+    const uint8_t link[20] = {20, 18, 1, 0, 0x18, 3, 0, 0, 'l', 'o', '0'};
+    const uint32_t mark[] = {13, IPPROTO_IP, 27, 0x2a};
+    uint8_t expected[64];
+    uint32_t n = 0;
+    auto add = [&](const auto& part) {
+      memcpy(expected + n, part, sizeof part);
+      n += sizeof part;
+    };
+    if (dst) add(dest);
+    if (iface) { add(header); add(link); }
+    if (tos) add(mark);
+    return msg.flags == (n > room ? 0x20u : 0u) && msg.control_len == std::min(n, room) &&
+           !memcmp(gmem + kData, expected, msg.control_len);
   };
   check("IPv4 metadata opt-in", receive(false, false));
   check("IP_RECVIF", enable(20, 1) && receive(false, true, 32));
-  check("IP_RECVDSTADDR and IP_RECVIF", enable(7, 1) && receive(true, true));
-  constexpr uint32_t ctrunc = 0x20;  // Darwin MSG_CTRUNC
-  check("IPv4 destination still fits", receive(true, false, 16, ctrunc));
-  check("IPv4 metadata truncated", receive(false, false, 15, ctrunc) && receive(false, false, 0, ctrunc));
+  bool dst = enable(7, 1);
+  check("IP_RECVDSTADDR and IP_RECVIF", dst && receive(true, true));
+  check("IPv4 destination still fits", receive(true, true, 16));
+  check("IPv4 metadata truncated", receive(dst, true, 15) && receive(dst, true, 0));
+  check("IPv4 metadata order with TOS", enable(27, 1) && enable(3, 0x2a) && receive(dst, true, 64, true));
+  check("IPv4 short prefix with TOS", receive(dst, true, 7, true) && receive(dst, true, 16, true) &&
+        receive(dst, true, 31, true) && receive(dst, true, 45, true));
+  check("IPv4 TOS off", enable(27, 0) && receive(dst, true));
   check("IP_RECVDSTADDR alone", enable(20, 0) && receive(true, false, 16));
   check("IPv4 metadata off", enable(7, 0) && receive(false, false));
   check("IPv4 metadata requires int", call(B_setsockopt, {fd, 0, 7, G(kData), 1}).err == darwin::EINVAL_ &&
@@ -635,6 +644,39 @@ int main() {
     check("recvmsg_x partial batch of 2/3",
           r.err == 0 && r.v0 == 2 && rmsg[0].datalen == 5 && rmsg[1].datalen == 6 &&
           memcmp(gmem + 4608, "hello", 5) == 0 && memcmp(gmem + 4624, "world!", 6) == 0);
+
+    // A per-packet TOS (including ECN) must not reject the first UDP send or
+    // carry over to the second packet. Darwin sends an int but receives one byte.
+    uint64_t udp = static_cast<uint64_t>(u);
+    constexpr int recv_tos = 27, tos = 3;
+    *P<int>(kData) = 1;
+    check("IP_RECVTOS enabled", !call(B_setsockopt, {udp, IPPROTO_IP, recv_tos, G(kData), 4}).err);
+    const uint32_t mark[] = {16, IPPROTO_IP, tos, 0x12a};
+    memcpy(gmem + 5104, mark, sizeof mark);
+    smsg[0].control = G(5104);
+    smsg[0].control_len = sizeof mark;
+    r = call(B_sendmsg_x, {udp, G(4400), 2, 0});
+    check("IP_TOS per-packet batch sent", !r.err && r.v0 == 2);
+    memset(gmem + 4608, 0, 32);
+    memset(gmem + 5120, 0xa5, 33);
+    for (int i = 0; i < 2; ++i) {
+      rmsg[i].control = G(5120 + i * 16);
+      rmsg[i].control_len = 16;
+    }
+    r = call(B_recvmsg_x, {udp, G(4864), 2, 0x80});  // MSG_DONTWAIT even if send failed
+    const uint32_t expected[] = {13, IPPROTO_IP, recv_tos, 0x2a, 13, IPPROTO_IP, recv_tos, 0};
+    check("IP_RECVTOS both packets delivered", !r.err && r.v0 == 2 &&
+          !memcmp(gmem + 4608, "hello", 5) && !memcmp(gmem + 4624, "world!", 6) &&
+          !rmsg[0].flags && !rmsg[1].flags && rmsg[0].control_len == 16 && rmsg[1].control_len == 16 &&
+          !memcmp(gmem + 5120, expected, sizeof expected) && gmem[5152] == 0xa5);
+    memset(gmem + 5120, 0xa5, 16);
+    rmsg[0].control_len = 13;
+    check("IP_RECVTOS short padding", !call(B_sendmsg, {udp, G(4400), 0}).err &&
+          !call(B_recvmsg, {udp, G(4864), 0x80}).err && rmsg[0].flags == 0x20 &&
+          rmsg[0].control_len == 13 && !memcmp(gmem + 5120, expected, 13) && gmem[5133] == 0xa5);
+    *P<uint32_t>(5104) = 15;
+    check("IP_TOS short int rejected", call(B_sendmsg, {udp, G(4400), 0}).err == darwin::EINVAL_ &&
+          !readable(u));
     close(u);
   }
 

@@ -1030,20 +1030,20 @@ int message_flags(uint32_t flags) {
 
 // Control messages: Darwin's header is 32-bit length, level, type (data at 12, each
 // message 4-byte aligned); Linux's has a size_t length (data at 16, 8-byte aligned).
-// Descriptor passing works both ways; IPv4 packet metadata is receive-only.
+// Descriptor passing and IPv4 TOS work both ways; destination and interface are receive-only.
 constexpr int kDarwinSolSocket = 0xffff;
-constexpr int kIpRecvDstAddr = 7, kIpRecvIf = 20;  // Darwin netinet/in.h
+constexpr int kIpTos = 3, kIpRecvDstAddr = 7, kIpRecvIf = 20, kIpRecvTos = 27;  // Darwin netinet/in.h
 constexpr uint32_t kDarwinCmsgHeader = 12;
 constexpr uint32_t kMaxPassedFds = 253;  // Linux's SCM_MAX_FD
 constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3) & ~3u; }
 
 // The guest's control messages as Linux's, into `out` (room for kMaxPassedFds). Returns
 // 0 or a Darwin errno.
-int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
+int control_to_host(int fd, uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
   const uint8_t* p = gp<uint8_t>(addr);
   std::vector<int> fds;
-  fds.reserve(kMaxPassedFds);
+  int tos = -1;
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
     uint32_t clen;
     int32_t level, type;
@@ -1051,7 +1051,20 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     memcpy(&level, p + at + 4, 4);
     memcpy(&type, p + at + 8, 4);
     if (clen < kDarwinCmsgHeader || clen > len - at) return d::EINVAL_;
-    if (level != kDarwinSolSocket || type != SCM_RIGHTS) return d::ENOTSUP_;
+    if (level == IPPROTO_IP && type == kIpTos) {
+      // Darwin uses the low byte of the first int. Keep it local to this
+      // datagram: a socket-wide setsockopt would also mark other sends.
+      if (at && tos < 0) return d::ENOTSUP_;  // not mixed with SCM_RIGHTS
+      if (clen != kDarwinCmsgHeader + sizeof(int)) return d::EINVAL_;
+      if (tos < 0) {
+        memcpy(&tos, p + at + kDarwinCmsgHeader, sizeof tos);
+        tos &= 0xff;
+      }
+      at += clen;
+      continue;
+    }
+    if (level != kDarwinSolSocket || type != SCM_RIGHTS || tos >= 0) return d::ENOTSUP_;
+    fds.reserve(kMaxPassedFds);
     uint32_t count = (clen - kDarwinCmsgHeader) / 4;
     if (count > kMaxPassedFds - fds.size()) return d::EINVAL_;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1062,13 +1075,15 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     }
     at += darwin_cmsg_align(clen);
   }
-  if (fds.empty()) return 0;
-  out.assign(CMSG_SPACE(fds.size() * sizeof(int)), 0);
+  if (tos >= 0 && !inet_udp(fd)) return d::ENOTSUP_;
+  if (tos < 0 && fds.empty()) return 0;
+  size_t size = tos >= 0 ? sizeof tos : fds.size() * sizeof(int);
+  out.assign(CMSG_SPACE(size), 0);
   auto* c = reinterpret_cast<cmsghdr*>(out.data());
-  c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
-  c->cmsg_level = SOL_SOCKET;
-  c->cmsg_type = SCM_RIGHTS;
-  memcpy(CMSG_DATA(c), fds.data(), fds.size() * sizeof(int));
+  c->cmsg_len = CMSG_LEN(size);
+  c->cmsg_level = tos >= 0 ? IPPROTO_IP : SOL_SOCKET;
+  c->cmsg_type = tos >= 0 ? IP_TOS : SCM_RIGHTS;
+  memcpy(CMSG_DATA(c), tos >= 0 ? &tos : fds.data(), size);
   return 0;
 }
 
@@ -1076,20 +1091,19 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 // that do not fit are closed and the message marked truncated. Returns the bytes written.
 uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
-  auto ipv4 = [&](int type, const void* data, uint32_t size) {
-    uint32_t len = kDarwinCmsgHeader + size;
-    if (len > room - at) { *truncated = true; return; }
-    const uint32_t header[] = {len, IPPROTO_IP, static_cast<uint32_t>(type)};
-    memcpy(dst + at, header, sizeof header);
-    memcpy(dst + at + sizeof header, data, size);
-    at += len;  // both payloads are multiples of four
-  };
+  // Linux may deliver IP_PKTINFO and IP_TOS before IP_ORIGDSTADDR.
+  // Save the IPv4 fields so the guest always sees XNU's ip_savecontrol order.
+  sockaddr_in addr{};
+  uint8_t link[20]{};
+  int tos = -1;
   for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS && c->cmsg_len == CMSG_LEN(1)) {
+      tos = *CMSG_DATA(c);
+      continue;
+    }
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_ORIGDSTADDR &&
         c->cmsg_len == CMSG_LEN(sizeof(sockaddr_in))) {
-      sockaddr_in addr;
       memcpy(&addr, CMSG_DATA(c), sizeof addr);
-      if (addr.sin_family == AF_INET) ipv4(kIpRecvDstAddr, &addr.sin_addr, sizeof addr.sin_addr);
       continue;
     }
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
@@ -1108,11 +1122,12 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
       }
       // Darwin net/if_dl.h: sockaddr_dl, AF_LINK, name only. Use the
       // guest indices and types from net_rt_iflist, not Linux's ifindex.
-      uint8_t link[20] = {20, 18, 0, 0, 0, 3};
+      link[0] = sizeof link;
+      link[1] = 18;
       link[2] = loop ? 1 : kInterfaceIndex;
       link[4] = loop ? 0x18 : 0x06;
+      link[5] = 3;
       memcpy(link + 8, loop ? "lo0" : "en0", 3);
-      ipv4(kIpRecvIf, link, sizeof link);
       continue;
     }
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -1131,6 +1146,28 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
     memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
     for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
     at = std::min(room, darwin_cmsg_align(clen) + at);
+  }
+  // Copy a prefix, never skip a larger record to fit a later one. Descriptors
+  // above still require whole slots and must be closed if they don't fit.
+  auto append = [&](const void* data, uint32_t size) {
+    uint32_t n = std::min(room - at, size);
+    if (n < size) *truncated = true;
+    memcpy(dst + at, data, n);
+    at += n;
+  };
+  if (addr.sin_family == AF_INET) {
+    const uint32_t dest[] = {16, IPPROTO_IP, kIpRecvDstAddr, addr.sin_addr.s_addr};
+    append(dest, sizeof dest);
+  }
+  if (link[0]) {
+    const uint32_t header[] = {kDarwinCmsgHeader + sizeof link, IPPROTO_IP, kIpRecvIf};
+    append(header, sizeof header);
+    append(link, sizeof link);
+  }
+  if (tos >= 0) {
+    // One byte on receive, with three zero pad bytes outside cmsg_len.
+    const uint32_t mark[] = {kDarwinCmsgHeader + 1, IPPROTO_IP, kIpRecvTos, static_cast<uint32_t>(tos)};
+    append(mark, sizeof mark);
   }
   return at;
 }
@@ -1189,7 +1226,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       return net_ctl_write(fd, flat.data(), flat.size());
     }
     if (h.control && h.control_len) {
-      if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
+      if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
@@ -1205,10 +1242,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (control_room) {
     if (!vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
     uint32_t fds = std::min(kMaxPassedFds, control_room / 4);
-    // Linux may put IP_PKTINFO first. Read both records before deciding
-    // what fits: 16 guest bytes can still hold the destination alone.
+    // Collect the enabled IPv4 records before deciding what fits in
+    // the guest's smaller, differently aligned control buffer.
     size_t space = CMSG_SPACE(fds * sizeof(int));
-    const size_t ipv4 = CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(sockaddr_in));
+    const size_t ipv4 = CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(sockaddr_in)) + CMSG_SPACE(1);
     if (space < ipv4 && inet_udp(fd)) space = ipv4;
     control.assign(space, 0);
     msg.msg_control = control.data();
@@ -1624,10 +1661,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         break;
       default: known = false; break;
     }
-  } else if (level == IPPROTO_IP && (opt == kIpRecvDstAddr || opt == kIpRecvIf) && inet_udp(fd)) {
-    // Separate Linux options keep both flags independent across dup and fork.
+  } else if (level == IPPROTO_IP &&
+             (opt == kIpRecvDstAddr || opt == kIpRecvIf || opt == kIpRecvTos) && inet_udp(fd)) {
+    // Separate Linux options keep the flags independent across dup and fork.
     if (!get && a[4] != sizeof(int)) return Sys::fail(d::EINVAL_);
-    opt = opt == kIpRecvDstAddr ? IP_RECVORIGDSTADDR : IP_PKTINFO;
+    opt = opt == kIpRecvDstAddr ? IP_RECVORIGDSTADDR : opt == kIpRecvIf ? IP_PKTINFO : IP_RECVTOS;
   } else if (level == IPPROTO_IP && opt >= 9 && opt <= 13) {
     // Darwin netinet/in.h. Pass only address-based requests, never Linux's
     // extended ip_mreqn with a host interface index.
@@ -1643,7 +1681,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     opt = multicast[opt - 9];
   } else if (level == IPPROTO_IP) {
     switch (opt) {
-      case 3: opt = IP_TOS; break;
+      case kIpTos: opt = IP_TOS; break;
       case 4: opt = IP_TTL; break;
       case 25: case 28:  // IP_BOUND_IF (one interface), IP_DONTFRAG
         if (!get) return Sys::ok();
