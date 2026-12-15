@@ -178,8 +178,12 @@ struct Task {
   bool ever_used;               // slot has been allocated at least once
 };
 
-// Registry entries that have one port each (an iPhone's registry has a few thousand).
-constexpr uint32_t kMaxIoObjects = 8192;
+// Registry entries that have one port each. A node id is an index into the registry, and
+// the table is the port table's size: a registry with more entries than the port space
+// could ever give ports is not one this kernel can serve anyway. Every entry must be
+// here, not just the first few thousand: an entry past the table gets a new port at
+// every lookup, which is the leak of #1524 over again.
+constexpr uint32_t kMaxIoObjects = kMaxPorts;
 
 struct Ipc {
   shm::Lock lock;

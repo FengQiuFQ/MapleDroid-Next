@@ -249,6 +249,15 @@ int main() {
     for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
     check(same, "100000 lookups without a release: still the one name");
   }
+  // A node past the fixed table the entry ports were once kept in (8192): it is one port too.
+  {
+    uint32_t a = ipc::io_object_port(40000), b = ipc::io_object_port(40000);
+    uint64_t node = 0;
+    check(a && a == b, "a registry entry past 8192: one name too");
+    check(ipc::kobject_of(b, &node) == mig::Kobj::kIoObject && node == 40000, "and it is the entry");
+    ipc::port_deallocate(a);
+    ipc::port_deallocate(b);
+  }
 
   // A watcher wins the race with failed-spawn cleanup. The parent then
   // attempts to tear down the same slot after another child has taken it.
