@@ -100,7 +100,9 @@ struct Kq {
   int fd;  // one live descriptor for signal_kq; dup shares the same eventfd
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
-  uint32_t active_refs;  // active fd_closed()/kevent() calls holding this kq index
+  uint32_t active_refs;  // calls and pending replacements holding this kq index
+  uint32_t replacements;  // any alias may become the signaling fd during a replacement
+  uint64_t deferred_signals;
   uint16_t knote_head;   // 1-based head of knotes attached to this Kq (0 = empty)
   uint64_t wl_id;    // workloops: the dynamic kqueue id (libdispatch's wlh)
   bool servicing;    // a workloop thread owns it
@@ -350,13 +352,19 @@ void activate(int i) {
   }
 }
 
+void notify_fd(Kq& q, uint64_t count) {
+  if (q.fd >= 0) { ssize_t r = write(q.fd, &count, sizeof count); (void)r; }
+}
+
 void signal_kq(int kq) {
   Kq& q = g_kqs[kq];
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  uint64_t one = 1;
-  if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
+  // A host dup may have succeeded before the new alias is published.
+  // Only defer the eventfd write, not the kevent waiter wake above.
+  if (q.replacements) ++q.deferred_signals;
+  else notify_fd(q, 1);
 }
 
 void port_ready_locked(uint64_t cookie) {
@@ -1755,9 +1763,30 @@ FdChange::FdChange(int from, int to, bool drain) : from_(from), to_(to) {
   next_ = g_fd_inflight;
   g_fd_inflight = this;
   g_fd_change.unlock();
+  if (from >= 0 && from != to && (to >= kSockBits || ever_tracked_fd(to))) {
+    KevHold h;
+    replacing_queue_ = kq_from_fd(to);
+    if (replacing_queue_ >= 0) {
+      Kq& q = g_kqs[replacing_queue_];
+      ++q.active_refs;
+      ++q.replacements;
+    }
+  }
 }
 
 FdChange::~FdChange() {
+  if (replacing_queue_ >= 0) {
+    KevHold h;
+    Kq& q = g_kqs[replacing_queue_];
+    // On failure the original fd is still live. On success use a surviving
+    // alias, or discard the count if the last descriptor was replaced.
+    if (--q.replacements == 0 && q.deferred_signals) {
+      notify_fd(q, q.deferred_signals);
+      q.deferred_signals = 0;
+    }
+    --q.active_refs;
+    try_reclaim_closed_kq(replacing_queue_);
+  }
   if (to_ >= 0) {
     g_fd_change.lock();
     auto** p = &g_fd_inflight;
@@ -1942,6 +1971,8 @@ void reset_after_fork(bool forked) {
     q.fd = -1;
     q.knote_head = 0;
     q.active_refs = 0;
+    q.replacements = 0;
+    q.deferred_signals = 0;
     q.waiters.store(0, std::memory_order_relaxed);
     q.wl_id = 0;
     q.servicing = false;
@@ -1983,6 +2014,7 @@ bool is_kqueue(int fd) {
 }
 
 trap::Sys kqueue_create() {
+  Hold admission(g_fd_change);  // Publish the new eventfd before a fork can snapshot it.
   KevHold h;
   start_threads();
   for (int pass = 0; pass < 2; ++pass) {

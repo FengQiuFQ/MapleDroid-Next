@@ -36,6 +36,7 @@ class FdChange {
 
  private:
   int from_, to_;
+  int replacing_queue_ = -1;
   bool source_open_ = false;
   FdChange* next_;
 };

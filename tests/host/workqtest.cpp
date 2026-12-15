@@ -370,6 +370,44 @@ bool test_repeated_drop_bounded_ports() {
   return true;
 }
 
+// Trigger a notification between the host replacement and publication of
+// the new alias. The pipe must stay empty; the surviving eventfd must wake.
+bool test_kqueue_replacement() {
+  using namespace idroid;
+  auto kr = kevent::kqueue_create();
+  int p[2];
+  if (kr.err || pipe(p)) return false;
+  int target = static_cast<int>(kr.v0), alias = dup(target);
+  if (alias < 0) return false;
+  kevent::fd_duplicated(target, alias);
+  trap::Ctx ctx{};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    {
+      kevent::FdChange change(p[1], target);
+      if (kevent::fd_closed(target, /*replacing=*/true)) return false;
+      // First force a failure with invalid flags, then replace successfully.
+      if (!attempt) {
+        if (dup3(p[1], target, -1) >= 0) return false;
+      } else if (dup2(p[1], target) != target) return false;
+      Event trigger{uint64_t(42 + attempt), -10, 1, 0, 0, 0x01000000, 0, 0, {}};
+      uint64_t args[8] = {uint64_t(alias), reinterpret_cast<uint64_t>(&trigger), 1};
+      if (kevent::kevent(ctx, 374, args).err) return false;
+      if (attempt) kevent::fd_duplicated(p[1], target);
+    }
+    pollfd leak{p[0], POLLIN, 0};
+    uint64_t count;
+    if (poll(&leak, 1, 0) != 0 || read(alias, &count, sizeof count) != sizeof count || !count)
+      return false;
+    if (kevent::is_kqueue(target) != (attempt == 0)) return false;
+  }
+  kevent::fd_closed(alias);
+  close(alias);
+  close(target);
+  close(p[0]);
+  close(p[1]);
+  return true;
+}
+
 bool test_kqueue_close_reclaims_slots_and_knotes() {
   using namespace idroid;
   int pfd[2] = {-1, -1};
@@ -669,6 +707,7 @@ int main() {
   if (!run_in_fork(test_worker_reminted_port)) return 1;
   if (!run_in_fork(test_workloop_servicer_rebind)) return 1;
   if (!run_in_fork(test_repeated_drop_bounded_ports)) return 1;
+  if (!run_in_fork(test_kqueue_replacement)) return 1;
   if (!run_in_fork(test_kqueue_close_reclaims_slots_and_knotes)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 16, 8};
   if (!delivered(1)) return 1;
