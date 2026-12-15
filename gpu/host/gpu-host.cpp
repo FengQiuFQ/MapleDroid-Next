@@ -2853,11 +2853,13 @@ class Host {
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       SurfaceBlock& b = it->second;
       const uint32_t surface = it->first;
-      if (b.making || b.releasing || !b.holds.empty()) {
+      if (b.making || !b.holds.empty()) {
         ++it;
         continue;
       }
-      if (b.syncing) {  // (a CPU lock makes the pages current: after it)
+      // A release posted before this close may still come back refused.
+      // Recheck after its reply or a CPU sync: the block may be gone or held again.
+      if (b.releasing || b.syncing) {
         surface_changed_.wait(hold);
         it = surfaces_.lower_bound(surface);
         continue;
