@@ -7,6 +7,8 @@
 #   scripts/test-host.sh [build]    build: only builds (for another machine to run)
 set -e
 cd "$(dirname "$0")/.."
+# The shell tools test needs no cross build: it runs here, on the host.
+sh tests/host/triagelogtest.sh
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
