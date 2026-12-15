@@ -46,6 +46,7 @@ jobs:
       - name: Verify translations and frame metrics
         run: |
           python3 -B scripts/check-translations.py
+          python3 -B tests/android/test_panel_draw_lock.py
           python3 -B -m unittest discover -s docs/maple-next/cadence
           python3 -B -m unittest discover -s gpu/perf
       - name: Check GPU queue and surface synchronization
