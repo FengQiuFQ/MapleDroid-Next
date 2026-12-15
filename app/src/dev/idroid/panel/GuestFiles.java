@@ -227,7 +227,7 @@ final class GuestFiles {
     static int copy(Context c, String prefix, File to) {
         try {
             return BundleAssets.install(
-                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
+                    c.getFilesDir(), new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;

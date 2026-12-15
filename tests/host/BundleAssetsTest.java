@@ -97,10 +97,18 @@ public final class BundleAssetsTest {
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(apk))) {
             addEntry(zip, "assets/gpu/binary", data);
         }
-        check(BundleAssets.install(apk, "assets/gpu/", dir, false) == 1);
+        check(BundleAssets.install(tmp.toFile(), apk, "assets/gpu/", dir, false) == 1);
+        // A killed writer left a full slot. Even when the target already
+        // matches, reclaim just the private slot, never arbitrary guest files.
+        Path staged = tmp.resolve(".bundle-install.new");
+        Path unrelated = Files.write(dir.toPath().resolve(".bundle-123.new"), MACHO_64);
+        Files.write(staged, data);
+        BundleAssets.install(tmp.toFile(), apk, "assets/gpu/", dir, false);
+        check(!Files.exists(staged) && Arrays.equals(MACHO_64, Files.readAllBytes(unrelated)));
+        Files.delete(unrelated);
         Path previous = Files.createLink(tmp.resolve("previous"), bin);
         chmod(bin.toFile(), EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-        BundleAssets.install(apk, "assets/gpu/", dir, false);
+        BundleAssets.install(tmp.toFile(), apk, "assets/gpu/", dir, false);
         check(Files.isSameFile(bin, previous) && perms(bin.toFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
         byte[] stale = data.clone();
         stale[stale.length - 1] ^= 1;
@@ -113,24 +121,24 @@ public final class BundleAssetsTest {
         bad.putInt(central + ZipEntry.CENLEN, data.length + 1);
         File broken = Files.write(tmp.resolve("short.apk"), bad.array()).toFile();
         try {
-            BundleAssets.install(broken, "assets/gpu/", dir, false);
+            BundleAssets.install(tmp.toFile(), broken, "assets/gpu/", dir, false);
             throw new AssertionError();
         } catch (IOException expected) {
             check("wrong bundle entry size".equals(expected.getMessage()));
             check(Files.isSameFile(bin, previous) && Arrays.equals(stale, Files.readAllBytes(bin)));
-            check(Arrays.equals(dir.list(), new String[]{"binary"}));
+            check(!Files.exists(staged) && Arrays.equals(dir.list(), new String[]{"binary"}));
         }
 
         try {
-            BundleAssets.install(apk, "assets/gpu/", dir, false, (f, mode) -> {
+            BundleAssets.install(tmp.toFile(), apk, "assets/gpu/", dir, false, (f, mode) -> {
                 if (f.isFile()) throw new IOException("chmod");
             });
             throw new AssertionError();
         } catch (IOException expected) {
             check("chmod".equals(expected.getMessage()) && Arrays.equals(stale, Files.readAllBytes(bin)));
-            check(Arrays.equals(dir.list(), new String[]{"binary"}));
+            check(!Files.exists(staged) && Arrays.equals(dir.list(), new String[]{"binary"}));
         }
-        BundleAssets.install(apk, "assets/gpu/", dir, false);
+        BundleAssets.install(tmp.toFile(), apk, "assets/gpu/", dir, false);
         check(!Files.isSameFile(bin, previous) && Arrays.equals(stale, Files.readAllBytes(previous)));
         check(Arrays.equals(data, Files.readAllBytes(bin)) && perms(bin.toFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
     }
@@ -168,7 +176,7 @@ public final class BundleAssetsTest {
 
             // 1. Fresh iOS bundle install: dirs 0755-accessible, plist readable, Mach-O readable+exec.
             File iosBundle = tmp.resolve("ios/System/Library/Extensions/reims-graphics.bundle").toFile();
-            check(BundleAssets.install(apk, "assets/reims-graphics.bundle/", iosBundle, false) == 2);
+            check(BundleAssets.install(tmp.toFile(), apk, "assets/reims-graphics.bundle/", iosBundle, false) == 2);
             check(!tmp.resolve("ios/System/Library/escape.txt").toFile().exists());
             check(perms(iosBundle).contains(PosixFilePermission.OTHERS_READ));
             check(perms(iosBundle).contains(PosixFilePermission.OTHERS_EXECUTE));
@@ -187,7 +195,7 @@ public final class BundleAssetsTest {
             chmod(iosPlist, file0600);
             chmod(iosBin, file0600);
             chmod(iosBundle, dir0700);
-            check(BundleAssets.install(apk, "assets/reims-graphics.bundle/", iosBundle, false) == 2);
+            check(BundleAssets.install(tmp.toFile(), apk, "assets/reims-graphics.bundle/", iosBundle, false) == 2);
             check(perms(iosBundle).contains(PosixFilePermission.OTHERS_READ));
             check(perms(iosBundle).contains(PosixFilePermission.OTHERS_EXECUTE));
             check(perms(iosPlist).contains(PosixFilePermission.OTHERS_READ));
@@ -196,7 +204,7 @@ public final class BundleAssetsTest {
 
             // 3. macOS bundle layout with nested Contents/MacOS directory.
             File macBundle = tmp.resolve("mac/System/Library/Extensions/reims-graphics.bundle").toFile();
-            check(BundleAssets.install(apk, "assets/reims-graphics-macos.bundle/", macBundle, false) == 2);
+            check(BundleAssets.install(tmp.toFile(), apk, "assets/reims-graphics-macos.bundle/", macBundle, false) == 2);
             File macMacOS = new File(macBundle, "Contents/MacOS");
             File macBin = new File(macMacOS, "reims-graphics");
             check(perms(macBundle).contains(PosixFilePermission.OTHERS_EXECUTE));
@@ -207,14 +215,14 @@ public final class BundleAssetsTest {
 
             // 4. Executable asset copy (GuestFiles.copy semantics).
             File clipDir = tmp.resolve("clip").toFile();
-            check(BundleAssets.install(apk, "assets/clip/", clipDir, true) == 1);
+            check(BundleAssets.install(tmp.toFile(), apk, "assets/clip/", clipDir, true) == 1);
             File clipBin = new File(clipDir, "Clip.app/Clip");
             check(perms(clipBin).contains(PosixFilePermission.OTHERS_READ));
             check(perms(clipBin).contains(PosixFilePermission.OTHERS_EXECUTE));
 
             // 5. Missing prefix returns 0 without creating target.
             File missing = tmp.resolve("missing/bundle").toFile();
-            check(BundleAssets.install(apk, "assets/does-not-exist/", missing, false) == 0);
+            check(BundleAssets.install(tmp.toFile(), apk, "assets/does-not-exist/", missing, false) == 0);
             check(!missing.exists());
 
             streamChecks();

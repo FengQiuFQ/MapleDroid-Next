@@ -3,11 +3,13 @@ package dev.idroid.panel;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -28,22 +30,31 @@ final class BundleAssets {
         void chmod(File f, int mode) throws IOException;
     }
 
-    static int install(File archive, String prefix, File to, boolean executableFiles) throws IOException {
-        return install(archive, prefix, to, executableFiles, BundleAssets::setPosixMode);
+    static int install(File privateDir, File archive, String prefix, File to, boolean executableFiles) throws IOException {
+        return install(privateDir, archive, prefix, to, executableFiles, BundleAssets::setPosixMode);
     }
 
     /**
      * Copies every file entry under {@code prefix} from {@code archive} into {@code to},
      * returning the number of matching file entries.
      */
-    static int install(File archive, String prefix, File to, boolean executableFiles, ModeSetter chmod)
-            throws IOException {
+    @SuppressWarnings("try")
+    static synchronized int install(File privateDir, File archive, String prefix, File to,
+                                    boolean executableFiles, ModeSetter chmod) throws IOException {
         int files = 0;
         File root = to.getCanonicalFile();
         String rootPrefix = root.getPath() + File.separator;
         Set<File> verifiedDirs = new HashSet<>();
         Contents contents = new Contents();
-        try (ZipFile apk = new ZipFile(archive)) {
+        // One staging slot outside every guest tree, on the same filesystem.
+        // Serialize threads here and processes on a stable inode (not the file
+        // we rename). A killed writer drops the lock; even a no-op retry cleans up.
+        File fresh = new File(privateDir, ".bundle-install.new");
+        File lock = new File(privateDir, ".bundle-install.lock");
+        try (FileChannel channel = FileChannel.open(lock.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock();
+             ZipFile apk = new ZipFile(archive)) {
+            Files.deleteIfExists(fresh.toPath());
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
@@ -59,9 +70,9 @@ final class BundleAssets {
                     continue;
                 }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
-                File fresh = File.createTempFile(".bundle-", ".new", parent);
                 try {
-                    try (InputStream in = apk.getInputStream(e); OutputStream out = new FileOutputStream(fresh)) {
+                    try (InputStream in = apk.getInputStream(e);
+                         OutputStream out = Files.newOutputStream(fresh.toPath(), StandardOpenOption.CREATE_NEW)) {
                         contents.copy(in, out, e.getSize());
                     }
                     chmod.chmod(fresh, contents.mode(executableFiles));
