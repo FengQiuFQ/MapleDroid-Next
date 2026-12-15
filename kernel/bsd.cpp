@@ -239,7 +239,8 @@ Sys open_haptic(int flags) {
 int lock_on_open(int fd, int flags, bool trunc) {
   struct stat st;
   if (fstat(fd, &st) < 0) return errno;
-  if (!S_ISREG(st.st_mode)) return trunc && S_ISDIR(st.st_mode) ? EISDIR : 0;
+  if (S_ISDIR(st.st_mode) && (trunc || (flags & d::O_CREAT_))) return EISDIR;
+  if (!S_ISREG(st.st_mode)) return 0;
   int op = (flags & d::O_EXLOCK_) ? LOCK_EX : LOCK_SH;
   if (flags & d::O_NONBLOCK_) op |= LOCK_NB;
   if (flock(fd, op) < 0) return errno;
@@ -273,8 +274,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     lflags &= ~O_TRUNC;
   }
   uint32_t want = static_cast<uint32_t>(mode) & 07777;
+  const bool locking = (dflags & (d::O_SHLOCK_ | d::O_EXLOCK_)) &&
+                       !(dflags & d::O_EVTONLY_) && !(lflags & O_PATH);
   bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
-  bool creating = (lflags & O_CREAT) && access(host_path, F_OK) != 0;
+  bool creating = (lflags & O_CREAT) && (locking || access(host_path, F_OK) != 0);
   bool raw;
   uint32_t rdev;
   char image[path::kMax];
@@ -344,19 +347,25 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
   // A failed nonblocking open must not truncate somebody else's locked file.
-  const bool locking = (dflags & (d::O_SHLOCK_ | d::O_EXLOCK_)) &&
-                       !(dflags & d::O_EVTONLY_) && !(lflags & O_PATH);
   const bool trunc = locking && (lflags & O_TRUNC);
   if (trunc) lflags &= ~O_TRUNC;
-  int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+
+  // Only the creator may publish guest metadata. An access check can race
+  // another creator, and a later lock failure still leaves a new file behind.
+  const bool try_create = locking && creating && !(lflags & O_EXCL);
+  int fd = open(host_path, try_create ? lflags | O_EXCL : lflags, narrow ? (want | 0600) : want);
+  if (try_create && fd < 0 && errno == EEXIST) {
+    creating = narrow = false;
+    fd = open(host_path, lflags & ~O_CREAT);
+  }
+  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
+  if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   if (fd >= 0 && locking) {
     if (int error = lock_on_open(fd, dflags, trunc)) {
       close(fd);
       return Sys::fail(d::err(error));
     }
   }
-  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
-  if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }

@@ -225,6 +225,11 @@ int main(void) {
           st.st_uid == geteuid() && st.st_gid == getegid();
     if (made >= 0) {
       close(made);
+      // O_CREAT on a locked reopen must not apply a new mode to the existing file.
+      made = open(path, O_CREAT | O_RDONLY | O_SHLOCK | O_NONBLOCK, 0200);
+      ok &= made >= 0 && fstat(made, &st) == 0 && (st.st_mode & 0777) == 0400 &&
+            st.st_uid == geteuid() && st.st_gid == getegid();
+      if (made >= 0) close(made);
       unlink(path);
     }
     printf("open locks before truncate: %s\n", ok ? "ok" : "FAIL");
