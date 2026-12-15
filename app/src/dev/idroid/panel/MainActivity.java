@@ -63,6 +63,16 @@ public final class MainActivity extends Activity {
     private final GuestKeyboard guestKeyboard = new GuestKeyboard();
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
+    private static java.lang.ref.WeakReference<MainActivity> visible;
+
+    /** Closes this task when Settings shuts down all instances. */
+    static void closeTask() {
+        MainActivity a = visible == null ? null : visible.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (!a.isFinishing() && !a.isDestroyed()) a.finishAndRemoveTask();
+        });
+    }
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
     private WatchCase watchCase;
@@ -85,7 +95,7 @@ public final class MainActivity extends Activity {
                     if (macControls != null) macControls.setExternalDisplay(available, active, label);
                 },
                 event -> macControls != null && macControls.handleKeyEvent(event),
-                this::scheduleModifierRelease);
+                this::scheduleKeyRelease);
         macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
@@ -104,7 +114,7 @@ public final class MainActivity extends Activity {
     private void rebuildMacControls() {
         boolean wasOpen = macControls.isKeyboardOpen();
         if (wasOpen) macControls.setKeyboardOpen(false);
-        macControls.releaseAllModifiers();
+        macControls.releaseAllKeys();
         macRoot.removeView(macControls);
         macControls = new MacControls(this, () -> link);
         if (macExternal != null) macControls.setOnExternalToggle(macExternal::toggle);
@@ -113,20 +123,20 @@ public final class MainActivity extends Activity {
         if (macExternal != null) macExternal.refreshState();
     }
 
-    private final Runnable releaseModifiersIfUnfocused = () -> {
+    private final Runnable releaseKeysIfUnfocused = () -> {
         if (macControls == null) return;
         if (!hasWindowFocus() && (macExternal == null || !macExternal.hasWindowFocus())) {
-            macControls.releaseAllModifiers();
+            macControls.releaseAllKeys();
         }
     };
 
-    private void scheduleModifierRelease() {
+    private void scheduleKeyRelease() {
         View decor = getWindow().peekDecorView();
         if (decor != null) {
-            decor.removeCallbacks(releaseModifiersIfUnfocused);
-            decor.post(releaseModifiersIfUnfocused);
+            decor.removeCallbacks(releaseKeysIfUnfocused);
+            decor.post(releaseKeysIfUnfocused);
         } else {
-            releaseModifiersIfUnfocused.run();
+            releaseKeysIfUnfocused.run();
         }
     }
 
@@ -139,6 +149,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        visible = new java.lang.ref.WeakReference<>(this);
         if (!Device.current(this).ios()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new android.content.Intent(this, SetupActivity.class));
@@ -148,7 +159,6 @@ public final class MainActivity extends Activity {
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
-        if (Device.current(this).ios()) WifiLink.start(this);
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -597,6 +607,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (link != null) link.refreshDisplayRotation();
         syncMacDisplay();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
@@ -680,7 +691,7 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
-            if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
+            if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
             if (resumed && !isInPictureInPictureMode()) ambient.start(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
@@ -690,7 +701,7 @@ public final class MainActivity extends Activity {
         } else {
             returnKey.cancel();
             guestKeyboard.release();
-            if (macControls != null) scheduleModifierRelease();
+            if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
     }
@@ -811,7 +822,7 @@ public final class MainActivity extends Activity {
         }
     };
 
-    /** An output came or went: its step can be Android's own, so iOS's is applied again. */
+    /** Retain the existing route-change policy on macOS and watchOS. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { applyGuestVolume(); }
         @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { applyGuestVolume(); }
@@ -845,8 +856,7 @@ public final class MainActivity extends Activity {
         applyGuestVolume();
     }
 
-    /** iOS's volume on the media stream; applied again as the output changes (a route, a
-     *  device of its own volume), which Android does without telling this app. */
+    /** Apply a guest volume change to Android's current media stream. */
     private void applyGuestVolume() {
         float v = guestVolume;
         if (v < 0) return;
@@ -861,8 +871,8 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         WlanLink.stop();
         View decor = getWindow().peekDecorView();
-        if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
-        if (macControls != null) macControls.releaseAllModifiers();
+        if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
+        if (macControls != null) macControls.releaseAllKeys();
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (camera != null) { camera.close(); camera = null; }
@@ -884,6 +894,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (visible != null && visible.get() == this) visible = null;
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();

@@ -1,4 +1,4 @@
-# Single-message GPU control submissions
+# GPU control submissions
 
 On Maple `6e480a2`, a single texture create uses a validated receive packet
 and a separate temporary vector before it reaches the control ring. IOSurface
@@ -40,9 +40,46 @@ median and slowest batch means in ns/message on x86-64 macOS, Apple Clang 17.
 | 4096 | 125.97 / 139.09 | 36.14 / 39.76 |
 | 16384 | 280.08 / 283.05 | 116.84 / 124.23 |
 
+## Backpressure
+
+On Maple `9d8a3f3`, both single and batched posts sleep for 50 µs after finding
+the control ring full, increasing to 1 ms after 100 retries. During each sleep
+the submitter owns the shared posting mutex. Other clients cannot post, even
+if the device has already freed enough space.
+
+The [room check](../../gpu/host/control_room.hpp) now uses the existing
+interrupt broadcast. A batch still publishes its prefix before ringing the
+doorbell. The doorbell can raise an interrupt inline, so the poster takes the
+interrupt lock only after the call returns. It checks the consumer under that
+lock before sleeping and again on wake. Only enough room for the message and
+its wrap padding ends the wait. The service thread still handles the interrupt
+and every completion. Silent takes retain the original timed retry schedule.
+A post with room takes no additional lock.
+
+```sh
+mkdir -p build/host
+c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror tests/host/controlroomtest.cpp -o build/host/controlroomtest
+build/host/controlroomtest --bench
+```
+
+The synthetic worker takes one 64-byte record per full post. Three ABBA
+rounds of 256 full posts per batch on x86-64 macOS with Apple Clang 17
+gave these median and slowest batch means in µs/post.
+
+| Consumer | Timed sleep | Interrupt or timeout |
+| --- | ---: | ---: |
+| Interrupt on each take | 69.07 / 72.03 | 8.35 / 10.02 |
+| Silent | 69.38 / 69.84 | 69.26 / 69.74 |
+
+These are forced stalls. Measure how often the ring fills on Android, how
+often an interrupt accompanies progress, and how long other posts wait for
+the mutex. Check single and batched traffic during rapid app switches,
+notification shade pulls and resume. Correlate these waits with GPU idle
+intervals, frame gaps and visible results before attributing a gap to them.
+
 ## Remaining device work
 
-The benchmark excludes locks, scheduling, driver time and completion waits.
+The encoding benchmark excludes locks, scheduling, driver time and completion waits.
 It cannot explain the long upload waits in [Maple #7](https://github.com/FengQiuFQ/MapleDroid-Next/issues/7).
 [Safari tile ordering](surface-cache-alignment.md) remains in place. The
 staging blit in `RgfxTexture.mm` still waits for completion in both directions.

@@ -151,7 +151,8 @@ final class InstallHistory {
         if (s.startsWith("Its executable is missing") || s.equals("Its executable is cut short."))
             return R.string.ipa_bad_executable;
         if (s.equals("It has no 64-bit ARM code.")) return R.string.ipa_no_arm64;
-        if (s.startsWith("It is encrypted by the App Store.")) return R.string.ipa_store_encrypted;
+        if (s.equals("It is encrypted by the App Store. Only decrypted IPA files can be installed."))
+            return R.string.ipa_store_encrypted;
         return 0;
     }
 

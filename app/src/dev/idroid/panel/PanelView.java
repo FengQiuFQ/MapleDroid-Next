@@ -61,7 +61,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
     /**
      * The rate to ask for with saver off: the guest's own, as it reports it
-     * (onRefreshRate). Never raised above it (see saverObserver).
+     * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
     private volatile boolean saverOn;  // saver as last applied; any thread
@@ -288,8 +288,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
-        int hz = requestedHz;
-        if (hz > 0) onRefreshRate(hz);
+        if (requestedHz > 0) applyRateNow();
     }
 
     @Override
@@ -736,7 +735,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
                 if (layerOnScreen) frame = null;
-                showTrackpad = externalHolder != null && surfaceReady;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
             }
             // The link's frames give the shape once they come; under hardware rendering none do,
@@ -747,15 +745,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
-                showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
-                Canvas c = null;
+            }
+            // Buffer acquisition and posting can both block on the display. Keep
+            // drawLock for draw order and surface routing, but let the input thread
+            // take lock for touch mapping while the holder waits for a buffer.
+            Canvas c = null;
+            try {
+                c = target.lockHardwareCanvas();
+            } catch (IllegalStateException | IllegalArgumentException ignored) {
+                // Surface torn down concurrently.
+            }
+            if (c != null) {
                 try {
-                    c = target.lockHardwareCanvas();
-                } catch (IllegalStateException | IllegalArgumentException ignored) {
-                    // Surface torn down concurrently.
-                }
-                if (c != null) {
-                    try {
+                    synchronized (lock) {
                         c.drawColor(Color.BLACK);
                         c.save();
                         boolean turned = canPose();  // under the GPU's layer the panel lies flat
@@ -789,10 +791,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
                         }
                         c.restore();
-                    } finally {
-                        try { target.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
                     }
+                } finally {
+                    try { target.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
                 }
+            }
+            synchronized (lock) {
+                showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
                 alpha = shown(SystemClock.uptimeMillis());
                 if (!failed && alpha > 0f && !orientationSynced) {
                     orientationSynced = true;
@@ -1107,26 +1112,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- the link (its reader thread) ----
 
+    private boolean skipLinkFrame() {
+        if (!DisplayLink.onScreen(this)) return false;
+        boolean hadFrame;
+        synchronized (lock) {
+            hadFrame = frame != null;
+            frame = null;
+            ++linkFrames;
+        }
+        if (hadFrame) draw();
+        return true;
+    }
+
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
-        if (DisplayLink.onScreen(this)) {
-            boolean hadFrame;
+        if (skipLinkFrame()) return;
+        boolean resized = false;
+        // Keep the bitmap unchanged until a hardware canvas referencing it
+        // has been posted. Touch mapping never acquires drawLock.
+        synchronized (drawLock) {
+            // The GPU may have taken over while a previous canvas was posting.
+            if (skipLinkFrame()) return;
             synchronized (lock) {
-                hadFrame = frame != null;
-                frame = null;
+                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    resized = true;
+                }
+                frame.copyPixelsFromBuffer(pixels);
                 ++linkFrames;
             }
-            if (hadFrame) draw();
-            return;
-        }
-        boolean resized = false;
-        synchronized (lock) {
-            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                resized = true;
-            }
-            frame.copyPixelsFromBuffer(pixels);
-            ++linkFrames;
         }
         if (resized) {
             int lw, lh;
@@ -1140,12 +1154,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
-    public void onPower(boolean on) {
-        panelOn = on;
+    public void onPower(PanelLink source, boolean on, int hz) {
+        // A stopped reader may finish a packet after the replacement has sent its state.
+        synchronized (lock) {
+            if (source != link) return;
+            panelOn = on;
+            // Keep the maximum reported rate until clearFailure resets it.
+            if (hz > requestedHz) requestedHz = hz;
+        }
+        if (hz > 0) applyRateNow();
         placeLayer();
         draw();
         refreshControls();
-        post(() -> keepScreenOn(on));
+        post(() -> {
+            if (source == link) keepScreenOn(panelOn);
+        });
     }
 
     /** Whether iOS's screen is on (its side button, Auto-Lock). */
@@ -1169,22 +1192,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /**
-     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
-     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
-     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
-     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
-     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
-     * set at boot to the capped peak, does not move.
-     */
-    @Override
-    public void onRefreshRate(int hz) {
-        // Heard again at each panel power change: never back below the most this
-        // guest has reported (clearFailure resets it between boots).
-        if (hz > requestedHz) requestedHz = hz;
-        applyRateNow();
-    }
-
     /** Whether battery saver is on now. */
     private boolean saverOnNow() {
         PowerManager pm = getContext().getSystemService(PowerManager.class);
@@ -1199,7 +1206,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
     }
 
-    /** Asks for the rate the display allows now. Any thread. */
+    /**
+     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
+     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
+     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
+     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
+     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
+     * set at boot to the capped peak, does not move.
+     */
     private void applyRateNow() {
         boolean saver = saverOnNow();
         saverOn = saver;
@@ -1916,15 +1930,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();
+                // Palm rejection can cancel just this pointer while the others keep drawing.
+                boolean canceled = (e.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
                 if (!mac && isStylus(e, i)) {
                     if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
-                        sendStylusSample(timeOf(e), PanelLink.STYLUS_UP, false, false, e, i, -1);
+                        int phase = canceled ? PanelLink.STYLUS_CANCEL : PanelLink.STYLUS_UP;
+                        sendStylusSample(timeOf(e), phase, false, false, e, i, -1);
                         stylusPointerId = -1;
                     }
                 } else {
                     int f = fingerOf(e.getPointerId(i), false);
                     if (f >= 0) {
-                        send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i), 0);
+                        int phase = canceled ? PanelLink.CANCEL : PanelLink.UP;
+                        send(timeOf(e), f, phase, e.getX(i), e.getY(i), 0);
                         pointerOfFinger[f] = -1;
                     }
                 }
