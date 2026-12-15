@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Notification;
+import android.app.ActivityManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -32,6 +33,7 @@ import android.util.Log;
  * stopped when the system ends: a failed boot, its end, a shut down or a device switch.
  */
 public final class BackgroundService extends Service {
+    static final String STOP_ON_REMOVE = "stopPhoneOnTaskRemoval";
     private static final String CHANNEL = "running";
     private static final int NOTIFICATION = 2;
 
@@ -248,9 +250,35 @@ public final class BackgroundService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (playback != null && rootIntent != null
-                && new ComponentName(this, MainActivity.class).equals(rootIntent.getComponent()))
-            playback.stop();
+        // Settings has its own task. Removing it must never end the guest.
+        ComponentName panel = new ComponentName(this, MainActivity.class);
+        if (rootIntent == null || !panel.equals(rootIntent.getComponent())) return;
+        if (playback != null) playback.stop();
+        if (stopping || Device.current(this) != Device.PHONE
+                || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
+        int removed = Kernel.generation();
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            synchronized (Kernel.class) {
+                if (running != this || Kernel.generation() != removed
+                        || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
+                        || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
+                // The callback can arrive after the user already reopened the panel.
+                try {
+                    ActivityManager am = app.getSystemService(ActivityManager.class);
+                    for (ActivityManager.AppTask task : am.getAppTasks()) {
+                        Intent base = task.getTaskInfo().baseIntent;
+                        if (base == null || base.getComponent() == null || panel.equals(base.getComponent())) return;
+                    }
+                } catch (RuntimeException e) {
+                    return;  // Cannot verify that the panel is gone.
+                }
+                // A reattached guest has no BootStats. Verify its live panel under the boot lock.
+                if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
+                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
+                Kernel.restart(app);  // stops and waits for disconnect, the next launch boots
+            }
+        }, "removed-panel").start();
     }
 
     @Override
