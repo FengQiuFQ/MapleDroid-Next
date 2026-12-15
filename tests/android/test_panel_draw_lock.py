@@ -7,6 +7,7 @@ import tempfile
 VIEW = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel/PanelView.java"
 
 HARNESS = """
+import java.nio.ByteBuffer;
 import java.util.concurrent.*;
 
 class PanelDrawTest {
@@ -15,10 +16,29 @@ class PanelDrawTest {
     final SurfaceHolder holder = new SurfaceHolder();
     SurfaceHolder externalHolder;
     boolean surfaceReady = true, trackpadDrawn, orientationSynced, failed, stallPost, failPaint;
-    Object orientationResync, stats, orientationSyncedBoot, frame = new Object();
+    Object orientationResync, stats, orientationSyncedBoot;
+    Bitmap frame = new Bitmap();
+    long linkFrames;
+    int externalWidth, externalHeight;
+    volatile boolean gpu;
+    final CountDownLatch observedCpu = new CountDownLatch(1);
+    static class Bitmap {
+        enum Config { ARGB_8888 }
+        static Bitmap createBitmap(int w, int h, Config c) { throw new AssertionError("late allocation"); }
+        int getWidth() { return 1; }
+        int getHeight() { return 1; }
+        void copyPixelsFromBuffer(ByteBuffer b) { throw new AssertionError("late CPU write"); }
+    }
+    int getWidth() { return 1; }
+    int getHeight() { return 1; }
+    void layoutScreen(int w, int h) {}
     int posts, paints;
     static class DisplayLink {
-        static boolean onScreen(Object v) { return false; }
+        static boolean onScreen(PanelDrawTest v) {
+            boolean shown = v.gpu;
+            v.observedCpu.countDown();
+            return shown;
+        }
         static void alpha(Object v, float a) {}
     }
     static class SystemClock { static long uptimeMillis() { return 0; } }
@@ -53,6 +73,21 @@ class PanelDrawTest {
         if (failPaint) throw new IllegalStateException("paint");
     }
     DRAW_METHOD
+    FRAME_METHODS
+    void checkHandoff() throws Exception {
+        resume.countDown();
+        FutureTask<Void> packet = new FutureTask<>(() -> {
+            onFrame(1, 1, ByteBuffer.allocate(4));
+            return null;
+        });
+        synchronized (drawLock) {
+            new Thread(packet).start();
+            if (!observedCpu.await(3, TimeUnit.SECONDS)) throw new AssertionError("no CPU check");
+            gpu = true;  // first GPU present completed while the reader waited to write
+        }
+        packet.get(3, TimeUnit.SECONDS);
+        if (frame != null || linkFrames != 1) throw new AssertionError("lost handoff");
+    }
     void check(boolean post, boolean fail) throws Exception {
         stallPost = post;
         failPaint = fail;
@@ -77,6 +112,7 @@ class PanelDrawTest {
     public static void main(String[] args) throws Exception {
         for (boolean post : new boolean[]{false, true})
             for (boolean fail : new boolean[]{false, true}) new PanelDrawTest().check(post, fail);
+        new PanelDrawTest().checkHandoff();
         System.out.println("Panel draw: input proceeds during acquire/post, even on paint failure");
     }
 }
@@ -88,9 +124,12 @@ def test_draw_lock():
     draw = text[text.index("    private void draw() {"):text.index("    private boolean drawTrackpad()")]
     # Substitute only the Android paint commands, preserving the real lock and finally scopes.
     draw = draw[:draw.index("c.drawColor(Color.BLACK);")] + "paint();" + draw[draw.index("c.restore();") + len("c.restore();"):]
+    start = text.index("    private boolean skipLinkFrame()")
+    end = text.index("\n    }", text.index(" onFrame(", start)) + 6
+    frames = text[start:end].replace("    @Override", "")
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "PanelDrawTest.java"
-        source.write_text(HARNESS.replace("DRAW_METHOD", draw))
+        source.write_text(HARNESS.replace("DRAW_METHOD", draw).replace("FRAME_METHODS", frames))
         subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(source)], check=True)
         subprocess.run(["java", "-cp", tmp, "PanelDrawTest"], check=True, timeout=20)
 

@@ -1112,22 +1112,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- the link (its reader thread) ----
 
+    private boolean skipLinkFrame() {
+        if (!DisplayLink.onScreen(this)) return false;
+        boolean hadFrame;
+        synchronized (lock) {
+            hadFrame = frame != null;
+            frame = null;
+            ++linkFrames;
+        }
+        if (hadFrame) draw();
+        return true;
+    }
+
     @Override
     public void onFrame(int width, int height, ByteBuffer pixels) {
-        if (DisplayLink.onScreen(this)) {
-            boolean hadFrame;
-            synchronized (lock) {
-                hadFrame = frame != null;
-                frame = null;
-                ++linkFrames;
-            }
-            if (hadFrame) draw();
-            return;
-        }
+        if (skipLinkFrame()) return;
         boolean resized = false;
         // Keep the bitmap unchanged until a hardware canvas referencing it
         // has been posted. Touch mapping never acquires drawLock.
         synchronized (drawLock) {
+            // The GPU may have taken over while a previous canvas was posting.
+            if (skipLinkFrame()) return;
             synchronized (lock) {
                 if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
                     frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
