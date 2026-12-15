@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for t in surfacewritestest queuewaiterstest displayeventstest; do
+          for t in surfacewritestest queuewaiterstest queueownerstest displayeventstest; do
             c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror "tests/host/$t.cpp" -o "$RUNNER_TEMP/$t"
             "$RUNNER_TEMP/$t"
           done

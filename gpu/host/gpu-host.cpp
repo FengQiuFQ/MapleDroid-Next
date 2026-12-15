@@ -96,6 +96,7 @@
 
 #include "control_message.hpp"
 #include "control_wait.hpp"
+#include "queue_owners.hpp"
 #include "display_events.hpp"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
@@ -416,6 +417,7 @@ struct GpuPerf {
 
 struct Queue {
   RgfxQueueCreate create;
+  uint64_t registration = 0;  // Host-only identity of this watch, not the reusable object ID.
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
@@ -451,7 +453,7 @@ struct Client {
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::vector<Queue> queues;
-  uint64_t creating_queue = 0;
+  uint64_t next_queue_registration = 1;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
@@ -1010,7 +1012,7 @@ class Host {
       take_display_ring();
       {
         std::lock_guard<std::mutex> hold(lock_);
-        for (auto& [id, c] : clients_) {
+        for (Client* c : queue_owners_) {
           bool client_woke = false;
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
@@ -1305,7 +1307,7 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
-      if (!queues.empty()) queue_waiters_.removed();
+      if (!queues.empty()) queues_removed(c);
       had = c.has_context;
     }
     if (!had) return;
@@ -1387,6 +1389,13 @@ class Host {
 
   // ---- a client's calls ----------------------------------------------------------------------
 
+  // After erasing one or more queues, under lock_. Unlink the last one
+  // before a closing client can leave clients_.
+  void queues_removed(Client& c) {
+    queue_owners_.removed(c);
+    queue_waiters_.removed();
+  }
+
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
   // queues (the kext's destroyQueueIfTracked).
   bool destroy_queue_if_tracked(Client& c, uint64_t obj_id) {
@@ -1396,7 +1405,7 @@ class Host {
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
       c.queues.erase(it);
-      queue_waiters_.removed();
+      queues_removed(c);
     }
     RgfxObjectDestroy destroy = {};
     destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1600,7 +1609,7 @@ class Host {
           });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
-            queue_waiters_.removed();
+            queues_removed(c);
           }
         }
         // Given out again once the device has answered its release OK.
@@ -1646,6 +1655,7 @@ class Host {
         open.priority = static_cast<uint32_t>(in[5]);
         open.vector = RGFX_CONTROL_VECTOR;
         message.tail.flags = granted;
+        uint64_t registration;
         {
           std::lock_guard<std::mutex> hold(lock_);
           // The queue's id is in the context's range, and each of its rings lies in one of
@@ -1657,20 +1667,17 @@ class Host {
           // Watched before the device has it, so no completion comes before the watch.
           Queue q;
           q.create = open;
+          q.registration = c.next_queue_registration;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
-          c.queues.push_back(q);
+          if (!queue_owners_.add(c, q)) return kIOReturnNoMemory;
+          registration = c.next_queue_registration++;
         }
         std::vector<uint8_t> reply;
         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
         const uint32_t status = status_of(reply);
         if (status != RGFX_STATUS_OK) {
           std::lock_guard<std::mutex> hold(lock_);
-          auto it = std::find_if(c.queues.begin(), c.queues.end(),
-                                 [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
-          if (it != c.queues.end()) {
-            c.queues.erase(it);
-            queue_waiters_.removed();
-          }
+          if (queue_owners_.rejected(c, registration)) queue_waiters_.removed();
         } else {
           perf_.apply_placement();
         }
@@ -2608,13 +2615,7 @@ class Host {
   // is gone.
   bool still_runs(uint64_t queue, uint64_t seqno) {
     // QueueCreate admits only IDs in the owning context's range.
-    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
-    for (auto& [id, c] : clients_) {
-      if (c->context != context) continue;
-      for (const Queue& q : c->queues)
-        if (q.create.obj_id == queue) return q.completed < seqno;
-    }
-    return false;
+    return queue_owners_.still_runs(queue >> RGFX_CONTEXT_OBJ_ID_SHIFT, queue, seqno);
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
@@ -3343,6 +3344,8 @@ class Host {
   static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
+  // Every queue owner has a context holding at least one slot unit.
+  QueueOwners<Client, kRgfxContextUnits> queue_owners_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
