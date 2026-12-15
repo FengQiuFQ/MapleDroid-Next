@@ -718,6 +718,13 @@ bool inet_udp(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
+// A stale probe describes the name only until the next bind. Keep the probe
+// and unlink together across fork, without waiting for an unrelated port.
+shm::Lock& lo_lock(uint16_t port) {
+  auto* locks = static_cast<shm::Lock*>(proc::shared_slot("loopback", proc::kLoopbackPorts * sizeof(shm::Lock)));
+  return locks[port];
+}
+
 // A name left by a socket that is gone: nothing answers a connect to it.
 bool lo_stale(const sockaddr_un& un, socklen_t len) {
   int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -730,7 +737,7 @@ bool lo_stale(const sockaddr_un& un, socklen_t len) {
 // A private port has one bound socket, even across dup. Linux forgets a connected
 // Unix datagram peer when it closes. Keep the destination by local port for the
 // next send (inherited on fork, with no lock to inherit from another thread).
-std::atomic<uint16_t> g_lo_peers[65536]{};
+std::atomic<uint16_t> g_lo_peers[proc::kLoopbackPorts]{};
 std::atomic<bool> g_has_loopback{false};
 
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
@@ -757,6 +764,7 @@ int lo_convert(int fd, uint32_t port) {
       p = 49152 + r % 16384;
     }
     if (!lo_name(p, &un, &len, dir)) { error = errno; break; }
+    shm::Hold hold(lo_lock(p));
     if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = p; break; }
     if ((error = errno) != EADDRINUSE) break;
     if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
@@ -2521,7 +2529,9 @@ void net_lo_closed(int port) {
   LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
+  if (port < 0 || port > UINT16_MAX || !lo_name(static_cast<uint32_t>(port), &un, &len, dir)) return;
+  shm::Hold hold(lo_lock(port));
+  if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
