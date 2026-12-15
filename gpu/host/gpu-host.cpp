@@ -942,6 +942,7 @@ class Host {
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
+    std::vector<uint8_t> bytes;
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
@@ -958,12 +959,10 @@ class Host {
             say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
             abort();
           }
-          std::vector<uint8_t> bytes(h.size);
-          memcpy(bytes.data(), const_cast<uint8_t*>(rec), h.size);
+          snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied, bytes);
           consumed_ += h.size;
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
-          memcpy(&h, bytes.data(), sizeof h);
           if (h.type == kPresentCopied) {
             std::lock_guard<std::mutex> hold(present_lock_);
             auto pending = copies_.find(h.seqno);
@@ -977,7 +976,7 @@ class Host {
           std::lock_guard<std::mutex> hold(lock_);
           auto it = waiters_.find(h.seqno);
           if (it != waiters_.end() && it->second.type == h.type) {
-            it->second.reply = std::move(bytes);
+            it->second.reply.swap(bytes);
             it->second.done = true;
             // A control reply has one owner. Block releases also use other
             // replies as progress signals to recheck the displayed surface.
@@ -1076,7 +1075,11 @@ class Host {
       produced_ += message.size;
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
-        waiters_.try_emplace(seqno, reply_type, type);
+        auto pending = waiters_.try_emplace(seqno, reply_type, type).first;
+        // Exchange only empty storage. The service can reuse it for its next
+        // record without holding a pointer to the client across cancellation.
+        if (reply && reply->empty() && reply->capacity() <= kLifecycleReplyMax)
+          pending->second.reply.swap(*reply);
       }
       store64(ring0_submit() + kProducer, produced_);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1759,7 +1762,7 @@ class Host {
           std::lock_guard<std::mutex> hold(lock_);
           c.submits_noted[type]++;
         }
-        std::vector<uint8_t> reply;
+        auto& reply = struct_out;
         uint64_t seqno = 0;
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
           RgfxTextureFromIOSurface texture;
@@ -1813,7 +1816,10 @@ class Host {
         }
         out[0] = seqno;
         const size_t n = std::min<size_t>({reply.size(), rq.struct_out_max, kLifecycleReplyMax});
-        struct_out.assign(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(n));
+        if (reply.capacity() <= kLifecycleReplyMax)
+          reply.resize(n);
+        else
+          std::vector<uint8_t>(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(n)).swap(reply);
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodSubmitBatch: {

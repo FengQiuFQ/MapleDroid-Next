@@ -5,8 +5,20 @@
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 namespace idroid {
+
+// Snapshot a validated record before publishing the consumer offset. A copy
+// notice only needs its header. Padding can be shorter than that header.
+template <class Header>
+void snapshot_control_reply(Header& h, const uint8_t* record, uint32_t pad, uint32_t notice,
+                            std::vector<uint8_t>& bytes) {
+  bytes.clear();
+  if (h.type == pad || h.size < sizeof h) return;
+  std::memcpy(&h.seqno, record + offsetof(Header, seqno), sizeof h.seqno);
+  if (h.type != notice) bytes.assign(record, record + h.size);
+}
 
 // Borrow the connection's receive packet or the caller's wire struct only
 // during post(). No source pointer is retained by the ring or reply waiter.
