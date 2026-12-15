@@ -635,6 +635,39 @@ int main() {
     check("recvmsg_x partial batch of 2/3",
           r.err == 0 && r.v0 == 2 && rmsg[0].datalen == 5 && rmsg[1].datalen == 6 &&
           memcmp(gmem + 4608, "hello", 5) == 0 && memcmp(gmem + 4624, "world!", 6) == 0);
+
+    // A per-packet TOS (including ECN) must not reject the first UDP send or
+    // carry over to the second packet. Darwin sends an int but receives one byte.
+    uint64_t udp = static_cast<uint64_t>(u);
+    constexpr int recv_tos = 27, tos = 3;
+    *P<int>(kData) = 1;
+    check("IP_RECVTOS enabled", !call(B_setsockopt, {udp, IPPROTO_IP, recv_tos, G(kData), 4}).err);
+    const uint32_t mark[] = {16, IPPROTO_IP, tos, 0x12a};
+    memcpy(gmem + 5104, mark, sizeof mark);
+    smsg[0].control = G(5104);
+    smsg[0].control_len = sizeof mark;
+    r = call(B_sendmsg_x, {udp, G(4400), 2, 0});
+    check("IP_TOS per-packet batch sent", !r.err && r.v0 == 2);
+    memset(gmem + 4608, 0, 32);
+    memset(gmem + 5120, 0xa5, 33);
+    for (int i = 0; i < 2; ++i) {
+      rmsg[i].control = G(5120 + i * 16);
+      rmsg[i].control_len = 16;
+    }
+    r = call(B_recvmsg_x, {udp, G(4864), 2, 0x80});  // MSG_DONTWAIT even if send failed
+    const uint32_t expected[] = {13, IPPROTO_IP, recv_tos, 0x2a, 13, IPPROTO_IP, recv_tos, 0};
+    check("IP_RECVTOS both packets delivered", !r.err && r.v0 == 2 &&
+          !memcmp(gmem + 4608, "hello", 5) && !memcmp(gmem + 4624, "world!", 6) &&
+          !rmsg[0].flags && !rmsg[1].flags && rmsg[0].control_len == 16 && rmsg[1].control_len == 16 &&
+          !memcmp(gmem + 5120, expected, sizeof expected) && gmem[5152] == 0xa5);
+    memset(gmem + 5120, 0xa5, 16);
+    rmsg[0].control_len = 13;
+    check("IP_RECVTOS short padding", !call(B_sendmsg, {udp, G(4400), 0}).err &&
+          !call(B_recvmsg, {udp, G(4864), 0x80}).err && rmsg[0].flags == 0x20 &&
+          rmsg[0].control_len == 13 && !memcmp(gmem + 5120, expected, 13) && gmem[5133] == 0xa5);
+    *P<uint32_t>(5104) = 15;
+    check("IP_TOS short int rejected", call(B_sendmsg, {udp, G(4400), 0}).err == darwin::EINVAL_ &&
+          !readable(u));
     close(u);
   }
 
