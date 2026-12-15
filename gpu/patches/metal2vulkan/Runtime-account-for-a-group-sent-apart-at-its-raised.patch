@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:08:59 +0900
+Subject: [PATCH] Runtime: account for a group sent apart at its raised
+ estimate
+
+A group of four buffers held at 1 ms each can be sent member by
+member when a 9 ms run retires. The split sees the new cost, but
+the queue still records 4 ms in flight. With an older submission
+pending, this admits another 9 ms behind a group estimated at 36 ms.
+
+Use one estimate for the split and the cost charged to the FIFO.
+Do not change when the group goes, its progress values or when the
+submit thread wakes. When it is the oldest, the usual second slot
+remains available. Preserve existing estimates for unsplit groups.
+
+Test admission on both sides of the split threshold and after the
+older submission retires. A host replay with 39 stale estimates
+held the additional submission only until the older one retired.
+
+Upstream-Status: Pending
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  4 ++-
+ crates/metal2vulkan-runtime/src/submit.rs     | 22 ++++++++++++--
+ .../metal2vulkan-runtime/src/tests/command.rs | 29 +++++++++++++++++++
+ 3 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 2a4e03c0d551a0a89dfb2acbbc8d86c88b6d685a..cad35cc15d75ecd9b926e727a08c5ce2635ff7ab 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3516,7 +3516,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   queue has no run yet, or that would take the sum past the bound, goes alone, the group held going
+   first. The bound is tested again as the group goes, with the expected run as it then stands: a
+   group past it goes member by member, one `vkQueueSubmit2` each, each signalling its own progress
+-  value, so each completes at its own end, not the last's. At most four command buffers join a group
++  value, so each completes at its own end, not the last's. For room behind such a group the
++  queue counts the raised estimate until the group becomes the oldest. The group still occupies
++  one slot through its last progress value. At most four command buffers join a group
+   while none of the queue's retires, since they join on an expected run no completion has updated:
+   in a replay stream on an RTX 3090, the most GPU time over four consecutive command buffers of a
+   queue was 385.1 ms, within a quarter of amdgpu's default job timeout of 2,000 ms, and over sixteen
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 55072122aa10a001e30d0375fee49f6008a6c867..1423f08d80121f8d10145135e2d0476d1349f862 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -139,6 +139,19 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
+     members > 1 && run.is_none_or(|run| run.saturating_mul(members) > GROUP_RUN)
+ }
+ 
++/// Keep the split decision and the cost for later submissions on the
++/// same snapshot. A group sent apart still retires from the FIFO at its
++/// last value, so its old, smaller estimate must not admit more work
++/// behind it. This does not delay the group itself.
++pub(crate) fn send_cost(held: u64, members: u64, run: Option<u64>) -> (bool, u64) {
++    if apart(members, run) {
++        let total = run.unwrap_or(u64::MAX).saturating_mul(members);
++        (true, held.max(total))
++    } else {
++        (false, held)
++    }
++}
++
+ /// Does an optional join take away the room a group already has? If the
+ /// group is held anyway, it can keep collecting work as before. Only the
+ /// length between the unconditional slot and the count limit can change
+@@ -2660,7 +2673,12 @@ impl WorkState {
+         let mut batch = fifo.group.take()?;
+         // The bound again, with the expected run as it now stands: a completion since a join may
+         // have raised it.
+-        batch.apart = apart(batch.starts.len() as u64, fifo.queue.expected_run());
++        let (split, cost) = send_cost(
++            batch.run,
++            batch.starts.len() as u64,
++            fifo.queue.expected_run(),
++        );
++        batch.apart = split;
+         // A group held that goes with room goes as a completion left it, whatever else would have
+         // sent it now.
+         batch.held &= room(&fifo.in_flight, batch.run);
+@@ -2758,7 +2776,7 @@ impl WorkState {
+             true => first - 1,
+             false => value,
+         };
+-        fifo.in_flight.push_back((value, batch.run));
++        fifo.in_flight.push_back((value, cost));
+         if batch.partial {
+             if let Some(Entry {
+                 pending: Some(pending),
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 74d6f8a1a2aa8c064b10741a2cba3cde23d768bc..a135fad556d0f9d710be2f8479be5ebfc6b2b5db 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -184,6 +184,35 @@ fn a_command_buffer_joins_a_group_only_within_the_bound_tested_again_at_the_send
+     );
+ }
+ 
++/// Four leads joined at 1 ms each. Another completion raises the
++/// estimate to 9 ms before they go, so they go separately. A third
++/// submission must no longer fit behind those four while an older
++/// submission is running. As soon as that older one retires, the
++/// second slot is available again.
++#[test]
++fn a_group_sent_apart_counts_its_new_run_until_it_becomes_the_oldest() {
++    use crate::submit::{room, send_cost};
++    use std::collections::VecDeque;
++    let ms = 1_000_000;
++    let held = 4 * ms;
++    let (split, cost) = send_cost(held, 4, Some(9 * ms));
++    assert!(split);
++    assert_eq!(cost, 36 * ms);
++    let mut flight = VecDeque::from([(1, ms), (6, held)]);
++    assert!(room(&flight, 9 * ms));
++    flight[1].1 = cost;
++    assert!(!room(&flight, 9 * ms));
++    flight.pop_front();
++    assert!(room(&flight, 9 * ms));
++    assert_eq!(send_cost(held, 4, Some(4 * ms)), (false, held));
++    assert_eq!(send_cost(held, 4, Some(4 * ms + 1)), (true, GROUP_RUN + 4));
++    assert_eq!(send_cost(held, 4, None), (true, u64::MAX));
++    assert_eq!(send_cost(held, 4, Some(u64::MAX)), (true, u64::MAX));
++    for members in [0, 1] {
++        assert_eq!(send_cost(held, members, None), (false, held));
++    }
++}
++
+ /// An opportunistic join has two bounds: the group itself, and all
+ /// expected runs after the oldest submission. Keep the sendable prefix
+ /// even if the next lead would end its group with an event signal.
