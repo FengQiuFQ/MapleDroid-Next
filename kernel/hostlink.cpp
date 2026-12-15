@@ -659,23 +659,30 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  uint64_t retry_at = 0;
+  auto start_listener = [&] {
     const char* bind_label = "127.0.0.1";
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
     sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
+    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int one = 1;
+    if (ls >= 0) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: audio link: cannot listen on %s:%d: errno %d", bind_label, g_port + 1, errno);
+      int error = errno;
+      if (!retry_at || error != EADDRINUSE)
+        logf("ikernel: audio link: cannot listen on %s:%d: errno %d", bind_label, g_port + 1, error);
       if (ls >= 0) close(ls);
       ls = -1;
+      // A previous speaker may still be closing. Match AudioLink's reconnect interval.
+      retry_at = error == EADDRINUSE ? now_ms() + 500 : 0;
     } else {
+      retry_at = 0;
       logf("ikernel: audio link on %s:%d", bind_label, g_port + 1);
     }
-  }
+  };
+  if (g_port > 0) start_listener();
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
@@ -705,10 +712,20 @@ void* audio_main(void* arg) {
         break;
       }
     }
+    // Keep consuming guest records and EOF even while the port is busy.
+    int timeout = -1;
+    if (retry_at) {
+      uint64_t now = now_ms();
+      if (now >= retry_at) {
+        start_listener();
+        continue;
+      }
+      timeout = static_cast<int>(retry_at - now);
+    }
     pollfd fds[3] = {{in, POLLIN, 0},
                      {ls, POLLIN, 0},
                      {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
-    if (poll(fds, 3, -1) < 0) {
+    if (poll(fds, 3, timeout) < 0) {
       if (errno == EINTR) continue;
       break;
     }
