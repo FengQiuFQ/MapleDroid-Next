@@ -923,12 +923,26 @@ void kill_port(uint32_t id, bool wake_self) {
 // This process's timer ports, by id: the timer thread looks at these and not at the whole
 // port table, which it would walk with the lock held at every arming (a run loop arms
 // its timer at every turn; the table is megabytes). Under g->lock. A port that ended, or
-// that is another's by now, leaves the list when the thread next meets it. Past the
-// array's end the thread walks the table as before.
+// that is another's by now, leaves the list when the thread next meets it. On overflow
+// remember candidate ids in a bitmap, still visiting them in ascending port order.
 constexpr uint32_t kTimerList = 256;
 uint32_t g_timers[kTimerList];
-uint32_t g_ntimers = 0;
-bool g_timers_all = false;
+uint32_t g_ntimers = 0;  // Above kTimerList, the bitmap is authoritative.
+uint64_t g_timer_bits[(kMaxPorts + 63) / 64];  // Only touched on overflow.
+
+void track_timer(uint32_t id) {
+  if (g_ntimers < kTimerList) {
+    g_timers[g_ntimers++] = id;
+    return;
+  }
+  auto mark = [](uint32_t p) { g_timer_bits[p / 64] |= 1ull << (p % 64); };
+  if (g_ntimers == kTimerList) {
+    memset(g_timer_bits, 0, sizeof(g_timer_bits));
+    for (uint32_t p : g_timers) mark(p);
+    ++g_ntimers;
+  }
+  mark(id);
+}
 
 // Inserts a right to port `id` into task t; returns the name.
 uint32_t insert_in(int t, uint32_t id, uint8_t right) {
@@ -957,10 +971,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   else if (right == R_RECEIVE) {
     e->recv = true;
     p.recv_task = t;
-    if (p.kind == Kind::kTimer && t == g_task) {
-      if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
-      else g_timers_all = true;
-    }
+    if (p.kind == Kind::kTimer && t == g_task) track_timer(id);
     ILOG(kLoad, "ipc: receive right of port %u arrives in task %d (pid %d) as %#x (queued %u)", id, t,
          g->tasks[t].pid, n, p.count);
   }
@@ -1546,14 +1557,27 @@ void* timer_main(void*) {
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
-      if (g_timers_all) {
-        for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
+      uint32_t kept = 0;
+      if (g_ntimers > kTimerList) {
+        // Rebuild the short list when the burst ends. An unarmed timer is
+        // still owned and must remain visible to a later mk_timer_arm.
+        for (uint32_t i = 0; i < (g->port_hi + 63) / 64; ++i) {
+          for (uint64_t bits = g_timer_bits[i]; bits; bits &= bits - 1) {
+            uint32_t bit = __builtin_ctzll(bits);
+            uint32_t id = 64 * i + bit;
+            if (!timer_look(id, now, &next)) {
+              g_timer_bits[i] &= ~(1ull << bit);
+              continue;
+            }
+            if (kept < kTimerList) g_timers[kept] = id;
+            ++kept;
+          }
+        }
       } else {
-        uint32_t kept = 0;
         for (uint32_t k = 0; k < g_ntimers; ++k)
           if (timer_look(g_timers[k], now, &next)) g_timers[kept++] = g_timers[k];
-        g_ntimers = kept;
       }
+      g_ntimers = kept;
       g_timer_next_deadline = next;
       if (next != UINT64_MAX) {
         has_next = true;
@@ -1565,8 +1589,8 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (has_next) {
-      // The scan above (a whole port table under g_timers_all) or preemption may have taken
-      // time: sleep only for what is left now, and look again at once if nothing is.
+      // The scan or preemption may have taken time: sleep only for what is left now,
+      // and look again at once if nothing is.
       uint64_t now = commpage::absolute_time();
       if (next <= now) continue;
       ns = abs_to_ns(next - now);
@@ -1760,7 +1784,6 @@ void become_task(int t) {
   g_timer_wake_mono_ns = UINT64_MAX;
   g_watch_started = false;
   g_ntimers = 0;
-  g_timers_all = false;
 }
 
 void task_destroy(int t, int32_t pid) {
