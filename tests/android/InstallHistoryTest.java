@@ -14,6 +14,7 @@ public final class InstallHistoryTest {
         check("It is encrypted by the App Store. Only decrypted IPA files can be installed.",
                 R.string.ipa_store_encrypted);
         check("It has no 64-bit ARM code. Extra diagnostic", 0);
+        check("It is encrypted by the App Store. Extra diagnostic", 0);
         check("Unexpected error", 0);
     }
 }
