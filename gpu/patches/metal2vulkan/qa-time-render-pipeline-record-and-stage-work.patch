@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Tue, 15 Dec 2026 18:15:02 +0000
+Subject: [PATCH] qa: time render pipeline record and stage work
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Diagnostic build only. No identifiers, descriptors, shader payloads or pixels in the added trace fields.
+
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs    |  9 ++-
+ crates/metal2vulkan-runtime/src/pipeline.rs | 17 +++--
+ crates/metal2vulkan-runtime/src/render.rs   | 69 ++++++++++++++++++---
+ 3 files changed, 80 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 84c6f498ed0f73e668aec273bda12c366dd546f2..761fad392a19b61beed334d0fd593f072cff2b08 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -528,7 +528,14 @@ impl Store {
+             let path = self.generation(number).join(file);
+             #[cfg(test)]
+             self.file_opens.fetch_add(1, Relaxed);
+-            let bytes = match read_fitting(&path, &fits) {
++            let read = || read_fitting(&path, &fits);
++            let result = if torn {
++                crate::render::pso_add(9, 1);
++                crate::render::pso_time(8, read)
++            } else {
++                read()
++            };
++            let bytes = match result {
+                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                 Ok(Some(bytes)) => bytes,
+                 Ok(None) | Err(_) => return None,
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 1de053a74c2e74776f6c90949328fbda6d8e351f..63e41dbd0b8f96bc4cd2ce0170f77865ef73dbdd 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1764,9 +1764,15 @@ fn made(
+ pub(crate) fn loaded(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
+     let translator = &core.translator;
+     let key = FunctionCompileKey::new(*key);
+-    (core.caches).translation(key.digest(), |bytes| {
+-        CompiledFunction::from_bytes_for_key(bytes, &key, translator).ok()
+-    })
++    let found = crate::render::pso_time(2, || {
++        (core.caches).translation(key.digest(), |bytes| {
++            crate::render::pso_time(3, || {
++                CompiledFunction::from_bytes_for_key(bytes, &key, translator).ok()
++            })
++        })
++    });
++    crate::render::pso_add(10, u64::from(found.is_some()));
++    found
+ }
+ 
+ /// The kernel `function` lowered under `inputs`: the lowering a device kept in the cache directory
+@@ -1784,8 +1790,11 @@ pub(crate) fn lower(
+     let translator = &core.translator;
+     let key = translator.function_compile_key(function, inputs);
+     core.counters.count(Metric::Translations);
++    crate::render::pso_add(11, 1);
+     let lowered = translating(core, || {
+-        translator.compile_function_from_entries(function, inputs, budget, entries)
++        crate::render::pso_time(4, || {
++            translator.compile_function_from_entries(function, inputs, budget, entries)
++        })
+     });
+     core.note_entries();
+     let lowered = lowered?;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index ac9be70f0c127116ec2bffa9741a82938f70f115..58750bf56639174d6602be46b25048c31ad92f27 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -125,6 +125,41 @@ use std::ffi::CString;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+ 
++// QA only. Sample the synchronous render request on this worker, not device totals.
++// ns: key+find, record, stages (incl decode), decode, fresh lower, link, digest,
++// shader module, read_fitting (inside record/stages). Counts: reads, stage loads,
++// fresh lowers, links, modules. Path: 0 early error, 1 RAM, 2 miss, 3 record, 4 stale.
++std::thread_local! {
++    static PSO: std::cell::Cell<Option<[u64; 15]>> = const { std::cell::Cell::new(None) };
++}
++
++impl RenderPipelineState {
++    /// Start or drain this worker's QA sample. Never retain descriptors or keys.
++    #[doc(hidden)]
++    pub fn qa_pso(start: bool) -> [u64; 15] {
++        PSO.with(|p| p.replace(start.then_some([0; 15])).unwrap_or_default())
++    }
++}
++
++pub(crate) fn pso_add(index: usize, value: u64) {
++    PSO.with(|p| {
++        if let Some(mut row) = p.get() {
++            row[index] += value;
++            p.set(Some(row));
++        }
++    });
++}
++
++pub(crate) fn pso_time<T>(index: usize, f: impl FnOnce() -> T) -> T {
++    if !PSO.with(|p| p.get().is_some()) {
++        return f();
++    }
++    let begin = host_time();
++    let result = f();
++    pso_add(index, host_time().saturating_sub(begin));
++    result
++}
++
+ /// `MTLRenderPipelineState`.
+ ///
+ /// A cheap handle: clones share one state. A command buffer that draws with it keeps it until it
+@@ -1295,7 +1330,7 @@ impl crate::Device {
+         refuse(descriptor)?;
+         let core = self.core();
+         let key = KernelKey {
+-            pipeline: core.translator.queried_render_descriptor_key(descriptor),
++            pipeline: pso_time(0, || core.translator.queried_render_descriptor_key(descriptor)),
+             required: None,
+             aliases: aliases.clone(),
+             words,
+@@ -1303,8 +1338,11 @@ impl crate::Device {
+             chroma,
+             constant_views: false,
+         };
+-        let compiled = match core.kernels.find_render(&key) {
+-            Some(compiled) => compiled,
++        let compiled = match pso_time(0, || core.kernels.find_render(&key)) {
++            Some(compiled) => {
++                pso_add(14, 1);
++                compiled
++            }
+             None => {
+                 let began = host_time();
+                 if chroma.four_two_two() {
+@@ -2180,7 +2218,10 @@ fn recorded(
+     Option<RenderPipelineDescriptor>,
+     Lowerings,
+ )> {
+-    let lowerings = core.caches.record(content)?;
++    let Some(lowerings) = pso_time(1, || core.caches.record(content)) else {
++        pso_add(14, 2);
++        return None;
++    };
+     let read = |key: Option<Hash256>| key.map(|key| loaded(core, &key));
+     let (vertex, fragment) = (read(lowerings.vertex), read(lowerings.fragment));
+     let bare = read(lowerings.bare);
+@@ -2188,6 +2229,7 @@ fn recorded(
+         .iter()
+         .any(|s| matches!(s, Some(None)))
+     {
++        pso_add(14, 4);
+         core.counters.count(Metric::RenderRecordsStale);
+         return None;
+     }
+@@ -2206,6 +2248,7 @@ fn recorded(
+         bare.fragment = Some(StageSource::Compiled(fragment));
+         bare
+     });
++    pso_add(14, 3);
+     core.counters.count(Metric::RenderRecordsRead);
+     Some((lowered, bare, lowerings))
+ }
+@@ -2285,13 +2328,18 @@ impl RenderCompiled {
+         bare: impl FnOnce() -> Result<RenderPipelineDescriptor, Error>,
+     ) -> Result<RenderCompiled, Error> {
+         let translator = &core.translator;
+-        let pipeline = translating(core, || translator.compile_render_pipeline(lowered, budget))
+-            .map_err(Error::translation)?;
++        pso_add(12, 1);
++        let pipeline = translating(core, || {
++            pso_time(5, || translator.compile_render_pipeline(lowered, budget))
++        })
++        .map_err(Error::translation)?;
+         let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
+             true => match bare() {
+                 Ok(bare) => {
+-                    let compiled =
+-                        translating(core, || translator.compile_render_pipeline(&bare, budget));
++                    pso_add(12, 1);
++                    let compiled = translating(core, || {
++                        pso_time(5, || translator.compile_render_pipeline(&bare, budget))
++                    });
+                     Some(compiled.map_err(Error::translation)?)
+                 }
+                 Err(error) if is_in_place_only_refusal(&error) => None,
+@@ -2541,7 +2589,7 @@ impl RenderCompiled {
+             interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
+             reads_position_depth: content.reads_position_depth,
+             notes,
+-            digest: pipeline.content_digest(),
++            digest: pso_time(6, || pipeline.content_digest()),
+             allocated_size: (pipeline.stages.iter())
+                 .map(|stage| size_of_val(&*stage.spirv) as u64)
+                 .sum(),
+@@ -3256,9 +3304,10 @@ fn stage_module(
+     let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
+     let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
+     let info = vk::ShaderModuleCreateInfo::default().code(&words);
++    pso_add(13, 1);
+     // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where the
+     // translator's are, for the features device creation enabled.
+-    let module = unsafe { core.device.create_shader_module(&info, None) }
++    let module = pso_time(7, || unsafe { core.device.create_shader_module(&info, None) })
+         .map_err(Error::vulkan("vkCreateShaderModule"))?;
+     // The module's words, by its handle, where a directory is named to keep them in.
+     if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {

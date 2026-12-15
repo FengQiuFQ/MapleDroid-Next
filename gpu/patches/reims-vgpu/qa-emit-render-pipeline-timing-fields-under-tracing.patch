@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Tue, 15 Dec 2026 18:15:03 +0000
+Subject: [PATCH] qa: emit render pipeline timing fields under tracing
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Diagnostic build only. No identifiers, descriptors, shader payloads or pixels in the added trace fields.
+
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ .../src/rt_platform/render_pipeline.rs               | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 7bba3f88006b04fefd5fd316fa7e1d87ff6d7afc..5b5a6ae230380cae789e3382c046950e54bcfe1a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -490,11 +490,19 @@ fn make(
+     colors: ([u32; 8], u32),
+ ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
+     let mut taking = Taking::new(device);
+-    let started = trace::on().then(trace::now);
++    let started = trace::on().then(|| {
++        rt::RenderPipelineState::qa_pso(true);
++        trace::now()
++    });
+     let made = (device.rt()).new_render_pipeline_state(descriptor, |samplers| taking.ids(samplers));
+     if let Some(started) = started {
+         // rtpso: the nanoseconds rt's make of the state took
+-        trace::event("rtpso", &[trace::now().saturating_sub(started)]);
++        let now = trace::now();
++        let mut parts = [0; 16];
++        parts[..15].copy_from_slice(&rt::RenderPipelineState::qa_pso(false));
++        parts[15] = u64::from(made.is_err());
++        trace::event_at(now, "rtpso", &[now.saturating_sub(started)]);
++        trace::event_at(now, "rtpso9", &parts);
+     }
+     if let Err(error) = &made {
+         super::diag::keep_refused_render(WITH_DESCRIPTOR, error, descriptor);

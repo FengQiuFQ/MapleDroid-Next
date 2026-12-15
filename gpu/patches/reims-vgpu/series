@@ -38,3 +38,4 @@ Declaring-an-escaped-import-alone-takes-no-cache-mai.patch
 graphics-answer-texture-sizing-without-waiting-for-u.patch
 bundle-reuse-the-completion-reader-snapshot-across-w.patch
 graphics-keep-the-owned-first-library-chunk-as-the-a.patch
+qa-emit-render-pipeline-timing-fields-under-tracing.patch
