@@ -1685,8 +1685,15 @@ class Host {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
           constexpr uint32_t kShaderRead = 1;
-          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, fd, texture.iosurface_id))
-            return kIOReturnAborted;  // nothing posted, so no destroy behind it
+          if (texture.desc.usage == kShaderRead) {
+            const auto result = wait_for_surface_writers(c, fd, texture.iosurface_id);
+            // Nothing posted on either failure, so no destroy behind it.
+            if (result == QueueWaiters::Read::Closed) return kIOReturnAborted;
+            if (result == QueueWaiters::Read::Timeout) {
+              VERBOSE("surface %u: a read view still has pending writes after 500 ms", texture.iosurface_id);
+              return kIOReturnTimeout;
+            }
+          }
         }
         int32_t r = post({struct_in, size}, reply_type, &reply, &seqno, gone, &c.closed);
         // As in SubmitBatch, detach waits for this call before closing the context.
@@ -2506,40 +2513,23 @@ class Host {
 
   // A read-only IOSurface view can reach the compositor before another context's
   // render pass finishes. The two queues do not order the first sample after that write.
-  // False only if the reader went away. Never let a live reader skip another
-  // context's pending write just because an unrelated connection closed.
-  bool wait_for_surface_writers(const Client& c, int fd, uint32_t surface) {
+  // Refuse the create if the reader goes away or the writer is still running
+  // at the deadline. Neither case authorizes sampling the previous contents.
+  QueueWaiters::Read wait_for_surface_writers(const Client& c, int fd, uint32_t surface) {
     SurfaceWrites::Targets targets;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) return true;
+      if (it == surfaces_.end()) return QueueWaiters::Read::Ready;
       for (const auto& w : it->second.writes)
         if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) targets.add(w);
     }
-    if (targets.empty()) return true;
+    if (targets.empty()) return QueueWaiters::Read::Ready;
     std::unique_lock<std::mutex> queues(lock_);
-    const auto start = std::chrono::steady_clock::now();
-    const auto deadline = start + std::chrono::milliseconds(500);
-    constexpr auto kPeerCheck = std::chrono::milliseconds(100);
-    auto next_check = start + kPeerCheck;
-    for (;;) {
-      if (c.closed) return false;
-      auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
-      if (!pending) return true;
-      if (std::chrono::steady_clock::now() >= deadline) {
-        VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
-        return true;
-      }
-      queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_check), c.id);
-      // If all connections are busy, no sibling may have reached detach yet.
-      if (std::chrono::steady_clock::now() >= next_check) {
-        queues.unlock();
-        if (peer_gone(fd)) return false;
-        queues.lock();
-        next_check = std::chrono::steady_clock::now() + kPeerCheck;
-      }
-    }
+    auto pending = [&] {
+      return targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+    };
+    return queue_waiters_.wait_for_read(queues, c.id, c.closed, pending, [&] { return peer_gone(fd); });
   }
 
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the

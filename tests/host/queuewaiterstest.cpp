@@ -6,7 +6,45 @@
 #include <thread>
 #include <vector>
 
+static void test_read_deadline() {
+  using Read = idroid::QueueWaiters::Read;
+  idroid::QueueWaiters waiting;
+  std::mutex mutex;
+  std::unique_lock<std::mutex> lock(mutex);
+  std::atomic<bool> closed{false};
+  idroid::SurfaceWrites::Targets writers;
+  writers.add({1, 72});
+  writers.add({1, 73});
+  writers.add({2, 9});
+  uint64_t complete[] = {0, 72, 9};
+  auto pending = [&] {
+    assert(lock.owns_lock());
+    return writers.pending([&](uint64_t q, uint64_t seq) { return complete[q] < seq; });
+  };
+  unsigned probes = 0;
+  auto peer_gone = [&] {
+    assert(!lock.owns_lock());
+    ++probes;
+    return false;
+  };
+
+  // A stalled writer is not a completed write. A later create can retry.
+  assert(waiting.wait_for_read(lock, 7, closed, pending, peer_gone) == Read::Timeout);
+  assert(lock.owns_lock() && waiting.completed(1, 73) == 0);
+  complete[1] = 73;
+  probes = 0;
+  assert(waiting.wait_for_read(lock, 7, closed, pending, peer_gone) == Read::Ready);
+  assert(!probes);
+  closed = true;
+  assert(waiting.wait_for_read(lock, 7, closed, pending, peer_gone) == Read::Closed);
+  closed = false;
+  complete[2] = 8;
+  assert(waiting.wait_for_read(lock, 7, closed, pending, [] { return true; }) == Read::Closed);
+  assert(lock.owns_lock() && waiting.completed(2, 9) == 0);
+}
+
 int main() {
+  test_read_deadline();
   using namespace std::chrono;
   idroid::QueueWaiters waiting;
   std::mutex mutex;
