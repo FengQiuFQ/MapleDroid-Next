@@ -88,7 +88,7 @@ final class PacketSource {
                         answer = '?';
                         stop();
                     }
-                    try { target.getOutputStream().write(query.validated(answer)); }
+                    try { target.getOutputStream().write(query.validated(app, answer)); }
                     catch (IOException disconnected) { /* Do not replay to another client. */ }
                     finally { close(target); }
                 });

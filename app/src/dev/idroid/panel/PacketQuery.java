@@ -6,6 +6,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.telephony.AccessNetworkConstants;
 import android.telephony.NetworkRegistrationInfo;
 import android.telephony.ServiceState;
@@ -26,13 +27,17 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
     private int id;
     private long deadline;
 
+    private static boolean airplaneModeOff(Context app) {
+        return Settings.Global.getInt(app.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, -1) == 0;
+    }
+
     void start(Context app, IntConsumer result) {
         reply = result;
         deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS;
         try {
             id = SubscriptionManager.getActiveDataSubscriptionId();
             TelephonyManager tm = app.getSystemService(TelephonyManager.class);
-            if (!SubscriptionManager.isUsableSubscriptionId(id) || tm == null) {
+            if (!SubscriptionManager.isUsableSubscriptionId(id) || tm == null || !airplaneModeOff(app)) {
                 cancel();
                 return;
             }
@@ -49,6 +54,7 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
     }
 
     private static int sample(ServiceState state) {
+        if (state.getState() == ServiceState.STATE_POWER_OFF) return '?';
         NetworkRegistrationInfo only = null;
         for (NetworkRegistrationInfo info : state.getNetworkRegistrationInfoList()) {
             if ((info.getDomain() & NetworkRegistrationInfo.DOMAIN_PS) == 0 ||
@@ -77,16 +83,18 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
         handler.removeCallbacks(timeout);
         if (manager != null) {
             try { manager.unregisterTelephonyCallback(this); }
-            catch (RuntimeException unavailable) { /* A retired callback has no recipient. */ }
+            catch (RuntimeException unavailable) { answer = '?'; }
         }
         result.accept(answer);
     }
 
     // Check ownership after cleanup and the reader check, just before the socket write.
-    int validated(int answer) {
+    int validated(Context app, int answer) {
         if (answer != '?') {
             try {
-                if (manager.getSubscriptionId() != id || SubscriptionManager.getActiveDataSubscriptionId() != id)
+                // A queued registration can predate airplane mode or a data-line change.
+                if (!airplaneModeOff(app) || manager.getSubscriptionId() != id ||
+                        SubscriptionManager.getActiveDataSubscriptionId() != id)
                     answer = '?';
             } catch (RuntimeException unavailable) { answer = '?'; }
         }

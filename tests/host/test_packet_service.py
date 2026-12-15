@@ -12,9 +12,23 @@ PANEL = ROOT / "app/src/dev/idroid/panel"
 APIS = {
     "android.content.Context": """
         public Context getApplicationContext() { return this; }
+        public ContentResolver getContentResolver() { return new ContentResolver(); }
         public java.io.File getFilesDir() { return new java.io.File("."); }
         public java.util.concurrent.Executor getMainExecutor() { return Runnable::run; }
         public <T> T getSystemService(Class<T> c) { return c.cast(new android.telephony.TelephonyManager()); }
+    """,
+    "android.content.ContentResolver": "",
+    "android.provider.Settings": """
+        public static class Global {
+            public static final String AIRPLANE_MODE_ON = "airplane_mode_on";
+            public static boolean denied;
+            public static int airplane;
+            public static int getInt(android.content.ContentResolver resolver, String key, int fallback) {
+                if (!AIRPLANE_MODE_ON.equals(key)) throw new AssertionError();
+                if (denied) throw new SecurityException();
+                return airplane;
+            }
+        }
     """,
     "dev.idroid.panel.Device": """
         static final Device PHONE = new Device();
@@ -125,13 +139,13 @@ APIS = {
         }
     """,
     "android.telephony.SubscriptionManager": """
-        public static int active;
+        public static int active = -1;
         public static boolean denied;
         public static int getActiveDataSubscriptionId() {
             if (denied) throw new SecurityException();
             return active;
         }
-        public static boolean isUsableSubscriptionId(int id) { return id > 0; }
+        public static boolean isUsableSubscriptionId(int id) { return id >= 0 && id != Integer.MAX_VALUE; }
     """,
     "android.telephony.AccessNetworkConstants": "public static final int TRANSPORT_TYPE_WWAN = 1;",
     "android.telephony.NetworkRegistrationInfo": """
@@ -144,6 +158,9 @@ APIS = {
         public boolean isNetworkRegistered() { return value; }
     """,
     "android.telephony.ServiceState": """
+        public static final int STATE_POWER_OFF = 3;
+        public int state;
+        public int getState() { return state; }
         private final NetworkRegistrationInfo[] list;
         public ServiceState(NetworkRegistrationInfo... entries) { list = entries; }
         public java.util.List<NetworkRegistrationInfo> getNetworkRegistrationInfoList() {
@@ -157,6 +174,7 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.net.*;
 import android.os.*;
+import android.provider.Settings;
 import android.telephony.*;
 import static android.telephony.TelephonyManager.*;
 
@@ -195,6 +213,10 @@ public class Replay {
         source.active(app, true);
         assert listener == null;
         expect(open(2), "");
+        // Same app ID in another Android user is not the same peer.
+        int otherUser = 100000 + android.os.Process.myUid();
+        expect(open(otherUser), "");
+        assert listener == null && Handler.expiry == null;
         expect(open(1), "?");
         SubscriptionManager.active = 4;
         denied = true;
@@ -206,6 +228,8 @@ public class Replay {
         NetworkRegistrationInfo wlan = new NetworkRegistrationInfo(2, 2, true);
         LocalSocket a = open(1);
         assert binding == 4;
+        expect(open(otherUser), "");
+        assert !a.closed && listener != null;
         expect(open(1), "");
         TelephonyCallback.ServiceStateListener retired = listener;
         SubscriptionManager.active = 5;
@@ -288,6 +312,42 @@ public class Replay {
         assert !a.closed;
         listener.onServiceStateChanged(new ServiceState(no));
         expect(a, "-");
+        // Removing the active line during an open invalidates its outstanding read.
+        a = open(1);
+        retired = listener;
+        SubscriptionManager.active = -1;
+        retired.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "?");
+        expect(open(1), "?");
+        SubscriptionManager.active = 4;
+        a = open(1);
+        retired.onServiceStateChanged(new ServiceState(yes));
+        assert !a.closed && binding == 4;
+        failRemove = true;
+        listener.onServiceStateChanged(new ServiceState(yes));
+        failRemove = false;
+        expect(a, "?");
+        // Airplane mode can precede the power-off callback, or clear before
+        // the new radio has replaced the old registration list.
+        a = open(1);
+        Settings.Global.airplane = 1;
+        listener.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "?");
+        expect(open(1), "?");
+        Settings.Global.airplane = 0;
+        a = open(1);
+        Settings.Global.denied = true;
+        listener.onServiceStateChanged(new ServiceState(no));
+        expect(a, "?");
+        Settings.Global.denied = false;
+        ServiceState off = new ServiceState(yes);
+        off.state = ServiceState.STATE_POWER_OFF;
+        a = open(1);
+        listener.onServiceStateChanged(off);
+        expect(a, "?");
+        a = open(1);
+        listener.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "+");
         android.system.Os.installed = false;
         queue.listener.onFileDescriptorEvents(queue.fd, 1);
         assert queue.listener == null && listener == null;
@@ -321,8 +381,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         records = replay(work)
-        assert records == b"???-+???????-++????-", records
-        print("PASS: active data switch, loss, ambiguity, permission, timeout, cancellation and recovery")
+        assert records == b"???-+???????-++????-???????+", records
+        print("PASS: switch, loss, ambiguity, permission, timeout, cancellation, user isolation, airplane and recovery")
         if sys.platform.startswith("linux"):
             run = work / "packet-test"
             subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", ROOT / "tests/host/packetservicetest.c",

@@ -86,8 +86,10 @@ packet replay. For later hardware verification, stage the ad-hoc test from
 `scripts/build-guest.sh` before bringing the matching phone APK to the foreground.
 Run the reader separately for loss, recovery, active-data switch and a Wi-Fi
 default. Exit 0/1 means observed registered/not registered, not internet access.
-Exit 2 means unknown (including permission failure, ambiguous PS records, a
-binding mismatch or callback timeout); 3 means no usable transport or response.
+Exit 2 means unknown (including airplane mode, radio power off, permission
+failure, ambiguous PS records, a binding mismatch or callback timeout);
+3 means no usable transport or response. An explicit radio power-off event
+also withdraws the route's PS evidence without changing its transport.
 Reopen after each transition. A snapshot is not a persistent session, and
 switches entirely between observations are not detected.
 
