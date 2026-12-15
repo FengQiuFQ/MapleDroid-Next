@@ -53,12 +53,15 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;  // even a watcher that already accepted a restart
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
+        // watchEnd can restart a guest without an activity after shutdown stopped the link.
+        Device device = Device.current(c);
+        if (device.ios()) WifiLink.start(c);
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) {
-            if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
+            if (device == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;
         }
         synchronized (bootLock) {
@@ -78,7 +81,6 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
-        Device device = Device.current(c);
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
