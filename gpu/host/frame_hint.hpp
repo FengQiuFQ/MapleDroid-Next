@@ -121,6 +121,25 @@ class FrameHint {
     loaded_ = true;
   }
 
+  // Opt-in: move just the resume notification ahead of the swap's event waits.
+  // Do not start a session, scan threads, or wait on a busy reporter or display.
+  template <typename Showing>
+  void before_wait(Showing showing) {
+    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+    if (!hold || !session_ || last_report_at_ < 0) return;
+    if (!seams_.notify_workload_increase) {
+      if (!noted_missing_) say_("the frame hint: advance notification unavailable");
+      noted_missing_ = true;
+      return;
+    }
+    const int64_t now = seams_.now();
+    if (now - last_report_at_ <= kIdleGapNs || recent_attempt(now) || !showing()) return;
+    // A swap can have several events, or never yield a picture. Limit even failed attempts.
+    early_at_ = now;
+    early_result_ = seams_.notify_workload_increase(session_, true, true, "idroid-resume");
+    early_cost_ = seams_.now() - now;
+  }
+
   // A frame the window drew, `actual_ns` after the compositor's swap, against a refresh of
   // `period_ns`. Nothing for a time of none, or a frame that took a second or more (a guest
   // that stood still, not a frame).
@@ -137,11 +156,16 @@ class FrameHint {
     int64_t reported_ns = actual_ns;
     if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs) {
       reported_ns = std::max(actual_ns, effective_target * 2);
-      if (seams_.notify_workload_increase)
+      if (seams_.notify_workload_increase && !(recent_attempt(now) && early_result_ == 0))
         seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     }
     last_report_at_ = now;
     seams_.report(session_, reported_ns);
+    if (early_at_ >= 0) {
+      say_("the frame hint: advance at %lld ns result %d took %.3f ms, %.2f ms before report",
+           (long long)early_at_, early_result_, early_cost_ / 1e6, (now - early_at_) / 1e6);
+      early_at_ = -1;
+    }
     note(now, actual_ns);
   }
 
@@ -152,6 +176,8 @@ class FrameHint {
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
   static constexpr size_t kMaxSessionThreads = 32;
+
+  bool recent_attempt(int64_t now) const { return early_at_ >= 0 && now - early_at_ <= kIdleGapNs; }
 
   // What a test leaves out: the platform's own.
   void defaults() {
@@ -327,6 +353,7 @@ class FrameHint {
     if (session_ && !seams_.set_threads) {
       seams_.close(session_);
       session_ = nullptr;
+      early_at_ = -1;
     }
 
     if (try_threads(ranked.empty() ? all_ : ranked, n)) return;
@@ -376,6 +403,9 @@ class FrameHint {
   int32_t reporter_ = 0;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  bool noted_missing_ = false;
+  int64_t early_at_ = -1, early_cost_ = 0;
+  int early_result_ = -1;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;

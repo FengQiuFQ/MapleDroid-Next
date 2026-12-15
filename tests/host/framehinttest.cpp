@@ -30,6 +30,7 @@ struct Fake {
   int cap = 0;                                        // 0: no advertised limit
   size_t refuse_above = static_cast<size_t>(-1);      // sessions over more threads are refused
   int creates = 0, sets = 0, closes = 0, scans = 0;
+  int notify_result = 0;
   std::vector<int64_t> targets, reports;
   struct WorkloadIncrease {
     bool cpu;
@@ -76,7 +77,7 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
 int seam_max_threads(void*) { return g->cap; }
 int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
-  return 0;
+  return g->notify_result;
 }
 
 void seam_say(const char* fmt, ...) {
@@ -373,9 +374,68 @@ void test_workload_increase_on_idle_resume() {
   FrameHint legacy_hint(seam_say, seams, &legacy);
   legacy_hint.report(4000000, 8000000);
   legacy.now += 250000001;
+  legacy_hint.before_wait([] { return true; });
+  legacy_hint.before_wait([] { return true; });
   legacy_hint.report(3000000, 8000000);
+  check(logged("advance notification unavailable") == 1, "an unavailable early hint is noted once");
   check(legacy.reports == std::vector<int64_t>({4000000, 12000000}),
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
+}
+
+void test_early_resume() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  auto seams = test_seams();
+  seams.set_threads = nullptr;  // force a session replacement when the roster changes
+  FrameHint hint(seam_say, seams, &fake);
+  int checks = 0;
+  const auto visible = [&] { ++checks; return true; };
+  hint.before_wait(visible);
+  check(!fake.scans && !fake.creates, "a wait never starts a session");
+  hint.report(4000000, 8000000);
+  fake.now = 250000000;
+  hint.before_wait(visible);
+  check(!checks && fake.workload_increases.empty(), "no display probe through the idle threshold");
+  ++fake.now;
+  hint.before_wait([] { return false; });
+  check(fake.workload_increases.empty(), "no early hint for a hidden or busy output");
+  hint.before_wait(visible);
+  hint.before_wait(visible);
+  check(checks == 1 && fake.workload_increases.size() == 1 && fake.workload_increases[0].cpu &&
+            fake.workload_increases[0].gpu && fake.reports.size() == 1,
+        "multiple swap events send one advance hint and no synthetic report");
+  fake.now += 17000000;
+  hint.report(17000000, 8000000);
+  check(logged("advance at 250000001 ns result 0") == 1, "an accepted hint can be paired with a swap");
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 17000000,
+        "the drawn frame still reports its time without a second notification");
+
+  fake.now += 250000001;
+  fake.notify_result = -1;
+  hint.before_wait(visible);
+  hint.before_wait(visible);
+  check(fake.workload_increases.size() == 2, "no repeated early attempts on refusal");
+  hint.report(3000000, 8000000);
+  check(fake.workload_increases.size() == 3 && fake.reports.back() == 12000000,
+        "refusal leaves the original resume fallback intact");
+
+  fake.notify_result = 0;
+  fake.now += 250000001;
+  hint.before_wait(visible);
+  fake.now += 250000001;  // no picture from that wait
+  hint.before_wait(visible);
+  check(fake.workload_increases.size() == 5, "an abandoned swap cannot suppress a later burst");
+  fake.now += 250000001;
+  hint.report(4000000, 8000000);
+  check(fake.workload_increases.size() == 6, "stale advance hint does not suppress an ordinary resume");
+  fake.now = 2100000000;
+  fake.threads.push_back(103);
+  hint.before_wait(visible);
+  check(fake.scans == 1 && fake.workload_increases.size() == 7, "no thread scan on a wait");
+  hint.report(5000000, 8000000);
+  check(fake.closes == 1 && fake.creates == 2 && fake.workload_increases.size() == 8,
+        "a replacement session gets its own notification even if its address was reused");
 }
 
 }  // namespace
@@ -393,6 +453,7 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
+  test_early_resume();
   test_vgpu_threads_above_host_and_workers();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
