@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,11 +222,7 @@ func hasAppBundle(dir string) bool {
 	return false
 }
 
-func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string, replace bool) error {
-	bundleID, err := appBundleID(src)
-	if err != nil {
-		return fmt.Errorf("read %s Info.plist: %w", filepath.Base(src), err)
-	}
+func stageIntoBundleContainer(src, bundlesDir, bundleID string, existing map[string]string, replace bool) error {
 	name := filepath.Base(src)
 	if dir, ok := existing[bundleID]; ok {
 		if !replace && hasAppBundle(dir) {
@@ -280,17 +277,44 @@ func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string
 	return nil
 }
 
-func clearLaunchServicesCaches(root string) {
-	patterns := []string{
-		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
-		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
+func clearLaunchServicesCaches(root string) error {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
 	}
-	for _, pat := range patterns {
-		matches, _ := filepath.Glob(pat)
-		for _, m := range matches {
-			_ = os.Remove(m)
+	defer guest.Close()
+	tree := guest.FS()
+	for _, parent := range []string{
+		"private/var/mobile/Containers/Data/InternalDaemon",
+		"private/var/containers/Data/InternalDaemon",
+		"private/var/containers/Data/System",
+	} {
+		dirs, err := fs.ReadDir(tree, parent)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, dir := range dirs {
+			if !dir.IsDir() {
+				continue
+			}
+			cache := parent + "/" + dir.Name() + "/Library/Caches"
+			files, err := fs.ReadDir(tree, cache)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			for _, file := range files {
+				name := strings.TrimPrefix(file.Name(), "SystemDataOnly-")
+				if !file.Type().IsRegular() || !strings.HasPrefix(name, "com.apple.LaunchServices-") ||
+					!strings.HasSuffix(name, ".csstore") {
+					continue
+				}
+				if err := guest.Remove(cache + "/" + file.Name()); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
 		}
 	}
+	return nil
 }
 
 // stageSystemApps moves removable system apps out of /private/var/staged_system_apps into
@@ -314,11 +338,24 @@ func stageSystemApps(root string) error {
 	placeholders := filepath.Join(root, "System/Library/AppPlaceholders")
 
 	var existing map[string]string
-	loadExisting := func() map[string]string {
+	cleared := false
+	stage := func(src string, replace bool) error {
+		bundleID, err := appBundleID(src)
+		if err != nil {
+			return fmt.Errorf("read %s Info.plist: %w", filepath.Base(src), err)
+		}
+		// Invalidate before the first legacy path disappears. A failed removal
+		// leaves the source in /Applications so the next job can retry.
+		if !replace && !cleared {
+			if err := clearLaunchServicesCaches(root); err != nil {
+				return fmt.Errorf("invalidate LaunchServices caches: %w", err)
+			}
+			cleared = true
+		}
 		if existing == nil {
 			existing = existingBundleContainers(bundles)
 		}
-		return existing
+		return stageIntoBundleContainer(src, bundles, bundleID, existing, replace)
 	}
 
 	if entries, err := os.ReadDir(staged); err == nil {
@@ -333,7 +370,7 @@ func stageSystemApps(root string) error {
 				}
 				continue
 			}
-			if err := stageIntoBundleContainer(src, bundles, loadExisting(), true); err != nil {
+			if err := stage(src, true); err != nil {
 				return err
 			}
 		}
@@ -350,12 +387,6 @@ func stageSystemApps(root string) error {
 		}
 	}
 
-	migratedFromApps := false
-	defer func() {
-		if migratedFromApps {
-			clearLaunchServicesCaches(root)
-		}
-	}()
 	if entries, err := os.ReadDir(placeholders); err == nil {
 		for _, e := range entries {
 			name := e.Name()
@@ -366,10 +397,9 @@ func stageSystemApps(root string) error {
 			if fi, err := os.Lstat(src); err != nil || !fi.IsDir() {
 				continue
 			}
-			if err := stageIntoBundleContainer(src, bundles, loadExisting(), false); err != nil {
+			if err := stage(src, false); err != nil {
 				return err
 			}
-			migratedFromApps = true
 		}
 	} else if !os.IsNotExist(err) {
 		return err
