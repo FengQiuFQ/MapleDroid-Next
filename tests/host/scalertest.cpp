@@ -333,6 +333,42 @@ int main() {
     expect(near(px, 0, 0, 255), "turned clockwise: the right comes to the bottom");
   }
 
+  // The turn with a mirror: the mirror first, then the turn (a back camera asks for 6), on a
+  // picture of four quarters: red, blue above green, white.
+  {
+    const iosurface::Props s = bgra(8, 4), t = bgra(4, 8);
+    std::vector<uint8_t> sm(s.alloc_size), tm(t.alloc_size);
+    for (uint64_t r = 0; r < 4; ++r)
+      for (uint64_t x = 0; x < 8; ++x) {
+        uint8_t* q = sm.data() + r * s.bytes_per_row + x * 4;
+        const bool right = x >= 4, bottom = r >= 2;
+        const int R = bottom == right ? 255 : 0, G = bottom ? 255 : 0, B = right ? 255 : 0;
+        q[0] = uint8_t(B), q[1] = uint8_t(G), q[2] = uint8_t(R), q[3] = 255;
+      }
+    // Each case: the colours at the top left, top right, bottom left and bottom right.
+    struct Case { uint32_t transform; int rgb[4][3]; const char* what; };
+    const Case cases[] = {
+        {scaler::kTurn, {{0, 255, 0}, {255, 0, 0}, {255, 255, 255}, {0, 0, 255}}, "turned"},
+        {scaler::kTurn | scaler::kMirrorY, {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}},
+         "mirrored top to bottom, then turned"},
+        {scaler::kTurn | scaler::kMirrorX, {{255, 255, 255}, {0, 0, 255}, {0, 255, 0}, {255, 0, 0}},
+         "mirrored left to right, then turned"},
+        {scaler::kTurn | scaler::kMirrorX | scaler::kMirrorY,
+         {{0, 0, 255}, {255, 255, 255}, {255, 0, 0}, {0, 255, 0}}, "turned three quarters"},
+    };
+    const uint64_t at[4][2] = {{0, 1}, {3, 1}, {0, 6}, {3, 6}};
+    for (const Case& c : cases) {
+      scaler::copy(s, sm.data(), {0, 0, 8, 4}, t, tm.data(), {0, 0, 4, 8}, c.transform);
+      bool ok = true;
+      int px[4];
+      for (int i = 0; i < 4; ++i) {
+        rgba_at(t, tm, at[i][0], at[i][1], px);
+        ok = ok && near(px, c.rgb[i][0], c.rgb[i][1], c.rgb[i][2]);
+      }
+      expect(ok, c.what);
+    }
+  }
+
   // Over: a premultiplied picture half transparent over grey.
   {
     const iosurface::Props s = bgra(4, 4), d = bgra(4, 4);

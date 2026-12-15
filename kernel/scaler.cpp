@@ -583,12 +583,12 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
   // in the source rectangle. Affine, so three points give it.
   auto src_at = [&](double X, double Y, double* sx, double* sy) {
     double u = (X - to.x) / to.w, v = (Y - to.y) / to.h;
-    if (transform & kMirrorX) u = 1 - u;
-    if (transform & kMirrorY) v = 1 - v;
-    if (transform & kTurn) {  // a quarter turn clockwise took (a, b) to (1 - b, a)
+    if (transform & kTurn) {  // a quarter turn clockwise took (a, b) to (1 - b, a); it came last
       const double a = v, b = 1 - u;
       u = a, v = b;
     }
+    if (transform & kMirrorX) u = 1 - u;
+    if (transform & kMirrorY) v = 1 - v;
     *sx = from.x + u * from.w, *sy = from.y + v * from.h;
   };
   double ox, oy, ax, ay, bx, by;
