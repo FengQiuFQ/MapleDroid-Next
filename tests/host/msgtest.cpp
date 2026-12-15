@@ -369,7 +369,10 @@ int main() {
       uint64_t data = 0;
       check(name != 0 && ipc::kobject_of(name, &data) == kind && data == 123,
             "handle kobject created with expected kind and data");
+      check(ipc::audit_session_has_port(123) == (kind == mig::Kobj::kAuditSession),
+            "only a live session port pins its audit session");
       check(ipc::port_deallocate(name) == 0, "handle kobject first deallocate succeeds");
+      check(!ipc::audit_session_has_port(123), "last session right releases its pin");
       check(ipc::kobject_of(name) == mig::Kobj::kNone, "handle kobject invalid after deallocate");
       check(ipc::port_deallocate(name) != 0, "handle kobject name removed from namespace");
       check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&

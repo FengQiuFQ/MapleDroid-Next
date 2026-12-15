@@ -49,5 +49,14 @@ int main(void) {
   auditinfo_addr_t after;
   assert(getaudit_addr(&after, sizeof after) == 0 && after.ai_asid == current.ai_asid);
   assert(munmap(ro, page) == 0);
+  // More assignments than the shared table has slots. No process or
+  // session port retains the intermediate sessions.
+  for (int i = 0; i < 256; ++i) {
+    auditinfo_addr_t next = current;
+    next.ai_asid = AU_DEFAUDITSID;
+    assert(setaudit_addr(&next, sizeof next) == 0);
+    assert(next.ai_asid != current.ai_asid && next.ai_asid != AU_DEFAUDITSID);
+    assert(getaudit_addr(&current, sizeof current) == 0 && current.ai_asid == next.ai_asid);
+  }
   puts("done");
 }
