@@ -991,7 +991,7 @@ class Host {
       take_display_ring();
       {
         std::lock_guard<std::mutex> hold(lock_);
-        for (Client* c : queue_owners_.clients()) {
+        for (Client* c : queue_owners_) {
           bool client_woke = false;
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
@@ -1642,8 +1642,7 @@ class Host {
           Queue q;
           q.create = open;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
-          c.queues.push_back(q);
-          queue_owners_.added(c);
+          if (!queue_owners_.add(c, q)) return kIOReturnNoMemory;
         }
         std::vector<uint8_t> reply;
         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
@@ -3252,7 +3251,8 @@ class Host {
   static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
-  QueueOwners<Client> queue_owners_;
+  // Every queue owner has a context holding at least one slot unit.
+  QueueOwners<Client, kRgfxContextUnits> queue_owners_;
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;

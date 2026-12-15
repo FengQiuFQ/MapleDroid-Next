@@ -6,10 +6,12 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <random>
+#include <vector>
 
 namespace {
 
@@ -26,7 +28,7 @@ struct Client {
 
 struct State {
   std::map<uint64_t, std::unique_ptr<Client>> clients;
-  idroid::QueueOwners<Client> owners;
+  idroid::QueueOwners<Client, 1024> owners;
 
   Client& open(uint64_t id, uint32_t context) {
     auto& c = clients[id];
@@ -35,8 +37,7 @@ struct State {
   }
 
   void add(Client& c, uint64_t local, uint64_t completed) {
-    c.queues.push_back({{(uint64_t{c.context} << 40) | local}, completed});
-    owners.added(c);
+    if (!owners.add(c, Queue{{(uint64_t{c.context} << 40) | local}, completed})) std::abort();
   }
 
   // Original Host::still_runs at 9d8a3f3.
@@ -51,20 +52,59 @@ struct State {
   }
 
   void check() const {
-    size_t n = 0;
+    auto current = owners.begin();
     for (const auto& entry : clients) {
       const auto& c = entry.second;
       if (c->queues.empty()) continue;
-      assert(owners.clients().at(n++) == c.get());
+      assert(current != owners.end() && *current == c.get());
+      ++current;
       for (const auto& q : c->queues) {
         const auto id = q.create.obj_id;
         for (auto seq : {q.completed, q.completed + 1})
           assert(owners.still_runs(c->context, id, seq) == scan(id, seq));
       }
     }
-    assert(n == owners.clients().size());
+    assert(current == owners.end());
   }
 };
+
+void failure() {
+  auto check = [](bool ok) { if (!ok) std::abort(); };
+  struct Queues : std::vector<Queue> {
+    bool fail = false;
+    void push_back(const Queue& q) {
+      if (fail) throw std::bad_alloc();
+      std::vector<Queue>::push_back(q);
+    }
+  };
+  struct Owner {
+    uint64_t id;
+    uint32_t context;
+    Queues queues;
+  } a{3, 1, {}}, b{2, 2, {}}, c{1, 3, {}};
+  idroid::QueueOwners<Owner, 2> owners;
+  const Queue q{{42}, 1};
+  check(owners.add(a, q));
+  b.queues.fail = true;
+  check(!owners.add(b, q));
+  check(b.queues.empty() && !owners.still_runs(2, 42, 2));
+  check(owners.end() - owners.begin() == 1 && *owners.begin() == &a);
+  check(owners.still_runs(1, 42, 2));
+
+  b.queues.fail = false;
+  check(owners.add(b, q));
+  check(!owners.add(c, q) && c.queues.empty());
+  check(!owners.still_runs(3, 42, 2));
+  b.queues.fail = true;
+  check(!owners.add(b, q) && b.queues.size() == 1);
+  check(owners.still_runs(2, 42, 2));
+  check(owners.add(a, q));  // an existing client needs no new index slot
+  b.queues.clear();
+  owners.removed(b);
+  check(owners.add(c, q));
+  check(*owners.begin() == &c && owners.still_runs(3, 42, 2));
+  check(!owners.still_runs(2, 42, 2) && owners.still_runs(1, 42, 2));
+}
 
 void lifecycle() {
   State s;
@@ -112,7 +152,7 @@ uint64_t walk(const State& s) {
     for (const auto& q : c.queues) sum += static_cast<const volatile Queue&>(q).completed;
   };
   if constexpr (Indexed) {
-    for (auto* c : s.owners.clients()) visit(*c);
+    for (auto* c : s.owners) visit(*c);
   } else {
     for (const auto& entry : s.clients) visit(*entry.second);
   }
@@ -126,8 +166,11 @@ __attribute__((noinline)) uint64_t churn(State& s, Client& c) {
   auto q = c.queues.back();
   c.queues.pop_back();
   if constexpr (Indexed) s.owners.removed(c);
-  c.queues.push_back(q);
-  if constexpr (Indexed) s.owners.added(c);
+  if constexpr (Indexed) {
+    if (!s.owners.add(c, q)) std::abort();
+  } else {
+    c.queues.push_back(q);
+  }
   return c.queues.back().completed;
 }
 
@@ -183,6 +226,7 @@ void bench(unsigned total, unsigned active) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  failure();
   lifecycle();
   if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
     for (unsigned total : {1u, 8u, 64u}) {
