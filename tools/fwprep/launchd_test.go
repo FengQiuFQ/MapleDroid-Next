@@ -356,6 +356,28 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Errorf("重复启动时重写了 %s", path)
 		}
 	}
+
+	// A system override applied after migration is not an old fwprep deny.
+	disabled["com.apple.akd"] = true
+	if err := writePlist(filepath.Join(db, "disabled.plist"), disabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range []bool{true, false} {
+		if !current {
+			if err := os.Remove(filepath.Join(xpc, ".launchd.pruned")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runJob()
+		raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		disabled = nil
+		if _, err := plist.Unmarshal(raw, &disabled); err != nil || disabled["com.apple.akd"] != true {
+			t.Fatalf("independent deny lost (current=%v): %v", current, err)
+		}
+	}
 }
 
 func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
@@ -430,7 +452,7 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 	defer os.Chmod(db, 0o755)
 
-	if err := disableDaemons(db, false); err == nil {
+	if err := disableDaemons(db, false, nil); err == nil {
 		t.Fatal("expected error writing into read-only directory")
 	}
 	after, err := os.ReadFile(path)
@@ -673,7 +695,7 @@ func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
 		t.Fatalf("手表保留了账户任务 %v", jobs)
 	}
 	db := t.TempDir()
-	if err := disableDaemons(db, true); err != nil {
+	if err := disableDaemons(db, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
@@ -695,7 +717,7 @@ func TestWatchKeepsAccountServicesDisabled(t *testing.T) {
 func TestLocationdIsThePhonesAlone(t *testing.T) {
 	for _, watch := range []bool{false, true} {
 		db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
-		if err := disableDaemons(db, watch); err != nil {
+		if err := disableDaemons(db, watch, nil); err != nil {
 			t.Fatal(err)
 		}
 		var disabled map[string]any
@@ -731,7 +753,7 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := disableDaemons(db, false); err != nil {
+	if err := disableDaemons(db, false, launchdReenabledLabels); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
@@ -769,7 +791,7 @@ func TestControlWidgetIntentDaemons(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := disableDaemons(db, false); err != nil {
+	if err := disableDaemons(db, false, launchdReenabledLabels); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
@@ -807,7 +829,7 @@ func TestBookassetdReenabled(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := disableDaemons(db, false); err != nil {
+	if err := disableDaemons(db, false, launchdReenabledLabels); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))

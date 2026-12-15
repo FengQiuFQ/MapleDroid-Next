@@ -417,6 +417,50 @@ func validBinaryPlist(path string) bool {
 	return err == nil
 }
 
+// Legacy roots have no per-label owner in disabled.plist. Only migrate a
+// previous prune when the firmware had the job and the old cache dropped
+// it. An existing job, a fresh install or missing evidence keeps the deny.
+func previouslyPruned(root string) []string {
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == launchdPruneVersion {
+		return nil
+	}
+	labels := func(name string) map[string]bool {
+		raw, err := os.ReadFile(filepath.Join(xpc, name))
+		if err != nil {
+			return nil
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return nil
+		}
+		jobs, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok {
+			return nil
+		}
+		have := make(map[string]bool)
+		for _, rawJob := range jobs {
+			job, _ := rawJob.(map[string]any)
+			if label, ok := job["Label"].(string); ok {
+				have[label] = true
+			}
+		}
+		return have
+	}
+	original := labels("launchd.plist.orig")
+	if original == nil {
+		return nil
+	}
+	current := labels("launchd.plist")
+	var restored []string
+	for _, label := range launchdReenabledLabels {
+		if current != nil && original[label] && !current[label] {
+			restored = append(restored, label)
+		}
+	}
+	return restored
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -723,7 +767,7 @@ func jobCmd(args []string) error {
 	// The app boots even if job fails. A broken staged bundle must not strand
 	// the independent launchd migration (including the Store's on-demand jobs).
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root))
+	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), previouslyPruned(*root))
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
