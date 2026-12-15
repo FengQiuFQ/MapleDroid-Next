@@ -28,8 +28,8 @@ int main() {
   ports.erase(1);
   assert(!display.advance(12, 6) && !display.advance(13, 9));
 
-  // Compare the wake decision and values with the previous full scan,
-  // including unimported ports, late signals and reuse of a map node.
+  // Compare wake decisions and values with the previous full scan. Track
+  // import replies independently of signals, including retries on a live port.
   std::mt19937 rng(47);
   auto reference = ports;
   uint64_t last = 13;
@@ -46,6 +46,17 @@ int main() {
     if (!old.display_obj && rng() % 3 == 0) {
       old.display_obj = ++last;
       display.link(port, last);
+    } else if (old.display_obj && rng() % 3 == 0) {
+      if (old.display_ready || rng() % 2 == 0) {
+        old.display_obj = 0;
+        old.display_ready = false;
+        display.unlink(port);
+      } else {
+        const uint64_t reply = rng() % 256;
+        old.display_ready = true;
+        if (old.value < reply) old.value = reply;
+        port.imported(reply);
+      }
     }
     const auto object = rng() % 2 ? old.display_obj : 1 + rng() % last;
     const auto value = rng() % 256;
@@ -57,6 +68,10 @@ int main() {
       }
     }
     assert(display.advance(object, value) == advanced);
-    for (const auto& [key, e] : reference) assert(ports.at(key).value == e.value);
+    for (const auto& [key, e] : reference) {
+      const auto& actual = ports.at(key);
+      assert(actual.value == e.value && actual.display_obj == e.display_obj);
+      assert(actual.display_ready == e.display_ready);
+    }
   }
 }
