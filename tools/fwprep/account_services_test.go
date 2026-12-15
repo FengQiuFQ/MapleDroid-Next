@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -131,5 +132,113 @@ func TestAccountAndMediaIndependentOverrides(t *testing.T) {
 				t.Errorf("deny %q: %s override = %v", denied, label, flags[label])
 			}
 		}
+	}
+}
+
+// Exercise the same directory across upgrades. A current job table is not
+// necessarily a complete firmware backup: earlier prunes may have removed jobs.
+func TestAccountAndMediaExistingBackup(t *testing.T) {
+	const account, media = "com.apple.appleaccountd", "com.apple.amsaccountsd"
+	job := func(label, service string) map[string]any {
+		return map[string]any{"Label": label, "MachServices": map[string]any{service: true}}
+	}
+	live := map[string]any{"LaunchDaemons": map[string]any{
+		"account": job(account, "test.account"),
+	}}
+	source := map[string]any{"LaunchDaemons": map[string]any{
+		"account": job(account, "test.account"),
+		"media":   job(media, "com.apple.xpc.amsaccountsd"),
+	}}
+	missing := map[string]any{"AppExtensions": map[string]any{}}
+	wrong := map[string]any{"LaunchDaemons": []any{}}
+	empty := map[string]any{"LaunchDaemons": map[string]any{}}
+	// Older fwprep added its own job even after pruning an empty original.
+	onlyOwn := map[string]any{"LaunchDaemons": map[string]any{installerJobKey: installerJob()}}
+	const old = "p1-2-v19\n"
+	for _, tc := range []struct {
+		name            string
+		stamp           string
+		backup, current map[string]any
+		repairBackup    bool
+	}{
+		{"upgrade", old, source, live, false},
+		{"missing-original-table", old, missing, live, true},
+		{"invalid-original-table", old, wrong, source, true},
+		{"empty-original-table", old, empty, source, true},
+		{"both-invalid", old, wrong, missing, true},
+		{"stamped-both-invalid", launchdPruneVersion, wrong, missing, true},
+		{"stamped-empty-table", launchdPruneVersion, source, empty, false},
+		{"stamped-only-own-job", launchdPruneVersion, source, onlyOwn, false},
+		{"stamped-missing-table", launchdPruneVersion, source, missing, false},
+		{"stamped-invalid-table", launchdPruneVersion, source, wrong, false},
+		{"stamped-healthy-live-table", launchdPruneVersion, wrong, source, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			xpc := filepath.Join(root, "System/Library/xpc")
+			db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+			cache := filepath.Join(xpc, "launchd.plist")
+			orig, stamp := cache+".orig", filepath.Join(xpc, ".launchd.pruned")
+			flags := filepath.Join(db, "disabled.plist")
+			for _, dir := range []string{xpc, db} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for path, doc := range map[string]any{
+				cache: tc.current,
+				orig:  tc.backup,
+				flags: map[string]any{account: true, "test.keep": true},
+			} {
+				if err := writePlist(path, doc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(stamp, []byte(tc.stamp), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			read := func(path string) []byte {
+				t.Helper()
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			run := func() error { return jobCmd([]string{"-root", root}) }
+			if tc.repairBackup {
+				before, backup := read(cache), read(orig)
+				if err := run(); err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
+					t.Errorf("expected a backup error, got %v", err)
+				}
+				if !bytes.Equal(read(cache), before) || !bytes.Equal(read(orig), backup) || string(read(stamp)) != tc.stamp {
+					t.Error("bad backup changed live cache, original or stamp")
+				}
+				if d := readDict(t, flags); d[account] != true || d["test.keep"] != true || d[media] != nil {
+					t.Error("bad backup changed independent overrides")
+				}
+				// Model replacement with a good original, not automatic repair.
+				if err := writePlist(orig, source); err != nil {
+					t.Fatal(err)
+				}
+			}
+			backup := read(orig)
+			for i := 0; i < 2; i++ {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+				got := readDict(t, cache)["LaunchDaemons"].(map[string]any)
+				for key, want := range source["LaunchDaemons"].(map[string]any) {
+					if !reflect.DeepEqual(got[key], want) {
+						t.Fatalf("run %d: wrong provider for %s: %#v", i, key, got[key])
+					}
+				}
+				d := readDict(t, flags)
+				if d[account] != true || d["test.keep"] != true || d[media] != nil ||
+					!bytes.Equal(backup, read(orig)) || string(read(stamp)) != launchdPruneVersion {
+					t.Fatalf("run %d: changed overrides, backup or policy version", i)
+				}
+			}
+		})
 	}
 }

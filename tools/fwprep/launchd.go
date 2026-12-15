@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -410,14 +411,28 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
-func validBinaryPlist(path string) bool {
+// A previous prune of an empty job table can still have a current stamp and
+// iDroid's own entries. None of those entries is a native firmware job.
+func hasNativeJobs(jobs map[string]any) bool {
+	for key, raw := range jobs {
+		if _, ok := raw.(map[string]any); ok && !strings.HasPrefix(key, "/System/Library/LaunchDaemons/dev.idroid.") {
+			return true
+		}
+	}
+	return false
+}
+
+func validLaunchdCache(root, path string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
 		return false
 	}
 	var doc map[string]any
-	_, err = plist.Unmarshal(raw, &doc)
-	return err == nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	return hasNativeJobs(jobs) || isWatch(root)
 }
 
 // Legacy roots have no per-label owner in disabled.plist. Only migrate a
@@ -480,49 +495,41 @@ func pruneLaunchdCache(root string) error {
 	if os.IsNotExist(cacheErr) && os.IsNotExist(origErr) {
 		return nil
 	}
-	var raw []byte
-	var doc map[string]any
+	source := cachePath
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validLaunchdCache(root, cachePath) {
 			return nil
 		}
-		var err error
-		raw, err = os.ReadFile(origPath)
-		if err != nil {
-			return fmt.Errorf("read launchd.plist.orig: %w", err)
-		}
-		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
-		}
-	} else if os.IsNotExist(origErr) {
-		if cacheErr != nil {
-			return cacheErr
-		}
-		var err error
-		raw, err = os.ReadFile(cachePath)
-		if err != nil {
-			return fmt.Errorf("read launchd.plist: %w", err)
-		}
-		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
-		}
-		// Check the table ensureOwnJobs needs before saving the first input.
-		// Otherwise a retry can discard corrected native jobs in favor of a bad .orig.
-		if _, ok := doc["LaunchDaemons"].(map[string]any); !ok && !isWatch(root) {
-			return fmt.Errorf("launchd.plist has no LaunchDaemons")
-		}
-		if err := writeFileAtomic(origPath, raw); err != nil {
-			return fmt.Errorf("backup launchd.plist: %w", err)
-		}
-	} else {
+		source = origPath
+	} else if !os.IsNotExist(origErr) {
 		return origErr
 	}
 
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", filepath.Base(source), err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("unmarshal %s: %w", filepath.Base(source), err)
+	}
+	// Check the table ensureOwnJobs needs before saving a first backup or
+	// replacing live jobs. A pruned cache cannot stand in for a broken original.
 	watch := isWatch(root)
+	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	if !watch && (!ok || (source == origPath && !hasNativeJobs(lds))) {
+		return fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source))
+	}
+	if source == cachePath {
+		if err := writeFileAtomic(origPath, raw); err != nil {
+			return fmt.Errorf("backup launchd.plist: %w", err)
+		}
+	}
+
 	pruneLaunchdDocFor(doc, watch)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
+	if !watch {
 		ownJobs(root, lds)
 	}
 
