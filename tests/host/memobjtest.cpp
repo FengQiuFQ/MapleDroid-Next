@@ -493,6 +493,32 @@ int main() {
     check(all_ok, "32x concurrent 4-thread SIGSEGV first access on distinct remote mappings");
   }
 
+  // VM_COPY uses the rounded length for source CoW eligibility. The last byte of a
+  // three-page request and the first byte on page four must both survive a write.
+  for (uint64_t requested : {3 * vm::kPage, 3 * vm::kPage + 1}) {
+    uint64_t src = 0x400000000ull, dst = 0x400100000ull;
+    uint64_t len = requested;
+    if (vm::map_anon(&src, len, 0, 0, PROT_READ | PROT_WRITE)) fatal("map VM_COPY source failed");
+    auto* byte = reinterpret_cast<volatile uint8_t*>(src + requested - 1);
+    *byte = 0x5a;
+    uint32_t port = 0;
+    uint64_t eid = 0;
+    if (memobj::make_entry(&len, src, PROT_READ | PROT_WRITE | 0x200000u /*VM_COPY*/, 0, &port) ||
+        ipc::kobject_of(port, &eid) != mig::Kobj::kMemEntry ||
+        memobj::map_entry(eid, &dst, len, 0, 0, 0, true, PROT_READ))
+      fatal("map VM_COPY snapshot failed");
+    g_cow_write_faults.store(0, std::memory_order_relaxed);
+    *byte = 0xa5;
+    check(len == vm::round_up(requested) &&
+              g_cow_write_faults.load(std::memory_order_relaxed) == (requested > 3 * vm::kPage),
+          "VM_COPY guards source starting at four rounded pages");
+    check(*byte == 0xa5 && *reinterpret_cast<const uint8_t*>(dst + requested - 1) == 0x5a,
+          "VM_COPY snapshot survives source write");
+    vm::release(dst, len);
+    vm::release(src, len);
+    ipc::port_deallocate(port);
+  }
+
   // 9. CoW snapshot write-fault eligibility and multi-threaded SIGSEGV recovery (exercises
   //    Linux 4.19 CONFIG_SPECULATIVE_PAGE_FAULT, which reports multi-threaded write-protection
   //    SIGSEGV with si_code == SEGV_MAPERR).
