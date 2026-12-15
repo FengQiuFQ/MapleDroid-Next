@@ -519,9 +519,11 @@ public final class SettingsActivity extends Activity {
         }, "delete system files").start();
     }
 
+    /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
     private String qualityLabel(PhoneDisplay mode) {
-        return mode.quality == PhoneDisplay.AUTO ? getString(R.string.phone_quality_auto)
-                : mode.scale + "× · " + mode.mode();
+        if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
+        String label = mode.scale + "× · " + mode.mode();
+        return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
