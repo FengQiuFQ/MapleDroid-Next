@@ -71,6 +71,17 @@ pending result means there is no same-phone end-to-end pass in this run.
 
 ### Cellular provider boundary (offline tests only)
 
+Both the phone's [route watcher](../../app/src/dev/idroid/panel/PacketRegistration.java)
+and the opt-in reader follow Android's [active data subscription](https://developer.android.com/reference/android/telephony/SubscriptionManager#getActiveDataSubscriptionId()).
+A temporary switch may leave the preferred SIM and IP route unchanged.
+Only a foreground phone with an eligible cellular route rechecks line
+ownership every two seconds on the main looper. A stable binding keeps its
+listener; no new permission, radio query or route write on a stable positive.
+An unreadable binding or permission denial invalidates the old watch. A new
+watch needs its own callback. This is not a deadline during a looper stall;
+silent callback loss with readable, unchanged IDs and switches entirely
+between observations can still go undetected.
+
 The [Next reader](../../guest/cellular/packet_service.h) samples Android's
 [PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())
 once per open, not the default IP route. Only the entitled `/usr/local/bin/psreader`
@@ -109,6 +120,13 @@ usable bootstrap, 22 failed initialization, 24/26 a nil/empty dictionary,
 entry, and 124 a timeout. Repeat after each real
 switch, loss and recovery. This one-shot check cannot detect an intervening
 switch back or distinguish two stable keys across separate runs.
+
+Use `ctgetter observe-active` to follow a real switch, loss or recovery
+within a two-second window. A data-service delegate callback or RAT notification
+triggers a fresh active-key lookup at the end of the window. The exit status
+describes only the fresh read. A quiet window returns 27, an incomplete
+observer 28 and invalidation during the refresh 29. The delegate ignores
+the supplied identifier. Neither signal establishes Android line ownership.
 
 [android]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L237-L254
 [service]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedService.java#L443-L482
