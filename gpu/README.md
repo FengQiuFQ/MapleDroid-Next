@@ -96,8 +96,10 @@ outside the app's sandbox. By default the relay forwards the packets and fences 
 directions. To try a single hop on a normal app boot, put two lines in gpu-host.args:
 `--env` and `IDROID_DISPLAY_DIRECT=1`. Look for `the display: direct app link` in the
 host log. The host connects only to the app process that launched it, not another
-listener with the same UID. An app restart with a surviving guest uses the usual relay,
-as do development boots. The display protocol and Vulkan driver selection are unchanged.
+listener with the same UID. While that parent is alive, setup failures retry the direct
+connection rather than switching transports. A surviving guest uses the usual relay
+after an app restart, as do development boots. The display protocol and Vulkan driver
+selection are unchanged.
 Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
 Where the device's own driver is below the floor and the package carries Turnip

@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdio>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 using display_socket::connect_parent;
@@ -77,6 +78,20 @@ int main() {
     assert(disabled.fd == -1 && !disabled.retry);
     const auto retired = connect_parent(getpid(), name);
     assert(retired.fd == -1 && !retired.retry);  // Original parent gone: legacy relay.
+
+    // Resource pressure during setup must not select a different transport.
+    // Limit just this child, restoring the soft limit before testing recovery.
+    struct rlimit saved;
+    assert(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    const struct rlimit limited = {0, saved.rlim_max};
+    assert(setrlimit(RLIMIT_NOFILE, &limited) == 0);
+    const auto unavailable = connect_parent(owner, name);
+    assert(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    assert(unavailable.fd == -1 && unavailable.retry);
+    char too_long[sizeof(sockaddr_un::sun_path) + 1];
+    memset(too_long, 'x', sizeof too_long - 1);
+    too_long[sizeof too_long - 1] = 0;
+    assert(connect_parent(owner, too_long).retry);
 
     // A different process with the right UID must get neither frames nor a relay fallback.
     char other[80];

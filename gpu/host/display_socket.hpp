@@ -21,25 +21,27 @@ inline pid_t direct_parent(const char* opt, const char* relay) {
 
 struct Link {
   int fd = -1;
-  bool retry = false;  // The original app is still alive but isn't the listener yet.
+  bool retry = false;  // Stay on the parent-only path and retry after the normal delay.
 };
 
 inline Link connect_parent(pid_t parent, const char* name) {
   // After an app restart the running guest can reattach through the original relay.
   if (parent <= 1 || parent != getppid()) return {};
 
+  // While the launching app is still our parent, a failed direct attempt
+  // must not open a new connection through the name-only relay.
+  constexpr Link retry{-1, true};
   sockaddr_un sa = {};
   sa.sun_family = AF_UNIX;
   const size_t n = strlen(name);
-  if (n >= sizeof sa.sun_path) return {};
+  if (n >= sizeof sa.sun_path) return retry;
   memcpy(sa.sun_path + 1, name, n);
   const socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + n;
   const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (fd < 0) return {};
+  if (fd < 0) return retry;
   if (connect(fd, reinterpret_cast<sockaddr*>(&sa), len) != 0) {
-    const bool retry = errno == ENOENT || errno == ECONNREFUSED || errno == EAGAIN || errno == EINTR;
     close(fd);
-    return {-1, retry};
+    return retry;
   }
 
   // The abstract name is shared. Do not send even the first handle, or retry via
@@ -50,7 +52,7 @@ inline Link connect_parent(pid_t parent, const char* name) {
       peer.uid == geteuid() && peer.pid == parent && getppid() == parent && fcntl(fd, F_SETFL, 0) == 0)
     return {fd, false};
   close(fd);
-  return {-1, true};
+  return retry;
 }
 
 }  // namespace display_socket
