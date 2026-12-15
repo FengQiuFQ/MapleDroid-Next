@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v17\n"
+const launchdPruneVersion = "p1-2-v19\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -168,7 +168,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
 	"com.apple.passd",
-	"com.apple.financed",
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
@@ -178,7 +177,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.healthd",
 
 	// Screen Time / Family Controls / MDM / Device Configuration.
-	"com.apple.ScreenTimeAgent",
 	"com.apple.ScreenTimeSettingsAgent",
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
@@ -308,6 +306,9 @@ var accountServiceLabels = []string{
 //	com.apple.bookassetd: Apple Books' asset and library daemon. Without its Mach service
 //	(com.apple.bookassetd), importing and opening local EPUB/PDF files fails with XPC
 //	connection invalidation and leaves the book stuck/unreadable. Starts on demand only.
+//	com.apple.financed, com.apple.ScreenTimeAgent: the Wallet and Screen Time widgets
+//	open their Core Data stores over XPC. Without these services they retry until
+//	chronod's watchdog terminates the extensions.
 var launchdReenabledLabels = append([]string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -332,6 +333,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
 	"com.apple.bookassetd",
+	"com.apple.financed",
+	"com.apple.ScreenTimeAgent",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:

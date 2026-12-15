@@ -156,9 +156,14 @@ func TestDNSJob(t *testing.T) {
 	}
 }
 
-// 覆盖旧根目录迁移及全新根目录的首次处理。
+// `fwprep job` restores previously pruned jobs and extensions without a firmware install.
+// v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
+// v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
+// the App Store's daemons, v15 duetexpertd and mobileassetd, v16 the Apple Account, iCloud
+// and Find My services, v17 bookassetd, and v18 the Wallet and Screen Time widgets' data
+// services.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -213,6 +218,7 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
+		"com.apple.financed", "com.apple.ScreenTimeAgent",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
