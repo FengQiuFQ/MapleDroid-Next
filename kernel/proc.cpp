@@ -1000,10 +1000,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
         if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
       } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
-      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
-      // descriptor an action closes or replaces is no longer the socket it held back.
+      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
+      // the old socket or kqueue association on close or replacement.
       if (type == 1) {
-        if (setexec) kevent::socket_gone(fd);
+        if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
       }
       switch (type) {
@@ -1020,7 +1020,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
-                if (setexec) kevent::socket_gone(fd);
+                if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
               }
               close(nfd);
@@ -1033,7 +1033,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           int nfd;
           memcpy(&nfd, act + 8, 4);
           if (dup2(fd, nfd) >= 0 && fd != nfd) {
-            if (setexec) kevent::socket_duplicated(fd, nfd);
+            if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
           }
@@ -1048,7 +1048,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::socket_gone(fd);
+        if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         close(fd);
       }
