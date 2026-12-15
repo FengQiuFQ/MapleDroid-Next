@@ -255,8 +255,10 @@ int main(int argc, char** argv) {
   wifi::init();
   if (wifi_socket) wifi::enable();
   iokit::init();
-  if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
-    logf("ikernel: battery link: no initial reading");
+  if (battery_socket && hostlink::serve_battery(battery_socket)) {
+    battery::enable();
+    if (!battery::wait_for_report()) logf("ikernel: battery link: no initial reading");
+  }
   if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
     logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
