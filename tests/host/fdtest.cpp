@@ -9,14 +9,18 @@
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
+#include "../../kernel/pending_open.h"
 #include "../../kernel/bsd_fd.h"
 #include "../../kernel/darwin.h"
 
@@ -50,6 +54,42 @@ static void check(bool ok, const char* what) {
   } else {
     printf("ok %s\n", what);
   }
+}
+
+// Fork with one published lock and a reader still waiting for it. Keep the
+// child alive until after the parent has dropped its last reader reference.
+static void fork_pending(const char* root) {
+  char path[600];
+  snprintf(path, sizeof path, "%s/lock", root);
+  int gate[2];
+  PendingOpen writer, reader;
+  int w = writer.start([&] { return open(path, O_RDWR | O_CREAT | O_EXCL, 0600); });
+  if (w < 0 || flock(w, LOCK_EX) || pipe(gate)) exit(2);
+  writer.finish(false);
+  int r = reader.start([&] { return open(path, O_RDONLY); });
+  if (r < 0) exit(2);
+  unlink(path);
+  std::thread waiter([&] {
+    int result = flock(r, LOCK_SH);
+    reader.finish(result != 0);
+    if (result || close(r)) exit(2);
+  });
+  pid_t child = PendingOpen::fork();
+  if (!child) {
+    close(gate[1]);
+    bool ok = fcntl(w, F_GETFD) >= 0 && fcntl(r, F_GETFD) < 0 && errno == EBADF;
+    char c;
+    _exit(read(gate[0], &c, 1) == 0 && ok ? 0 : 1);
+  }
+  close(gate[0]);
+  if (flock(w, LOCK_UN)) exit(2);
+  waiter.join();
+  check(flock(w, LOCK_EX | LOCK_NB) == 0, "child does not pin a pending reader's lock");
+  close(gate[1]);
+  int status;
+  check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+        "fork inherits published descriptors but not pending opens");
+  close(w);
 }
 
 // One Darwin struct dirent (64-bit inode) in a returned block.
@@ -87,6 +127,7 @@ int main() {
     perror("mkdtemp");
     return 2;
   }
+  fork_pending(root);
   const char* names[] = {"a", "bb", "ccc"};
   for (const char* name : names) {
     char p[600];
