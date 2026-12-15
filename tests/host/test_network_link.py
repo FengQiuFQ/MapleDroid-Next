@@ -13,6 +13,7 @@ STUBS = {
     "android.content.Context": """
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
         public Context getApplicationContext() { return this; }
+        public ContentResolver getContentResolver() { return new ContentResolver(); }
         public java.io.File files;
         public java.io.File getFilesDir() { return files; }
         public java.util.concurrent.Executor getMainExecutor() { return Runnable::run; }
@@ -21,6 +22,19 @@ STUBS = {
             if (type == android.telephony.TelephonyManager.class)
                 return type.cast(new android.telephony.TelephonyManager());
             return type.cast(type == android.net.wifi.WifiManager.class ? wifi : cm);
+        }
+    """,
+    "android.content.ContentResolver": "",
+    "android.provider.Settings": """
+        public static class Global {
+            public static final String AIRPLANE_MODE_ON = "airplane_mode_on";
+            public static int airplane;
+            public static boolean denied;
+            public static int getInt(android.content.ContentResolver resolver, String key, int fallback) {
+                if (!AIRPLANE_MODE_ON.equals(key)) throw new AssertionError();
+                if (denied) throw new SecurityException();
+                return airplane < 0 ? fallback : airplane;
+            }
         }
     """,
     "android.telephony.AccessNetworkConstants": "public static final int TRANSPORT_TYPE_WWAN = 1;",
@@ -41,7 +55,9 @@ STUBS = {
         public static final int INCLUDE_LOCATION_DATA_NONE = 0;
         public static TelephonyCallback.ServiceStateListener listener;
         public static boolean denied;
+        public static boolean detached;
         private int bound = -1;
+        public int getSubscriptionId() { return detached ? -1 : bound; }
         public TelephonyManager createForSubscriptionId(int id) {
             TelephonyManager manager = new TelephonyManager();
             manager.bound = id;
@@ -225,6 +241,7 @@ import android.content.Context;
 import android.net.*;
 import android.os.FileObserver;
 import android.os.Handler;
+import android.provider.Settings;
 import android.telephony.*;
 import static android.telephony.TelephonyManager.listener;
 import static android.net.NetworkCapabilities.*;
@@ -437,6 +454,38 @@ public class Replay {
         expect("withdrawn", 0x076d, "via gateway");
         listener.onServiceStateChanged(registered);
         expect("restored", 0x07ed, "via gateway");
+        // The default route and active ID can outlive the binding. Do not
+        // preserve a previous positive or let a queued callback restore it.
+        TelephonyCallback.ServiceStateListener oldWatch = listener;
+        TelephonyManager.detached = true;
+        cb.onCapabilitiesChanged(network, cell);
+        expect("detached", 0x076d, "via gateway");
+        cb.onCapabilitiesChanged(network, cell);  // No fresh binding available yet.
+        if (listener != null) throw new AssertionError("detached manager");
+        TelephonyManager.detached = false;
+        cb.onCapabilitiesChanged(network, cell);
+        oldWatch.onServiceStateChanged(registered);
+        expect("old-watch", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("rebound", 0x07ed, "via gateway");
+
+        // A radio-off callback may be delayed. Require a fresh sample
+        // after airplane mode or an unreadable setting, even on the same ID.
+        for (int mode : new int[] {1, -1, 0}) {
+            oldWatch = listener;
+            Settings.Global.airplane = mode;
+            Settings.Global.denied = mode == 0;
+            oldWatch.onServiceStateChanged(registered);
+            expect("flight-withdraw-" + mode, 0x076d, "via gateway");
+            if (listener != null) throw new AssertionError("watch survived withdrawal");
+            Settings.Global.airplane = 0;
+            Settings.Global.denied = false;
+            cb.onCapabilitiesChanged(network, cell);
+            oldWatch.onServiceStateChanged(registered);
+            expect("flight-stale-" + mode, 0x076d, "via gateway");
+            listener.onServiceStateChanged(registered);
+            expect("flight-recover-" + mode, 0x07ed, "via gateway");
+        }
         // A powered-down radio cannot corroborate a lingering WWAN entry.
         ServiceState off = new ServiceState(ps);
         off.state = ServiceState.STATE_POWER_OFF;
@@ -620,6 +669,13 @@ public class Replay {
         listener.onServiceStateChanged(registered);
         both = ByteBuffer.wrap(Files.readAllBytes(v4));
         if (both.getInt(12) != 0x07ed || both.getInt(28) != 0x07ed) throw new AssertionError("new line");
+        two.onDns = () -> Settings.Global.airplane = 1;
+        cb.onLinkPropertiesChanged(network, two);
+        two.onDns = null;
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (listener != null || both.getInt(12) != 0x076d || both.getInt(28) != 0x076d)
+            throw new AssertionError("flight before rename");
+        Settings.Global.airplane = 0;
         SubscriptionManager.active = -1;
         cb.onCapabilitiesChanged(network, cell);
         both = ByteBuffer.wrap(Files.readAllBytes(v4));
