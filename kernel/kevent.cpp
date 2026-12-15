@@ -1724,14 +1724,8 @@ void socket_waiting(int fd) {
   }
 }
 
-FdChange::FdChange(int fd, int other)
-    : locked_(fd >= kSockBits || other >= kSockBits || ever_tracked_fd(fd) || ever_tracked_fd(other)) {
-  if (locked_) g_fd_change.lock();
-}
-
-FdChange::~FdChange() {
-  if (locked_) g_fd_change.unlock();
-}
+FdChange::FdChange() { g_fd_change.lock(); }
+FdChange::~FdChange() { g_fd_change.unlock(); }
 
 void fd_duplicated(int from, int to) {
   if (from == to) return;

@@ -1022,7 +1022,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
-              kevent::FdChange change(fd);
+              kevent::FdChange change;
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
@@ -1033,7 +1033,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 1: {  // CLOSE
-          kevent::FdChange change(fd);
+          kevent::FdChange change;
           if (setexec) kevent::fd_gone(fd);
           trap::net_fd_closed(fd);
           close(fd);
@@ -1042,7 +1042,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         case 2: {  // DUP2
           int nfd;
           memcpy(&nfd, act + 8, 4);
-          kevent::FdChange change(fd, nfd);
+          kevent::FdChange change;
           if (dup2(fd, nfd) >= 0 && fd != nfd) {
             if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
@@ -1059,7 +1059,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {
-        kevent::FdChange change(fd);
+        kevent::FdChange change;
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         close(fd);

@@ -24,16 +24,15 @@ void wake_timers();
 void socket_waiting(int fd);
 void socket_ready(int fd);
 // Track kqueue aliases and socket state across dup, replacement and spawn actions.
-// Keep a potentially tracked descriptor stable through the host syscall
-// and publication of its alias. Never hold the knote lock over host I/O.
+// Serialize the host syscall and alias publication even for an untracked fd:
+// another thread may be replacing it with its first kqueue or socket alias.
+// Never hold the knote lock over host I/O.
 class FdChange {
  public:
-  explicit FdChange(int fd, int other = -1);
+  FdChange();
   ~FdChange();
   FdChange(const FdChange&) = delete;
   FdChange& operator=(const FdChange&) = delete;
- private:
-  bool locked_;
 };
 void fd_duplicated(int from, int to);
 void fd_gone(int fd);
