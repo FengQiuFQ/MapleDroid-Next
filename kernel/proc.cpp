@@ -56,9 +56,9 @@ namespace {
 namespace d = idroid::darwin;
 
 pid_t fork_guest() {
-  // Drain before taking any locks used by close/dup. Copy the host table
-  // and queue aliases together; only this thread survives until child reset.
-  kevent::FdChange snapshot(-1, -1, /*drain=*/true);
+  // Settle queue aliases before taking any locks used by close/dup.
+  // Unrelated lingering sockets need not delay either fork or spawn.
+  kevent::FdChange snapshot(-1, -1, kevent::FdChange::Drain::Queues);
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();

@@ -144,6 +144,7 @@ Lock g_fd_change;
 FdChange* g_fd_inflight;  // Stack reservations, under g_fd_change.
 std::atomic<uint32_t> g_fd_seq{0};
 bool g_fd_waiting;
+unsigned g_fd_snapshots;  // under g_fd_change, including forks waiting for publication
 int g_workq_kq = -1;
 
 // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
@@ -1735,43 +1736,55 @@ void socket_waiting(int fd) {
   }
 }
 
-FdChange::FdChange(int from, int to, bool drain) : from_(from), to_(to) {
+FdChange::FdChange(int from, int to, Drain drain)
+    : from_(from), to_(to), snapshot_(drain == Drain::Queues) {
   g_fd_change.lock();  // admission
+  if (snapshot_) ++g_fd_snapshots;
   for (;;) {
     auto touches = [&](int fd) { return fd >= 0 && (fd == from || fd == to); };
     auto* p = g_fd_inflight;
-    if (!drain)
+    if (snapshot_)
+      while (p && !p->affects_queue_) p = p->next_;
+    else if (drain == Drain::None)
       while (p && !touches(p->from_) && !touches(p->to_)) p = p->next_;
-    if (!p) break;
+    if (!p) {
+      // Keep admission through publication for a kernel-chosen destination
+      // or a vacant endpoint. Neither leaves an outstanding reservation.
+      if (to >= 0 && from >= 0) source_open_ = fcntl(from, F_GETFD) >= 0;
+      if (to < 0 || (from >= 0 && !source_open_) || fcntl(to, F_GETFD) < 0) {
+        to_ = -1;
+        return;
+      }
+      // An earlier operation may have reused either number. Classify only
+      // after conflicts settle, under admission and the alias table lock.
+      auto tracked = [](int fd) { return fd >= kSockBits || ever_tracked_fd(fd); };
+      if (!tracked(to) && !tracked(from)) break;
+      KevHold h;
+      int target = kq_from_fd(to);
+      if (target < 0 && (from < 0 || kq_from_fd(from) < 0)) break;
+      // Don't let a stream of new alias changes keep a fork waiting.
+      // Unrelated socket closes can still proceed, even with SO_LINGER.
+      if (!g_fd_snapshots) {
+        affects_queue_ = true;
+        if (target >= 0 && from >= 0 && from != to) {
+          replacing_queue_ = target;
+          ++g_kqs[target].active_refs;
+          ++g_kqs[target].replacements;
+        }
+        break;
+      }
+    }
     uint32_t seq = g_fd_seq.load(std::memory_order_relaxed);
     g_fd_waiting = true;
     g_fd_change.unlock();
     futex_call(&g_fd_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
     g_fd_change.lock();
   }
-  // A dup with a kernel-chosen destination may take any vacant number.
-  // Keep admission locked through publication for those calls and for
-  // vacant endpoints. An occupied target cannot be reused until close
-  // detaches it, by which point its old metadata has already been retired.
-  if (to >= 0 && from >= 0) source_open_ = fcntl(from, F_GETFD) >= 0;
-  if (to < 0 || (from >= 0 && !source_open_) || fcntl(to, F_GETFD) < 0) {
-    to_ = -1;
-    return;
-  }
   // close and the implicit close in dup2/3 can sleep in SO_LINGER.
   // Block only operations touching these descriptors, not all other fds.
   next_ = g_fd_inflight;
   g_fd_inflight = this;
   g_fd_change.unlock();
-  if (from >= 0 && from != to && (to >= kSockBits || ever_tracked_fd(to))) {
-    KevHold h;
-    replacing_queue_ = kq_from_fd(to);
-    if (replacing_queue_ >= 0) {
-      Kq& q = g_kqs[replacing_queue_];
-      ++q.active_refs;
-      ++q.replacements;
-    }
-  }
 }
 
 FdChange::~FdChange() {
@@ -1792,11 +1805,12 @@ FdChange::~FdChange() {
     auto** p = &g_fd_inflight;
     while (*p != this) p = &(*p)->next_;
     *p = next_;
-    if (g_fd_waiting) {
-      g_fd_waiting = false;
-      g_fd_seq.fetch_add(1, std::memory_order_relaxed);
-      futex_call(&g_fd_seq, FUTEX_WAKE_PRIVATE, INT_MAX);
-    }
+  }
+  if (snapshot_) --g_fd_snapshots;
+  if ((to_ >= 0 || snapshot_) && g_fd_waiting) {
+    g_fd_waiting = false;
+    g_fd_seq.fetch_add(1, std::memory_order_relaxed);
+    futex_call(&g_fd_seq, FUTEX_WAKE_PRIVATE, INT_MAX);
   }
   g_fd_change.unlock();
 }
@@ -1937,8 +1951,9 @@ void reset_after_fork(bool forked) {
     new (&g_fd_change) Lock();
     g_fd_inflight = nullptr;  // The parent's other threads did not survive.
     g_fd_waiting = false;
+    g_fd_snapshots = 0;
   }
-  FdChange changes(-1, -1, /*drain=*/true);
+  FdChange changes(-1, -1, FdChange::Drain::All);
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;

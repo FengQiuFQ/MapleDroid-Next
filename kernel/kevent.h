@@ -28,7 +28,8 @@ void socket_ready(int fd);
 // Use -1 for the source of a close or the unknown destination of a dup.
 class FdChange {
  public:
-  FdChange(int from, int to, bool drain = false);
+  enum class Drain { None, Queues, All };
+  FdChange(int from, int to, Drain drain = Drain::None);
   ~FdChange();
   bool source_open() const { return source_open_; }  // For dup2/3 target cleanup.
   FdChange(const FdChange&) = delete;
@@ -38,6 +39,8 @@ class FdChange {
   int from_, to_;
   int replacing_queue_ = -1;
   bool source_open_ = false;
+  bool affects_queue_ = false;
+  bool snapshot_;
   FdChange* next_;
 };
 void fd_duplicated(int from, int to);
