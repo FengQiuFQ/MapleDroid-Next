@@ -103,6 +103,56 @@ void ownership(uint32_t owner, bool overlap, bool expected) {
   check(serve(id, kSelf, changes, 2, result) == 0, "withdraw");
 }
 
+void foreign_request() {
+  // Discover the owner separately. The request itself has no state word
+  // for produce() to check and must be deferred by the collector.
+  uint64_t owner = kOther;
+  Event changes[] = {
+      {84, -17, 0, 0, 0, 0x80, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
+      {84, -17, 1, 0x400, 0, 1, 0, 0, {}},
+      {85, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}}};
+  Batch batch{};
+  check(serve(84, kSelf, changes, 3, batch) == 1 && batch.events[0].id == 85,
+        "foreign ownership still allows other events");
+  check(serve(84, kSelf, nullptr, 0, batch, true) == 0, "foreign request remains deferred");
+  check(serve(84, kOther, nullptr, 0, batch) == 1 && batch.events[0].id == 84,
+        "owner receives deferred request");
+  changes[1].flags = 2;
+  check(serve(84, kOther, changes + 1, 1, batch, true) == 0, "withdraw owner request");
+}
+
+void recycled_request() {
+  // Discover a foreign owner, then look up a Mach message while this
+  // workloop's thread request must wait. The lookup releases the lock.
+  uint64_t owner = kOther;
+  Event changes[] = {
+      {81, -17, 1, 0x400, 0, 0x81, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
+      {82, -8, 1, 0x400, 0, 0, 0, 0, {}}};
+  unsigned before = requests[0];
+  on_peek = [] {
+    Batch other{};
+    Event remove{81, -17, 2, 0x400, 0, 1, 0, 0, {}};
+    check(serve(81, kOther, &remove, 1, other) == 0, "withdraw deferred request during lookup");
+    // The freed slot now belongs to a triggered but disabled workqueue
+    // registration. Returning from the workloop must not enable it.
+    Event replacement{83, -10, 0x19, 0x400, 0, 0x01000000, 0, 0, {}};
+    kevent::workq_apply(reinterpret_cast<uint64_t>(&replacement), 1);
+    check(!kevent::workq_pending(false), "replacement starts disabled");
+  };
+  Batch batch{};
+  check(serve(81, kSelf, changes, 2, batch) == 0 && !on_peek, "finish foreign-owned lookup");
+  check(!kevent::workq_pending(false) && requests[0] == before, "reused slot stays disabled");
+  Event enable{83, -10, 4, 0x400, 0, 0, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(&enable), 1);
+  check(requests[0] == before + 1, "explicit enable wakes one worker");
+  bool pending = true;
+  uint64_t left;
+  int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(batch.events), 0, 0, &left, false, &pending);
+  check(n == 1 && batch.events[0].id == 83 && !pending, "replacement delivered exactly once");
+  changes[1].flags = 2;
+  check(serve(81, kSelf, changes + 1, 1, batch) == 0, "remove lookup port");
+}
+
 void busy() {
   unsigned before = requests[0];
   for (int i = 0; i < 64; ++i) ready(token);  // burst on the port being inspected
@@ -284,6 +334,8 @@ int main(int argc, char** argv) {
   ownership(kOther, true, false);
   ownership(0, true, true);
   handoff();
+  foreign_request();
+  recycled_request();
   workq();
   if (failures) return 1;
   puts("kevent: workloop ownership and workqueue rescan passed");
