@@ -109,6 +109,15 @@ Android app received packet registration, network technology, data connection
 and signal callbacks and read a known SIM state twice. It was removed without
 restarting Next. No subscriber identity or location is required by that test.
 
+On Android 13+ the foreground phone panel observes packet registration only
+on a cellular IPv4 default. It binds to the active data subscription and
+requires exactly one PS/WWAN record. Bit 7 in the network-v4 flags records
+positive confirmation; clear also covers missing, ambiguous or retired
+observations. A change refreshes the guest NECP interface generation even
+at the same address. It never decides reachability, cost, radio technology
+or signal quality. The snapshot can outlive its writer: it is a path change
+hint, not a live telephony API. The callback and NECP tests are offline.
+
 In the original 24B156 launch cache, the two mutually exclusive CommCenter
 jobs share 13 service names including `com.apple.commcenter.coretelephony.xpc`.
 The cellular job has three more. No job in the prepared cache provides any
