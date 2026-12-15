@@ -1039,6 +1039,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           kevent::FdChange change(-1, fd);
           if (setexec) kevent::fd_gone(fd);
           trap::net_fd_closed(fd);
+          change.retired();
           close(fd);
           break;
         }
@@ -1065,6 +1066,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         kevent::FdChange change(-1, fd);
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
+        change.retired();
         close(fd);
       }
   }

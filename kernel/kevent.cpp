@@ -145,7 +145,15 @@ FdChange* g_fd_inflight;  // Stack reservations, under g_fd_change.
 std::atomic<uint32_t> g_fd_seq{0};
 bool g_fd_waiting;
 unsigned g_fd_snapshots;  // under g_fd_change, including forks waiting for publication
+unsigned g_fd_execs;      // exec also needs non-queue metadata to settle
 int g_workq_kq = -1;
+
+void wake_fd_changes() {
+  if (!g_fd_waiting) return;
+  g_fd_waiting = false;
+  g_fd_seq.fetch_add(1, std::memory_order_relaxed);
+  futex_call(&g_fd_seq, FUTEX_WAKE_PRIVATE, INT_MAX);
+}
 
 // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
 // threads don't immediately contend on g_lock.
@@ -1737,17 +1745,20 @@ void socket_waiting(int fd) {
 }
 
 FdChange::FdChange(int from, int to, Drain drain)
-    : from_(from), to_(to), snapshot_(drain == Drain::Queues) {
+    : from_(from), to_(to), drain_(drain) {
   g_fd_change.lock();  // admission
-  if (snapshot_) ++g_fd_snapshots;
+  if (drain == Drain::Queues) ++g_fd_snapshots;
+  if (drain == Drain::Exec) ++g_fd_execs;
   for (;;) {
     auto touches = [&](int fd) { return fd >= 0 && (fd == from || fd == to); };
     auto* p = g_fd_inflight;
-    if (snapshot_)
+    if (drain == Drain::Queues)
       while (p && !p->affects_queue_) p = p->next_;
-    else if (drain == Drain::None)
+    else if (drain == Drain::Exec)
+      while (p && p->retired_) p = p->next_;
+    else
       while (p && !touches(p->from_) && !touches(p->to_)) p = p->next_;
-    if (!p) {
+    if (!p && (drain != Drain::None || !g_fd_execs)) {
       // Keep admission through publication for a kernel-chosen destination
       // or a vacant endpoint. Neither leaves an outstanding reservation.
       if (to >= 0 && from >= 0) source_open_ = fcntl(from, F_GETFD) >= 0;
@@ -1787,6 +1798,15 @@ FdChange::FdChange(int from, int to, Drain drain)
   g_fd_change.unlock();
 }
 
+void FdChange::retired() {
+  if (to_ < 0 || from_ >= 0) return;
+  // Exec may now reset the tables. Keep the reservation until close
+  // returns so a competing operation on this number still waits.
+  Hold h(g_fd_change);
+  retired_ = true;
+  if (g_fd_execs) wake_fd_changes();
+}
+
 FdChange::~FdChange() {
   if (replacing_queue_ >= 0) {
     KevHold h;
@@ -1806,12 +1826,9 @@ FdChange::~FdChange() {
     while (*p != this) p = &(*p)->next_;
     *p = next_;
   }
-  if (snapshot_) --g_fd_snapshots;
-  if ((to_ >= 0 || snapshot_) && g_fd_waiting) {
-    g_fd_waiting = false;
-    g_fd_seq.fetch_add(1, std::memory_order_relaxed);
-    futex_call(&g_fd_seq, FUTEX_WAKE_PRIVATE, INT_MAX);
-  }
+  if (drain_ == Drain::Queues) --g_fd_snapshots;
+  if (drain_ == Drain::Exec) --g_fd_execs;
+  if (to_ >= 0 || drain_ != Drain::None) wake_fd_changes();
   g_fd_change.unlock();
 }
 
@@ -1949,12 +1966,16 @@ int fd_closed(int fd, bool replacing) {
 void reset_after_fork(bool forked) {
   if (forked) {
     new (&g_fd_change) Lock();
+    new (&g_lock) Lock();
     g_fd_inflight = nullptr;  // The parent's other threads did not survive.
     g_fd_waiting = false;
     g_fd_snapshots = 0;
+    g_fd_execs = 0;
   }
-  FdChange changes(-1, -1, FdChange::Drain::All);
-  new (&g_lock) Lock();
+  // In-place exec has live host threads. Retain both locks and the list
+  // of stack reservations, including any retired close still in the host.
+  FdChange changes(-1, -1, FdChange::Drain::Exec);
+  Hold h(g_lock);
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   memset(g_sock_connecting, 0, sizeof g_sock_connecting);

@@ -1467,6 +1467,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
+      change.retired();
       Sys r = host(close(fd));
       net_lo_closed(lo);
       return r;

@@ -164,6 +164,8 @@ void independent_close() {
   std::thread worker;
   {
     kevent::FdChange closing(-1, pair[0]);
+    if (kevent::fd_closed(pair[0])) std::abort();
+    closing.retired();
     worker = std::thread([&] {
       { kevent::FdChange invalid(-1, -1); }  // Not an exec barrier.
       int copy;
@@ -177,10 +179,13 @@ void independent_close() {
         kevent::FdChange other(-1, copy);
         if (kevent::fd_closed(copy) || close(copy)) std::abort();
       }
+      // In-place exec must not wait for the host close or discard the
+      // still-live reservation that the closing thread will unlink.
+      kevent::reset_after_fork(/*forked=*/false);
       send(pair[1], "x", 1, MSG_NOSIGNAL);
     });
     pollfd ready{pair[0], POLLIN, 0};
-    check(poll(&ready, 1, 2000) == 1 && (ready.revents & POLLIN), "unrelated dup/close during linger");
+    check(poll(&ready, 1, 2000) == 1 && (ready.revents & POLLIN), "dup/close and exec reset during linger");
     close(pair[0]);
   }
   worker.join();
