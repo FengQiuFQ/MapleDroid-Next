@@ -411,28 +411,31 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
+const ownJobPrefix = "/System/Library/LaunchDaemons/dev.idroid."
+
 // A previous prune of an empty job table can still have a current stamp and
 // iDroid's own entries. None of those entries is a native firmware job.
 func hasNativeJobs(jobs map[string]any) bool {
 	for key, raw := range jobs {
-		if _, ok := raw.(map[string]any); ok && !strings.HasPrefix(key, "/System/Library/LaunchDaemons/dev.idroid.") {
+		if _, ok := raw.(map[string]any); ok && !strings.HasPrefix(key, ownJobPrefix) {
 			return true
 		}
 	}
 	return false
 }
 
-func validLaunchdCache(root, path string) bool {
+// The bool reports a decodable binary cache, not a usable firmware source.
+func binaryLaunchdJobs(path string) (map[string]any, bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
-		return false
+		return nil, false
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return false
+		return nil, false
 	}
 	jobs, _ := doc["LaunchDaemons"].(map[string]any)
-	return hasNativeJobs(jobs) || isWatch(root)
+	return jobs, true
 }
 
 // Legacy roots have no per-label owner in disabled.plist. Only migrate a
@@ -496,29 +499,48 @@ func pruneLaunchdCache(root string) error {
 		return nil
 	}
 	source := cachePath
+	ownOnly := false
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validLaunchdCache(root, cachePath) {
-			return nil
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
+			jobs, binary := binaryLaunchdJobs(cachePath)
+			if binary && (hasNativeJobs(jobs) || isWatch(root)) {
+				return nil
+			}
+			ownOnly = jobs != nil
+			for key := range jobs {
+				if !strings.HasPrefix(key, ownJobPrefix) {
+					ownOnly = false // malformed native entry; leave it alone
+					break
+				}
+			}
 		}
 		source = origPath
 	} else if !os.IsNotExist(origErr) {
 		return origErr
 	}
 
+	// A current binary dictionary can still carry the installer even when
+	// the native jobs cannot be restored. Never promote it or stamp a retry.
+	sourceError := func(err error) error {
+		if ownOnly {
+			return errors.Join(err, ensureOwnJobs(root))
+		}
+		return err
+	}
 	raw, err := os.ReadFile(source)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", filepath.Base(source), err)
+		return sourceError(fmt.Errorf("read %s: %w", filepath.Base(source), err))
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("unmarshal %s: %w", filepath.Base(source), err)
+		return sourceError(fmt.Errorf("unmarshal %s: %w", filepath.Base(source), err))
 	}
 	// Check the table ensureOwnJobs needs before saving a first backup or
 	// replacing live jobs. A pruned cache cannot stand in for a broken original.
 	watch := isWatch(root)
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
 	if !watch && (!ok || !hasNativeJobs(lds)) {
-		return fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source))
+		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
 	}
 	if source == cachePath {
 		if err := writeFileAtomic(origPath, raw); err != nil {
@@ -784,8 +806,8 @@ func jobCmd(args []string) error {
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
-	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
-	// where the stamp is this version): a step that fails leaves the next run to finish it.
+	// with iDroid's jobs in it and stamped only once written. A current stamp alone
+	// does not establish that the live jobs survived a previous write.
 	// The app boots even if job fails. A broken staged bundle must not strand
 	// the independent launchd migration (including the Store's on-demand jobs).
 	stageErr := stageSystemApps(*root)
@@ -793,21 +815,17 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// A current prune stamp skips ownJobs. Even on a staging error, reconcile
-	// daemons the app installed after the cache was stamped.
-	if stageErr != nil && jobErr == nil {
-		jobErr = ensureOwnJobs(*root)
+	// Android can boot after a failed job. Shared-cache maintenance depends
+	// on neither a successful launchd rebuild nor app staging.
+	cacheErr := refreshCachePatches(*root)
+	if cacheErr == nil {
+		cacheErr = refreshSoftPacga(*root, pacgaByCore)
 	}
-	if stageErr != nil || jobErr != nil {
-		return errors.Join(stageErr, jobErr)
-	}
-	// Cache repair is independent of job ownership. The app still boots on
-	// failure, including after the DNS bridge was added or removed.
-	if err := refreshCachePatches(*root); err != nil {
-		return errors.Join(err, ensureOwnJobs(*root))
-	}
-	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
-		return errors.Join(err, ensureOwnJobs(*root))
+	if stageErr != nil || jobErr != nil || cacheErr != nil {
+		if jobErr == nil {
+			jobErr = ensureOwnJobs(*root)
+		}
+		return errors.Join(stageErr, jobErr, cacheErr)
 	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences

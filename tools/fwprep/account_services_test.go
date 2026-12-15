@@ -137,6 +137,78 @@ func TestAccountAndMediaIndependentOverrides(t *testing.T) {
 	}
 }
 
+// Android stages the installer before job and can boot even if job fails.
+// A failed native rebuild must not stall independent pre-boot work.
+func TestAccountAndMediaDegradedRefresh(t *testing.T) {
+	for _, name := range []string{"empty", "own-only", "cache-error"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			xpc := filepath.Join(root, "System/Library/xpc")
+			cache := filepath.Join(xpc, "launchd.plist")
+			stamp := filepath.Join(xpc, ".launchd.pruned")
+			dyld := filepath.Join(root, "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
+			patches := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			for _, d := range []string{xpc, filepath.Dir(dyld)} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if name == "cache-error" {
+				if err := os.Mkdir(dyld, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(dyld, make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			jobs := map[string]any{}
+			if name == "own-only" {
+				jobs[installerJobKey] = map[string]any{"Label": "dev.idroid.installd"}
+			}
+			if err := writePlist(cache, map[string]any{"LaunchDaemons": jobs, "keep": true}); err != nil {
+				t.Fatal(err)
+			}
+			original := []byte("truncated")
+			if name == "own-only" {
+				var err error
+				original, err = os.ReadFile(cache)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(cache+".orig", original, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stamp, []byte(launchdPruneVersion), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				err := jobCmd([]string{"-root", root})
+				if err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
+					t.Errorf("lost original error: %v", err)
+				}
+				doc := readDict(t, cache)
+				got := doc["LaunchDaemons"].(map[string]any)
+				if !reflect.DeepEqual(got[installerJobKey], installerJob()) || doc["keep"] != true {
+					t.Error("installer was not reconciled in the live dictionary")
+				}
+				if name == "cache-error" {
+					if err == nil || !strings.Contains(err.Error(), filepath.Base(dyld)) {
+						t.Errorf("lost shared-cache error: %v", err)
+					}
+				} else if b, err := os.ReadFile(patches); err != nil || string(b) != phoneCachePatchVersion {
+					t.Errorf("shared-cache refresh skipped: %v", err)
+				}
+				if b, err := os.ReadFile(cache + ".orig"); err != nil || !bytes.Equal(b, original) {
+					t.Fatal("replaced damaged original")
+				}
+				if b, err := os.ReadFile(stamp); err != nil || string(b) != launchdPruneVersion {
+					t.Fatal("changed launchd stamp")
+				}
+			}
+		})
+	}
+}
+
 // Exercise the same directory across upgrades. A current job table is not
 // necessarily a complete firmware backup: earlier prunes may have removed jobs.
 func TestAccountAndMediaExistingBackup(t *testing.T) {
@@ -169,6 +241,7 @@ func TestAccountAndMediaExistingBackup(t *testing.T) {
 		{"empty-original-table", old, empty, source, true},
 		{"both-invalid", old, wrong, missing, true},
 		{"stamped-both-invalid", launchdPruneVersion, wrong, missing, true},
+		{"stamped-malformed-job", launchdPruneVersion, wrong, map[string]any{"LaunchDaemons": map[string]any{"account": false}}, true},
 		{"stamped-empty-table", launchdPruneVersion, source, empty, false},
 		{"stamped-only-own-job", launchdPruneVersion, source, onlyOwn, false},
 		{"stamped-missing-table", launchdPruneVersion, source, missing, false},

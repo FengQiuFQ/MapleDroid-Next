@@ -413,7 +413,7 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("rebuild zeroed launchd.plist: %v", err)
 	}
-	if !validLaunchdCache(root, cache) {
+	if jobs, ok := binaryLaunchdJobs(cache); !ok || !hasNativeJobs(jobs) {
 		t.Fatal("rebuilt launchd.plist is not a valid binary plist")
 	}
 
@@ -424,7 +424,7 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("rebuild missing launchd.plist: %v", err)
 	}
-	if !validLaunchdCache(root, cache) {
+	if jobs, ok := binaryLaunchdJobs(cache); !ok || !hasNativeJobs(jobs) {
 		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
 	}
 }
