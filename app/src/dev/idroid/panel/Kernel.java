@@ -69,6 +69,7 @@ final class Kernel {
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();

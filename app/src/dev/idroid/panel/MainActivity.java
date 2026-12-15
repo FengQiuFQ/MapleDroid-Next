@@ -40,6 +40,8 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    private OrientationLockSync orientationLock;
+    private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private DisplayManager displayManager;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
@@ -187,16 +189,24 @@ public final class MainActivity extends Activity {
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncMacDisplay();
+        } else if (watch) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else {
-            setRequestedOrientation(watch
-                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
+            orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
+                    () -> panel != null && panel.orientationSettled(),
+                    () -> { if (panel != null) panel.resyncOrientation(); });
+            applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
         panel = new PanelView(this);
+        if (orientationLock != null) panel.onOrientationResynced(orientationLock::onOrientationSettled);
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
-        if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
+        if (device.ios()) {
+            homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
+                if (orientationLock != null) orientationLock.onHomeReady();
+            });
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) {
             setContentView(withMacControls(panel));
@@ -567,6 +577,23 @@ public final class MainActivity extends Activity {
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
 
+    /** The window's orientation from what the orientation lock is now (any thread). */
+    private void syncRequestedOrientation() {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread(this::syncRequestedOrientation);
+            return;
+        }
+        if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
+    }
+
+    private void applyRequestedOrientation(int orientation) {
+        if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        if (orientation != appliedOrientation) {
+            appliedOrientation = orientation;
+            setRequestedOrientation(orientation);
+        }
+    }
+
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
@@ -580,6 +607,7 @@ public final class MainActivity extends Activity {
         } else {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
             if (resumed) {
                 openCameraLink();
                 applyImmersiveMode();
@@ -686,6 +714,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
+        if (orientationLock != null) orientationLock.start();
         if (panel != null && !mac && !watch) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
@@ -702,6 +731,7 @@ public final class MainActivity extends Activity {
             Kernel.State state = Kernel.boot(app);
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
+            if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             int port = Kernel.panelPort;
             if (state != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);
@@ -846,6 +876,7 @@ public final class MainActivity extends Activity {
         if (macControls != null) macControls.releaseAllKeys();
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        if (orientationLock != null) orientationLock.stop();
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
