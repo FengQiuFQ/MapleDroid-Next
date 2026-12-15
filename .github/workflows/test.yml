@@ -108,6 +108,8 @@ jobs:
         run: python3 -m unittest discover -s gpu/perf
       - name: Network handover and mDNS receive window
         run: python3 -B tests/host/test_network_link.py
+      - name: IPA preflight and staging (offline)
+        run: python3 -B tests/host/test_ipa_preflight.py
       - name: Guest BLE transport and permission lifecycle
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only tests/host/bluetooth_acl_test.cpp
@@ -123,6 +125,9 @@ jobs:
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java
+          java -cp build/host/java-classes dev.idroid.panel.HapticDetectorTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/AmbientLevel.java tests/android/AmbientLevelTest.java
           java -cp build/host/java-classes dev.idroid.panel.AmbientLevelTest
