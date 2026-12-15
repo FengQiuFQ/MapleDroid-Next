@@ -31,6 +31,7 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static boolean shuttingDown;  // terminal for this app process; guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -50,6 +51,7 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (shuttingDown) return State.FAILED;  // even a watcher that already accepted a restart
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -485,6 +487,7 @@ final class Kernel {
      * reclaim all of iDroid's memory.
      */
     static synchronized void shutdownAll() {
+        shuttingDown = true;
         synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
         shutdown();
     }
