@@ -978,7 +978,9 @@ int apply(int kq, const Kev& c) {
       }
     }
     k.kev.udata = c.udata;
-    k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
+    // Re-adding EVFILT_USER with NOTE_TRIGGER keeps the original EV_CLEAR on XNU.
+    uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
+    k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       // Re-enabling the same watch does not replay a FIN. Subscribing anew to
       // an already asserted level does, even if epoll has no new edge for it.
