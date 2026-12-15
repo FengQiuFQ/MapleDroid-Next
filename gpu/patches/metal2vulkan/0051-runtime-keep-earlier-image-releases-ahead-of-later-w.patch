@@ -7,16 +7,18 @@ The last holder of an image can queue a release by its original mark while the m
 
 Leave the entry in the queue and recheck the wait at the front before consuming or advancing it. Exercise the interleaving with a pending event, real samplers and a long memoryless texture; require reuse while the later releases still wait. Cover both an immediately ready release and a commit that finishes before the image is returned.
 
+Recheck the release queue before sleeping as well. A release can arrive during a separate idle allocation check after the maker already visited the queue. If the idle allocation is still held, the notification alone would be lost. Test this second window with a blocked Shared allocation and the same Private image.
+
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 iDroid: 65f853e2c951eec006713311e89ddce7a8415a61 (FengQiuFQ/MapleDroid-Next#59)
 Upstream-Status: Pending
 ---
- crates/metal2vulkan-runtime/src/memory.rs     |  50 +++++--
- .../metal2vulkan-runtime/src/tests/places.rs  | 128 ++++++++++++++++++
- 2 files changed, 165 insertions(+), 13 deletions(-)
+ crates/metal2vulkan-runtime/src/memory.rs     |  58 +++++--
+ .../metal2vulkan-runtime/src/tests/places.rs  | 146 ++++++++++++++++++
+ 2 files changed, 190 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 02bb491b6014879c14be44ddddca8f225926d1af..8759fd432e54af03a5072bf3887a8fb96c8975a6 100644
+index 02bb491b6014879c14be44ddddca8f225926d1af..5502dbc1900e992bd5529a8cbcf202881e1baf5e 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -92,7 +92,7 @@ pub(crate) const SPARSE: u64 = 16;
@@ -48,7 +50,29 @@ index 02bb491b6014879c14be44ddddca8f225926d1af..8759fd432e54af03a5072bf3887a8fb9
      /// For the device tests: whether the class holds a wholly free unit ([`State::whole`]), so
      /// the block-maker thread makes nothing for it.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -2088,18 +2101,29 @@ fn ripe<'a, T>(
+@@ -2007,6 +2020,10 @@ pub(crate) fn run(core: Arc<Core>) {
+             }
+             None => {}
+         }
++        // Only this thread removes releases. An earlier image can still become the
++        // head while we drop the lock to check an idle allocation below.
++        let first_wait = |state: &State| state.held.front().map(|(_, wait)| *wait);
++        let checked = first_wait(&state);
+         let mut gone = None;
+         for class in MemoryClass::ALL {
+             let due = match pool.rule(&state, class, now) {
+@@ -2046,7 +2063,9 @@ pub(crate) fn run(core: Arc<Core>) {
+             state.freed_at[class.index()] = crate::host_time();
+             continue;
+         }
+-        if held && pool.rounds.load(Ordering::SeqCst) != round {
++        // An insertion's notification while unlocked cannot wake the sleep below.
++        // Revisit a changed wait, but leave a queue with only later arrivals alone.
++        if first_wait(&state) != checked || (held && pool.rounds.load(Ordering::SeqCst) != round) {
+             continue;
+         }
+         pool.awaiting.store(held, Ordering::SeqCst);
+@@ -2088,18 +2107,29 @@ fn ripe<'a, T>(
      queue: fn(&mut State) -> &mut VecDeque<(T, Wait)>,
      held: &mut bool,
  ) -> (MutexGuard<'a, State>, Option<T>) {
@@ -91,10 +115,10 @@ index 02bb491b6014879c14be44ddddca8f225926d1af..8759fd432e54af03a5072bf3887a8fb9
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
-index bfd89a9a0132c50828a8bbaca494cc0a57514812..b58a58418a21c3e7fe8c99e683ef8ceef8740010 100644
+index bfd89a9a0132c50828a8bbaca494cc0a57514812..931b301ef1e00087c27a701c720831d7f7694150 100644
 --- a/crates/metal2vulkan-runtime/src/tests/places.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/places.rs
-@@ -107,6 +107,134 @@ mod on_device {
+@@ -107,6 +107,152 @@ mod on_device {
          }
      }
  
@@ -102,11 +126,17 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..b58a58418a21c3e7fe8c99e683ef8cee
 +    /// later command blocked: the earlier image must still reach the reaper and return its block.
 +    #[test]
 +    fn every_device_returns_a_late_image_before_a_later_commit_finishes() {
-+        check_late_image(false);
-+        check_late_image(true);
++        check_late_image(false, false);
++        check_late_image(true, false);
 +    }
 +
-+    fn check_late_image(wait_for_commit: bool) {
++    #[test]
++    fn every_device_returns_a_late_image_queued_during_an_idle_check() {
++        check_late_image(false, true);
++    }
++
++    fn check_late_image(wait_for_commit: bool, idle_check: bool) {
++        use crate::counters::Site;
 +        use crate::tests::command::on_device::{each_device, finished, shared_event};
 +        use crate::{
 +            LoadAction, RenderPassDescriptor, SamplerDescriptor, StorageMode, StoreAction,
@@ -182,13 +212,25 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..b58a58418a21c3e7fe8c99e683ef8cee
 +            let later = queue.command_buffer().unwrap();
 +            later.encode_wait_for_event(resume.0.as_event(), 1).unwrap();
 +            later.commit().unwrap();
-+            // The maker drops the pool lock to check the sampler's mark under the work
-+            // lock. Leave a second sampler behind it, then release the earlier image.
++            // Hold the maker in Work::settled, either checking a sampler or already
++            // past the release queue, checking a long Shared block at its idle age.
 +            let work = core.work.lock();
++            if idle_check {
++                let class = MemoryClass::Shared;
++                let idle = core
++                    .take_memory(class, class.block_len() + 1, Site::SharedTake)
++                    .unwrap();
++                pool.give_back(idle);
++                wait_until("the idle wait check", || {
++                    pool.release_marks().is_some_and(|marks| marks.is_empty())
++                });
++            }
 +            drop(first);
-+            wait_until("the maker checking the first sampler", || {
-+                pool.release_marks().is_some()
-+            });
++            if !idle_check {
++                wait_until("the maker checking the first sampler", || {
++                    pool.release_marks().is_some()
++                });
++            }
 +            drop(second);
 +            assert!(!pool.holds(block));
 +            let released = crate::host_time();
@@ -207,7 +249,7 @@ index bfd89a9a0132c50828a8bbaca494cc0a57514812..b58a58418a21c3e7fe8c99e683ef8cee
 +            let reused = after.private_long_reuses - before.private_long_reuses;
 +            let waiting = pool.release_marks().unwrap_or_default();
 +            println!(
-+                "{name}: commit={wait_for_commit} returned={returned} waiting={:?} bytes={} made={made} reused={reused}",
++                "{name}: commit={wait_for_commit} idle={idle_check} returned={returned} waiting={:?} bytes={} made={made} reused={reused}",
 +                waiting, before.texture_block_allocations.bytes
 +            );
 +            drop(resume);
