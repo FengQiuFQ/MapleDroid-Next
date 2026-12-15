@@ -1106,7 +1106,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.copy = p[9];
         d.size = sz;
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc(sz));
+          d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
           memcpy(d.data, reinterpret_cast<void*>(addr), sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
@@ -1147,7 +1147,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   }
   m->body_len = static_cast<uint32_t>(end - p);
   if (m->body_len) {
-    m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
+    m->body = static_cast<uint8_t*>(shm::alloc_raw(m->body_len));
     memcpy(m->body, p, m->body_len);
   }
   *out = m;
@@ -2698,7 +2698,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->descs[0].port = service;
   m->descs[0].right = R_SEND;
   m->body_len = size;
-  m->body = static_cast<uint8_t*>(shm::alloc(size));
+  m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
   memcpy(m->body, body, size);
   if (notifier.interest_active) {
     notifier.interest_queued = true;
