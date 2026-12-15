@@ -50,3 +50,4 @@ Only-a-pipeline-that-reads-an-input-attachment-takes.patch
 runtime-skip-range-storage-for-exclusive-texture-blo.patch
 Runtime-reuse-the-vertex-lowering-for-a-bare-fragmen.patch
 runtime-keep-earlier-image-releases-ahead-of-later-w.patch
+Runtime-classify-texture-attachment-aliases-in-one-w.patch
