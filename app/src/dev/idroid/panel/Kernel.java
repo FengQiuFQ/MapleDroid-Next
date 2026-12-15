@@ -31,6 +31,7 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static boolean shuttingDown;  // terminal for this app process; guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -50,13 +51,17 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (shuttingDown) return State.FAILED;  // even a watcher that already accepted a restart
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
+        // watchEnd can restart a guest without an activity after shutdown stopped the link.
+        Device device = Device.current(c);
+        if (device.ios()) WifiLink.start(c);
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) {
-            if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
+            if (device == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;
         }
         synchronized (bootLock) {
@@ -76,7 +81,6 @@ final class Kernel {
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
-        Device device = Device.current(c);
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
@@ -317,7 +321,8 @@ final class Kernel {
      * it, and what is left of a download or an install, so that the device has no firmware
      * again. The device's settings and logs stay. A system that runs is powered off first.
      * All of it is moved aside under boot's lock, so a boot asked for meanwhile finds no
-     * firmware; finishDeleting then frees the storage. Returns whether all of it moved.
+     * firmware; finishDeleting then frees the storage. Returns whether all of it moved. Run
+     * between the IPA worker's tasks (Installer.between), which leave a deleted system alone.
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
         if (d == Device.current(c)) switchTo(c, d);
@@ -413,6 +418,11 @@ final class Kernel {
     /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
     private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
 
+    // watchEnd may already have consumed ikernel.reboot when ExitReport runs.
+    static boolean expectedExit(int status) {
+        return status == 0 || status == HALT_STATUS || status == RESTART_STATUS;
+    }
+
     /**
      * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
      * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
@@ -461,6 +471,7 @@ final class Kernel {
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
         BackgroundService.stop();
+        WifiLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
@@ -469,6 +480,18 @@ final class Kernel {
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();
+    }
+
+    /**
+     * Settings' "Shut down all instances": ends every running iDroid process, including
+     * guests left by an earlier boot, the GPU host and its helpers, and stops the background
+     * service. The caller then removes the app's tasks and ends this process, so Android can
+     * reclaim all of iDroid's memory.
+     */
+    static synchronized void shutdownAll() {
+        shuttingDown = true;
+        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        shutdown();
     }
 
     /**

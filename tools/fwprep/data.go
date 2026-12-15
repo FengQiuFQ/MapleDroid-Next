@@ -93,9 +93,13 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if lockscreen {
-		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+	// The glass clock can disappear when Notification Centre settles, even with
+	// software rendering. Use SpringBoard's plain time style on both surfaces.
+	prefs := map[string]any{"SBDisallowGlassTime": true}
+	if !lockscreen {
+		prefs["SBDontLockEver"] = true
+	}
+	if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), prefs); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -114,13 +118,14 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
+	// Inspect the old cache before replacing it, just as jobCmd does.
+	if err := disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root), previouslyPruned(root)); err != nil {
+		return err
+	}
 	if err := pruneLaunchdCache(root); err != nil {
 		return err
 	}
-	if err := ensureOwnJobs(root); err != nil {
-		return err
-	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	return ensureOwnJobs(root)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -464,7 +469,7 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string, watch bool) error {
+func disableDaemons(dir string, watch bool, restored []string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -480,8 +485,10 @@ func disableDaemons(dir string, watch bool) error {
 		return err
 	}
 	// What an earlier prune disabled, back on; then this device's, which a watch keeps of them.
-	for _, label := range launchdReenabledLabels {
-		delete(disabled, label)
+	for _, label := range restored {
+		if disabled[label] == true {
+			delete(disabled, label)
+		}
 	}
 	for _, label := range disabledLabels(watch) {
 		disabled[label] = true

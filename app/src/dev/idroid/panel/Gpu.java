@@ -116,12 +116,10 @@ final class Gpu {
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
-                // For debugging, a file gpu-host.args beside the root, one argument a line: the
-                // host's options in place of -v (--trace: a line for each command buffer), after
-                // the driver's, so that they can change them.
+                // Opt in to -v or --trace in gpu-host.args. Otherwise the completion
+                // thread would walk posted draw commands under the host lock just to count them.
                 List<String> cmd = a.command(c, host);
-                List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                cmd.addAll(Kernel.lines(new File(home, "gpu-host.args")));
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -143,14 +141,17 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a.driver);
-                    if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS)) {
+                    if (device == Device.PHONE) {
                         try {
-                            PosterCache.refresh(new File(home, "root"));
+                            File root = new File(home, "root");
+                            if (a.probe == Probe.SERVICES || a.probe == Probe.APPS) PosterCache.refresh(root);
+                            else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                     }
-                    if (a.probe == Probe.SERVICES) return serviceOptions(home, true, enableCamera);
+                    if (a.probe == Probe.SERVICES)
+                        return serviceOptions(home, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, a.small, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -189,7 +190,7 @@ final class Gpu {
     /**
      * EXPERIMENTAL: works through an experimental driver (e.g. PanVK on Mali).
      * APPS: for the apps alone, the window server compositing on the CPU.
-     * SERVICES: GPU acceleration for wallpaper and camera services on small-floor phones, the rest drawn on the CPU.
+     * SERVICES: built-in wallpapers (and camera on iPhone) use the GPU, the rest draws on the CPU.
      */
     enum Probe {
         YES, EXPERIMENTAL, APPS, SERVICES, NO_HOST, REFUSED;
@@ -287,6 +288,10 @@ final class Gpu {
         }
         if (shim && device != Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
+        // Keep the iPad's app-capable attempts first. Without Metal the default
+        // Mercury wallpaper stays black even when the CPU draws the Home Screen.
+        if (device == Device.PAD)
+            order.add(new Attempt(Driver.SYSTEM, true, false, Probe.SERVICES));
         return order;
     }
 

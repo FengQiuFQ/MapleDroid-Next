@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Keep the real event lock from collect through the next registration. This
+// needs the private operations, not a test hook in the production kernel.
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+#include "../../kernel/kevent.cpp"
+
+namespace idroid {
+uint32_t g_log_mask;
+void logf(const char*, ...) {}
+ThreadHost* current_thread() { return nullptr; }
+namespace commpage { uint64_t absolute_time() { return 0; } }
+namespace darwin { int err(int e) { return e; } }
+namespace proc { bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; } }
+namespace threads {
+void workloop_request(uint64_t, int32_t) {}
+void kevent_request(bool) {}
+}
+namespace ipc {
+void set_ready_batch_hook(ReadyBatchHook) {}
+void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie, const std::atomic<uint64_t>*) {
+  ready(cookie);
+}
+void clear_ready_hook(uint32_t, uint64_t) {}
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+  std::abort();
+}
+
+bool peek(uint32_t name, uint32_t*, uint32_t* member) {
+  // produce has marked the original busy and released the lock. Don't
+  // finish delivery until EV_DELETE has bound itself to that registration.
+  for (;;) {
+    {
+      kevent::KevHold hold;
+      if (kevent::g_busy_waiters) break;
+    }
+    std::this_thread::yield();
+  }
+  *member = name;
+  return true;
+}
+}  // namespace ipc
+
+namespace kevent {
+// A retired close may outlive exec. Stop EV_ADD at the descriptor barrier,
+// reset the table, and check both an empty slot and a new queue in that slot.
+bool exec_watch(bool reuse) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) std::abort();
+  int slot = workq_kq();
+  std::thread registrar;
+  bool pending = true;
+  int count = -1;
+  {
+    FdChange closing(-1, pair[0]);
+    if (fd_closed(pair[0])) std::abort();
+    closing.retired();
+    registrar = std::thread([&] {
+      Kev changes[2]{}, events[16]{};
+      changes[0].ident = pair[0];
+      changes[0].filter = EVFILT_READ;
+      changes[0].flags = EV_ADD;
+      // The rest of an old changelist must not land in the new image.
+      changes[1].ident = 7;
+      changes[1].filter = EVFILT_USER;
+      changes[1].flags = EV_ADD;
+      uint64_t left;
+      count = workq_collect(reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(events),
+                            0, 0, &left, false, &pending);
+    });
+    for (int attempt = 0; ; ++attempt) {
+      {
+        Hold h(g_fd_change);
+        if (g_fd_waiting) break;
+      }
+      if (attempt == 5000) std::abort();
+      usleep(1000);
+    }
+    reset_after_fork(false);
+    KevHold h;
+    if (reuse && workq_kq() != slot) std::abort();
+    close(pair[0]);
+  }
+  registrar.join();
+  close(pair[1]);
+  auto& q = g_kqs[slot];
+  bool ok = !count && !pending && q.used == reuse && !q.active_refs && !q.knote_head;
+  printf("exec watch reuse=%d refs=%u watches=%u: %s\n", reuse, q.active_refs, q.knote_head, ok ? "ok" : "FAIL");
+  return ok;
+}
+
+bool busy_delete(bool reuse, bool specific) {
+  Kev old{};
+  old.ident = 51;
+  old.filter = EVFILT_MACHPORT;
+  old.flags = EV_ADD | EV_UDATA_SPECIFIC | (reuse ? EV_ONESHOT : 0);
+  old.udata = 11;
+  Kev next = old;
+  next.flags = EV_ADD | EV_UDATA_SPECIFIC;
+  if (!reuse) next.udata = 22;
+
+  int kq, slot, result = -1;
+  std::thread waiter;
+  {
+    KevHold hold;
+    kq = workq_kq();
+    if (apply(kq, old)) std::abort();
+    slot = find(kq, old.ident, old.filter, old.udata, true);
+    waiter = std::thread([&] {
+      Kev del = old;
+      del.flags = EV_DELETE | (specific ? EV_UDATA_SPECIFIC : 0);
+      KevHold lock;
+      result = apply(kq, del);
+    });
+
+    Kev event{};
+    if (collect(kq, &event, 1, nullptr, 0, false) != 1 || event.udata != old.udata) std::abort();
+    // Install the new head (or reuse the one-shot slot with identical
+    // udata) before apply releases the lock to publish its ready hook.
+    if (apply(kq, next)) std::abort();
+  }
+  waiter.join();
+
+  KevHold hold;
+  int survivor = find(kq, next.ident, next.filter, next.udata, true);
+  bool ok = !result && slot >= 0 && survivor >= 0 && (survivor == slot) == reuse;
+  if (!reuse && find(kq, old.ident, old.filter, old.udata, true) >= 0) ok = false;
+  while (g_kqs[kq].knote_head) drop(g_kqs[kq].knote_head - 1);
+  printf("Mach EV_DELETE %s specific=%d: %s\n", reuse ? "reuse" : "prepend", specific, ok ? "ok" : "FAIL");
+  return ok;
+}
+}  // namespace kevent
+}  // namespace idroid
+
+int main() {
+  alarm(10);
+  bool ok = true;
+  for (bool reuse : {false, true})
+    for (bool specific : {false, true}) ok &= idroid::kevent::busy_delete(reuse, specific);
+  for (bool reuse : {false, true}) ok &= idroid::kevent::exec_watch(reuse);
+  return ok ? 0 : 1;
+}

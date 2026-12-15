@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -72,6 +73,17 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+uint32_t dns_scope_id(const char* zone) {
+  // Inet6Address.getHostAddress() can emit a decimal index instead of an
+  // interface name. Linux interface indices are positive signed ints.
+  const char* end = zone + strlen(zone);
+  // Only decimal digits denote an index; "-7" may be an interface name.
+  unsigned index = 0;
+  auto [ptr, ec] = std::from_chars(zone, end, index);
+  if (ptr != end) return if_nametoindex(zone);
+  return ec == std::errc{} && index <= INT_MAX ? index : 0;
 }
 
 namespace {
@@ -1334,12 +1346,29 @@ Sys connect_socket(int fd, Address& dst) {
 // XNU truncates a socket option to the caller's buffer, including a zero-length
 // request. Use copyout for both objects: neither pointer need be aligned or writable.
 template <typename T>
-Sys option_result(const uint64_t* a, const T& value) {
-  socklen_t n = 0;
-  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+Sys option_result(const uint64_t* a, const T& value, socklen_t n) {
   n = std::min<socklen_t>(n, sizeof value);
   if ((n && !copy_out(a[3], &value, n)) || !copy_out(a[4], &n, sizeof n)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
+}
+
+template <typename T>
+Sys option_result(const uint64_t* a, const T& value) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  return option_result(a, value, n);
+}
+
+// XNU getsockopt / sogetoptlock: read the length before consuming SO_ERROR,
+// even though the value copyout may be short, empty or fail. Translate the
+// full host errno before returning its requested prefix.
+Sys socket_error(int fd, const uint64_t* a) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  int value = 0;
+  socklen_t size = sizeof value;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  return option_result(a, value ? d::err(value) : 0, n);
 }
 
 // SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
@@ -1544,7 +1573,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoRcvLowat: opt = SO_RCVLOWAT; break;
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
-      case kSoError: opt = SO_ERROR; break;
+      case kSoError:
+        if (get) return socket_error(fd, a);
+        opt = SO_ERROR;
+        break;
       case kSoType: opt = SO_TYPE; break;
       case kSoNread:
       case kSoNwrite:
@@ -1683,7 +1715,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
@@ -1692,15 +1724,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 1;
     } else if (policy) {
       value = 0;
-    } else if (out_if) {
+    } else {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
-    } else {
-      if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
-      if (value) value = d::err(value);
     }
     *gp<int>(a[3]) = value;
     return Sys::ok();
@@ -1806,7 +1835,7 @@ bool have_clients() {
 }
 
 void stop_unused_route_watch() {
-  if (g_route_source < 0 || have_clients()) return;
+  if (have_clients() || g_route_source < 0) return;
   close(g_route_source);
   g_route_source = -1;
 }
@@ -1839,19 +1868,24 @@ void refresh_route() {
 }
 
 Sys necp_open() {
-  std::lock_guard<std::mutex> lock(g_necp_lock);
-  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  if (fd < 0) return host(fd);
-  void* p = mmap(nullptr, sizeof(NecpState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (p == MAP_FAILED) {
-    int error = errno;
-    close(fd);
-    return Sys::fail(d::err(error));
+  int fd = -1;
+  bool was_open = false;
+  {
+    std::lock_guard<std::mutex> lock(g_necp_lock);
+    fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return host(fd);
+    void* p = mmap(nullptr, sizeof(NecpState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+      int error = errno;
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+    auto& desc = g_necp.emplace_back();
+    desc.state.reset(new (p) NecpState);
+    desc.fds.push_back({fd, true});
+    was_open = g_has_necp.exchange(true, std::memory_order_acq_rel);
   }
-  auto& desc = g_necp.emplace_back();
-  desc.state.reset(new (p) NecpState);
-  desc.fds.push_back({fd, true});
-  g_has_necp = true;
+  if (!was_open) kevent::wake_timers();
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
@@ -2040,7 +2074,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint32_t scope = 0;
     if (char* pct = strchr(ip, '%')) {
       *pct = 0;
-      scope = if_nametoindex(pct + 1);
+      scope = dns_scope_id(pct + 1);
       if (!scope) return;
     }
     in6_addr v6{};
@@ -2200,6 +2234,8 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
   if (r < 0 && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, flags);
   return sent(true, r);
 }
+
+bool necp_has_route_watch() { return g_has_necp.load(std::memory_order_acquire); }
 
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.

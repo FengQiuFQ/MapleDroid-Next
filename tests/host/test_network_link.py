@@ -13,9 +13,64 @@ STUBS = {
     "android.content.Context": """
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
         public Context getApplicationContext() { return this; }
+        public java.io.File files;
+        public java.io.File getFilesDir() { return files; }
+        public java.util.concurrent.Executor getMainExecutor() { return Runnable::run; }
         public android.net.wifi.WifiManager wifi = new android.net.wifi.WifiManager();
         public <T> T getSystemService(Class<T> type) {
+            if (type == android.telephony.TelephonyManager.class)
+                return type.cast(new android.telephony.TelephonyManager());
             return type.cast(type == android.net.wifi.WifiManager.class ? wifi : cm);
+        }
+    """,
+    "android.telephony.AccessNetworkConstants": "public static final int TRANSPORT_TYPE_WWAN = 1;",
+    "android.telephony.SubscriptionManager": """
+        public static int active = -1;
+        public static int getActiveDataSubscriptionId() { return active; }
+        public static boolean isUsableSubscriptionId(int id) { return id >= 0; }
+    """,
+    "android.telephony.TelephonyCallback": """
+        public interface ServiceStateListener { void onServiceStateChanged(ServiceState state); }
+    """,
+    "android.telephony.TelephonyManager": """
+        public static final int INCLUDE_LOCATION_DATA_NONE = 0;
+        public static TelephonyCallback.ServiceStateListener listener;
+        public static boolean denied;
+        private int bound = -1;
+        public TelephonyManager createForSubscriptionId(int id) {
+            TelephonyManager manager = new TelephonyManager();
+            manager.bound = id;
+            return manager;
+        }
+        public void registerTelephonyCallback(int location, java.util.concurrent.Executor ex, TelephonyCallback cb) {
+            if (location != INCLUDE_LOCATION_DATA_NONE || bound < 0 || bound != SubscriptionManager.active ||
+                    listener != null) throw new AssertionError("wrong binding or leaked listener");
+            if (denied) throw new SecurityException();
+            listener = (TelephonyCallback.ServiceStateListener) cb;
+        }
+        public void unregisterTelephonyCallback(TelephonyCallback cb) {
+            if (listener == cb) listener = null;
+        }
+    """,
+    "android.telephony.ServiceState": """
+        private final NetworkRegistrationInfo[] entries;
+        public Runnable onRead;
+        public ServiceState(NetworkRegistrationInfo... entries) { this.entries = entries; }
+        public java.util.List<NetworkRegistrationInfo> getNetworkRegistrationInfoList() {
+            if (onRead != null) onRead.run();
+            return java.util.Arrays.asList(entries);
+        }
+    """,
+    "android.telephony.NetworkRegistrationInfo": """
+        public static final int DOMAIN_PS = 2;
+        private final int domain, transport;
+        private final boolean registered;
+        public NetworkRegistrationInfo(int d, int t, boolean r) { domain = d; transport = t; registered = r; }
+        public int getDomain() { return domain; }
+        public int getTransportType() { return transport; }
+        public boolean isRegistered() {
+            if (android.os.Build.VERSION.SDK_INT >= 34) throw new AssertionError("legacy registration");
+            return registered;
         }
     """,
     "dev.idroid.panel.Kernel": """
@@ -24,15 +79,28 @@ STUBS = {
     """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
-        public static Runnable next, expiry;
+        public static Runnable next, expiry, withdrawal;
         public Handler(Looper looper) {}
         public boolean post(Runnable r) { next = r; return true; }
         public boolean postDelayed(Runnable r, long ms) {
+            if (ms == 5000 && withdrawal == null) {
+                withdrawal = r;
+                return true;
+            }
             if (ms != 10000 || expiry != null) throw new AssertionError("mDNS window");
             expiry = r;
             return true;
         }
-        public void removeCallbacks(Runnable r) { if (expiry == r) expiry = null; }
+        public void removeCallbacks(Runnable r) {
+            if (expiry == r) expiry = null;
+            if (withdrawal == r) withdrawal = null;
+        }
+        public static void retry() {
+            if (withdrawal == null) throw new AssertionError("no pending withdrawal");
+            Runnable task = withdrawal;
+            withdrawal = null;
+            task.run();
+        }
     """,
     "android.os.FileObserver": """
         public static final int CLOSE_WRITE = 8;
@@ -58,7 +126,7 @@ STUBS = {
             public boolean isHeld() { return held; }
         }
     """,
-    "android.os.Build": "public static class VERSION { public static int SDK_INT = 33; }",
+    "android.os.Build": "public static class VERSION { public static int SDK_INT = Integer.getInteger(\"sdk\", 33); }",
     "android.system.Os": """
         public static int if_nametoindex(String name) {
             if (name.equals("hidden")) throw new SecurityException();
@@ -114,12 +182,19 @@ STUBS = {
         public boolean routed = true, strict;
         public String getInterfaceName() { return name; }
         public final LinkAddress local = new LinkAddress();
-        public java.util.List<LinkAddress> getLinkAddresses() { return java.util.Arrays.asList(local); }
+        public LinkAddress secondary;
+        public java.util.List<LinkAddress> getLinkAddresses() {
+            return secondary == null ? java.util.Arrays.asList(local) : java.util.Arrays.asList(local, secondary);
+        }
         public java.util.List<RouteInfo> getRoutes() {
             return routed ? java.util.Arrays.asList(new RouteInfo()) : java.util.Collections.emptyList();
         }
         public java.util.List<java.net.InetAddress> getDnsServers() {
-            return java.util.Arrays.asList(java.net.InetAddress.getLoopbackAddress());
+            byte[] addr = new byte[16];
+            addr[0] = (byte)0xfe; addr[1] = (byte)0x80; addr[15] = 1;
+            try {
+                return java.util.Arrays.asList(java.net.Inet6Address.getByAddress(null, addr, 7));
+            } catch (java.net.UnknownHostException e) { throw new AssertionError(e); }
         }
         public boolean isPrivateDnsActive() { return strict; }
         public String getPrivateDnsServerName() { return null; }
@@ -140,11 +215,14 @@ import android.content.Context;
 import android.net.*;
 import android.os.FileObserver;
 import android.os.Handler;
+import android.telephony.*;
+import static android.telephony.TelephonyManager.listener;
 import static android.net.NetworkCapabilities.*;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
 
 public class Replay {
+    static final int SDK = android.os.Build.VERSION.SDK_INT;
     static Path v4, dns;
     static void expect(String step, int flags, String summary) throws Exception {
         byte[] raw = Files.readAllBytes(v4);
@@ -165,6 +243,7 @@ public class Replay {
         v4 = home.resolve("network-v4");
         dns = home.resolve("network-dns");
         Context context = new Context();
+        context.files = home.toFile();
         Network a = context.cm.initial, b = new Network();
         NetworkCapabilities wifi = new NetworkCapabilities(TRANSPORT_WIFI, NET_CAPABILITY_NOT_METERED);
         NetworkCapabilities cell = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
@@ -174,7 +253,7 @@ public class Replay {
         ConnectivityManager.NetworkCallback cb = context.cm.callback;
         expect("wifi", 0x0727, "via gateway");
         if (FileObserver.current != null) throw new AssertionError("background");
-        NetworkLink.mdnsPanel(context);
+        NetworkLink.panel(context);
         FileObserver observer = FileObserver.current;
         if (observer == null || context.wifi.held) throw new AssertionError("idle Wi-Fi");
         observer.onEvent(FileObserver.CLOSE_WRITE, null);
@@ -189,13 +268,13 @@ public class Replay {
         observer.onEvent(FileObserver.CLOSE_WRITE, null);
         Handler.next.run();
         observer.onEvent(FileObserver.CLOSE_WRITE, null);
-        NetworkLink.mdnsPanel(null);
+        NetworkLink.panel(null);
         Handler.next.run();
         if (context.wifi.held || FileObserver.current != null || Handler.expiry != null)
             throw new AssertionError("paused with a queued hint");
         Path signal = home.resolve("mdns-receive");
         Path old = Files.createLink(home.resolve("held-open"), signal);
-        NetworkLink.mdnsPanel(context);
+        NetworkLink.panel(context);
         if (Files.isSameFile(signal, old)) throw new AssertionError("reused pre-pause inode");
         LinkProperties changed = new LinkProperties();
         for (int i = 0; i < 2; i++) {
@@ -209,8 +288,37 @@ public class Replay {
                 throw new AssertionError("queued hint survived Wi-Fi route change " + i);
         }
         FileObserver unchanged = FileObserver.current;
+        // A duplicate callback must not depend on being able to write a new
+        // resolver file. A policy change still has to withdraw the old list.
+        Path previousDns = Files.createLink(home.resolve("previous-dns"), dns);
+        Path dnsTmp = Files.createDirectory(home.resolve("network-dns.tmp"));
         cb.onLinkPropertiesChanged(a, changed);
         if (FileObserver.current != unchanged) throw new AssertionError("unnecessary rearm");
+        if (!Files.exists(dns) || !Files.isSameFile(previousDns, dns))
+            throw new AssertionError("duplicate callback lost published DNS");
+        changed.strict = true;
+        cb.onLinkPropertiesChanged(a, changed);
+        if (!Files.exists(dns) || Files.size(dns) != 0)
+            throw new AssertionError("lost Private DNS marker after cleanup");
+        Files.delete(dns);
+        cb.onLinkPropertiesChanged(a, changed);
+        if (Files.size(dns) != 0) throw new AssertionError("missing Private DNS marker");
+        changed.strict = false;
+        cb.onLinkPropertiesChanged(a, changed);
+        byte[] expectedDns = Files.readAllBytes(previousDns);
+        Files.write(dns, new byte[expectedDns.length]);
+        cb.onLinkPropertiesChanged(a, changed);
+        if (!java.util.Arrays.equals(expectedDns, Files.readAllBytes(dns)))
+            throw new AssertionError("same-size stale DNS not repaired");
+        Files.createDirectory(dnsTmp);
+        Path busy = Files.createFile(dnsTmp.resolve("busy"));
+        changed.strict = true;
+        cb.onLinkPropertiesChanged(a, changed);
+        if (Files.exists(dns) && Files.size(dns) != 0) throw new AssertionError("stale DNS");
+        Files.delete(busy);
+        Files.delete(dnsTmp);
+        changed.strict = false;
+        cb.onLinkPropertiesChanged(a, changed);
         context.wifi.deny = true;
         FileObserver.current.onEvent(FileObserver.CLOSE_WRITE, null);
         Handler.next.run();
@@ -244,7 +352,7 @@ public class Replay {
         android.os.Build.VERSION.SDK_INT = 29;
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_CELLULAR, NET_CAPABILITY_TEMPORARILY_NOT_METERED));
         expect("api29", 0x076d, "via gateway");
-        android.os.Build.VERSION.SDK_INT = 33;
+        android.os.Build.VERSION.SDK_INT = SDK;
         cb.onCapabilitiesChanged(b, new NetworkCapabilities(TRANSPORT_WIFI, -1));
         expect("metered-wifi", 0x0767, "via gateway");
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_WIFI, -1);
@@ -267,7 +375,9 @@ public class Replay {
         if (Handler.next == null) throw new AssertionError("missed hint on route publication");
         Handler.next.run();
         if (!context.wifi.held) throw new AssertionError("first hint");
-        if (Files.size(dns) == 0) throw new AssertionError("DNS not restored");
+        java.util.List<String> servers = Files.readAllLines(dns);
+        if (servers.size() != 1 || !servers.get(0).endsWith("%7"))
+            throw new AssertionError("DNS scope not restored");
         link = new LinkProperties();
         link.name = "hidden";
         cb.onLinkPropertiesChanged(a, link);
@@ -288,26 +398,215 @@ public class Replay {
         expect("reconnected", 0x076d, "via gateway");
         NetworkLink.start(context, home.toFile());
         if (cb != context.cm.callback) throw new AssertionError("duplicate subscription");
+        registration(context, cb, b, cell);
+    }
+
+    static void registration(Context context, ConnectivityManager.NetworkCallback cb,
+                             Network network, NetworkCapabilities cell) throws Exception {
+        if (listener != null) throw new AssertionError("no active data subscription");
+        SubscriptionManager.active = 1;
+        TelephonyManager.denied = true;
+        cb.onCapabilitiesChanged(network, cell);
+        expect("denied", 0x076d, "via gateway");
+        TelephonyManager.denied = false;
+        cb.onCapabilitiesChanged(network, cell);
+        NetworkRegistrationInfo ps = new NetworkRegistrationInfo(2, 1, true);
+        ServiceState registered = new ServiceState(ps);
+        Path savedDns = Files.createLink(v4.resolveSibling("original-dns"), dns);
+        int refreshes = WifiLink.refreshes;
+        Path blocked = Files.createDirectory(v4.resolveSibling("network-v4.tmp"));
+        listener.onServiceStateChanged(registered);
+        expect("failed-publication", 0x076d, "via gateway");
+        Files.deleteIfExists(blocked);
+        listener.onServiceStateChanged(registered);
+        expect("registered", 0x07ed, "via gateway");
+        Path saved = Files.createLink(v4.resolveSibling("original-cell"), v4);
+        listener.onServiceStateChanged(registered);
+        if (!Files.isSameFile(saved, v4)) throw new AssertionError("duplicate evidence");
+        listener.onServiceStateChanged(new ServiceState(new NetworkRegistrationInfo(2, 1, false)));
+        expect("withdrawn", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("restored", 0x07ed, "via gateway");
+        listener.onServiceStateChanged(new ServiceState(ps, ps));
+        expect("ambiguous", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        listener.onServiceStateChanged(new ServiceState(new NetworkRegistrationInfo(1, 1, true),
+                new NetworkRegistrationInfo(2, 2, true)));
+        expect("voice-and-wlan", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        listener.onServiceStateChanged(null);
+        expect("missing", 0x076d, "via gateway");
+        if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
+            throw new AssertionError("PS callback changed DNS or refreshed Wi-Fi");
+
+        TelephonyCallback.ServiceStateListener retired = listener;
+        listener.onServiceStateChanged(registered);
+        SubscriptionManager.active = 2;
+        retired.onServiceStateChanged(registered);
+        expect("switched-before-route", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
+        retired.onServiceStateChanged(registered);
+        expect("late-after-aba", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("new-binding", 0x07ed, "via gateway");
+        // Android can switch subscriptions while the old callback is being read.
+        // No new route or callback is needed to withdraw its positive bit.
+        retired = listener;
+        ServiceState switching = new ServiceState(ps);
+        switching.onRead = () -> SubscriptionManager.active = 2;
+        retired.onServiceStateChanged(switching);
+        expect("switched-during-read", 0x076d, "via gateway");
+        if (listener == null || listener == retired) throw new AssertionError("stale data subscription");
+        retired.onServiceStateChanged(registered);
+        expect("retired-after-read", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("fresh-after-switch", 0x07ed, "via gateway");
+        switching.onRead = () -> SubscriptionManager.active = -1;
+        listener.onServiceStateChanged(switching);
+        expect("lost-during-read", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("listener survived subscription loss");
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
+        listener.onServiceStateChanged(registered);
+        expect("rebound-after-loss", 0x07ed, "via gateway");
+        if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
+            throw new AssertionError("rebind touched DNS or Wi-Fi");
+        NetworkLink.panel(null);
+        expect("paused", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("background");
+        // The iPad panel may resume before boot switches the route writer.
+        Kernel.dir = v4.getParent().resolve("pad").toFile();
+        NetworkLink.panel(context);
+        if (listener != null) throw new AssertionError("iPad resumed the old phone listener");
+        retired.onServiceStateChanged(registered);
+        expect("pad-before-boot", 0x076d, "via gateway");
+        NetworkLink.panel(null);
+        Kernel.dir = v4.getParent().toFile();
+        android.os.Build.VERSION.SDK_INT = 32;
+        NetworkLink.panel(context);
+        if (listener != null) throw new AssertionError("old Android");
+        android.os.Build.VERSION.SDK_INT = SDK;
+        NetworkLink.panel(context);
+        listener.onServiceStateChanged(registered);
+        expect("before-pause-fault", 0x07ed, "via gateway");
+        // Cleanup removes this obstacle. Pause is the last callback: there
+        // need not be a second panel or telephony event to retry withdrawal.
+        Files.createDirectory(blocked);
+        NetworkLink.panel(null);
+        expect("pause-retried", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("listener survived pause fault");
+
+        // A nonempty directory keeps staging unavailable. Preserve the last
+        // complete route; on recovery retire its bit before any new sample.
+        NetworkLink.panel(context);
+        retired = listener;
+        retired.onServiceStateChanged(registered);
+        Files.createDirectory(blocked);
+        Path busy = Files.createFile(blocked.resolve("busy"));
+        NetworkLink.panel(null);
+        if (listener != null || !Files.exists(busy)) throw new AssertionError("persistent pause fault");
+        expect("blocked-last-publication", 0x07ed, "via gateway");
+        Handler.retry();  // Storage is still blocked, and the panel stays paused.
+        Files.delete(busy);
+        Files.delete(blocked);
+        Handler.retry();
+        expect("paused-storage-recovered", 0x076d, "via gateway");
+        if (listener != null || Handler.withdrawal != null) throw new AssertionError("retry still active");
+        NetworkLink.panel(context);
+        retired.onServiceStateChanged(registered);
+        expect("pause-recovered", 0x076d, "via gateway");
+        if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
+            throw new AssertionError("pause fault touched DNS or Wi-Fi");
+        listener.onServiceStateChanged(registered);
+        expect("fresh-after-recovery", 0x07ed, "via gateway");
+        Files.createDirectory(blocked);
+        busy = Files.createFile(blocked.resolve("busy"));
+        NetworkLink.panel(null);
+        Runnable stale = Handler.withdrawal;
+        Files.delete(busy);
+        Files.delete(blocked);
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        if (stale == null || Handler.withdrawal != null) throw new AssertionError("stale retry");
+        NetworkLink.panel(context);
+        listener.onServiceStateChanged(registered);
+        stale.run();
+        expect("newer-route-kept", 0x07ed, "via gateway");
+
+        // A route change can lose both the full write and its fallback unlink.
+        // Simulate an unremovable target, then expose the old file again.
+        Files.createDirectory(blocked);
+        Path last = Files.move(v4, v4.resolveSibling("saved-route"));
+        Files.createDirectory(v4);
+        Path obstacle = Files.createFile(v4.resolve("busy"));
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        Files.delete(obstacle);
+        Files.delete(v4);
+        Files.move(last, v4);
+        Handler.retry();
+        if (Files.exists(v4)) throw new AssertionError("old route survived failed full update");
+        cb.onLinkPropertiesChanged(network, new LinkProperties());
+        listener.onServiceStateChanged(registered);
+        expect("after-full-retry", 0x07ed, "via gateway");
+        retired = listener;
+        NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
+        vpn.vpn = true;
+        cb.onCapabilitiesChanged(network, vpn);
+        retired.onServiceStateChanged(registered);
+        expect("overlaid-vpn", 0x0765, "via gateway");
+        if (listener != null) throw new AssertionError("VPN");
+        cb.onCapabilitiesChanged(network, cell);
+        LinkProperties two = new LinkProperties();
+        two.secondary = new LinkAddress();
+        two.secondary.last = 14;
+        cb.onLinkPropertiesChanged(network, two);
+        listener.onServiceStateChanged(registered);
+        ByteBuffer both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (both.getInt(12) != 0x07ed || both.getInt(28) != 0x07ed) throw new AssertionError("second address");
+        SubscriptionManager.active = -1;
+        cb.onCapabilitiesChanged(network, cell);
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (listener != null || both.getInt(12) != 0x076d || both.getInt(28) != 0x076d)
+            throw new AssertionError("no subscription");
+        SubscriptionManager.active = 2;
+        cb.onCapabilitiesChanged(network, cell);
+        if (listener == null) throw new AssertionError("did not rebind");
+        cb.onLost(network);
+        expect("lost", 0, "no IPv4 records");
+        if (listener != null) throw new AssertionError("lost route");
     }
 }
 """
 
 
-def replay(folder):
+def replay(folder, sdk):
+    registration = "android.telephony.NetworkRegistrationInfo"
     for qualified, body in STUBS.items():
         package, name = qualified.rsplit(".", 1)
+        if qualified == registration:
+            body += "public boolean isNetworkRegistered() { return registered; }"
         (folder / (name + ".java")).write_text(f"package {package}; public class {name} {{{body}}}\n")
     (folder / "Replay.java").write_text(DRIVER)
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
-                    PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java"], check=True)
-    subprocess.run(["java", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
+                    PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java",
+                    PANEL / "PacketRegistration.java"], check=True)
+    if sdk == 33:
+        # Compile against the modern SDK, then run with the actual API 33 method set.
+        source = folder / "NetworkRegistrationInfo.java"
+        source.write_text("package android.telephony; public class NetworkRegistrationInfo {"
+                          + STUBS[registration] + "}")
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-cp", folder,
+                        "-d", folder, source], check=True)
+    subprocess.run(["java", f"-Dsdk={sdk}", "-Djava.net.preferIPv4Stack=true", "-cp", folder, "dev.idroid.panel.Replay", folder],
                    check=True)
 
 
 class NetworkLinkTest(unittest.TestCase):
     def test_handover(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            replay(Path(tmp))
+        for sdk in (33, 34):
+            with self.subTest(sdk=sdk), tempfile.TemporaryDirectory() as tmp:
+                replay(Path(tmp), sdk)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,9 @@ namespace {
 namespace d = idroid::darwin;
 
 pid_t fork_guest() {
+  // Settle queue aliases before taking any locks used by close/dup.
+  // Unrelated lingering sockets need not delay either fork or spawn.
+  kevent::FdChange snapshot(-1, -1, kevent::FdChange::Drain::Queues);
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
@@ -564,6 +567,12 @@ bool is_protected_daemon(const char* path) {
 
 namespace {
 
+bool is_webkit_helper(std::string_view gp) {
+  return gp.find("com.apple.WebKit.WebContent") != std::string_view::npos ||
+         gp.find("com.apple.WebKit.Networking") != std::string_view::npos ||
+         gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -607,9 +616,14 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos)
-        tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !is_protected_daemon(p.path) &&
+      if (gp.find(".appex/") != std::string_view::npos) {
+        if (is_webkit_helper(gp)) {
+          if (!severe) continue;
+          tier = 1;  // active WebKit helper: only shed under severe memory pressure
+        } else {
+          tier = 0;  // on-demand extension: shed first, restarted when asked again
+        }
+      } else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
@@ -914,10 +928,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
       else if (type == 2) {                                             // PSPA_AU_SESSION
         uint64_t asid = 0;
-        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
-          shm::Hold h(g->lock);
+        shm::Hold h(g->lock);
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid)
           g->procs[pslot].asid = static_cast<int32_t>(asid);
-        }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
@@ -974,7 +987,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
-    trap::reset_sync_after_fork();
+    // Spawn replaces the image and did not serialize with the parent's ring.
+    vm::reset_reclaim_lock_after_fork();
+    trap::reset_sync(/*forked=*/true);
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
@@ -995,12 +1010,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
         if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
       } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
-      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
-      // descriptor an action closes or replaces is no longer the socket it held back.
-      if (type == 1) {
-        if (setexec) kevent::socket_gone(fd);
-        trap::net_fd_closed(fd);
-      }
+      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
+      // the old socket or kqueue association on close or replacement.
       switch (type) {
         case 0: {  // OPEN
           int oflag;
@@ -1014,8 +1025,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
+              kevent::FdChange change(nfd, fd);
               if (dup2(nfd, fd) >= 0) {
-                if (setexec) kevent::socket_gone(fd);
+                if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
               }
               close(nfd);
@@ -1023,12 +1035,20 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
+        case 1: {  // CLOSE
+          kevent::FdChange change(-1, fd);
+          if (setexec) kevent::fd_gone(fd);
+          trap::net_fd_closed(fd);
+          change.retired();
+          close(fd);
+          break;
+        }
         case 2: {  // DUP2
           int nfd;
           memcpy(&nfd, act + 8, 4);
+          kevent::FdChange change(fd, nfd);
           if (dup2(fd, nfd) >= 0 && fd != nfd) {
-            if (setexec) kevent::socket_duplicated(fd, nfd);
+            if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
           }
@@ -1043,8 +1063,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::socket_gone(fd);
+        kevent::FdChange change(-1, fd);
+        if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
+        change.retired();
         close(fd);
       }
   }
@@ -1069,13 +1091,16 @@ trap::Sys fork() {
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
+  // Reclaim allocation publishes to IPC under this same guard. The child
+  // inherits the guard on the calling thread, and releases its own copy.
+  vm::ReclaimGuard reclaim;
   {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
     if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
     pid = g->next_pid++;
-    slot = ipc::task_create_for_spawn(pid, self().task);
+    slot = ipc::task_create_for_spawn(pid, self().task, /*inherit_vm=*/true);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
@@ -1123,7 +1148,7 @@ trap::Sys fork() {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync(/*forked=*/true);
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
@@ -1150,11 +1175,11 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   stay_if_ending();
   threads::kill_others();
   threads::reset_after_fork();
-  kevent::reset_after_fork();
+  kevent::reset_after_fork(/*forked=*/false);
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync(/*forked=*/false);
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(path_copy, argv, envp);
@@ -1170,9 +1195,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
+  // Serialize the decision and commit with other setters and fork's credential snapshot.
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  uint32_t& real = gid ? cr.rgid : cr.ruid;
+  uint32_t& eff = gid ? cr.egid : cr.euid;
+  uint32_t& saved = gid ? cr.svgid : cr.svuid;
+  idroid::cred::Ids ids{real, eff, saved};
+  if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
+  if (real != ids.real) real = ids.real;
+  if (eff != ids.eff) eff = ids.eff;
+  if (saved != ids.saved) saved = ids.saved;
+  *result = cr;
+  return true;
+}
+
 bool assumed_identity() { return assumed(); }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
+  shm::Hold h(g->lock);
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
@@ -1236,19 +1278,28 @@ uint32_t persona_of_pid(int32_t pid) {
 }
 
 int32_t asid() {
-  int32_t v = self().asid;
+  int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);
   return v ? v : 100000;
 }
 
 void set_asid(int32_t id) {
   shm::Hold h(g->lock);
-  self().asid = id ? id : 100000;
+  __atomic_store_n(&self().asid, id ? id : 100000, __ATOMIC_RELAXED);
 }
 
 int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+bool audit_session_in_use(int32_t asid) {
+  // Same process -> IPC order as spawn. A port handed to a child must
+  // never disappear between the port lookup and publication in the child.
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && p.asid == asid) return true;
+  return ipc::audit_session_has_port(asid);
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {

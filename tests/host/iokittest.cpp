@@ -80,8 +80,14 @@ bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptu
 bool kept_from_here() { return false; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
-int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
+int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>&, const std::string&, uint64_t room,
+               std::vector<uint64_t>& scalars, std::vector<uint8_t>& bytes) {
+  if (type != kBundleClient || scalars.size() != 1) return 1;
+  scalars[0] = room;
+  bytes.clear();
+  if (selector) bytes = {1, 2, 3};
+  return 0;
+}
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
@@ -101,8 +107,14 @@ void changed(bool) {}
 }  // namespace hostlink
 
 namespace battery {
+bool g_enabled = false;
+int g_interest_calls = 0;
+bool enabled() { return g_enabled; }
 bool current(Report*, int64_t*) { return false; }
-uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
+uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) {
+  ++g_interest_calls;
+  return 0xBEEF;
+}
 }  // namespace battery
 
 namespace trap {
@@ -393,6 +405,43 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   return out.ports[0] - 0x4000;
 }
 
+// The bundle advertises room for a full reply even when returning few or no bytes.
+static void gpu_replies() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>RgfxAccelerator</string></dict>");
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  put32(type, gpu::kBundleClient);
+  const auto conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open GPU bundle", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  for (uint32_t selector : {0u, 1u}) {
+    std::string req, reply, want;
+    put32(req, selector);
+    req.append(24, 0);  // no scalars, inline bytes or out-of-line input
+    put32(req, 128);
+    put32(req, 1);
+    req.append(16, 0);
+    put32(want, selector ? 3 : 0);
+    if (selector) want.append("\1\2\3\0", 4);  // padded to a MIG word
+    put32(want, 1);
+    put32(want, 128);
+    want.append(12, 0);  // scalar high word and out-of-line size
+    expect("GPU bundle method", ask(2865, conn, req, &reply, mig::Kobj::kIoConnect), 0);
+    expect(selector ? "short GPU reply" : "empty GPU reply", reply == want, 1);
+    if (selector) {
+      // An undersized out-of-line destination must fail before the write.
+      req.resize(req.size() - 16);
+      put32(req, 0);
+      put32(req, 1);
+      put32(req, 2);
+      put32(req, 0);
+      expect("GPU out-of-line limit", ask(2865, conn, req, &reply, mig::Kobj::kIoConnect),
+             static_cast<int32_t>(0xe00002c2));
+    }
+  }
+}
+
 // Threads that look services up and open them all at once, from the process's first call on, which
 // loads the registry: each gets its own iterator and its own connection, to the service it asked for.
 static constexpr int kThreads = 8, kRounds = 4000;
@@ -451,6 +500,17 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val accelerator = Val::dictOf({
+      {"name", Val("RgfxAccelerator")}, {"class", Val("RgfxAccelerator")}, {"id", Val(6)}, {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("RgfxAccelerator"), Val(gpu::kServiceClass), Val("IOService")})},
+  });
+  Val powerSource = Val::dictOf({
+      {"name", Val("AppleSmartBattery")}, {"class", Val("AppleSmartBattery")}, {"id", Val(7)},
+      {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("AppleSmartBattery"), Val("IOPMPowerSource"), Val("IOService")})},
+      {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -458,7 +518,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, accelerator, powerSource})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -531,6 +591,51 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  gpu_replies();
+
+  // Battery interest registration must succeed when the battery link is enabled even
+  // before the first reading arrives (late host connection after wait_for_report timeout).
+  {
+    std::string interest;
+    const char kType[] = "IOGeneralInterest";
+    const uint32_t size = sizeof(kType);  // includes NUL
+    const uint32_t padded = (size + 3) & ~3u;
+    put32(interest, 0);
+    put32(interest, size);
+    interest.append(kType, size);
+    interest.append(padded - size, '\0');
+    put32(interest, 1);  // ref count
+    put32(interest, 0x12345678);
+    put32(interest, 0);
+
+    std::string matchBattery;
+    putCStr(matchBattery, "<dict><key>IOProviderClass</key><string>IOPMPowerSource</string></dict>");
+    const uint64_t biter = ask_port(2804, mig::Kobj::kIoObject, 0, matchBattery);
+    const uint64_t bnode = ask_port(2802, mig::Kobj::kIoIterator, biter);
+    expect("battery node found", bnode != ~0ull, 1);
+
+    mig::Request rq{};
+    rq.id = 2869;  // io_service_add_interest_notification_64
+    rq.kobj_data = bnode;
+    rq.nports = 1;
+    rq.ports[0] = 0x100;
+    rq.data = reinterpret_cast<const uint8_t*>(interest.data());
+    rq.data_size = static_cast<uint32_t>(interest.size());
+
+    battery::g_enabled = false;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outDisabled;
+    expect("battery interest disabled without report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outDisabled) && outDisabled.ret == 0 &&
+               outDisabled.reply_notifier == 0 && battery::g_interest_calls == 0, 1);
+
+    battery::g_enabled = true;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outEnabled;
+    expect("battery interest enabled before first report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outEnabled) && outEnabled.ret == 0 &&
+               outEnabled.reply_notifier == 0xBEEF && battery::g_interest_calls == 1, 1);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());
