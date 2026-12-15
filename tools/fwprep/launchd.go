@@ -157,13 +157,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
+	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
 	"com.apple.backupd",
 	"com.apple.ind",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
-	"com.apple.bookassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -306,6 +305,9 @@ var accountServiceLabels = []string{
 //	com.apple.mobileassetd: duetexpertd has it make the data vault of its
 //	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
 //	mobileassetd duetexpertd ends on a breakpoint each time it starts.
+//	com.apple.bookassetd: Apple Books' asset and library daemon. Without its Mach service
+//	(com.apple.bookassetd), importing and opening local EPUB/PDF files fails with XPC
+//	connection invalidation and leaves the book stuck/unreadable. Starts on demand only.
 var launchdReenabledLabels = append([]string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -329,6 +331,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.jetpackassetd",
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
+	"com.apple.bookassetd",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
