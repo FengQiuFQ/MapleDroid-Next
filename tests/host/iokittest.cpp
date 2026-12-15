@@ -650,19 +650,41 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, accelerator, powerSource, platform, dtRoot})},
   });
-  std::string registry = std::string("\xd3\x00\x00\x00", 4);
-  encode(rootVal, true, registry);
-  if (FILE* f = fopen(file, "wb")) {
-    fwrite(registry.data(), 1, registry.size(), f);
-    fclose(f);
-  } else {
-    fprintf(stderr, "cannot write %s\n", file);
-    return 2;
-  }
-
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  auto write_registry = [&](const std::string& bytes) {
+    FILE* f = fopen(file, "wb");
+    if (!f) return false;
+    size_t written = fwrite(bytes.data(), 1, bytes.size(), f);
+    return fclose(f) == 0 && written == bytes.size();
+  };
+  // A registry from another writer may refer to a previously decoded
+  // dictionary. Object 0 is the root, 1 the first key and 2 its value.
+  pid_t reader = fork();
+  if (reader == 0) {
+    std::string ref("\xd3\0\0\0", 4);
+    encode(Val::dictOf({{"seed", Val::dictOf({{"Flag", Val(true)}})}, {"props", Val(false)}}), true, ref);
+    ref.resize(ref.size() - 4);
+    put32(ref, 0x8c000002);
+    if (!write_registry(ref)) _exit(2);
+    std::string key, value;
+    putCStr(key, "Flag");
+    put32(key, 16);
+    _exit(ask(2812, 0, key, &value) == 0 && value.size() >= 8 &&
+          value.substr(4, 4) == std::string("Yes\0", 4) ? 0 : 1);
+  }
+  int result = 0;
+  expect("registry with a referenced property dictionary",
+         reader > 0 && waitpid(reader, &result, 0) == reader && result == 0, 1);
+
+  std::string registry("\xd3\0\0\0", 4);
+  encode(rootVal, true, registry);
+  if (!write_registry(registry)) {
+    fprintf(stderr, "cannot write %s\n", file);
+    return 2;
+  }
 
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.

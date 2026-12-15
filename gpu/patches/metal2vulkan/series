@@ -47,4 +47,8 @@ A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
 Reuse-dominating-pixel-center-interpolations.patch
 Only-a-pipeline-that-reads-an-input-attachment-takes.patch
+runtime-skip-range-storage-for-exclusive-texture-blo.patch
+Runtime-reuse-the-vertex-lowering-for-a-bare-fragmen.patch
+runtime-keep-earlier-image-releases-ahead-of-later-w.patch
+Runtime-classify-texture-attachment-aliases-in-one-w.patch
 Link-patch-shared-shader-words-from-resolved-relocat.patch
