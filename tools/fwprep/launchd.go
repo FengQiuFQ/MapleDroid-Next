@@ -779,11 +779,13 @@ func jobCmd(args []string) error {
 	if stageErr != nil || jobErr != nil {
 		return errors.Join(stageErr, jobErr)
 	}
+	// Cache repair is independent of job ownership. The app still boots on
+	// failure, including after the DNS bridge was added or removed.
 	if err := refreshCachePatches(*root); err != nil {
-		return err
+		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
-		return err
+		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
