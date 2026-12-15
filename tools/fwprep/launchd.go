@@ -506,6 +506,11 @@ func pruneLaunchdCache(root string) error {
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
 			return fmt.Errorf("unmarshal launchd.plist: %w", err)
 		}
+		// Check the table ensureOwnJobs needs before saving the first input.
+		// Otherwise a retry can discard corrected native jobs in favor of a bad .orig.
+		if _, ok := doc["LaunchDaemons"].(map[string]any); !ok && !isWatch(root) {
+			return fmt.Errorf("launchd.plist has no LaunchDaemons")
+		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
