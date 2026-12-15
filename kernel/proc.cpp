@@ -1213,6 +1213,14 @@ void set_sandboxed() { self().sandboxed = true; }
 bool sandboxed(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
+  // On the phone, locationd needs LaunchServices' store to resolve the apps in its
+  // authorization registry. ikernel models a profile as one bit. Reporting that bit
+  // to lsd here makes it refuse the mapping (-54), so even granted clients have no
+  // effective registration. Model the store access for this pair only. locationd
+  // still sees its own profile and decides each client's location authorization.
+  if (p && identity::phone() && !strcmp(self().path, "/usr/libexec/lsd") &&
+      !strcmp(p->path, "/usr/libexec/locationd"))
+    return false;
   return p && p->sandboxed;
 }
 
