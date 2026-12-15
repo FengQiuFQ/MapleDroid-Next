@@ -23,6 +23,10 @@ APIS = {
     """,
     "android.os.Build": "public static class VERSION { public static int SDK_INT = 34; }",
     "android.os.Process": "public static int myUid() { return 1; }",
+    "android.os.SystemClock": """
+        public static long now;
+        public static long elapsedRealtime() { return now; }
+    """,
     "android.os.Handler": """
         public static Runnable expiry;
         public Handler(Looper looper) {}
@@ -62,8 +66,10 @@ APIS = {
     """,
     "android.system.Os": """
         public static boolean installed;
+        public static Runnable onStat;
         public int st_mode = 1;
         public static Os lstat(String name) throws ErrnoException {
+            if (onStat != null) onStat.run();
             if (installed && name.replace(java.io.File.separatorChar, '/').endsWith("/root/usr/local/bin/psreader"))
                 return new Os();
             throw new ErrnoException();
@@ -248,6 +254,48 @@ public class Replay {
         a = open(1);
         listener.onServiceStateChanged(new ServiceState(yes));
         expect(a, "+");
+        // The callback was queued before the timeout, but the looper was blocked.
+        a = open(1);
+        SystemClock.now += 999;
+        listener.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "+");
+        a = open(1);
+        SystemClock.now += 1000;
+        listener.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "?");
+        a = open(1);
+        SystemClock.now += 1100;
+        listener.onServiceStateChanged(new ServiceState(no));
+        expect(a, "?");
+        // A subscription change during the last filesystem check must win.
+        a = open(1);
+        android.system.Os.onStat = () -> SubscriptionManager.active = 5;
+        listener.onServiceStateChanged(new ServiceState(yes));
+        android.system.Os.onStat = null;
+        expect(a, "?");
+        // A staged QA reader can be removed while the panel stays visible.
+        a = open(1);
+        assert binding == 5;
+        retired = listener;
+        android.system.Os.installed = false;
+        retired.onServiceStateChanged(new ServiceState(yes));
+        expect(a, "?");
+        assert queue.listener == null;
+        android.system.Os.installed = true;
+        source.active(app, true);
+        a = open(1);
+        retired.onServiceStateChanged(new ServiceState(yes));
+        assert !a.closed;
+        listener.onServiceStateChanged(new ServiceState(no));
+        expect(a, "-");
+        android.system.Os.installed = false;
+        queue.listener.onFileDescriptorEvents(queue.fd, 1);
+        assert queue.listener == null && listener == null;
+        android.system.Os.installed = true;
+        source.active(app, true);
+        android.system.Os.installed = false;
+        source.active(app, true);
+        assert queue.listener == null && listener == null;
         source.active(app, false);
     }
 }
@@ -273,7 +321,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         records = replay(work)
-        assert records == b"???-+???????-+", records
+        assert records == b"???-+???????-++????-", records
         print("PASS: active data switch, loss, ambiguity, permission, timeout, cancellation and recovery")
         if sys.platform.startswith("linux"):
             run = work / "packet-test"

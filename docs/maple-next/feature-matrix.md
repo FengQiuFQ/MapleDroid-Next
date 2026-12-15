@@ -72,8 +72,11 @@ The [Next reader](../../guest/cellular/packet_service.h) samples Android's
 [PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())
 once per open, not the default IP route. Only the entitled `/usr/local/bin/psreader`
 test may read it. No SIM, subscription identifier, carrier or location crosses
-the socket. No listener without the test program, foreground phone and API 34+;
-no telephony callback until a request. There is no new permission.
+the socket. Only a foreground phone on API 34+ with the test program starts a
+listener. Recheck the file at activation, request and delivery, not by polling:
+idle removal is noticed on the next activation or request. The one-second
+deadline also applies when the main looper stalls. No callback until a
+request, no new permission, and no persistent registration to withdraw.
 
 Run `python3 -B tests/host/test_packet_service.py` on Linux for callback and
 packet replay. For later hardware verification, stage the ad-hoc test from

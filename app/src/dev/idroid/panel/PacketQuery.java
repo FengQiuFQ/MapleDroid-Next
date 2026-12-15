@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.telephony.AccessNetworkConstants;
 import android.telephony.NetworkRegistrationInfo;
 import android.telephony.ServiceState;
@@ -17,14 +18,17 @@ import java.util.function.IntConsumer;
 /** One foreground request, on the main looper. No cache across opens or data subscriptions.
  * API 34: isNetworkRegistered(), unlike isRegistered(), is independent of display overrides. */
 final class PacketQuery extends TelephonyCallback implements TelephonyCallback.ServiceStateListener {
+    private static final int TIMEOUT_MS = 1000;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable timeout = this::cancel;
     private IntConsumer reply;
     private TelephonyManager manager;
     private int id;
+    private long deadline;
 
     void start(Context app, IntConsumer result) {
         reply = result;
+        deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS;
         try {
             id = SubscriptionManager.getActiveDataSubscriptionId();
             TelephonyManager tm = app.getSystemService(TelephonyManager.class);
@@ -33,7 +37,7 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
                 return;
             }
             manager = tm.createForSubscriptionId(id);
-            if (!handler.postDelayed(timeout, 1000)) {
+            if (!handler.postDelayed(timeout, TIMEOUT_MS)) {
                 cancel();
                 return;
             }
@@ -75,13 +79,18 @@ final class PacketQuery extends TelephonyCallback implements TelephonyCallback.S
             try { manager.unregisterTelephonyCallback(this); }
             catch (RuntimeException unavailable) { /* A retired callback has no recipient. */ }
         }
-        // The active data SIM may have changed while registration or cleanup ran.
+        result.accept(answer);
+    }
+
+    // Check ownership after cleanup and the reader check, just before the socket write.
+    int validated(int answer) {
         if (answer != '?') {
             try {
                 if (manager.getSubscriptionId() != id || SubscriptionManager.getActiveDataSubscriptionId() != id)
                     answer = '?';
             } catch (RuntimeException unavailable) { answer = '?'; }
         }
-        result.accept(answer);
+        // A blocked looper can deliver a queued callback before its timeout runnable.
+        return SystemClock.elapsedRealtime() < deadline ? answer : '?';
     }
 }

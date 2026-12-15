@@ -27,8 +27,19 @@ final class PacketSource {
     private LocalServerSocket listener;
     private PacketQuery pending;
 
+    // This is a lifecycle gate. The kernel still checks the executable and entitlement.
+    private static boolean readerPresent(Context app) {
+        try {
+            File reader = new File(app.getFilesDir(), "root/usr/local/bin/psreader");
+            return OsConstants.S_ISREG(Os.lstat(reader.getPath()).st_mode);
+        } catch (ErrnoException | RuntimeException missing) {
+            return false;
+        }
+    }
+
     void active(Context c, boolean foreground) {
-        if (!foreground || Build.VERSION.SDK_INT < 34 || Device.current(c) != Device.PHONE) {
+        if (!foreground || Build.VERSION.SDK_INT < 34 || Device.current(c) != Device.PHONE ||
+                !readerPresent(c)) {
             stop();
             return;
         }
@@ -36,10 +47,6 @@ final class PacketSource {
         Context app = c.getApplicationContext();
         File path = new File(app.getFilesDir(), "packet-service.sock");
         try {
-            // No Apple consumer has a verified input contract yet. The optional
-            // reader is the only program allowed to open the device by ikernel.
-            File reader = new File(app.getFilesDir(), "root/usr/local/bin/psreader");
-            if (!OsConstants.S_ISREG(Os.lstat(reader.getPath()).st_mode)) return;
             // Remove only a previous foreground session's socket, never a regular file.
             try {
                 if (!OsConstants.S_ISSOCK(Os.lstat(path.getPath()).st_mode)) return;
@@ -54,12 +61,12 @@ final class PacketSource {
             Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
             Looper.myQueue().addOnFileDescriptorEventListener(fd, EVENT_INPUT, (ready, events) -> {
                 if (listener == null || ready != bound.getFileDescriptor()) return 0;
-                if ((events & EVENT_INPUT) == 0) {
+                if ((events & EVENT_INPUT) == 0 || !readerPresent(app)) {
                     stop();
                     return 0;
                 }
                 accept(app);
-                return EVENT_INPUT;
+                return listener == null ? 0 : EVENT_INPUT;
             });
         } catch (IOException | ErrnoException | RuntimeException unavailable) {
             stop();
@@ -73,10 +80,15 @@ final class PacketSource {
             if (pending == null && peer.getPeerCredentials().getUid() == Process.myUid()) {
                 Os.fcntlInt(peer.getFileDescriptor(), OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
                 LocalSocket target = peer;
-                pending = new PacketQuery();
-                pending.start(app, answer -> {
+                PacketQuery query = new PacketQuery();
+                pending = query;
+                query.start(app, answer -> {
                     pending = null;
-                    try { target.getOutputStream().write(answer); }
+                    if (!readerPresent(app)) {
+                        answer = '?';
+                        stop();
+                    }
+                    try { target.getOutputStream().write(query.validated(answer)); }
                     catch (IOException disconnected) { /* Do not replay to another client. */ }
                     finally { close(target); }
                 });
