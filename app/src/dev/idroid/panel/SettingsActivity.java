@@ -409,6 +409,11 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.panel_ambient), getString(R.string.panel_ambient_detail),
                 panelPrefs.getBoolean(WindowBrightness.AMBIENT, false),
                 (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply());
+        if (current == Device.PHONE) {
+            ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
+                    panelPrefs.getBoolean(WindowBrightness.GUEST, false),
+                    (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply());
+        }
         if (current == Device.PAD) {
             LinearLayout input = group(null);
             boolean on = panelPrefs.getBoolean(PanelView.PAD_ZOOM, true);
