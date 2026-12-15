@@ -18,6 +18,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// The packed getattrlist results below follow Darwin getattrlist(2) and
+// <sys/attr.h>: a uint32_t length, then ATTR_CMN_FSID and ATTR_CMN_FILEID
+// in attribute order at four-byte alignment.
+
 // Resolving one missing bookmark component must not forget the others.
 // Put the target beyond the fallback walk's depth, so only the path learned
 // from getattrlist can answer. The wide directory exercises cache pressure.

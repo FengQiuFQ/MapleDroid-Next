@@ -816,9 +816,10 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
 const char* mount_point(int32_t fsid);
 
 namespace {
+constexpr int kInodeWalkDepth = 8;
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
                    char* out, size_t cap, int depth, int* budget) {
-  if (depth > 8 || *budget <= 0) return false;
+  if (depth > kInodeWalkDepth || *budget <= 0) return false;
   // One volume's tree only: an object number names a file within the volume it was given for,
   // and the same number names another file on another volume. A mount met below a root is
   // another volume's, and neither what is found in it nor what is kept from it may be named
@@ -856,7 +857,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
 }
 }  // namespace
 
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale) {
   // A caller names the volume with the fsid it was given, and only that volume's tree is
   // searched: an answer from another volume is a path to a different file that happens to
   // carry the same number, which is worse than no answer at all. A number that names no mount
@@ -870,6 +871,19 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
                                        "/private/var/db", "/private/var/tmp", "/private/tmp"};
   int budget = 4096;  // entries looked at, so that a miss is not a stall
+  // A rename usually keeps the parent. Look at its direct entries first:
+  // the fixed roots may not reach it. Charge them to the same walk budget.
+  const char* slash = stale ? strrchr(stale, '/') : nullptr;
+  size_t len = slash ? static_cast<size_t>(slash - stale) : 0;
+  if (len && len < path::kMax) {
+    char parent[path::kMax], h[path::kMax];
+    memcpy(parent, stale, len);
+    parent[len] = 0;
+    if (!path::resolve(parent, true, h) &&
+        find_inode_at(h, parent, fsid, ino, out, cap, kInodeWalkDepth, &budget))
+      return true;
+    if (budget <= 0) return false;
+  }
   for (const char* r : kRoots) {
     char h[path::kMax];
     if (path::resolve(r, true, h) != 0) continue;

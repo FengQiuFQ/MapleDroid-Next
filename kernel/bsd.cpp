@@ -74,7 +74,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale = nullptr);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -2297,9 +2297,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       };
       // A rename can leave either cache hint stale. Walk the same volume at
       // most once, only on a miss or a stale name, and recheck the new fd.
-      Sys opened = lookup_inode_path(fsid, ino, guest, sizeof guest) ? open_named() : Sys::fail(d::ENOENT_);
+      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
+      Sys opened = cached ? open_named() : Sys::fail(d::ENOENT_);
       if ((opened.err == d::ENOENT_ || opened.err == d::ENOTDIR_) &&
-          find_inode_path(fsid, ino, guest, sizeof guest))
+          find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr))
         opened = open_named();
       if (opened.err) {
         if (opened.err == d::ENOENT_)
