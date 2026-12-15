@@ -44,6 +44,8 @@ EXPECTED_HOST_ORDER = [
     "cputopotest",
     "iosurfacetest",
     "plainformtest",
+    "panelreadtest",
+    "displaysockettest",
     "regiontest",
     "commpagetest",
     "aiotest",
@@ -51,6 +53,8 @@ EXPECTED_HOST_ORDER = [
     "threadinfotest",
     "shmtest",
     "inocachetest",
+    "keventservicetest",
+    "keventdeletetest",
     "workqtest",
     "locktest",
 ]
@@ -166,6 +170,12 @@ class HostWrapperTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, res.stdout)
         self.assertIn("FAILED  locktest (host)", res.stdout)
         self.assertNotIn("ok      locktest (host)", res.stdout)
+
+    def test_earlier_done_cannot_hide_a_missing_locktest_verdict(self):
+        root, _ = self.make_workspace(done_tests={"aiotest"})
+        res = self.run_guest_wrapper(root)
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("FAILED  locktest (host)", res.stdout)
 
 
 if __name__ == "__main__":

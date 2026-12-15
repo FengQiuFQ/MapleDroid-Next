@@ -357,6 +357,8 @@ if [ "$TARGET" = local ]; then
   build/host/keventservicetest
   build/host/keventdeletetest
   build/host/workqtest
+  # Keep a silent locktest from borrowing another program's final "done".
+  echo "Running locktest"
   exec build/host/locktest
 fi
 push_host_tests
