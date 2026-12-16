@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 04:39:17 +0000
+Subject: [PATCH] Runtime: defer own inputs for scratch colour passes
+
+A single-sample render pass with disposable colours previously chose two subpasses even when no draw read in place. Keep the existing eager choice for hinted fetches, and let other eligible passes select secondary inheritance at the first rendering command.
+
+Keep the final discard choice. A late dynamic read must first execute the recorded prefix with STORE and resume after the usual barrier with LOAD. Exercise both orders and the hinted case with a persistent BGRA target and two memoryless attachments.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 73 +++++++++++----
+ .../metal2vulkan-runtime/src/render_pass.rs   | 25 ++---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../src/tests/render_pass.rs                  | 93 +++++++++++++++++++
+ 4 files changed, 158 insertions(+), 34 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4d8d12dd932e81b873df18aa86ed1ad9ac4bac81..1780c6fba218e1510fc949138618f9c0ed5022e4 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -940,7 +940,7 @@ pub struct RenderCommandEncoder {
+     /// The command buffer the pass records into, initially a secondary for optional stores.
+     command: vk::CommandBuffer,
+     deferred: Option<Deferred>,
+-    /// Whether this inline pass on `adreno_two_subpasses` deferred choosing `own_inputs` (two
++    /// Whether this pass on `adreno_two_subpasses` deferred choosing `own_inputs` (two
+     /// subpasses) vs `no_inputs` (one subpass) until a draw actually reads a colour attachment
+     /// in place.
+     can_upgrade_own_inputs: bool,
+@@ -1130,7 +1130,7 @@ impl CommandBuffer {
+                 can_upgrade_own_inputs,
+             }) => {
+                 let [width, height] = pass.area;
+-                let begun = deferred.is_some();
++                let begun = matches!(deferred, Some(Deferred::MayDiscard));
+                 let raster = Raster {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+@@ -1221,6 +1221,9 @@ impl CommandBuffer {
+ 
+ /// The primary stays on the segment while the secondary records its first drawing subpass.
+ enum Deferred {
++    /// The bare pass is ready, but the first draw may still select a different
++    /// subpass. Begin its secondary only after choosing the inheritance.
++    Pending(u32),
+     MayDiscard,
+     Store,
+ }
+@@ -1299,11 +1302,18 @@ fn begin(
+         }
+     }
+     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
+-    // On Adreno (`adreno_two_subpasses`), eligible inline passes defer choosing `own_inputs`
++    // On Adreno (`adreno_two_subpasses`), eligible passes defer choosing `own_inputs`
+     // (two subpasses) vs `no_inputs` (one subpass) until a draw actually needs in-place reads.
+-    let can_upgrade_own_inputs = !core.feedback_loop
+-        && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
+-    if !core.feedback_loop && !can_upgrade_own_inputs {
++    let can_upgrade_own_inputs =
++        !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
++    let mut pending = None;
++    if can_upgrade_own_inputs {
++        let mask = crate::render_pass::discardable(&pass, descriptor);
++        if mask != 0 {
++            pass.objects = Some(crate::render_pass::begun_form(core, &pass, mask, false)?);
++            pending = Some(Deferred::Pending(mask));
++        }
++    } else if !core.feedback_loop {
+         pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
+     }
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+@@ -1563,6 +1573,7 @@ fn begin(
+     if let Some(secondary) = pass
+         .objects
+         .as_ref()
++        .filter(|_| pending.is_none())
+         .and_then(|objects| objects.inheritance())
+         .and_then(|inheritance| building.secondary(&inheritance))
+     {
+@@ -1577,7 +1588,7 @@ fn begin(
+     Ok(Recording {
+         pass,
+         command,
+-        deferred: None,
++        deferred: pending,
+         visibility,
+         can_upgrade_own_inputs,
+     })
+@@ -3045,8 +3056,10 @@ impl RenderCommandEncoder {
+     ) -> Result<(), Error> {
+         later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))?;
+         // Even a late override of a known action keeps the conservative store.
+-        if let Some(deferred) = &mut self.deferred {
+-            *deferred = Deferred::Store;
++        match self.deferred {
++            Some(Deferred::Pending(_)) => self.deferred = None,
++            Some(_) => self.deferred = Some(Deferred::Store),
++            None => {}
+         }
+         Ok(())
+     }
+@@ -6109,16 +6122,30 @@ impl RenderCommandEncoder {
+             let building = (self.building.as_mut())
+                 .expect("an encoder holds its command buffer's recording until it ends");
+             let objects =
+-                crate::render_pass::begun_for(building.device.core(), &self.pass, false)?;
++                crate::render_pass::begun_form(building.device.core(), &self.pass, 0, false)?;
+             building.keep_render_pass(objects.held());
+             self.pass.objects = Some(objects);
+         }
+         self.begun = true;
+-        // SAFETY: the command buffer records outside any rendering, which the encoder's begin
+-        // left so, and keeps each attachment's texture until it retires; each attachment, and
+-        // each stand-in, is in the layout the pass names, the begin's first barrier or a move to
+-        // the feedback layout having moved it.
+-        unsafe { self.pass.begin(&self.core.device, self.command, false) };
++        if let Some(Deferred::Pending(_)) = self.deferred {
++            let building = self.building.as_mut().expect("open encoder");
++            self.deferred = None;
++            if let Some(secondary) = self
++                .pass
++                .objects
++                .as_ref()
++                .and_then(|objects| objects.inheritance())
++                .and_then(|inheritance| building.secondary(&inheritance))
++            {
++                self.command = secondary;
++                self.deferred = Some(Deferred::MayDiscard);
++            }
++        }
++        if self.deferred.is_none() {
++            // SAFETY: the primary is outside rendering and retains the attachments.
++            // The first barrier or feedback layout move put them in the pass's layout.
++            unsafe { self.pass.begin(&self.core.device, self.command, false) };
++        }
+         // Its load writes what it clears or does not care for.
+         if self.pass.loads_write() {
+             self.written_again();
+@@ -6150,7 +6177,10 @@ impl RenderCommandEncoder {
+ 
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn stores_deferred(&self) -> bool {
+-        matches!(self.deferred, Some(Deferred::MayDiscard))
++        matches!(
++            self.deferred,
++            Some(Deferred::MayDiscard | Deferred::Pending(_))
++        )
+     }
+ 
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -6161,7 +6191,7 @@ impl RenderCommandEncoder {
+     /// Pick stores only once we know why the first rendering ended. An interruption needs
+     /// every attachment in memory. The resumed renderings then stay inline as usual.
+     fn execute_deferred(&mut self, finished: bool) {
+-        let Some(deferred) = self.deferred.take() else {
++        let Some(deferred @ (Deferred::MayDiscard | Deferred::Store)) = self.deferred.take() else {
+             return;
+         };
+         let building = self.building.as_mut().expect("open encoder");
+@@ -6210,7 +6240,11 @@ impl RenderCommandEncoder {
+         let own = {
+             let building = (self.building.as_ref())
+                 .expect("an encoder holds its command buffer's recording until it ends");
+-            crate::render_pass::begun_for(building.device.core(), &self.pass, true)?
++            let mask = match self.deferred {
++                Some(Deferred::Pending(mask)) => mask,
++                _ => 0,
++            };
++            crate::render_pass::begun_form(building.device.core(), &self.pass, mask, true)?
+         };
+         if !self.begun {
+             let building = (self.building.as_mut())
+@@ -6223,6 +6257,9 @@ impl RenderCommandEncoder {
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
++        // An upgrade must execute the prefix with STORE before the own-input
++        // rendering resumes with LOAD; its secondary cannot change subpass.
++        self.execute_deferred(false);
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let core = &*self.core;
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index c83b5d1fc558bc52fcc878177bde9d5f36b87843..9ba5c0b1f0f9659486c6c8a90944ea87ab67800b 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -868,7 +868,7 @@ impl Begun {
+ /// Exclude visibility queries, late stores, internal copies, depth/stencil, layered rendering and
+ /// extra planes. An interrupted encoder must retain every attachment in memory until resumed draws
+ /// finish.
+-fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
++pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+     if pass.layers != 1
+         || !pass.planes.is_empty()
+         || pass.depth.is_some()
+@@ -977,13 +977,12 @@ fn color(t: &Target) -> Laid {
+     }
+ }
+ 
+-/// Whether an inline pass on `adreno_two_subpasses` may defer choosing the two-subpass
++/// Whether a pass on `adreno_two_subpasses` may defer choosing the two-subpass
+ /// `own_inputs` form until a draw actually reads a colour attachment in place.
+ ///
+-/// Single-sample passes without resolves or memoryless discardable scratch avoid Adreno's
+-/// two-subpass GMEM binning penalty whenever no draw uses framebuffer fetch or own-pixel
+-/// attachment reads. Passes with a visibility result buffer keep `own_inputs` upfront so an active
+-/// query never blocks an upgrade.
++/// Single-sample passes without resolves avoid Adreno's two-subpass GMEM binning penalty
++/// whenever no draw uses framebuffer fetch or own-pixel attachment reads. Passes with a
++/// visibility result buffer keep `own_inputs` upfront so an active query never blocks an upgrade.
+ pub(crate) fn can_defer_own_inputs(
+     core: &Core,
+     pass: &Pass,
+@@ -996,7 +995,6 @@ pub(crate) fn can_defer_own_inputs(
+         && !pass.resolving
+         && pass.colors.iter().flatten().count() >= 1
+         && desc.visibility_result_buffer.is_none()
+-        && discardable(pass, desc) == 0
+ }
+ 
+ /// What a pass's begins name, on `core`'s device without the feedback loop.
+@@ -1007,21 +1005,17 @@ pub(crate) fn begun(
+     pass: &Pass,
+     desc: &RenderPassDescriptor,
+ ) -> Result<Begun, Error> {
+-    begun_form(core, pass, Some(desc), own_inputs(pass))
++    begun_form(core, pass, discardable(pass, desc), own_inputs(pass))
+ }
+ 
+ /// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
+-/// when false), for an inline pass without optional memoryless store discards.
++/// when false). A nonzero `mask` requests an optional memoryless discard variant.
+ ///
+ /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
+-pub(crate) fn begun_for(core: &Arc<Core>, pass: &Pass, inputs: bool) -> Result<Begun, Error> {
+-    begun_form(core, pass, None, inputs)
+-}
+-
+-fn begun_form(
++pub(crate) fn begun_form(
+     core: &Arc<Core>,
+     pass: &Pass,
+-    desc: Option<&RenderPassDescriptor>,
++    mask: u32,
+     inputs: bool,
+ ) -> Result<Begun, Error> {
+     let passes = &core.render_passes;
+@@ -1135,7 +1129,6 @@ fn begun_form(
+         depth_stencil_resolve,
+     };
+     // The optional final stores use the original loads, not the restart's.
+-    let mask = desc.map_or(0, |d| discardable(pass, d));
+     let final_shape = (mask != 0).then(|| shape.discarding(mask));
+     let mut kept = lock(&passes.kept);
+     let begin = kept.pass(core, &shape)?;
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 81bad8d8f419e9be2b514f0bd44dd96a735b0518..bf0e30a53625a085b1c00b927e51da96dd99b096 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -629,6 +629,7 @@ labels! {
+     RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
+     Layouts = "layouts",
+     LazyOwnInputs = "lazy_own_inputs",
++    LazyScratchInputs = "lazy_scratch_inputs",
+     LineWidth = "line_width",
+     LinearPitch = "linear_pitch",
+     LinearPlaneBeside = "linear_plane_beside",
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 214d2cf476d7598da3cdedd9ae2a85d83fdec547..55cf64abee58daacac4ffff45fc2ec8e2f87c2c4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -306,6 +306,99 @@ mod on_device {
+         });
+     }
+ 
++    /// A compositor colour plus two disposable targets. The first draw can still
++    /// choose either form, and a later read must see the single-subpass prefix.
++    #[test]
++    fn scratch_chooses_the_input_form_before_recording() {
++        use crate::tests::draw::on_device::{floats, readable, SIDE};
++        use crate::{ColorAttachmentDescriptor, LoadAction, StorageMode, StoreAction};
++        use crate::{TextureDescriptor, TextureType};
++
++        let Some(lib) = examples() else { return };
++        each_device(Label::LazyScratchInputs, |name, _, device| {
++            if !device.core().adreno_two_subpasses || device.core().feedback_loop {
++                return;
++            }
++            device
++                .grant_indices(crate::IndexClass::Texture, 4096, 3)
++                .unwrap();
++            let format = PixelFormat::BGRA8Unorm;
++            let color = readable(&device, format, 1, 4096);
++            let mut desc = pass(&color, None);
++            let mut plain = descriptor(&lib, "colored_fragment", format);
++            let mut own = descriptor(&lib, "own_pixel_fragment", format);
++            for (i, fmt) in [(1, PixelFormat::RGBA16Float), (2, PixelFormat::R32Float)] {
++                let mut td = TextureDescriptor::new(TextureType::Type2D, fmt, SIDE, SIDE);
++                td.usage = TextureUsage::RENDER_TARGET;
++                td.storage_mode = StorageMode::Memoryless;
++                let t = device.new_texture(&td, Some(4096 + i as u32)).unwrap();
++                if !t.takes_input() || !color.takes_input() {
++                    return;
++                }
++                let a = &mut desc.color_attachments[i];
++                a.texture = Some(t);
++                a.load_action = LoadAction::DontCare;
++                a.store_action = StoreAction::DontCare;
++                plain.color_attachments[i] = Some(ColorAttachmentDescriptor::new(fmt));
++                own.color_attachments[i] = Some(ColorAttachmentDescriptor::new(fmt));
++            }
++            let plain = state(name, &device, &plain);
++            let own = state(name, &device, &own);
++            let mut buffers = Buffers::new(&device);
++            let whole = [-1., -1., 3., -1., -1., 3.];
++            let pos = buffers.of(&device, &floats(&[whole; 2].concat()));
++            let colors = [BLUE, [0., 1., 0., 0.]].map(|c| [c; 3].concat());
++            let col = buffers.of(&device, &floats(&colors.concat()));
++            let queue = device.new_command_queue(4).unwrap();
++            let counters = device.counters();
++            for (prefix, fetch, hint) in [
++                (false, true, false),
++                (true, false, false),
++                (true, true, false),
++                (true, true, true),
++            ] {
++                let before = counters.metrics();
++                desc.prefer_own_inputs = hint;
++                if prefix {
++                    desc.color_attachments[0].load_action = LoadAction::Load;
++                }
++                let cb = queue.command_buffer().unwrap();
++                let mut enc = cb.render_command_encoder(&desc).unwrap();
++                assert!(enc.stores_deferred());
++                enc.set_vertex_buffer(Some(&pos), 0, 0).unwrap();
++                enc.set_vertex_buffer(Some(&col), 0, 1).unwrap();
++                if prefix {
++                    enc.set_render_pipeline_state(&plain).unwrap();
++                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                        .unwrap();
++                    assert_eq!(enc.is_own_inputs(), hint, "{name}: scratch prefix");
++                }
++                if fetch {
++                    enc.memory_barrier().unwrap();
++                    enc.set_fragment_texture(Some(&color), 0).unwrap();
++                    enc.set_render_pipeline_state(&own).unwrap();
++                    enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
++                        .unwrap();
++                    assert!(enc.is_own_inputs());
++                }
++                let upgrade = prefix && fetch && !hint;
++                assert_eq!(enc.stores_deferred(), !upgrade);
++                enc.end_encoding();
++                run(name, &cb);
++                let after = counters.metrics();
++                assert_eq!(
++                    after.rendering_interrupts - before.rendering_interrupts,
++                    u64::from(upgrade)
++                );
++                assert_eq!(after.first_use_waits, before.first_use_waits);
++                let blue = if prefix { 1. } else { 0. };
++                let green = if fetch { 1. } else { 0. };
++                assert_eq!(read(&color, 4), texels(|_, _| [blue, green, 0., 1.]));
++                println!("{name}: scratch prefix={prefix} fetch={fetch} hint={hint} OK");
++            }
++        });
++    }
++
+     /// On `adreno_two_subpasses`, inline single-sample colour passes defer choosing the
+     /// two-subpass `own_inputs` form until a draw actually reads an attachment in place:
+     /// - a plain non-fetching pass stays in single-subpass `no_inputs` with 0 interrupts,
