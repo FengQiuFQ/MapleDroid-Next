@@ -2415,6 +2415,28 @@ bool net_is_internal_fd(int fd) {
   return false;
 }
 
+void SpawnNetFds::snapshot() {
+  // wifi::after_fork(true) discarded event sockets before the file actions.
+  // A control's inert bit and peer record can survive independently of
+  // each other and of the host fd. Keep both sources, not just open fds.
+  for (size_t i = 0; i < std::size(bits); ++i)
+    bits[i] = g_inert_ctl[i].load(std::memory_order_relaxed);
+  auto mark = [&](int fd) {
+    if (unsigned(fd) < kLimit) bits[fd >> 6] |= 1ull << (fd & 63);
+  };
+  for (const auto& s : g_ctl_sockets) mark(s.fd);
+  if (!g_has_necp) return;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  // Spawn normally drops the route watch. If live, it can reopen on a
+  // different number during close, so retain the full sweep.
+  if (g_route_source >= 0) {
+    std::fill_n(bits, std::size(bits), UINT64_MAX);
+    return;
+  }
+  for (const auto& desc : g_necp)
+    for (const auto& f : desc.fds) mark(f.number);
+}
+
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
