@@ -550,6 +550,25 @@ static void necp_monitor() {
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
   unlink((std::string(dir) + "/network-v4").c_str());
+
+  // NetworkLink withdraws a failed publication and writes an empty DNS policy.
+  // A new client can drain its offline result before the next route rename.
+  std::string dns = std::string(dir) + "/network-dns";
+  int policy = open(dns.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  check("NECP empty panel policy", policy >= 0 && close(policy) == 0);
+  auto retry = call(B_necp_open, {});
+  int waiting = int(retry.v0);
+  check("NECP subscriber starts offline after withdrawal", !retry.err && add(waiting) &&
+        consume(waiting, false) && !readable(waiting));
+  check("NECP restored snapshot wakes idle subscriber before timer tick",
+        publish_route(true, ip, mobile) && readable(waiting));
+  trap::necp_route_tick();
+  check("NECP restored route delivers global internet once",
+        consume(waiting, true) && !readable(waiting) && details(waiting, 5, 0x1401));
+  trap::net_fd_closed(waiting);
+  close(waiting);
+  unlink(dns.c_str());
+  unlink((std::string(dir) + "/network-v4").c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
   test_root = "/";
