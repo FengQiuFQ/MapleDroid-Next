@@ -165,9 +165,20 @@ struct DarwinTimespec {
 int main() {
   using namespace idroid;
   // Run cases requiring fresh process state before starting any threads.
-  for (int role : {1, 2, 3, 4}) {
+  for (int role : {1, 2, 3, 4, 5}) {
     pid_t child = fork();
     if (!child) {
+      if (role == 5) {
+        // kevent_id can install an EVFILT_PROC before any ordinary kqueue.
+        KeventQos ch{};
+        ch.ident = 101;
+        ch.filter = -5;
+        ch.flags = 1;
+        ch.fflags = 0x20000000;
+        trap::Ctx ctx{};
+        uint64_t a[8] = {47, reinterpret_cast<uint64_t>(&ch), 1};
+        _exit(!kevent::kevent(ctx, 375, a).err && helpers == 1 ? 0 : 4);
+      }
       if (role == 1) proc::pid = 1;
       else if (role != 4) kevent::watch_processes();  // Child published before kqueue creation.
       if (helpers != 0) _exit(1);
@@ -179,7 +190,8 @@ int main() {
     int status = 0;
     check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
           role == 1 ? "pid 1 monitors pressure" : role == 2 ? "child before kqueue" :
-          role == 3 ? "fork clears demand" : "child after kqueue");
+          role == 3 ? "fork clears demand" : role == 4 ? "child after kqueue" :
+          "kevent_id starts the watcher without a kqueue fd");
   }
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();
