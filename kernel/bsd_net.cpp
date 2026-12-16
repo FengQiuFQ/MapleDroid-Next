@@ -2001,6 +2001,10 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
   const uint8_t rmask = get_recv_cmsg_mask(fd);
+  // Collect IPv4 fields before emitting them in XNU ip_savecontrol order,
+  // independently of Linux's control-message order.
+  uint8_t pkt[12] = {}, sdl[20] = {}, v4m = 0;
+  int ttl = -1, tos = -1;
   auto emit_cmsg = [&](int32_t level, int32_t type, const void* payload, uint32_t plen) {
     uint32_t clen = kDarwinCmsgHeader + plen;
     if (room < at + clen) {
@@ -2035,18 +2039,14 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       at = std::min(room, darwin_cmsg_align(clen) + at);
     } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
                c->cmsg_len >= CMSG_LEN(12)) {
-      uint8_t pkt[12];
       memcpy(pkt, CMSG_DATA(c), 12);
       uint32_t ifidx = 0;
       memcpy(&ifidx, pkt, 4);
       uint32_t gif = ifidx != 0 ? host_ifindex_to_guest(ifidx) : kInterfaceIndex;
       if (ifidx != 0) memcpy(pkt, &gif, 4);
-      uint8_t v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
+      v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       if (!v4m) v4m = kRecvIpPktInfo;
-      if (v4m & kRecvIpPktInfo) emit_cmsg(IPPROTO_IP, kDarwinIpPktInfo, pkt, 12);
-      if (v4m & kRecvIpDstAddr) emit_cmsg(IPPROTO_IP, kDarwinIpRecvDstAddr, pkt + 8, 4);
       if (v4m & kRecvIpIf) {
-        uint8_t sdl[20] = {};
         sdl[0] = 20;
         sdl[1] = 18;  // AF_LINK (XNU bsd/net/if_dl.h)
         uint16_t sdl_idx = static_cast<uint16_t>(gif);
@@ -2060,7 +2060,6 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
         sdl[5] = nlen;
         sdl[6] = 0;
         memcpy(sdl + 8, nm, nlen);
-        emit_cmsg(IPPROTO_IP, kDarwinIpRecvIf, sdl, 20);
       }
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6PktInfo &&
                c->cmsg_len >= CMSG_LEN(20)) {
@@ -2081,12 +2080,10 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       // XNU ip_savecontrol emits IP_RECVTTL (24) with a 1-byte u_char TTL payload.
       int ttl_val = 0;
       memcpy(&ttl_val, CMSG_DATA(c), sizeof ttl_val);
-      uint8_t ttl_u8 = static_cast<uint8_t>(ttl_val);
-      emit_cmsg(IPPROTO_IP, kDarwinIpRecvTtl, &ttl_u8, 1);
+      ttl = static_cast<uint8_t>(ttl_val);
     } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS &&
                c->cmsg_len >= CMSG_LEN(1)) {
-      uint8_t tos_u8 = *reinterpret_cast<const uint8_t*>(CMSG_DATA(c));
-      emit_cmsg(IPPROTO_IP, kDarwinIpRecvTos, &tos_u8, 1);
+      tos = *reinterpret_cast<const uint8_t*>(CMSG_DATA(c));
     } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6HopLimit &&
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       uint8_t v6h = rmask & (kRecvIpv6HopLimit | kRecvIpv62292Hop);
@@ -2097,6 +2094,32 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
       emit_cmsg(IPPROTO_IPV6, kDarwinIpv6Tclass, CMSG_DATA(c), 4);
     }
+  }
+  // XNU copyout_control copies a byte prefix of each aligned record. Exhausting
+  // the buffer at a record boundary stops before the next record; only a cut
+  // within a record sets MSG_CTRUNC. SCM_RIGHTS above still needs whole fd slots.
+  auto emit_ipv4 = [&](int32_t type, const void* payload, uint32_t plen) {
+    if (at == room) return;
+    const uint32_t header[] = {kDarwinCmsgHeader + plen, IPPROTO_IP, static_cast<uint32_t>(type)};
+    uint8_t record[32] = {};  // Largest IPv4 payload here is the 20-byte sockaddr_dl.
+    memcpy(record, header, sizeof header);
+    memcpy(record + sizeof header, payload, plen);
+    uint32_t space = darwin_cmsg_align(header[0]);
+    uint32_t n = std::min(room - at, space);
+    memcpy(dst + at, record, n);
+    at += n;
+    if (n < space) *truncated = true;
+  };
+  if (v4m & kRecvIpDstAddr) emit_ipv4(kDarwinIpRecvDstAddr, pkt + 8, 4);
+  if (v4m & kRecvIpIf) emit_ipv4(kDarwinIpRecvIf, sdl, sizeof sdl);
+  if (ttl >= 0) {
+    uint8_t value = static_cast<uint8_t>(ttl);
+    emit_ipv4(kDarwinIpRecvTtl, &value, 1);
+  }
+  if (v4m & kRecvIpPktInfo) emit_ipv4(kDarwinIpPktInfo, pkt, sizeof pkt);
+  if (tos >= 0) {
+    uint8_t value = static_cast<uint8_t>(tos);
+    emit_ipv4(kDarwinIpRecvTos, &value, 1);
   }
   if (msg.msg_flags & MSG_CTRUNC) *truncated = true;
   return at;

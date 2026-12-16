@@ -451,12 +451,154 @@ static void pending_error() {
   close(server);
 }
 
+// Interface layouts and relative IPv4 order: XNU ip_savecontrol and
+// copyout_control, apple-oss-distributions/xnu ac9718fb. Short buffers contain a
+// byte prefix, including partial headers and zero padding. Exact record
+// boundaries stop the copy before a later record, without MSG_CTRUNC.
+static void ipv4_control_prefix() {
+  int fd = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof addr;
+  bool ready = fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&addr), size) == 0 &&
+               getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size) == 0;
+  int ttl = 37, tos = 0x2a;
+  ready = ready && setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) == 0 &&
+          setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos) == 0;
+  auto enable = [&](int opt, int value) {
+    *P<int32_t>(kData) = value;
+    return call(B_setsockopt, {static_cast<uint64_t>(fd), IPPROTO_IP,
+                              static_cast<uint64_t>(opt), G(kData), 4}).err == 0;
+  };
+  for (int opt : {7, 20, 24, 26, 27}) ready = enable(opt, 1) && ready;
+  check("IPv4 prefix receive options", ready);
+  if (!ready) { if (fd >= 0) close(fd); return; }
+
+  struct Header {
+    uint64_t name;
+    uint32_t name_len, pad0;
+    iovec* iov;
+    int32_t count, pad1;
+    uint64_t control;
+    uint32_t control_len, flags;
+  };
+  static_assert(sizeof(Header) == 48);
+  const uint32_t dest[] = {16, IPPROTO_IP, 7, addr.sin_addr.s_addr};
+  const uint32_t iface[] = {32, IPPROTO_IP, 20, 0x00011214, 0x00000318, 0x00306f6c, 0, 0};
+  const uint32_t hop[] = {13, IPPROTO_IP, 24, 37};
+  // Preserve the existing packet-info payload and interface mapping in this PR.
+  const uint32_t pkt[] = {24, IPPROTO_IP, 26, 1, addr.sin_addr.s_addr, addr.sin_addr.s_addr};
+  const uint32_t mark[] = {13, IPPROTO_IP, 27, 0x2a};
+  auto sweep = [&](bool packet, bool traffic) {
+    uint8_t expected[104];
+    uint32_t total = 0;
+    auto add = [&](const auto& record) {
+      memcpy(expected + total, record, sizeof record);
+      total += sizeof record;
+    };
+    add(dest); add(iface); add(hop);
+    if (packet) add(pkt);
+    if (traffic) add(mark);
+    bool ok = true;
+    int bad = 0;
+    for (uint32_t room = 1; room <= total + 1; ++room) {
+      auto& msg = *P<Header>(kAddr);
+      *P<iovec>(kPeer) = {gmem + kLen, 1};
+      msg = {0, 0, 0, P<iovec>(kPeer), 1, 0, G(kData), room, 0};
+      memset(gmem + kData, 0xa5, sizeof expected + 2);
+      if (sendto(fd, "p", 1, 0, reinterpret_cast<sockaddr*>(&addr), size) != 1) return false;
+      auto result = call(B_recvmsg, {static_cast<uint64_t>(fd), G(kAddr), 0x80});
+      bool cut = false;
+      for (uint32_t at = 0; at < total;) {
+        uint32_t len;
+        memcpy(&len, expected + at, 4);
+        uint32_t space = (len + 3u) & ~3u;
+        if (room > at && room < at + space) cut = true;
+        at += space;
+      }
+      bool same = result.err == 0 && result.v0 == 1 && gmem[kLen] == 'p' &&
+                  msg.control_len == std::min(room, total) && msg.flags == (cut ? 0x20u : 0u) &&
+                  !memcmp(gmem + kData, expected, msg.control_len) && gmem[kData + room] == 0xa5;
+      if (!same && bad++ < 3)
+        printf("IPv4 prefix room=%u packet=%d tos=%d: len=%u flags=%x\n",
+               room, packet, traffic, msg.control_len, msg.flags);
+      ok = same && ok;
+    }
+    return ok;
+  };
+  check("IPv4 ordered control prefix at every capacity", sweep(true, true));
+  check("IPv4 ordered prefix without IP_PKTINFO", enable(26, 0) && sweep(false, true));
+  check("IPv4 ordered prefix with IP_RECVTOS off", enable(27, 0) && sweep(false, false));
+  trap::net_fd_closed(fd);
+  close(fd);
+}
+
+static void rights_control_truncation() {
+  int pair[2], pipefd[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) { check("rights socket pair", false); return; }
+  if (pipe(pipefd) != 0) { close(pair[0]); close(pair[1]); check("rights pipe", false); return; }
+  bool ok = true;
+  for (uint32_t room : {1u, 11u, 12u, 15u, 16u, 17u, 19u, 20u, 23u, 24u}) {
+    int vacant[3];
+    for (int& fd : vacant) fd = dup(pipefd[0]);
+    for (int fd : vacant) close(fd);
+    alignas(cmsghdr) uint8_t control[CMSG_SPACE(3 * sizeof(int))] = {};
+    auto* c = reinterpret_cast<cmsghdr*>(control);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(3 * sizeof(int));
+    const int sent[] = {pipefd[0], pipefd[0], pipefd[0]};
+    memcpy(CMSG_DATA(c), sent, sizeof sent);
+    char byte = 'r';
+    iovec data = {&byte, 1};
+    msghdr host{};
+    host.msg_iov = &data;
+    host.msg_iovlen = 1;
+    host.msg_control = control;
+    host.msg_controllen = sizeof control;
+    if (sendmsg(pair[0], &host, 0) != 1) { ok = false; break; }
+    struct Header { uint64_t name; uint32_t len, pad; iovec* iov; int32_t count, pad1;
+                    uint64_t control; uint32_t control_len, flags; };
+    *P<iovec>(kPeer) = {gmem + kLen, 1};
+    auto& msg = *P<Header>(kAddr);
+    msg = {0, 0, 0, P<iovec>(kPeer), 1, 0, G(kData), room, 0};
+    memset(gmem + kData, 0xa5, 25);
+    auto r = call(B_recvmsg, {static_cast<uint64_t>(pair[1]), G(kAddr), 0x80});
+    uint32_t fit = room >= 12 ? std::min(3u, (room - 12) / 4) : 0;
+    ok = r.err == 0 && r.v0 == 1 && msg.control_len == (fit ? 12 + fit * 4 : 0) &&
+         msg.flags == (fit < 3 ? 0x20u : 0u) && gmem[kData + room] == 0xa5 && ok;
+    if (fit && msg.control_len >= 12 + fit * 4) {
+      auto* h = P<uint32_t>(kData);
+      ok = h[0] == 12 + fit * 4 && h[1] == 0xffff && h[2] == SCM_RIGHTS && ok;
+      for (uint32_t i = 0; i < fit; ++i) {
+        int received = static_cast<int>(h[3 + i]);
+        struct stat actual{}, expected{};
+        ok = fstat(received, &actual) == 0 && fstat(pipefd[0], &expected) == 0 &&
+             actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino && ok;
+        trap::net_fd_closed(received);
+        close(received);
+      }
+    }
+    int available[3];
+    for (int i = 0; i < 3; ++i) {
+      available[i] = dup(pipefd[0]);
+      ok = vacant[i] >= 0 && available[i] == vacant[i] && ok;
+    }
+    for (int fd : available) close(fd);  // All received descriptor slots are free again.
+  }
+  check("SCM_RIGHTS truncation keeps whole descriptors and closes omitted ones", ok);
+  close(pipefd[0]); close(pipefd[1]); close(pair[0]); close(pair[1]);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   loopback_handoff();
   necp_monitor();
   pending_error();
+  ipv4_control_prefix();
+  rights_control_truncation();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
