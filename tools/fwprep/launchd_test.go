@@ -197,6 +197,50 @@ func TestPruneKeepsOwnJobs(t *testing.T) {
 	}
 }
 
+func TestPruneRejectsIncompleteFirstBackup(t *testing.T) {
+	for _, bad := range []map[string]any{
+		{},
+		{"LaunchDaemons": []any{}},
+	} {
+		root := t.TempDir()
+		xpc := filepath.Join(root, "System/Library/xpc")
+		if err := os.MkdirAll(xpc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cache := filepath.Join(xpc, "launchd.plist")
+		if err := writePlist(cache, bad); err != nil {
+			t.Fatal(err)
+		}
+		if err := pruneLaunchdCache(root); err == nil {
+			t.Error("accepted an input without a LaunchDaemons dictionary")
+		}
+		for _, path := range []string{cache + ".orig", filepath.Join(xpc, ".launchd.pruned")} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("invalid input left %s: %v", path, err)
+			}
+		}
+		const key = "/System/Library/LaunchDaemons/test.kept.plist"
+		job := map[string]any{"Label": "test.kept", "MachServices": map[string]any{"test.kept": true}}
+		if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{key: job}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pruneLaunchdCache(root); err != nil {
+			t.Fatal(err)
+		}
+		// A later prune must also use the corrected source, not the first bad input.
+		if err := os.Remove(filepath.Join(xpc, ".launchd.pruned")); err != nil {
+			t.Fatal(err)
+		}
+		if err := pruneLaunchdCache(root); err != nil {
+			t.Fatal(err)
+		}
+		jobs, _ := readDict(t, cache)["LaunchDaemons"].(map[string]any)
+		if _, ok := jobs[key]; !ok {
+			t.Error("retry lost the corrected input's native job")
+		}
+	}
+}
+
 func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")

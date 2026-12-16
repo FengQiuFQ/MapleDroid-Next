@@ -465,6 +465,10 @@ func pruneLaunchdCache(root string) error {
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
 			return fmt.Errorf("unmarshal launchd.plist: %w", err)
 		}
+		// Do not make an incomplete input the permanent source for later retries.
+		if _, ok := doc["LaunchDaemons"].(map[string]any); !ok {
+			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
+		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
