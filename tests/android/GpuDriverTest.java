@@ -47,6 +47,31 @@ public class GpuDriverTest {
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
     }
 
+    private static void checkCacheReset(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        Files.write(marker.toPath(), Arrays.asList("old"));
+        Files.createFile(cache.toPath());
+        try {
+            Gpu.resetCaches(home, marker, "new");
+            throw new AssertionError("invalid cache root accepted");
+        } catch (java.io.IOException expected) {
+            if (!Files.readAllLines(marker.toPath()).equals(Arrays.asList("old")))
+                throw new AssertionError("failed cleanup advanced version");
+        }
+        Files.delete(cache.toPath());
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        for (File f : Arrays.asList(rt, mesa)) {
+            Files.createDirectories(f.toPath());
+            Files.createFile(new File(f, "stale").toPath());
+        }
+        Gpu.resetCaches(home, marker, "new");
+        if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new")))
+            throw new AssertionError("cache retry");
+        Gpu.resetCaches(home, marker, "again");
+        Files.delete(marker.toPath());
+        Files.delete(cache.toPath());
+    }
+
     public static void main(String[] args) throws Exception {
         if (Gpu.RefreshMode.AUTO.cap(144) != 144 || Gpu.RefreshMode.HZ120.cap(144) != 120
                 || Gpu.RefreshMode.HZ120.cap(119.88f) != 119.88f || Gpu.RefreshMode.HZ120.cap(90) != 90
@@ -62,6 +87,7 @@ public class GpuDriverTest {
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
+            checkCacheReset(home);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
@@ -77,7 +103,12 @@ public class GpuDriverTest {
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
             if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
+            Files.write(driver.toPath(), Arrays.asList("system", "old"));
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("upgrade from old system stamp");
             Files.write(driver.toPath(), Arrays.asList("system", "current"));
+            if (Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("explicit system overrides soc");
             if (Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("no log");
             Files.write(log.toPath(), Arrays.asList("reims-vgpu: device lost (rt-device-lost)"));
             if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost GPU");

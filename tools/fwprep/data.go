@@ -120,7 +120,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	// Inspect the old cache before replacing it, just as jobCmd does.
-	if err := disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root), previouslyPruned(root)); err != nil {
+	if err := syncLaunchdOverrides(root); err != nil {
 		return err
 	}
 	if err := pruneLaunchdCache(root); err != nil {

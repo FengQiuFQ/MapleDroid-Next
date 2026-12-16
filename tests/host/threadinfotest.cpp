@@ -60,8 +60,8 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
 int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
-int reclaim_flush(uint32_t, uint64_t*) { return 4; }
-int reclaim_resize(uint32_t, uint64_t*) { return 4; }
+int reclaim_flush(uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_resize(uint32_t, uint64_t*, uint64_t*) { return 4; }
 }  // namespace vm
 
 namespace ipc {
@@ -80,6 +80,18 @@ uint64_t eventlink_associate(uint32_t, uint8_t) { return 0; }
 int registered_get(int, int, uint32_t*) { return 4; }
 int registered_set(int, int, uint32_t) { return 0; }
 int port_deallocate(uint32_t) { return 0; }
+static int port_destroy_calls = 0;
+static int port_destroy_task = -1;
+static uint32_t port_destroy_name = 0;
+static int32_t port_destroy_pid = -1;
+static int port_destroy_rc = 0;
+int port_destroy(int task, uint32_t name, int32_t expected_pid) {
+  ++port_destroy_calls;
+  port_destroy_task = task;
+  port_destroy_name = name;
+  port_destroy_pid = expected_pid;
+  return port_destroy_rc;
+}
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
@@ -103,6 +115,7 @@ int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
 bool cred_of_pid(int32_t, Cred*) { return false; }
+bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t) { return -1; }
 int task_of_pid(int32_t) { return -1; }
@@ -157,6 +170,7 @@ void dump_state() {}
 
 namespace trap {
 void dispatch(Ctx&, int) {}
+void task_counters(int, uint8_t (&)[96], bool) {}
 int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
 int32_t audit_auid_of(int32_t) { return -1; }
@@ -444,6 +458,81 @@ int main() {
   check(pgone.ret == kKernInvalidArgument, "retired peer returns KERN_INVALID_ARGUMENT");
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
         sched.ret == kKernInvalidArgument, "retired peer timeshare rejected");
+
+  // 4b. mach_port_destroy (MIG 3205) wire validation, kobject checks, and argument forwarding.
+  {
+    auto call_port_destroy = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t bits,
+                                uint32_t name, uint32_t payload_bytes, uint32_t* rsize_out,
+                                uint32_t* rid_out, int32_t* ret_out) {
+      uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+      uint32_t hdr_len = 8;
+      if (bits & 0x80000000u) {
+        memset(body, 0, sizeof body);
+        static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+        memcpy(body + 4, kNdr, 8);  // 0 descriptors + NDR
+        memcpy(body + 12, &name, 4);
+        hdr_len = 12;
+      } else {
+        memcpy(body + 8, &name, 4);
+      }
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + hdr_len + payload_bytes;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3205;  // MIG_mach_port_destroy
+      rq.body = body;
+      rq.kobj_data = kdata;
+      rq.kobj_pid = kpid;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      *rsize_out = rsize;
+      memcpy(rid_out, reply + 20, 4);
+      memcpy(ret_out, reply + 32, 4);
+      return true;
+    };
+
+    uint32_t rsize = 0, rid = 0;
+    int32_t ret = -1;
+    ipc::port_destroy_calls = 0;
+    ipc::port_destroy_rc = 0;
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              rsize == 36 && rid == 3305 && ret == kKernSuccess &&
+              ipc::port_destroy_calls == 1 && ipc::port_destroy_task == 3 &&
+              ipc::port_destroy_name == 0x1503 && ipc::port_destroy_pid == 4242,
+          "mach_port_destroy forwards task, name, and pid and returns 36-byte reply");
+
+    ipc::port_destroy_rc = 15;  // KERN_INVALID_NAME
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x9903, 4, &rsize, &rid, &ret) &&
+              rsize == 36 && rid == 3305 && ret == 15 && ipc::port_destroy_calls == 2,
+          "mach_port_destroy propagates KERN_INVALID_NAME");
+
+    ipc::port_destroy_rc = 0;
+    int before = ipc::port_destroy_calls;
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0x80000000u, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects complex request with MIG_BAD_ARGUMENTS");
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x1503, 0, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects truncated request with MIG_BAD_ARGUMENTS");
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x1503, 8, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects oversized request with MIG_BAD_ARGUMENTS");
+    check(call_port_destroy(mig::Kobj::kHost, 0, -1, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == 16 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects non-task kobject with KERN_INVALID_TASK");
+    check(call_port_destroy(mig::Kobj::kTaskName, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == kKernInvalidArgument && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects task_name port via MIG kobject filter");
+    check(call_port_destroy(mig::Kobj::kTaskInfo, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == -303 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects task_info port via MIG kobject filter");
+  }
 
   // 5. Error paths: short buffers, unknown flavor, invalid kobject, unknown port, short request.
   ReplyView err{};

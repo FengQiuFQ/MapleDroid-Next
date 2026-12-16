@@ -53,6 +53,9 @@ STUBS = {
         }
     """,
     "android.telephony.ServiceState": """
+        public static final int STATE_POWER_OFF = 3;
+        public int state;
+        public int getState() { return state; }
         private final NetworkRegistrationInfo[] entries;
         public Runnable onRead;
         public ServiceState(NetworkRegistrationInfo... entries) { this.entries = entries; }
@@ -427,6 +430,13 @@ public class Replay {
         expect("withdrawn", 0x076d, "via gateway");
         listener.onServiceStateChanged(registered);
         expect("restored", 0x07ed, "via gateway");
+        // A powered-down radio cannot corroborate a lingering WWAN entry.
+        ServiceState off = new ServiceState(ps);
+        off.state = ServiceState.STATE_POWER_OFF;
+        listener.onServiceStateChanged(off);
+        expect("radio-off", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("radio-recovered", 0x07ed, "via gateway");
         listener.onServiceStateChanged(new ServiceState(ps, ps));
         expect("ambiguous", 0x076d, "via gateway");
         listener.onServiceStateChanged(registered);

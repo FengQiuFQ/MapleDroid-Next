@@ -5,6 +5,7 @@
 #include <mach/mach.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -36,7 +37,12 @@ static int child(void) {
 
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
-  if (argc > 1 && !strcmp(argv[1], "child")) return child();
+  if (argc > 1 && !strcmp(argv[1], "child")) {
+    const char* marker = getenv("SPAWN_TEST_MARKER");
+    if (argc != 4 || argv[2][0] || strcmp(argv[3], "last argument") ||
+        !marker || strcmp(marker, "before exec")) return 1;
+    return child();
+  }
 
   mach_port_t port;
   mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
@@ -46,9 +52,11 @@ int main(int argc, char** argv) {
   posix_spawnattr_init(&attr);
   posix_spawnattr_setspecialport_np(&attr, port, TASK_BOOTSTRAP_PORT);
   pid_t pid = 0;
-  char* cargv[] = {argv[0], "child", NULL};
+  if (setenv("SPAWN_TEST_MARKER", "before exec", 1)) return 1;
+  char* cargv[] = {argv[0], "child", "", "last argument", NULL};
   int r = posix_spawn(&pid, argv[0], NULL, &attr, cargv, environ);
   printf("parent: pid %d spawned %d (r %d)\n", getpid(), pid, r);
+  if (r) return 1;
 
   msg_t m = {0};
   kern_return_t kr = mach_msg(&m.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, port, 5000, MACH_PORT_NULL);
@@ -57,6 +65,7 @@ int main(int argc, char** argv) {
   int status = 0;
   pid_t w = waitpid(pid, &status, 0);
   printf("parent: waitpid %d exited %d status %d\n", w, WIFEXITED(status), WEXITSTATUS(status));
+  if (w != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 7) return 1;
   printf("done\n");
   return 0;
 }

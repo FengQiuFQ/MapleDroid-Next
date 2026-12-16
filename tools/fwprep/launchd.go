@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -16,12 +18,12 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v19\n"
+const launchdPruneVersion = "p1-2-v22\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
-// proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
+// proactive / Duet schedulers, and non-essential system services (Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
 // Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
 //
@@ -119,7 +121,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
 	"com.apple.suggestd",
@@ -136,8 +137,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.activityawardsd",
 	"com.apple.activitysharingd",
 
-	// HomeKit / Thread.
-	"com.apple.homed",
+	// Thread.
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
@@ -184,7 +184,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ManagedSettingsAgent",
 	"com.apple.familycircled",
 	"com.apple.askpermissiond",
-	"com.apple.dmd",
 	"com.apple.deviceconfigurationd",
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
@@ -214,7 +213,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -310,7 +308,20 @@ var accountServiceLabels = []string{
 //	com.apple.financed, com.apple.ScreenTimeAgent: the Wallet and Screen Time widgets
 //	open their Core Data stores over XPC. Without these services they retry until
 //	chronod's watchdog terminates the extensions.
-var launchdReenabledLabels = append([]string{
+//	com.apple.dmd: ScreenTimeAgent opens a DMFConnection (CATXPCTransport) to com.apple.dmd
+//	and reconnects without a pause when that connection is invalidated: with dmd missing,
+//	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
+//	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
+//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
+//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
+//	Both start on demand only.
+var phoneDemandLabels = []string{
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
+	"com.apple.homed",
+}
+
+var launchdReenabledLabels = slices.Concat(phoneDemandLabels, []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -336,7 +347,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.bookassetd",
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
-}, accountServiceLabels...)
+	"com.apple.dmd",
+}, accountServiceLabels)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
 // the wallpaper PosterBoard shows is whichever poster the Data volume has chosen, which can be
@@ -407,23 +419,44 @@ var launchdCoreKeepLabels = map[string]bool{
 	"dev.idroid.installd":                      true,
 }
 
-func validBinaryPlist(path string) bool {
+const ownJobPrefix = "/System/Library/LaunchDaemons/dev.idroid."
+
+// A previous prune of an empty job table can still have a current stamp and
+// iDroid's own entries. None of those entries is a native firmware job.
+func hasNativeJobs(jobs map[string]any) bool {
+	for key, raw := range jobs {
+		if _, ok := raw.(map[string]any); ok && !strings.HasPrefix(key, ownJobPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// The bool reports a decodable binary cache, not a usable firmware source.
+func binaryLaunchdJobs(path string) (map[string]any, bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
-		return false
+		return nil, false
 	}
 	var doc map[string]any
-	_, err = plist.Unmarshal(raw, &doc)
-	return err == nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return nil, false
+	}
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	return jobs, true
 }
 
 // Legacy roots have no per-label owner in disabled.plist. Only migrate a
 // previous prune when the firmware had the job and the old cache dropped
 // it. An existing job, a fresh install or missing evidence keeps the deny.
-func previouslyPruned(root string) []string {
+func syncLaunchdOverrides(root string) error {
 	xpc := filepath.Join(root, "System/Library/xpc")
-	if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == launchdPruneVersion {
-		return nil
+	dir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	product := productName(root)
+	watch := product == "Watch OS"
+	stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned"))
+	if err == nil && string(stamp) == launchdPruneVersion {
+		return disableDaemons(dir, watch, nil)
 	}
 	labels := func(name string) map[string]bool {
 		raw, err := os.ReadFile(filepath.Join(xpc, name))
@@ -448,18 +481,51 @@ func previouslyPruned(root string) []string {
 		return have
 	}
 	original := labels("launchd.plist.orig")
-	if original == nil {
-		return nil
-	}
 	current := labels("launchd.plist")
+	var disabled map[string]any
+	for _, label := range phoneDemandLabels {
+		if product == "" && (original[label] || current[label]) {
+			return fmt.Errorf("restore SystemVersion.plist before choosing launchd policy for %s", label)
+		}
+		if watch || current != nil || !original[label] {
+			continue
+		}
+		if disabled == nil {
+			// A rebuild would erase the last chance to tell a user deny
+			// from an old prune. Do not change either file on ambiguity.
+			raw, err := os.ReadFile(filepath.Join(dir, "disabled.plist"))
+			if os.IsNotExist(err) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+				return fmt.Errorf("read legacy disabled.plist: %w", err)
+			}
+		}
+		if disabled[label] == true {
+			return fmt.Errorf("restore the previous launchd.plist to reconcile the disabled override for %s", label)
+		}
+	}
 	var restored []string
 	for _, label := range launchdReenabledLabels {
 		if current != nil && original[label] && !current[label] {
 			restored = append(restored, label)
 		}
 	}
-	return restored
+	return disableDaemons(dir, watch, restored)
 }
+
+// Android may still boot this phone root. Independent checks can run even
+// when the live jobs must be left alone. "data" still reports the failure.
+type launchdSourceError struct {
+	error
+	stagingDir         string // set only after reconciling a current dictionary
+	registrationFailed bool   // failed to write our jobs to the current table
+}
+
+func (e launchdSourceError) Unwrap() error { return e.error }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
@@ -477,44 +543,101 @@ func pruneLaunchdCache(root string) error {
 	if os.IsNotExist(cacheErr) && os.IsNotExist(origErr) {
 		return nil
 	}
-	var raw []byte
-	var doc map[string]any
-	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
+	source := origPath
+	if os.IsNotExist(origErr) {
+		source = cachePath
+	}
+
+	// The stamp identifies a reused root even if its backup is missing.
+	// In that case inspect the live dictionary when reading the source below.
+	stamp, stampErr := os.ReadFile(stampPath)
+	current := stampErr == nil && string(stamp) == launchdPruneVersion
+	canReconcile := false
+	if current && origErr == nil {
+		jobs, binary := binaryLaunchdJobs(cachePath)
+		if binary && (hasNativeJobs(jobs) || isWatch(root)) {
 			return nil
 		}
-		var err error
-		raw, err = os.ReadFile(origPath)
-		if err != nil {
-			return fmt.Errorf("read launchd.plist.orig: %w", err)
+		canReconcile = jobs != nil
+	}
+
+	sourceError := func(err error) error {
+		if canReconcile {
+			// A current binary dictionary can carry our jobs even if a
+			// native value is malformed. Never promote it or stamp a retry.
+			if jobErr := ensureOwnJobs(root); jobErr != nil {
+				joined := errors.Join(err, jobErr)
+				if _, failedWrite := jobErr.(ownJobWriteError); failedWrite && source == origPath {
+					return launchdSourceError{error: joined, registrationFailed: true}
+				}
+				return joined
+			}
+			return launchdSourceError{error: err, stagingDir: xpcDir}
 		}
-		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		// A separate original and native live jobs identify a reused root
+		// even if the stamp was lost. Leave the live bytes intact regardless
+		// of whether the original failed to read, decode or validate.
+		if source == origPath && !current && !isWatch(root) {
+			if jobs, _ := binaryLaunchdJobs(cachePath); hasNativeJobs(jobs) {
+				err = fmt.Errorf("%w; restore the matching firmware's original launchd.plist as launchd.plist.orig and retry", err)
+				return launchdSourceError{error: err}
+			}
 		}
-	} else if os.IsNotExist(origErr) {
-		if cacheErr != nil {
-			return cacheErr
+		return err
+	}
+	if source == origPath && origErr != nil {
+		return sourceError(origErr)
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		return sourceError(fmt.Errorf("read %s: %w", filepath.Base(source), err))
+	}
+	var doc map[string]any
+	format, err := plist.Unmarshal(raw, &doc)
+	if err != nil {
+		return sourceError(fmt.Errorf("unmarshal %s: %w", filepath.Base(source), err))
+	}
+	// Check the table ensureOwnJobs needs before saving a first backup or
+	// replacing live jobs. A pruned cache cannot stand in for a broken original.
+	product := productName(root)
+	watch := product == "Watch OS"
+	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	// This also covers a damaged live cache with a current stamp, where
+	// syncLaunchdOverrides did not need to inspect the firmware table.
+	if product == "" {
+		for _, rawJob := range lds {
+			job, _ := rawJob.(map[string]any)
+			label, _ := job["Label"].(string)
+			if slices.Contains(phoneDemandLabels, label) {
+				return fmt.Errorf("restore SystemVersion.plist before choosing launchd policy for %s", label)
+			}
 		}
-		var err error
-		raw, err = os.ReadFile(cachePath)
-		if err != nil {
-			return fmt.Errorf("read launchd.plist: %w", err)
+	}
+	if !watch && (!ok || !hasNativeJobs(lds)) {
+		if current && source == cachePath && format == plist.BinaryFormat {
+			canReconcile = lds != nil
 		}
-		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
+	}
+	if source == cachePath {
+		// A previous prune can leave many native jobs yet lack every
+		// newly restored service. Never promote that table to firmware.
+		if !os.IsNotExist(stampErr) {
+			err := fmt.Errorf("restore the matching firmware's launchd.plist.orig before pruning a previously prepared root")
+			if !watch && format == plist.BinaryFormat {
+				return launchdSourceError{error: err}
+			}
+			return err
 		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
-	} else {
-		return origErr
 	}
 
-	watch := isWatch(root)
 	pruneLaunchdDocFor(doc, watch)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
+	if !watch {
 		ownJobs(root, lds)
 	}
 
@@ -547,10 +670,10 @@ var watchOwnLabels = map[string]bool{
 // Disabled on a watch only: healthlited asserts the Mach timebase is the Apple chips' 125/3,
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
-var watchDisabledLabels = []string{
+var watchDisabledLabels = append([]string{
 	"com.apple.healthlited",
 	"com.apple.locationd",
-}
+}, phoneDemandLabels...)
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
 func productName(root string) string {
@@ -648,6 +771,11 @@ func locationJob() map[string]any {
 	}
 }
 
+// Distinguish a failed publication from losing the live dictionary on reread.
+type ownJobWriteError struct{ error }
+
+func (e ownJobWriteError) Unwrap() error { return e.error }
+
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
@@ -679,7 +807,7 @@ func ensureOwnJobs(root string) error {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+		return ownJobWriteError{fmt.Errorf("write launchd.plist: %w", err)}
 	}
 	return nil
 }
@@ -752,6 +880,13 @@ func jobCmd(args []string) error {
 		if err := ensureMacDNSJob(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDisplayOverride(*root); err != nil {
+			return err
+		}
+		// Like Wi-Fi on iOS: a damaged preferences file must not stop the boot.
+		if err := syncMacEthernet(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set macOS's Ethernet address: %v\n", err)
+		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
@@ -762,42 +897,82 @@ func jobCmd(args []string) error {
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
-	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
-	// where the stamp is this version): a step that fails leaves the next run to finish it.
+	// with iDroid's jobs in it and stamped only once written. A current stamp alone
+	// does not establish that the live jobs survived a previous write.
 	// The app boots even if job fails. A broken staged bundle must not strand
 	// the independent launchd migration (including the Store's on-demand jobs).
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), previouslyPruned(*root))
+	jobErr := syncLaunchdOverrides(*root)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// A current prune stamp skips ownJobs. Even on a staging error, reconcile
-	// daemons the app installed after the cache was stamped.
-	if stageErr != nil && jobErr == nil {
-		jobErr = ensureOwnJobs(*root)
-	}
-	if stageErr != nil || jobErr != nil {
+	// A staged app failure still defers all cache work.
+	if stageErr != nil {
+		if jobErr == nil {
+			jobErr = ensureOwnJobs(*root)
+		}
 		return errors.Join(stageErr, jobErr)
 	}
-	// Cache repair is independent of job ownership. The app still boots on
-	// failure, including after the DNS bridge was added or removed.
-	if err := refreshCachePatches(*root); err != nil {
-		return errors.Join(err, ensureOwnJobs(*root))
+	source, recoverable := jobErr.(launchdSourceError)
+	if jobErr != nil && !recoverable {
+		return jobErr
 	}
-	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
-		return errors.Join(err, ensureOwnJobs(*root))
+	// Only a reconciled current table can resume in-place work after a
+	// source error. An older live table permits just preferences and the
+	// independent overlay check, neither of which writes the dyld cache.
+	inPlace := jobErr == nil
+	if source.stagingDir != "" {
+		// An already correct installer makes ensureOwnJobs a no-op. Check
+		// staging for both missing and invalid originals without replacing either.
+		tmp, err := os.CreateTemp(source.stagingDir, "launchd.plist.orig.tmp-*")
+		if err == nil {
+			err = errors.Join(tmp.Close(), os.Remove(tmp.Name()))
+		}
+		inPlace = err == nil
+		if err != nil {
+			jobErr = errors.Join(jobErr, err)
+		}
 	}
-	if !isWatch(*root) {
+	var cacheErr error
+	if inPlace {
+		cacheErr = refreshCachePatches(*root)
+		if cacheErr == nil {
+			cacheErr = refreshSoftPacga(*root, pacgaByCore)
+		}
+	}
+	if cacheErr == nil && !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
 		// file must not prevent DNS registration or the CPU overlay refresh.
 		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
 	}
+	cryptex := filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	if !inPlace {
+		// Check pending targets not covered by the cryptex update below:
+		// a System cache, or either cache if registration blocked publication.
+		dir, _, _ := pendingCachePatches(*root)
+		if dir != "" && (dir != cryptex || source.registrationFailed) {
+			return errors.Join(jobErr, updateCPUOverlay(dir, false))
+		}
+		if source.registrationFailed {
+			return jobErr
+		}
+	}
+	if jobErr != nil || cacheErr != nil {
+		if jobErr == nil {
+			jobErr = ensureOwnJobs(*root)
+		}
+		// A current cache stamp does not validate the separate CPU overlay.
+		if cacheErr == nil {
+			cacheErr = saveCPUOverlay(cryptex)
+		}
+		return errors.Join(jobErr, cacheErr)
+	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
 	}
-	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
 	// The app runs this before every boot.
