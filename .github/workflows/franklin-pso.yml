@@ -13,27 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: c3f2518f67cf82abf63f5bbfdabe0b8bf7a7fd86
-          fetch-depth: 2
+          ref: d4c927d5aebcdf8a5ca25dd5d4961502eae34c8d
+          fetch-depth: 6
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: 6c515c586f317d143bc7cd114dff98147c0300de
-          fetch-depth: 12
-          path: candidate
-          persist-credentials: false
-      - name: Apply the signed topic to the pinned Next checkout
+      - name: Verify candidate
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c3f2518f67cf82abf63f5bbfdabe0b8bf7a7fd86"
-          test "$(git -C candidate rev-parse HEAD)" = "6c515c586f317d143bc7cd114dff98147c0300de"
-          git -C candidate diff --binary f6f85b012da50fe153153b22fb2911b95af2eb2e HEAD > "$RUNNER_TEMP/mode.patch"
-          export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
-          git apply --3way --index "$RUNNER_TEMP/mode.patch"
-          git diff --cached --check
-          git diff --cached --stat
-          git write-tree
-          echo 'Next c3f2518f67cf82abf63f5bbfdabe0b8bf7a7fd86 + topic 6c515c586f317d143bc7cd114dff98147c0300de'
+          test "$(git rev-parse HEAD)" = "d4c927d5aebcdf8a5ca25dd5d4961502eae34c8d"
+          git log -1 --format="%H %P %T"
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -67,7 +53,7 @@ jobs:
           from pathlib import Path
           import subprocess
           p="app/src/dev/idroid/panel/SetupActivity.java"
-          before=subprocess.check_output(["git","-C","candidate","show","99309b2238968c2b05dccb63bd7fbdd17baaf914:"+p]).decode()
+          before=subprocess.check_output(["git","show","99309b2238968c2b05dccb63bd7fbdd17baaf914:"+p]).decode()
           def area(src,start,end):
               i=src.index(start)
               return src[i:src.index(end,i)]
@@ -130,4 +116,80 @@ jobs:
               src=src.replace("PUBLISH",area(s,"gpu = p;","});"))
               Path('/tmp/SetupActivity.java').write_text(src)
               subprocess.run(['java','-ea','/tmp/SetupActivity.java',str(old)],check=True)
+          PY
+      - name: Exercise confirmation and cancellation with virtual time
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          src=Path("app/src/dev/idroid/panel/SetupActivity.java").read_text()
+          start=src.index("private static final int CPU_CONFIRM_SECONDS")
+          impl=src[start:src.index("    /** Asks the GPU",start)]
+          impl=impl.replace("android.app.AlertDialog","Dialog").replace("android.R.string.cancel","4").replace("android.content.DialogInterface.BUTTON_POSITIVE","5")
+          code="""
+          class DialogCheck {
+            int renders;
+            boolean probing;
+            Object gpu="services";
+            void render(){renders++;}
+            String getText(int id){return "detail";}
+            String words(String s){return s;}
+            String getString(int id,int n){return ""+n;}
+            static class R {static class string {static int gpu_cpu_title=0,gpu_cpu_detail=1,gpu_cpu_confirm=2,gpu_cpu_wait=3;}}
+            static class Gpu { static int writes; static void chooseCpu(Object ctx,boolean allow){assert allow;writes++;} }
+            interface Click { void invoke(Dialog d,int id); }
+            static class Button {
+              boolean enabled=true;
+              String label;
+              void setEnabled(boolean on){ enabled=on; }
+              void setAlpha(float f){}
+              void setText(Object text){label=""+text;}
+            }
+            static class Dialog {
+              Button button=new Button(); Click positive;
+              boolean showing;
+              Dialog setTitle(int id){return this;}
+              Dialog setMessage(String msg){return this;}
+              Dialog setNegativeButton(int id,Click cb){assert cb==null;return this;}
+              Dialog setPositiveButton(int id,Click cb){positive=cb;return this;}
+              Dialog show(){showing=true;return this;}
+              Button getButton(int id){return button;}
+              boolean isShowing(){return showing;}
+            }
+            static class Dialogs {
+              static Dialog last;
+              static Dialog builder(Object c){return last=new Dialog();}
+              static void danger(Dialog d){}
+            }
+            static class Main {
+              Runnable next;
+              void postDelayed(Runnable task,int ms){assert ms==1000 && next==null;next=task;}
+              void tick(){Runnable task=next;next=null;task.run();}
+            }
+            Main main=new Main();
+            BODY
+            public static void main(String[] args){
+              DialogCheck page=new DialogCheck();
+              page.chooseCpu();
+              Dialog d=Dialogs.last;
+              assert !d.button.enabled && Gpu.writes==0;
+              d.showing=false;
+              page.main.tick();
+              assert Gpu.writes==0 && page.main.next==null && page.renders==0;
+              page.chooseCpu();
+              d=Dialogs.last;
+              for(int i=8;i>=1;i--){
+                assert !d.button.enabled && d.button.label.equals(Integer.toString(i));
+                page.main.tick();
+              }
+              assert d.button.enabled && page.main.next==null && Gpu.writes==0;
+              d.positive.invoke(d,5);
+              assert Gpu.writes==1 && page.renders==1 && page.gpu==null;
+              System.out.println("PASS cancel 0 writes; 8 steps disabled; confirm 1 write; reprobe required");
+            }
+          }
+          """.replace("BODY",impl)
+          Path("/tmp/DialogCheck.java").write_text(code)
+          subprocess.run(["java","-ea","/tmp/DialogCheck.java"],check=True)
           PY
