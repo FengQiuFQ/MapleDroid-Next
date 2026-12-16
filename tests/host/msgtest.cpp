@@ -280,9 +280,63 @@ static void sender_test(uint32_t port) {
   proc::g_cred = saved;
 }
 
+// A broker watches a service until a worker takes over its receive right.
+// The first request can already be queued when the worker checks in.
+static void service_handoff() {
+  const int broker = ipc::current_task();
+  const int worker = ipc::task_create_for_spawn(205, broker);
+  if (worker < 0) fatal("msgtest: no worker");
+  ipc::become_task(worker);
+  uint32_t inbox = ipc::port_allocate(1);
+  check(inbox && !ipc::special_port_set(worker, 4, inbox), "handoff: publish worker inbox");
+  ipc::become_task(broker);
+  uint32_t dest = 0;
+  check(!ipc::special_port_get(worker, 4, &dest) && dest, "handoff: worker send right");
+  uint32_t service = ipc::port_allocate(1);
+  uint32_t a = ipc::port_allocate(3), b = ipc::port_allocate(3);
+  check(!ipc::port_insert_member(service, a) && !ipc::port_insert_member(service, b),
+        "handoff: broker watches both sets");
+  uint32_t request[] = {20, 24, service, 0, 0, 43};
+  check(!ipc::kernel_send(service, 20, reinterpret_cast<const uint8_t*>(request), sizeof request) &&
+            ipc::peek(a, nullptr) && ipc::peek(b, nullptr), "handoff: first request pending");
+
+  // COPY_SEND to the inbox, one MOVE_RECEIVE port descriptor.
+  uint32_t msg[] = {0x80000013, 40, dest, 0, 0, 44, 1, service, 0, 16u << 16};
+  trap::Ctx ctx{};
+  ipc::MsgArgs send{};
+  send.options = 1;
+  send.bits = msg[0];
+  send.send_size = sizeof msg;
+  send.remote = dest;
+  send.id = msg[5];
+  send.buf = reinterpret_cast<uint64_t>(msg);
+  check(!ipc::mach_msg(ctx, send), "handoff: move receive right");
+  check(!ipc::peek(a, nullptr) && !ipc::peek(b, nullptr), "handoff: both broker sets are idle");
+
+  ipc::become_task(worker);
+  uint32_t out[16] = {}, size = 0;
+  auto receive = [&](uint32_t name) {
+    return ipc::receive_into(name, 2, reinterpret_cast<uint64_t>(out), sizeof out, &size);
+  };
+  check(!receive(inbox) && size == sizeof msg && ipc::port_is_receive(out[7]), "handoff: worker checks in");
+  uint32_t local = out[7], status[10] = {}, count = 10;
+  check(!ipc::port_get_attributes(local, 2, reinterpret_cast<uint64_t>(status),
+                                  reinterpret_cast<uint64_t>(&count)) &&
+            !status[0] && status[4] == 1, "handoff: queue survives without old memberships");
+  uint32_t set = ipc::port_allocate(3);
+  check(!ipc::port_insert_member(local, set) && !receive(set) && size == sizeof request &&
+            out[3] == local && out[5] == request[5] && !ipc::peek(set, nullptr),
+        "handoff: worker drains first request once");
+  ipc::become_task(broker);
+  ipc::task_destroy(worker, 205);
+  check(!ipc::port_deallocate(dest) && !ipc::port_mod_refs(a, 3, -1) && !ipc::port_mod_refs(b, 3, -1),
+        "handoff: release broker names");
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  service_handoff();
   // TASK_BOOTSTRAP_PORT (Darwin task_special_ports.h). A standalone ctlookup
   // gets success with no name. An inherited right may die after the get.
   {
@@ -880,6 +934,47 @@ int main() {
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
     ipc::clear_ready_hook(pset, current);
+    // Preserve the send name across MOVE_RECEIVE, then re-enable the existing
+    // direct watch while empty. Only a later arrival can deliver the callback.
+    uint32_t port = ipc::port_allocate(1), inbox = ipc::port_allocate(1);
+    check(!ipc::port_insert_right(port, port, 20), "keep send name for returning receive right");
+    constexpr uint64_t returned = 0x200000001ULL;
+    live.store(returned);
+    uint64_t key = ipc::set_ready_hook(port, hook, returned, &live);
+    uint32_t move[] = {0x80000014, 40, inbox, 0, 0, 44, 1, port, 0, 16u << 16};
+    check(!ipc::kernel_send(inbox, 20, reinterpret_cast<uint8_t*>(move), sizeof move) &&
+              !ipc::port_is_receive(port), "move watched receive right out of the name");
+    check(key && ipc::set_ready_hook(port, hook, returned, &live) == key,
+          "send-only registration retains original port identity");
+    uint32_t transferred[16]{};
+    check(!ipc::receive_into(inbox, 2, reinterpret_cast<uint64_t>(transferred),
+                             sizeof transferred, &osz) && transferred[7] == port &&
+              ipc::port_is_receive(port), "return receive right to retained name");
+    check(!ipc::rearm_ready_hook(port, key + (1ull << 32), stale, std::atomic<uint64_t>{stale}) &&
+              !ipc::rearm_ready_hook(port, key, stale, live) &&
+              !ipc::rearm_ready_hook(port, key, returned, live),
+          "rearm returned right while empty");
+    uint32_t request[] = {20, 24, port, 0, 0, 45};
+    check(!ipc::kernel_send(port, 20, reinterpret_cast<uint8_t*>(request), sizeof request),
+          "send after rearming returned receive right");
+    for (int w = 0; w < 100 && last_cookie.load() != returned; ++w) usleep(2000);
+    check(last_cookie.load() == returned, "returned right signals current registration");
+    const uint64_t old_key = key + (1ull << 32);
+    check(!ipc::rearm_ready_hook(port, old_key, returned, live) &&
+              !ipc::rearm_ready_hook(port, key, stale, live) &&
+              ipc::rearm_ready_hook(port, key, returned, live),
+          "queued rearm requires matching key and live cookie");
+    omore = true;
+    check(!ipc::peek(port, &osz, nullptr, old_key) &&
+              ipc::receive_into(port, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz,
+                                nullptr, &omore, old_key) == ipc::MACH_RCV_INVALID_NAME &&
+              !omore && ipc::peek(port, &osz, nullptr, key) &&
+              !ipc::receive_into(port, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz,
+                                 nullptr, &omore, key) && osz == sizeof request && !omore,
+          "stale generation cannot peek or consume a queued request");
+    ipc::clear_ready_hook(port, returned);
+    check(!ipc::port_destroy(ipc::current_task(), port) &&
+              !ipc::port_destroy(ipc::current_task(), inbox), "release returned right and inbox");
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend
