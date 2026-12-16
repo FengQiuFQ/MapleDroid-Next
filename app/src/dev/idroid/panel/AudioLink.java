@@ -71,13 +71,23 @@ final class AudioLink {
         final AtomicInteger readers = new AtomicInteger();
         Burst previous;
         volatile boolean complete;
+        volatile boolean idle;
 
         Burst(int boot, boolean checking) {
             this.boot = boot;
             checked = new CountDownLatch(checking ? 1 : 0);
         }
 
-        void finish() {
+        void finishCheck(Burst previous) {
+            this.previous = previous;
+            complete = true;
+            checked.countDown();
+        }
+
+        void finishIdle() {
+            // A normal mode query can still return and attach its predecessor.
+            // No such result can undo an observed frame-aligned idle.
+            idle = true;
             complete = true;
             checked.countDown();
         }
@@ -95,7 +105,10 @@ final class AudioLink {
         Burst forBoot(int boot) {
             Burst burst = pending;
             // A normal mode result clears only its own provisional check.
-            while (burst != null && burst.complete) burst = burst.previous;
+            while (burst != null && burst.complete) {
+                if (burst.idle) return null;
+                burst = burst.previous;
+            }
             return burst != null && burst.boot == boot ? burst : null;
         }
     }
@@ -167,7 +180,7 @@ final class AudioLink {
         while (running && onData != null) {
             long left = deadline - System.nanoTime();
             if (left <= 0) {
-                endBurst();
+                endBurst(true);
                 return false;
             }
             // The same link can return to the panel and be handed off again
@@ -183,8 +196,10 @@ final class AudioLink {
 
     // A hidden speaker may finish its current burst, never reconnect or
     // start the next one. The callback only posts to the service's main thread.
-    private synchronized void endBurst() {
-        returning = null;
+    private synchronized void endBurst(boolean inputEnded) {
+        // Output failure can leave the guest sending the same mix. Keep
+        // queued focus loss effective across recovery of that connection.
+        if (inputEnded) returning = null;
         if (returnLoss != null) {
             interrupted = returnLoss;
             returnLoss = null;
@@ -248,6 +263,7 @@ final class AudioLink {
         while (running) {
             AudioTrack track = null;
             Burst observing = null;
+            boolean failed = false;
             // A reclaimed foreground reader can reconnect after Kernel.boot
             // replaced the guest. Never relabel its existing socket.
             int connectingBoot = Kernel.generation();
@@ -255,6 +271,7 @@ final class AudioLink {
                 synchronized (this) {
                     if (!running) break;
                     if (connectingBoot != Kernel.generation()) continue;
+                    if (boot != connectingBoot) returning = null;
                     boot = connectingBoot;
                     socket = s;
                 }
@@ -343,12 +360,12 @@ final class AudioLink {
                         interrupted = returnLoss;
                         returnLoss = null;
                         discard = interrupted.forBoot(boot);
+                        if (discard != null) s.setSoTimeout(IDLE_MS);
                         if (trackActive) {
                             track.pause();
                             track.flush();
                             drainDeadline = 0;
                             trackActive = false;
-                            s.setSoTimeout(IDLE_MS);
                             latencyMs = 0;
                         }
                     }
@@ -368,8 +385,7 @@ final class AudioLink {
                             interrupted.pending = discard;
                         }
                         if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
-                            discard.previous = previous;
-                            discard.finish();
+                            discard.finishCheck(previous);
                             if (firstChunk && previous != null)
                                 previous.checked.await(IDLE_MS, TimeUnit.MILLISECONDS);
                             if (carry == 0) {
@@ -393,7 +409,7 @@ final class AudioLink {
                         // discarded bytes until an idle, frame-aligned boundary.
                         carry = (carry + n) % frame;
                         if (n > 0 || carry != 0) continue;
-                        discard.finish();
+                        discard.finishIdle();
                         discard = null;
                         // The old burst ended even if the call is still active.
                         // Check the mode again when the next bytes arrive.
@@ -442,7 +458,7 @@ final class AudioLink {
                                 playing = rate;
                             }
                             trackActive = false;
-                            endBurst();
+                            endBurst(true);
                             latencyMs = 0;
                             written = 0;
                             played = 0;
@@ -535,10 +551,11 @@ final class AudioLink {
             } catch (InterruptedException e) {
                 return;
             } catch (IOException | RuntimeException e) {
+                failed = true;
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {
                 if (observing != null) observing.readers.decrementAndGet();
-                endBurst();
+                endBurst(!failed);
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;

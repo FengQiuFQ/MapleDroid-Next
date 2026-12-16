@@ -123,15 +123,16 @@ class AudioTrack {
     static final int PLAYSTATE_PLAYING=3;
     static AudioTrack current;
     int frames, state, lastSample;
-    boolean stall;
+    boolean stall,failWrite;
+    final CountDownLatch released=new CountDownLatch(1);
     AudioTrack(){current=this;}
     int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
     int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){}
     int getPlaybackHeadPosition(){return stall?0:frames;} int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
-    int write(byte[] b,int o,int n){frames+=n/4;lastSample=b[o];return n;}
-    void play(){state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){}
+    int write(byte[] b,int o,int n){if(failWrite)return -1;frames+=n/4;lastSample=b[o];return n;}
+    void play(){state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){released.countDown();}
     void pause(){state=2;} void flush(){if(state!=2)throw new AssertionError();frames=0;}
     static class Builder {
         Builder setAudioAttributes(AudioAttributes a){return this;} Builder setAudioFormat(AudioFormat f){return this;}
@@ -233,6 +234,20 @@ class Test {
         check(socket.closed && s.audio.held==null && s.receiver==null);
     }
     static void tests()throws Exception{
+        // Two provisional checks can be inherited before either resolves.
+        // Idle terminates the chain in either publishing order. A normal
+        // result alone must preserve the unresolved older interruption.
+        for(int i=0;i<3;i++){
+            AudioLink.Burst before=new AudioLink.Burst(Kernel.boot,true);
+            AudioLink.Burst during=new AudioLink.Burst(Kernel.boot,true);
+            AudioLink.Interruption inherited=new AudioLink.Interruption(during,s.audio);
+            if(i==0)during.finishIdle();
+            during.finishCheck(before);
+            if(i==1)during.finishIdle();
+            check(inherited.forBoot(Kernel.boot)==(i==2?before:null));
+            before.checked.countDown();
+            check(inherited.forBoot(Kernel.boot)==(i==2?before:null));
+        }
         HostSocket off=music(120); a.hide();stopped(off); // no running service
         s.startTest();
         for(int i=0;i<7;i++){
@@ -394,6 +409,26 @@ class Test {
         AudioFocusRequest lateLoss=s.audio.held;
         ended.chunks.add(-2);Runnable cleanup=event();
         lateLoss.listener.accept(-2);cleanup.run();stopped(ended);
+        // A local output error doesn't establish an idle in the guest mix.
+        for(int i=0;i<2;i++){
+            HostSocket failed=music(1);a.hide();confirm(failed);
+            AudioFocusRequest focus=s.audio.held;
+            Handler.queue.add(()->focus.listener.accept(-2));
+            a.enter();
+            AudioTrack bad=AudioTrack.current;
+            HostSocket recovered=HostSocket.current=new HostSocket();
+            bad.failWrite=true;failed.chunks.add(3);
+            check(bad.released.await(3,TimeUnit.SECONDS));
+            if(i==1)Kernel.boot++;
+            event().run();event().run();
+            recovered.waitForRead();recovered.write(4,1);
+            if(i==0){
+                check(AudioTrack.current.frames==0);
+                recovered.write(-2,1);recovered.write(4,1);
+            }
+            check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==4);
+            s.power.interactive=true;a.hide();stopped(recovered);s.power.interactive=false;
+        }
         HostSocket returning=music(1);a.hide();confirm(returning);
         AudioFocusRequest revoked=s.audio.held;
         Handler.queue.add(()->revoked.listener.accept(-2));
@@ -474,7 +509,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, boot reconnect, lock/unlock, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, terminal idle, write failure recovery, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {
