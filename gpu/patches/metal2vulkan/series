@@ -64,4 +64,5 @@ Runtime-read-record-sized-cache-hits-without-a-heap-.patch
 Runtime-skip-generation-zero-on-first-cache-misses.patch
 Runtime-avoid-heap-scratch-for-default-render-pipeli.patch
 Runtime-measure-the-oldest-idle-allocation-without-s.patch
+Runtime-keep-image-creation-rollback-handles-inline.patch
 Runtime-trace-driver-feedback-and-primary-render-bin.patch
