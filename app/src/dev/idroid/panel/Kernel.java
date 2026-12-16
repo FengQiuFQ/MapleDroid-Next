@@ -73,9 +73,6 @@ final class Kernel {
     private static State boot(Context c, boolean safe) {
         if (shuttingDown) return State.FAILED;  // even a watcher that already accepted a restart
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        // Both normal and Safe Start reach this point on a boot worker.
-        // Finish enumeration before launching the guest torch endpoint.
-        TorchLink.start(c);
         // watchEnd can restart a guest without an activity after shutdown stopped the link.
         Device device = Device.current(c);
         if (device.ios()) WifiLink.start(c);

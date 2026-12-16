@@ -40,7 +40,7 @@ final class TorchLink {
     static final int FLAG_HAS_FLASH = 1 << 2;
     static final int FLAG_KNOWN = 1 << 3;
 
-    private static TorchLink instance;
+    private static volatile TorchLink instance;
 
     private final Context app;
     private final Object lock = new Object();
@@ -63,21 +63,20 @@ final class TorchLink {
         return new File(Kernel.home(c), "torch.sock");
     }
 
-    static void start(Context c) {
-        TorchLink t;
-        synchronized (TorchLink.class) {
-            if (instance == null) instance = new TorchLink(c.getApplicationContext());
-            t = instance;
-        }
-        t.begin();
+    static synchronized void request(Context c) {
+        if (instance == null) instance = new TorchLink(c.getApplicationContext());
+    }
+
+    // Called only by boot workers, outside Kernel's lifecycle monitor. Opening
+    // Settings alone must not create a link or start camera enumeration.
+    static void startIfRequested() {
+        TorchLink t = instance;
+        if (t != null) t.begin();
     }
 
     /** Turns the LED off if iDroid turned it on (e.g. on Kernel.shutdown()). */
     static void turnOff() {
-        TorchLink t;
-        synchronized (TorchLink.class) {
-            t = instance;
-        }
+        TorchLink t = instance;
         // Until the probe completes this link cannot own a torch or accept a request.
         if (t != null && t.initialized) t.turnOffIfOwned();
     }
