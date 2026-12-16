@@ -1352,9 +1352,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
+  // Serialize the decision and commit with other setters and fork's credential snapshot.
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  uint32_t& real = gid ? cr.rgid : cr.ruid;
+  uint32_t& eff = gid ? cr.egid : cr.euid;
+  uint32_t& saved = gid ? cr.svgid : cr.svuid;
+  idroid::cred::Ids ids{real, eff, saved};
+  if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
+  if (real != ids.real) real = ids.real;
+  if (eff != ids.eff) eff = ids.eff;
+  if (saved != ids.saved) saved = ids.saved;
+  *result = cr;
+  return true;
+}
+
 bool assumed_identity() { return assumed(); }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
+  shm::Hold h(g->lock);
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
     if (!assumed()) return d::EPERM_;
