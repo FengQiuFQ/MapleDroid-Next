@@ -128,7 +128,7 @@ final class HapticLink implements Closeable {
         try {
             while (!closed) {
                 if (detector == null) {
-                    if (HomeReady.isSince(app, STARTED_MS))
+                    if (sink.ready() && HomeReady.isSince(app, STARTED_MS))
                         detector = new HapticDetector(RATE, sink);
                     else if (System.currentTimeMillis() > deadline) return;
                 }
@@ -142,7 +142,7 @@ final class HapticLink implements Closeable {
                 // A record read while the guard was still closed may already postdate
                 // readiness (the poll above spanned it): start detection on it instead
                 // of discarding the first post-guard record.
-                if (detector == null && HomeReady.isSince(app, STARTED_MS))
+                if (detector == null && sink.ready() && HomeReady.isSince(app, STARTED_MS))
                     detector = new HapticDetector(RATE, sink);
                 if (detector != null) detector.feed(record, n);
             }
@@ -184,8 +184,13 @@ final class HapticLink implements Closeable {
             });
         }
 
+        synchronized boolean ready() {
+            return !closed && target != null;
+        }
+
         private synchronized void dispatch(Runnable action, boolean sustain) {
-            if (closed) return;
+            // Never queue stale effects behind a blocked or failed hardware probe.
+            if (!ready()) return;
             long now = SystemClock.uptimeMillis();
             long delay = sustain && sustainDelay >= 0 ? sustainDelay : delayMs.getAsInt();
             lastDeadline = Math.max(lastDeadline, now + delay);

@@ -178,7 +178,6 @@ public final class MainActivity extends Activity {
         }
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -805,6 +804,9 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
+            // Finish the camera probe on this worker before booting the first guest.
+            // Its first torch status must not race camera enumeration.
+            TorchLink.start(app);
             Kernel.State state = Kernel.boot(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {

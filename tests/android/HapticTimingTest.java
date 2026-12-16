@@ -35,8 +35,9 @@ public final class HapticTimingTest implements HapticDetector.Sink {
             probing.countDown();
             try { ready.await(2, TimeUnit.SECONDS); } catch (InterruptedException e) { throw new AssertionError(e); }
             return abandoned;
-        }, () -> 0);
+        }, () -> { throw new AssertionError("queued during probe"); });
         if (!probing.await(2, TimeUnit.SECONDS)) throw new AssertionError("probe not started");
+        startup.tap(1f, 150f);
         startup.sustain(1f, 150f);
         startup.sustainEnd();
         startup.close();
@@ -47,6 +48,9 @@ public final class HapticTimingTest implements HapticDetector.Sink {
         AtomicInteger delay = new AtomicInteger(150);
         HapticTimingTest recording = new HapticTimingTest();
         try (HapticLink.DelayedSink sink = new HapticLink.DelayedSink(() -> recording, delay::get)) {
+            long timeout = SystemClock.uptimeMillis() + 2000;
+            while (!sink.ready() && SystemClock.uptimeMillis() < timeout) Thread.sleep(1);
+            if (!sink.ready()) throw new AssertionError("probe not ready");
             sink.sustain(1f, 150f);
             Thread.sleep(40);
             delay.set(0);

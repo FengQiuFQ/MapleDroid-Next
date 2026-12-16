@@ -63,10 +63,13 @@ final class TorchLink {
         return new File(Kernel.home(c), "torch.sock");
     }
 
-    static synchronized void start(Context c) {
-        if (instance != null) return;
-        instance = new TorchLink(c.getApplicationContext());
-        new Thread(instance::begin, "torch-link").start();
+    static void start(Context c) {
+        TorchLink t;
+        synchronized (TorchLink.class) {
+            if (instance == null) instance = new TorchLink(c.getApplicationContext());
+            t = instance;
+        }
+        t.begin();
     }
 
     /** Turns the LED off if iDroid turned it on (e.g. on Kernel.shutdown()). */
@@ -87,8 +90,9 @@ final class TorchLink {
         return TorchLinkState.strengthToLevel(on, strength, maxStrength);
     }
 
-    private void begin() {
-        // Camera enumeration can block on Binder. Do it on the link thread before connecting.
+    private synchronized void begin() {
+        if (initialized) return;
+        // Serialize concurrent boots without holding the class lock over Binder.
         cm = app.getSystemService(CameraManager.class);
         probeHardware();
         synchronized (lock) {
@@ -142,7 +146,7 @@ final class TorchLink {
             }
         }
         initialized = true;
-        run();
+        new Thread(this::run, "torch-link").start();
     }
 
     private void probeHardware() {
