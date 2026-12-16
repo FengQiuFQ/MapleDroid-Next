@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -895,5 +896,178 @@ func TestRefreshSoftPacga(t *testing.T) {
 	}
 	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
 		t.Errorf("done again though stamped: %#08x", got)
+	}
+}
+
+// A failed preparation must not start a new in-place cache update. The
+// current, reconciled phone dictionary is covered by the degraded-job tests.
+func TestJobDefersCacheUntilRetry(t *testing.T) {
+	for _, name := range []string{"staging", "watch-source"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			dyld := filepath.Join(root, "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			for _, path := range []string{cache, dyld} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(dyld, make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			jobs := map[string]any{"LaunchDaemons": map[string]any{"native": map[string]any{"Label": "com.apple.chronod"}}}
+			if err := writePlist(cache, jobs); err != nil {
+				t.Fatal(err)
+			}
+			blocker := filepath.Join(root, "private/var/staged_system_apps")
+			version := phoneCachePatchVersion
+			if name == "watch-source" {
+				version = watchCachePatchVersion
+				blocker = cache + ".orig"
+				sv := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+				if err := os.MkdirAll(filepath.Dir(sv), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := writePlist(sv, map[string]any{"ProductName": "Watch OS"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(blocker, []byte("broken"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run := func() error { return jobCmd([]string{"-root", root}) }
+			if err := run(); err == nil || !strings.Contains(err.Error(), filepath.Base(blocker)) {
+				t.Fatalf("lost preparation error: %v", err)
+			}
+			if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+				t.Error("cache refreshed despite failed preparation")
+			}
+			if err := os.Remove(blocker); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(stamp); err != nil || string(b) != version {
+				t.Fatalf("cache did not refresh on retry: %q, %v", b, err)
+			}
+		})
+	}
+}
+
+// A current dyld stamp skips refreshCachePatches. A boot after a job error
+// must still discard stale CPU overlays independently of the launchd backup.
+func TestJobCPUOverlayAfterLaunchdError(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	stamps := filepath.Join(root, "System/Library/Caches/idroid")
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	for _, d := range []string{filepath.Dir(cache), stamps, dir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(cache+".orig", "truncated")
+	write(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), launchdPruneVersion)
+	write(filepath.Join(stamps, "cache-patches.version"), phoneCachePatchVersion)
+	write(filepath.Join(stamps, "soft-pacga.version"), softPacgaVersion)
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dir, "dyld_shared_cache_arm64e"), string(make([]byte, 0x58))+string(id))
+	// The matching UUID alone is not enough: the subcache is absent.
+	for _, name := range []string{cpuFile, cpuAppsFile} {
+		write(filepath.Join(dir, name), "uuid "+phoneCacheUUID+"\n10040 11110000\nend\n")
+	}
+	if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
+		t.Fatalf("lost original error: %v", err)
+	}
+	for _, name := range []string{cpuFile, cpuAppsFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s not discarded: %v", name, err)
+		}
+	}
+}
+
+// Registration and overlay validation are independent of the shape of a
+// native job. Keep the cache UUID and both version stamps current.
+func TestJobMalformedNativeOverlay(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	live := filepath.Join(xpc, "launchd.plist")
+	stamps := filepath.Join(root, "System/Library/Caches/idroid")
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	for _, d := range []string{xpc, stamps, dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdPruneVersion))
+	write(filepath.Join(stamps, "cache-patches.version"), []byte(phoneCachePatchVersion))
+	write(filepath.Join(stamps, "soft-pacga.version"), []byte(softPacgaVersion))
+	const native = "/System/Library/LaunchDaemons/com.apple.amsaccountsd.plist"
+	jobs := map[string]any{native: false, installerJobKey: map[string]any{"Label": "dev.idroid.installd"}}
+	doc := map[string]any{"LaunchDaemons": jobs, "keep": true}
+	if err := writePlist(live, doc); err != nil {
+		t.Fatal(err)
+	}
+	jobs[installerJobKey] = installerJob()
+
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(main, append(make([]byte, 0x58), id...))
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	sum := sha256.Sum256(b[0x1040:0x1044])
+	old := codePatches
+	defer func() { codePatches = old }()
+	codePatches = []codePatch{{cpuSubcache: ".17", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}}}
+	for range 2 {
+		write(main+".17", b)
+		if err := saveCPUOverlay(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, cpuFile)); err != nil {
+			t.Fatal(err)
+		}
+		changed := bytes.Clone(b)
+		changed[0x1040]++
+		write(main+".17", changed)
+		err := jobCmd([]string{"-root", root})
+		if err == nil || !strings.Contains(err.Error(), "no usable LaunchDaemons") || !strings.Contains(err.Error(), "unexpected CPU patch target") {
+			t.Errorf("expected both source and overlay errors, got %v", err)
+		}
+		if got := readDict(t, live); !reflect.DeepEqual(got, doc) {
+			t.Errorf("expected only installer repair, got %#v", got)
+		}
+		if _, err := os.Stat(live + ".orig"); !os.IsNotExist(err) {
+			t.Fatal("promoted malformed jobs to the backup")
+		}
+		if _, err := os.Stat(filepath.Join(dir, cpuFile)); !os.IsNotExist(err) {
+			t.Error("stale overlay survived a boot with malformed jobs")
+		}
 	}
 }

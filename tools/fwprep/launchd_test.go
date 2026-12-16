@@ -182,7 +182,9 @@ func TestPruneKeepsOwnJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := filepath.Join(xpc, "launchd.plist")
-	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{"Label": "com.apple.chronod"},
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pruneLaunchdCache(root); err != nil {
@@ -411,7 +413,7 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("rebuild zeroed launchd.plist: %v", err)
 	}
-	if !validBinaryPlist(cache) {
+	if jobs, ok := binaryLaunchdJobs(cache); !ok || !hasNativeJobs(jobs) {
 		t.Fatal("rebuilt launchd.plist is not a valid binary plist")
 	}
 
@@ -422,7 +424,7 @@ func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("rebuild missing launchd.plist: %v", err)
 	}
-	if !validBinaryPlist(cache) {
+	if jobs, ok := binaryLaunchdJobs(cache); !ok || !hasNativeJobs(jobs) {
 		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
 	}
 }
