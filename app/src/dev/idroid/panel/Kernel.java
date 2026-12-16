@@ -84,7 +84,9 @@ final class Kernel {
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, device);
-        if (panelAnswers(c)) {
+        // A surviving guest child can still answer the panel after launchd was killed.
+        // Only trust the socket when we have no launchd handle (an earlier app process).
+        if (process == null && panelAnswers(c)) {
             if (device == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if (device == Device.PHONE && video == null)
                 video = VideoDecoderLink.reattach(home(c));
