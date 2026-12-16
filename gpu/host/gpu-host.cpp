@@ -293,6 +293,7 @@ bool peer_gone(int fd) {
 struct Queue {
   RgfxQueueCreate create;
   uint64_t registration = 0;  // Host-only identity of this watch, not the reusable object ID.
+  bool accepted = false;      // The device has acknowledged this create.
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
@@ -328,7 +329,6 @@ struct Client {
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::vector<Queue> queues;
-  uint64_t next_queue_registration = 1;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
@@ -1002,7 +1002,7 @@ class Host {
             if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             if (note_completed(*c, q, complete, producer))
-              queue_waiters_.completed(q.create.obj_id, q.completed);
+              queue_waiters_.completed(q.registration, q.completed);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -1360,7 +1360,7 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
-    surface_let_go_all(c);
+    surface_let_go_all(c, queues);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1483,13 +1483,19 @@ class Host {
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
   // queues (the kext's destroyQueueIfTracked).
   bool destroy_queue_if_tracked(Client& c, uint64_t obj_id) {
+    uint64_t watch;
     {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = std::find_if(c.queues.begin(), c.queues.end(),
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
+      watch = it->registration;
       c.queues.erase(it);
       queues_removed(c);
+    }
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      surface_writes_.retire(watch, UINT64_MAX);
     }
     RgfxObjectDestroy destroy = {};
     destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1698,6 +1704,7 @@ class Host {
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
         uint64_t bytes = 0;
+        std::vector<uint64_t> removed;
         {
           std::lock_guard<std::mutex> hold(lock_);
           auto it = c.blocks.find(in[0]);
@@ -1708,12 +1715,18 @@ class Host {
           c.blocks.erase(it);
           auto in_block = [&](uint64_t at) { return at >= in[0] && at - in[0] < bytes; };
           auto rm = std::remove_if(c.queues.begin(), c.queues.end(), [&](const Queue& q) {
-            return in_block(q.create.submit_offset) || in_block(q.create.complete_offset);
+            if (!in_block(q.create.submit_offset) && !in_block(q.create.complete_offset)) return false;
+            removed.push_back(q.registration);
+            return true;
           });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
             queues_removed(c);
           }
+        }
+        if (!removed.empty()) {
+          std::lock_guard<std::mutex> hold(surface_lock_);
+          for (auto watch : removed) surface_writes_.retire(watch, UINT64_MAX);
         }
         // Given out again once the device has answered its release OK.
         RgfxBlockRelease release = {};
@@ -1770,10 +1783,14 @@ class Host {
           // Watched before the device has it, so no completion comes before the watch.
           Queue q;
           q.create = open;
-          q.registration = c.next_queue_registration;
+          // Keep the context prefix for indexed lookup, but never let a new queue
+          // inherit a detached queue's writes, even across client reconnects.
+          constexpr uint64_t limit = uint64_t{1} << RGFX_CONTEXT_OBJ_ID_SHIFT;
+          if (next_watch_ == limit) return kIOReturnNoResources;
+          q.registration = (uint64_t{c.context} << RGFX_CONTEXT_OBJ_ID_SHIFT) | next_watch_++;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
           if (!queue_owners_.add(c, q)) return kIOReturnNoMemory;
-          registration = c.next_queue_registration++;
+          registration = q.registration;
         }
         std::vector<uint8_t> reply;
         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
@@ -1782,6 +1799,11 @@ class Host {
           std::lock_guard<std::mutex> hold(lock_);
           if (queue_owners_.rejected(c, registration)) queue_waiters_.removed();
         } else {
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            for (auto& q : c.queues)
+              if (q.registration == registration) q.accepted = true;
+          }
           perf_.apply_placement();
         }
         out[0] = status;
@@ -2187,15 +2209,18 @@ class Host {
         uint64_t words[3] = {};
         if (rq.struct_in_size < sizeof words || rq.struct_in_size % 8) return kIOReturnBadArgument;
         memcpy(words, struct_in, sizeof words);
-        if (words[2] > (rq.struct_in_size - sizeof words) / 16) return kIOReturnBadArgument;
+        if (!words[1] || (rq.struct_in_size - sizeof words) % 16 ||
+            words[2] != (rq.struct_in_size - sizeof words) / 16) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(surface_lock_);
+        const auto watch = surface_watch(c, words[0]);
+        if (!watch) return kIOReturnBadArgument;
         for (uint64_t i = 0; i < words[2]; ++i) {
           uint64_t pair[2];
           memcpy(pair, struct_in + sizeof words + i * 16, sizeof pair);
+          if (!pair[1] || pair[1] > UINT32_MAX) continue;
           auto it = surfaces_.find(static_cast<uint32_t>(pair[1]));
-          if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
-          it->second.written = true;
-          surface_writes_.add(it->second.writes, words[0], words[1]);
+          if (it != surfaces_.end())
+            surface_writes_.report(it->second, c.id, pair[0], watch, words[1]);
         }
         return kIOReturnSuccess;
       }
@@ -2204,7 +2229,9 @@ class Host {
         std::lock_guard<std::mutex> hold(surface_lock_);
         // No surface lifetime or sync state changed. Writer waits watch queue
         // completion under lock_, not this bookkeeping under surface_lock_.
-        surface_writes_.retire(in[0], in[1]);
+        const auto watch = surface_watch(c, in[0]);
+        if (!watch) return kIOReturnBadArgument;
+        surface_writes_.retire(watch, in[1]);
         return kIOReturnSuccess;
       }
       default:
@@ -2804,11 +2831,15 @@ class Host {
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
 
-  // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
-  // is gone.
-  bool still_runs(uint64_t queue, uint64_t seqno) {
-    // QueueCreate admits only IDs in the owning context's range.
-    return queue_owners_.still_runs(queue >> RGFX_CONTEXT_OBJ_ID_SHIFT, queue, seqno);
+  // surface_lock_ before lock_. Never retain a queue pointer after dropping lock_.
+  uint64_t surface_watch(const Client& c, uint64_t queue) {
+    std::lock_guard<std::mutex> hold(lock_);
+    return queue_owners_.watch(c, queue);
+  }
+
+  // Under lock_. A removed watch never matches its replacement.
+  bool still_runs(uint64_t watch, uint64_t seqno) {
+    return queue_owners_.still_runs(watch >> RGFX_CONTEXT_OBJ_ID_SHIFT, watch, seqno);
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
@@ -3066,8 +3097,10 @@ class Host {
   }
 
   // A client's end: every block it holds, let go.
-  void surface_let_go_all(Client& c) {
+  void surface_let_go_all(Client& c, const std::vector<Queue>& queues) {
     std::unique_lock<std::mutex> hold(surface_lock_);
+    // No retire call will follow. Keep the dirty flag for any remaining holder.
+    for (const Queue& q : queues) surface_writes_.retire(q.registration, UINT64_MAX);
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       SurfaceBlock& b = it->second;
       if (b.making || b.releasing || !b.holds.count(c.id)) {
@@ -3582,6 +3615,7 @@ class Host {
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   // Every queue owner has a context holding at least one slot unit.
   QueueOwners<Client, kRgfxContextUnits> queue_owners_;
+  uint64_t next_watch_ = 1;  // under lock_, across all clients
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;

@@ -2,6 +2,7 @@
 // Run with --bench for three ABBA rounds of 100,000 operations per batch.
 // Active means a client holds a queue, even if the queue is idle.
 #include "../../gpu/host/queue_owners.hpp"
+#include "../../gpu/host/surface_writes.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -18,7 +19,8 @@ namespace {
 struct Queue {
   struct { uint64_t obj_id; } create;
   uint64_t completed;
-  uint64_t registration = 0;
+  uint64_t registration = create.obj_id;
+  bool accepted = true;
 };
 
 struct Client {
@@ -41,13 +43,13 @@ struct State {
     if (!owners.add(c, Queue{{(uint64_t{c.context} << 40) | local}, completed})) std::abort();
   }
 
-  // Original Host::still_runs at 9d8a3f3.
+  // Linear reference, using the watch rather than the reusable wire ID.
   bool scan(uint64_t queue, uint64_t seqno) const {
     for (const auto& entry : clients) {
       const auto& c = entry.second;
       if (c->context != queue >> 40) continue;
       for (const auto& q : c->queues)
-        if (q.create.obj_id == queue) return q.completed < seqno;
+        if (q.registration == queue) return q.completed < seqno;
     }
     return false;
   }
@@ -60,7 +62,7 @@ struct State {
       assert(current != owners.end() && *current == c.get());
       ++current;
       for (const auto& q : c->queues) {
-        const auto id = q.create.obj_id;
+        const auto id = q.registration;
         for (auto seq : {q.completed, q.completed + 1})
           assert(owners.still_runs(c->context, id, seq) == scan(id, seq));
       }
@@ -112,7 +114,7 @@ void rejected_create(bool recreated) {
   auto& c = s.open(1, 7);
   const uint64_t id = (uint64_t{7} << 40) | 1;
   auto watch = [&](uint64_t registration, uint64_t completed) {
-    if (!s.owners.add(c, Queue{{id}, completed, registration})) std::abort();
+    if (!s.owners.add(c, Queue{{id}, completed, (uint64_t{7} << 40) | registration})) std::abort();
   };
 
   if (recreated) {
@@ -120,15 +122,64 @@ void rejected_create(bool recreated) {
     c.queues.clear();  // destroyed while waiting for the create reply
     s.owners.removed(c);
     watch(2, 19);
-    if (s.owners.rejected(c, 1)) std::abort();  // late reply must not wake readers
+    if (s.owners.rejected(c, id)) std::abort();  // late reply must not wake readers
   } else {
     watch(1, 19);
     watch(2, 0);
-    if (!s.owners.rejected(c, 2)) std::abort();  // only the duplicate failed
+    if (!s.owners.rejected(c, id + 1)) std::abort();  // only the duplicate failed
   }
   s.check();
   assert(c.queues.size() == 1 && c.queues.front().completed == 19);
-  assert(!s.owners.still_runs(7, id, 19) && s.owners.still_runs(7, id, 20));
+  const auto token = s.owners.watch(c, id);
+  assert(token == id + recreated);
+  assert(!s.owners.still_runs(7, token, 19) && s.owners.still_runs(7, token, 20));
+}
+
+void surface_reconnect() {
+  State s;
+  auto& old = s.open(1, 7);
+  auto& next = s.open(2, 7);
+  constexpr uint64_t wire = (uint64_t{7} << 40) | 9;
+  const uint64_t a = wire + 1, b = wire + 2;
+  if (!s.owners.add(old, Queue{{wire}, 3, a, false})) std::abort();
+  assert(!s.owners.watch(old, wire) && !s.owners.watch(next, wire));
+  old.queues.front().accepted = true;
+  assert(s.owners.watch(old, wire) == a);
+
+  struct Block {
+    uint64_t offset = 32;
+    bool making = false, releasing = false, written = false;
+    std::map<uint64_t, int> holds{{1, 1}};
+    idroid::SurfaceWrites::List writes;
+  } block;
+  idroid::SurfaceWrites index;
+  assert(!index.report(block, old.id, 0, a, 4));
+  assert(!index.report(block, next.id, 32, b, 4));
+  assert(!index.report(block, old.id, 32, 0, 4));
+  assert(!index.report(block, old.id, 32, a, 0));
+  block.releasing = true;
+  assert(!index.report(block, old.id, 32, a, 4));
+  block.releasing = false;
+  assert(block.writes.empty() && !block.written && block.holds.size() == 1);
+  assert(index.report(block, old.id, 32, a, 4));
+  const auto snapshot = block.writes;
+  assert(s.owners.still_runs(7, a, 4));
+  old.queues.clear();
+  s.owners.removed(old);
+  if (!s.owners.add(next, Queue{{wire}, 0, b})) std::abort();
+  assert(!s.owners.still_runs(7, a, 4) && !s.owners.watch(old, wire));
+  block.holds = {{2, 1}};
+  assert(index.report(block, next.id, 32, s.owners.watch(next, wire), 4));
+  // Same surface, wire ID and sequence. An old CPU snapshot must not
+  // consume the new write, nor should a late retirement wake this reader.
+  index.downloaded(block.writes, snapshot);
+  index.retire(a, 4);
+  assert(block.writes.size() == 1 && block.writes[0].first == b);
+  assert(s.owners.still_runs(7, b, 4));
+  next.queues.front().completed = 4;
+  assert(!s.owners.still_runs(7, b, 4));
+  index.retire(b, 4);
+  assert(block.writes.empty());
 }
 
 void lifecycle() {
@@ -254,6 +305,7 @@ int main(int argc, char** argv) {
   failure();
   rejected_create(false);
   rejected_create(true);
+  surface_reconnect();
   lifecycle();
   if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
     for (unsigned total : {1u, 8u, 64u}) {
