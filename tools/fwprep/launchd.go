@@ -843,6 +843,13 @@ func jobCmd(args []string) error {
 	if cacheErr == nil {
 		cacheErr = refreshSoftPacga(*root, pacgaByCore)
 	}
+	if cacheErr == nil && !isWatch(*root) {
+		// Wi-Fi registration can retry next boot. A damaged preferences
+		// file must not prevent DNS registration or the CPU overlay refresh.
+		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
+		}
+	}
 	if jobErr != nil || cacheErr != nil {
 		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
@@ -852,13 +859,6 @@ func jobCmd(args []string) error {
 			cacheErr = saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir))
 		}
 		return errors.Join(jobErr, cacheErr)
-	}
-	if !isWatch(*root) {
-		// Wi-Fi registration can retry next boot. A damaged preferences
-		// file must not prevent DNS registration or the CPU overlay refresh.
-		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
-		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
