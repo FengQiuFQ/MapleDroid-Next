@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <sys/stat.h>
+
 #include <cstddef>
 #include <string_view>
 
 namespace idroid::store_net {
+
+// Never make a socket result wait for a reader of a diagnostic pipe.
+inline bool regular_log(int fd) {
+  struct stat st;
+  return fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+}
 
 // Only the two app executables, including their container installations.
 inline int role(std::string_view exe) {

@@ -5,6 +5,7 @@
 
 #include <cassert>
 #include <string>
+#include <unistd.h>
 
 static void expect(std::string_view input, std::string_view group, bool prior = false) {
   char row[80];
@@ -22,6 +23,13 @@ static void reject(std::string_view input, int reason = -1) {
 
 int main() {
   using namespace idroid::store_net;
+  int fds[2];
+  assert(pipe(fds) == 0);
+  assert(!regular_log(fds[1]));
+  close(fds[0]);
+  close(fds[1]);
+  assert(!regular_log(-1));
+  assert(!role("/Applications/./Music.app/Music"));
   assert(role("/Applications/AppStore.app/AppStore") == 1);
   assert(role("/Applications/Music.app/Music") == 2);
   const std::string bundle = "/var/containers/Bundle/Application/00000000-abcd-ABCD-0000-000000000000";

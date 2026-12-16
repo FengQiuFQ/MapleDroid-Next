@@ -109,7 +109,10 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 ### Store network observations
 
 Check Today, Search and the Music catalog with normal settings first. For a
-separate diagnostic run use `--log store-net` alone. Keep only numeric
+separate diagnostic run use `--log store-net` alone with a file-backed boot
+log. Pipes and terminals disable this option. Only standard /Applications
+and UUID bundle-container launch paths qualify. Other spellings, including
+paths with dot components, give no observations. Keep only numeric
 `store-net APP STAGE RESULT ORDINAL` counts. APP is 1 for AppStore and 2 for
 Music. Each process starts a separate 1-based counter per stage. Each stage
 stops after 128 events plus a single -3 truncation marker at ordinal 129.
