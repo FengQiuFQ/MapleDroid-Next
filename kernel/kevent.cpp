@@ -80,7 +80,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   int edge_fd = -1;
-  uint64_t edge_token;
+  uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -530,7 +530,7 @@ int register_edge(int i, int fd) {
   // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
   if (waiting_socket(static_cast<int>(k.kev.ident))) {
     k.edge_fd = fd;
-    k.edge_token = 0;
+    k.watch_key = 0;
     return 0;
   }
   epoll_event ev{};
@@ -538,7 +538,7 @@ int register_edge(int i, int fd) {
   ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
   if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) return d::err(errno);
   k.edge_fd = fd;
-  k.edge_token = ev.data.u64;
+  k.watch_key = ev.data.u64;
   return 0;
 }
 
@@ -554,7 +554,7 @@ void unwatch_edge(Knote& k) {
   epoll_ctl(g_epoll, EPOLL_CTL_DEL, k.edge_fd, nullptr);
   close(k.edge_fd);
   k.edge_fd = -1;
-  k.edge_token = 0;
+  k.watch_key = 0;
 }
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
@@ -580,7 +580,7 @@ void* epoll_main(void*) {
         int j = fd & 0xffff;
         if (j >= g_knote_end) continue;
         Knote& k = g_knotes[j];
-        if (k.edge_token != evs[i].data.u64) continue;
+        if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
         if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
         activate(j);
         continue;
@@ -953,9 +953,11 @@ void drop(int i) {
   if (k.kev.filter == EVFILT_MACHPORT) {
     uint32_t name = static_cast<uint32_t>(k.kev.ident);
     uint64_t cookie = g_mach_cookie[i].exchange(0, std::memory_order_relaxed);
+    const auto epoch = g_queue_epoch;
     temp_unlock();
     ipc::clear_ready_hook(name, cookie);
     g_lock.lock();
+    if (epoch != g_queue_epoch) return;  // exec already retired this slot
   }
   if (k.in_epoll) {
     k.in_epoll = false;
@@ -999,12 +1001,14 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     // A knote being produced by another thread is deleted once that event is out.
     if (g_knotes[i].busy) {
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
+      const auto epoch = g_queue_epoch;
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
         uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
         temp_unlock();
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
+        if (epoch != g_queue_epoch) return d::EBADF_;  // reset retired the waiters
         if (c.filter == EVFILT_MACHPORT) {
           // A new udata-specific watch can now be first for the same port.
           // Check the original slot: drop clears its cookie before unlocking.
@@ -1043,18 +1047,27 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
         k.busy = true;
         temp_unlock();
         ipc::set_ready_batch_hook(ports_ready);
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
+        uint64_t key = ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
         g_lock.lock();
-        g_knotes[i].busy = false;
+        // In-place exec can retire and reuse the slot while the hook is installed.
+        if (!k.used || g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) {
+          temp_unlock();
+          ipc::clear_ready_hook(static_cast<uint32_t>(c.ident), cookie);
+          g_lock.lock();
+          return d::EBADF_;
+        }
         if (g_busy_waiters > 0) {
           g_busy_seq.fetch_add(1, std::memory_order_release);
           queue_wake(&g_busy_seq, true);
         }
-        if (g_knotes[i].used && (g_knotes[i].dying || g_kqs[kq].fd == -2)) {
+        if (k.dying || g_kqs[kq].fd == -2) {
+          const bool closed = g_kqs[kq].fd == -2;
           drop(i);
-          return g_kqs[kq].fd == -2 ? d::EBADF_ : 0;
+          return closed ? d::EBADF_ : 0;
         }
-        if (g_knotes[i].used && g_knotes[i].enabled && g_knotes[i].active) activate(i);
+        k.watch_key = key;
+        k.busy = false;
+        if (k.enabled && k.active) activate(i);
         break;
       }
       case EVFILT_TIMER:
@@ -1167,17 +1180,18 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
+  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD) ||
+      (c.filter == EVFILT_MACHPORT && (c.flags & EV_ADD) && k.enabled)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
         (k.kev.filter == EVFILT_SOCK && !k.active && sock_can_arm(k)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
-      uint32_t sz;
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       uint32_t port = static_cast<uint32_t>(k.kev.ident);
+      uint64_t key = k.watch_key;
       temp_unlock();
-      bool ready = ipc::peek(port, &sz);
+      bool ready = ipc::rearm_ready_hook(port, key, cookie, g_mach_cookie[i]);
       g_lock.lock();
       if (!g_knotes[i].used || g_knotes[i].dying ||
           g_mach_cookie[i].load(std::memory_order_relaxed) != cookie ||
@@ -1254,6 +1268,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     }
     case EVFILT_MACHPORT: {
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
+      const uint64_t key = k.watch_key;
+      if (!key) {
+        k.active = false;
+        return false;
+      }
       uint32_t size = 0, member = name;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
       // the knote (port_ready / ports_ready), and what is found here must not undo that:
@@ -1270,7 +1289,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         temp_unlock();
         uint32_t got = 0;
         bool more = false;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more);
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, key);
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
           k.active = (r == 0x10004003) && (k.activations != seen);
@@ -1293,7 +1312,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         k.active = more || k.activations != seen;
       } else {
         temp_unlock();
-        bool ready = ipc::peek(name, &size, &member);
+        bool ready = ipc::peek(name, &size, &member, key);
         if (!ready) {
           g_lock.lock();
           k.active = k.activations != seen;
@@ -2046,7 +2065,7 @@ void fd_replaced(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.edge_fd != fd) continue;
-    k.edge_token = 0;
+    k.watch_key = 0;
     if (int err = register_edge(i, fd))
       ILOG(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
     break;
@@ -2110,6 +2129,10 @@ void reset_after_fork(bool forked) {
   Hold h(g_lock);
   ++g_queue_epoch;
   g_kev_wakes = nullptr;
+  if (!forked && g_busy_waiters) {
+    g_busy_seq.fetch_add(1, std::memory_order_release);
+    queue_wake(&g_busy_seq, true);
+  }
   g_busy_waiters = 0;
   for (auto& w : g_sock_connecting)
     if (w) w = 0;
@@ -2129,6 +2152,8 @@ void reset_after_fork(bool forked) {
       // Never leave a closed descriptor there: its number may be reused.
       const int edge = g_knotes[i].edge_fd;
       if (edge >= 0) close(edge);
+      if (!forked && g_knotes[i].kev.filter == EVFILT_MACHPORT)
+        g_mach_cookie[i].store(0, std::memory_order_relaxed);
       if (!forked || edge >= 0) g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;

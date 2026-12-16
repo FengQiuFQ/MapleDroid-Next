@@ -909,8 +909,12 @@ func jobCmd(args []string) (result error) {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// A staged app failure still defers all cache work.
-	if stageErr != nil {
+	// Old roots used to ignore index errors and still run independent
+	// maintenance. Keep that path, but report the error for migration retry.
+	// Malformed bundles still defer cache work.
+	if errors.Is(stageErr, errLaunchIndex) {
+		defer func() { result = errors.Join(stageErr, result) }()
+	} else if stageErr != nil {
 		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
 		}
@@ -978,7 +982,6 @@ func jobCmd(args []string) (result error) {
 	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
-	// The app runs this before every boot.
 	clearSetAside(*root)
 	return nil
 }

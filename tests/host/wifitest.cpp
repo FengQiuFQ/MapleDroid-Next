@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -421,17 +422,36 @@ void test_socket_and_security() {
   check(!wifi::powered() && !wifi::associated(), "host refresh preserves guest power setting");
   check(a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_ &&
         a80211_set(10, scan_req.data(), scan_req.size()).err == darwin::EIO_, "no scans when off");
+  // The earlier scan and an empty UI cache can each create a request.
+  // Isolate the POWER write from both before testing the marker.
+  const std::string refresh = std::string(dir) + "/wlan-refresh";
+  unlink(refresh.c_str());
   power[2] = 1;
   check(!a80211_set(19, power, sizeof power).err && wifi::associated(), "restore current host link");
+  check(!unlink(refresh.c_str()), "guest re-enable requested a fresh scan");
   check(!a80211_get(390, scan.data(), scan.size()).err && scan[0x60] == 8,
         "re-enable starts a fresh UI enumeration");
-  unlink((std::string(dir) + "/wlan-refresh").c_str());
+  unlink(refresh.c_str());
+  wifi::report({});
+  check(!a80211_set(19, power, sizeof power).err && !wifi::powered(),
+        "guest on request cannot power up Android");
+  check(access(refresh.c_str(), F_OK) < 0 && errno == ENOENT,
+        "host-off POWER request leaves no scan marker");
+  power[2] = 0;
+  check(!a80211_set(19, power, sizeof power).err, "remember guest off with host off");
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err &&
+        access(refresh.c_str(), F_OK) < 0 && errno == ENOENT,
+        "masked guest re-enable leaves no scan marker");
+  unlink(refresh.c_str());
+  wifi::report(host);
   rmdir(path::test_root.c_str());
   rmdir(dir);
   g_exe_path[0] = 0;
 }
 
 void test_events_and_handover() {
+  strcpy(g_exe_path, "/usr/sbin/wifid");
   int fd_80211 = open_filtered_kev(6, 1);
   int fd_dl = open_filtered_kev(1, 2);
   int fd_inet = open_filtered_kev(1, 1);
@@ -474,9 +494,12 @@ void test_events_and_handover() {
   wifi_off.powered = 0;
   wifi_off.associated = 0;
   wifi::report(wifi_off);
+  wifi::report(wifi_off);
 
+  int changes = 0;
   bool saw_80211_down = false;
   while (recv_kev(fd_80211, &msg, 100)) {
+    if (msg.event_code == 1) ++changes;
     if (msg.event_code == 4) {
       uint32_t down = 0;
       memcpy(&down, msg.data + 16, 4);
@@ -484,13 +507,25 @@ void test_events_and_handover() {
     }
   }
   check(saw_80211_down, "802.11 LINK_CHANGED down emitted when Wi-Fi turns off");
+  check(changes == 1, "duplicate host-off reports deliver one power transition");
   check(!recv_kev(fd_dl, &msg, 100),
         "no KEV_DL_LINK_OFF while cellular keeps en0 active");
 
+  // While Android is off, wifid may update its preference. The next real
+  // host transition fences all preceding requests in the same event ring.
+  uint32_t power[6] = {1, 1, 0};
+  check(!a80211_set(19, power, sizeof power).err, "guest off while Android is off");
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err &&
+        !a80211_set(19, power, sizeof power).err && !wifi::powered(),
+        "repeated guest on stays masked by host off");
+
   // Re-associating to Wi-Fi emits 0x21c-byte ASSOC_DONE and KEV_DL_LINK_ON on "en" unit 0.
   wifi::report(make_report("Rejoined", wifi::kSecWpa2Psk, 5240, htonl(0xc0a80132u)));
+  changes = 0;
   bool saw_assoc_done = false;
   while (recv_kev(fd_80211, &msg, 150)) {
+    if (msg.event_code == 1) ++changes;
     if (msg.event_code == 9 && msg.total_size == 24 + 16 + 0x21c) {
       int32_t res = 0;
       uint32_t given = 0;
@@ -501,6 +536,7 @@ void test_events_and_handover() {
     }
   }
   check(saw_assoc_done, "ASSOC_DONE carries 0x21c payload with result=1 and given=1");
+  check(changes == 1 && wifi::powered(), "only real host recovery announces power on");
 
   check(recv_kev(fd_dl, &msg, 150) && msg.event_code == 13,
         "KEV_DL_LINK_ON delivered on re-association");

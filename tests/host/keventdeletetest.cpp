@@ -39,16 +39,26 @@ void workloop_request(uint64_t, int32_t) {}
 void kevent_request(bool) {}
 }
 namespace ipc {
+static std::atomic<uint64_t> installing{0};
+static uint64_t cleared;
 void set_ready_batch_hook(ReadyBatchHook) {}
-void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie, const std::atomic<uint64_t>*) {
+uint64_t set_ready_hook(uint32_t name, ReadyHook ready, uint64_t cookie, const std::atomic<uint64_t>*) {
+  if (name == 99) {
+    installing.store(cookie);
+    while (installing.load()) std::this_thread::yield();
+    return 99;
+  }
   ready(cookie);
+  return 1;
 }
-void clear_ready_hook(uint32_t, uint64_t) {}
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+void clear_ready_hook(uint32_t, uint64_t cookie) { cleared = cookie; }
+bool rearm_ready_hook(uint32_t, uint64_t, uint64_t, const std::atomic<uint64_t>&) { return false; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) {
   std::abort();
 }
 
-bool peek(uint32_t name, uint32_t*, uint32_t* member) {
+bool peek(uint32_t name, uint32_t*, uint32_t* member, uint64_t key) {
+  if (key != 1) std::abort();
   // produce has marked the original busy and released the lock. Don't
   // finish delivery until EV_DELETE has bound itself to that registration.
   for (;;) {
@@ -193,6 +203,53 @@ bool exec_watch(bool reuse) {
   return ok;
 }
 
+// Stop a registrar and its deleter across in-place exec. Leave the new
+// registration busy to check both stores made by the old registrar.
+bool exec_mach_watch() {
+  reset_after_fork(false);
+  const int q = workq_kq();
+  Kev add{};
+  add.ident = 99;
+  add.filter = EVFILT_MACHPORT;
+  add.flags = EV_ADD;
+  int added = 0, deleted = 0;
+  std::thread registrar([&] {
+    KevHold h;
+    added = apply(q, add);
+  });
+  while (!ipc::installing.load()) std::this_thread::yield();
+  const uint64_t cookie = ipc::installing.load();
+  std::thread deleter([&] {
+    Kev del = add;
+    del.flags = EV_DELETE;
+    KevHold h;
+    deleted = apply(q, del);
+  });
+  for (;;) {
+    {
+      KevHold h;
+      if (g_busy_waiters) break;
+    }
+    std::this_thread::yield();
+  }
+  reset_after_fork(false);
+  deleter.join();
+  {
+    KevHold h;
+    Kev next = add;
+    next.ident = 100;
+    if (workq_kq() != q || apply(q, next) || g_kqs[q].knote_head != 1) std::abort();
+    g_knotes[0].busy = true;
+  }
+  ipc::installing.store(0);
+  registrar.join();
+  bool ok = added == d::EBADF_ && deleted == d::EBADF_ && ipc::cleared == cookie &&
+            !g_busy_waiters && g_knotes[0].watch_key == 1 && g_knotes[0].busy;
+  reset_after_fork(false);
+  printf("exec Mach registration preserves reused slot and wakes delete: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 bool busy_delete(bool reuse, bool specific) {
   Kev old{};
   old.ident = 51;
@@ -243,5 +300,6 @@ int main() {
   for (bool reuse : {false, true})
     for (bool specific : {false, true}) ok &= idroid::kevent::busy_delete(reuse, specific);
   for (bool reuse : {false, true}) ok &= idroid::kevent::exec_watch(reuse);
+  ok &= idroid::kevent::exec_mach_watch();
   return ok ? 0 : 1;
 }

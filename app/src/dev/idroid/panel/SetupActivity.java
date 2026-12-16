@@ -658,6 +658,11 @@ public final class SetupActivity extends Activity {
         progressText = text(body, "", 15, WHITE);
         progressDetail = text(body, "", 14, GREY);
         updateProgress();
+        LinearLayout connections = ui.card(body, null);
+        ui.row(connections, getString(R.string.settings_download_connections),
+                FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
+                v -> FirmwareConnectionChooser.show(this, ui, this::render));
+        ui.footer(connections, getString(R.string.settings_download_connections_help));
 
         if (running) {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
