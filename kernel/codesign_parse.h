@@ -155,13 +155,25 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
       if (cmd == 0x1d && csz >= 16) {  // LC_CODE_SIGNATURE
         uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
         if (datasize >= 12 && datasize <= kMaxSigBytes) {
-          uint8_t* blob = static_cast<uint8_t*>(malloc(datasize));
-          if (blob &&
-              pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) ==
+          uint8_t* buffer = static_cast<uint8_t*>(malloc(datasize));
+          if (buffer &&
+              pread(fd, buffer, datasize, static_cast<off_t>(base + dataoff)) ==
                   static_cast<ssize_t>(datasize) &&
-              be32(blob) == 0xfade0cc0) {
+              be32(buffer) == 0xfade0cc0) {
+            const uint8_t* blob = buffer;
             uint32_t slen = be32(blob + 4);
-            if (slen >= 12 && slen <= datasize) replace_blob(&s->superblob, &s->superblob_len, blob, slen);
+            if (slen >= 12 && slen <= datasize) {
+              // Keep the read buffer for exact sizes and the installer's 16-byte alignment.
+              // Copy shorter records so the cache never pins a large unused tail.
+              if (datasize == slen || datasize == ((slen + 15u) & ~15u)) {
+                free(s->superblob);
+                s->superblob = buffer;
+                s->superblob_len = slen;
+                buffer = nullptr;
+              } else {
+                replace_blob(&s->superblob, &s->superblob_len, blob, slen);
+              }
+            }
             uint32_t count = be32(blob + 8);
             uint32_t max_count = (datasize - 12) / 8;
             if (count > max_count) count = max_count;
@@ -199,7 +211,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
               }
             }
           }
-          free(blob);
+          free(buffer);
         }
       }
       off += csz;
