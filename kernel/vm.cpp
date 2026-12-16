@@ -179,11 +179,14 @@ ReclaimGuard::ReclaimGuard() {
 
 ReclaimGuard::~ReclaimGuard() { g_reclaim_lock.clear(std::memory_order_release); }
 
+void reset_bitmap_lock_after_fork() { g_lock.clear(std::memory_order_relaxed); }
+
 void reset() {
   ReclaimGuard guard;
   ipc::set_reclaim_buffer(0, 0);
   g_reclaim = {};
   memobj::reset_local();
+  Guard bitmap;
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
@@ -191,7 +194,6 @@ void reset() {
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
   memobj::bump_maps_gen();
 }
 
@@ -200,6 +202,9 @@ void reset_keeping(const Range* kept, int nkept) {
   ipc::set_reclaim_buffer(0, 0);
   g_reclaim = {};
   memobj::reset_local();
+  // An in-place exec can still have sibling writers. Keep the first-hit
+  // observation valid through the remap, bitmap updates and cursor reset.
+  Guard bitmap;
   auto reset_gap = [](uint64_t lo, uint64_t hi) {
     if (lo >= hi) return;
     const uint64_t first = first_used_in_range((lo - kGuestLo) / kPage, (hi - lo) / kPage);
@@ -217,7 +222,6 @@ void reset_keeping(const Range* kept, int nkept) {
   reset_gap(cur, g_guest_hi);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
