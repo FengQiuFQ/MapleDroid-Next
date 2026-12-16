@@ -129,8 +129,9 @@ func cameraCmd(args []string) error {
 	// Its high-resolution result then lacks CropRect and Camera crashes on stop.
 	// Use the standard assembler for the bridged stream.
 	if path == filepath.Join(root, cameraProfile) && lenses["Back Camera"].Width > 0 {
-		if err = seedCameraPreference(root, "com.apple.act.plist", "robustPano.enable", false); err != nil {
-			return err
+		if err := seedCameraPreference(root, "com.apple.act.plist", "robustPano.enable", false); err != nil {
+			// An optional panorama default must not disable photo and video capture.
+			fmt.Fprintln(os.Stderr, "camera: skipped panorama preference:", err)
 		}
 	}
 	return publishCameraServices(filepath.Join(root, registryDir, registryFile))

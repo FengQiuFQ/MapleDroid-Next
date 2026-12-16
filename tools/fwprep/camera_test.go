@@ -95,9 +95,23 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	original := read(profilePath)
 	rear := `{"Back Camera":{"width":4096,"height":3072}}`
 	both := `{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`
+	act := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.act.plist")
+	if err := os.MkdirAll(filepath.Dir(act), 0755); err != nil {
+		t.Fatal(err)
+	}
+	broken := []byte("incomplete plist")
+	if err := os.WriteFile(act, broken, 0644); err != nil {
+		t.Fatal(err)
+	}
 	run("first", rear)
 	registry := filepath.Join(root, registryDir, registryFile)
 	first := read(registry)
+	if !bytes.Equal(read(act), broken) {
+		t.Fatal("malformed panorama preference was overwritten")
+	}
+	if err := os.Remove(act); err != nil {
+		t.Fatal(err)
+	}
 	run("first", rear)
 	if !bytes.Equal(first, read(registry)) {
 		t.Fatal("second boot changed service IDs or duplicated services")
@@ -114,7 +128,6 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	chosen := read(pref)
-	act := filepath.Join(filepath.Dir(pref), "com.apple.act.plist")
 	var panorama map[string]any
 	if _, err := plist.Unmarshal(read(act), &panorama); err != nil || panorama["robustPano.enable"] != false {
 		t.Fatalf("panorama preferences = %v, error %v", panorama, err)
