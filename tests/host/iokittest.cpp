@@ -35,6 +35,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
@@ -178,6 +179,7 @@ static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 namespace iosurface {
 static int desktop_refs = 0;
 static bool fail_next_desktop_hold = false;
+static std::vector<uint8_t> g_reply{0x11, 0x22, 0x33, 0x44};
 bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
@@ -216,10 +218,14 @@ void cpu_writes(uint32_t) {}
 static int g_surface_create_calls = 0;
 static Props g_last_surface_props{};
 int32_t method(uint32_t selector, const std::vector<uint64_t>&, const std::string&, const Props* props,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) {
+               std::vector<uint64_t>&, std::vector<uint8_t>& bytes) {
   if (selector == 0 && props) {
     ++g_surface_create_calls;
     g_last_surface_props = *props;
+    return 0;
+  }
+  if (selector == 10) {
+    bytes = g_reply;
     return 0;
   }
   return -1;
@@ -851,6 +857,69 @@ static void test_keystore() {
   expect("AppleKeyStore selectors 17 and 35 reply alike", inbandFrom(p17) == inbandFrom(p35), 1);
 }
 
+static void test_surface_copyout() {
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOSurfaceRoot</string></dict>");
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, '\0'));
+  expect("open IOSurfaceRoot", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto read_value = [&](uint64_t dst, size_t cap, std::string* payload = nullptr) {
+    std::string req;
+    put32(req, 10);  // IOSurfaceGetValue
+    put32(req, 0);   // input scalars
+    put32(req, 0);   // inband input
+    put64(req, 0);   // out-of-line input
+    put64(req, 0);
+    put32(req, 0);   // inband output capacity
+    put32(req, 0);   // output scalars
+    put64(req, dst);
+    put64(req, cap);
+    return ask(2865, static_cast<uint32_t>(conn), req, payload, mig::Kobj::kIoConnect);
+  };
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void* mem = mmap(reinterpret_cast<void*>(vm::kAllocHint), page * 2,
+                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  const uint64_t dst = reinterpret_cast<uint64_t>(mem);
+  const bool mapped = mem != MAP_FAILED && vm::range_in_guest(dst, page * 2);
+  expect("map guest copyout pages", mapped, 1);
+  if (!mapped) {
+    if (mem != MAP_FAILED) munmap(mem, page * 2);
+    return;
+  }
+  std::string payload;
+  expect("surface OOL reply to writable page", read_value(dst, page, &payload), 0);
+  expect("surface OOL reply bytes", memcmp(mem, iosurface::g_reply.data(), 4) == 0, 1);
+  uint64_t written = 0;
+  if (payload.size() == 16) memcpy(&written, payload.data() + 8, sizeof written);
+  expect("surface OOL reply reports written size", written == 4, 1);
+  memset(mem, 0x5a, 4);
+  expect("surface OOL reply rejects short capacity", read_value(dst, 3),
+         static_cast<int32_t>(0xe00002db));  // kIOReturnNoSpace
+  expect("short capacity leaves destination unchanged", *static_cast<uint32_t*>(mem) == 0x5a5a5a5a, 1);
+  expect("surface OOL reply rejects address outside guest range", read_value(1, page),
+         static_cast<int32_t>(0xe00002c2));  // kIOReturnBadArgument
+  for (int mode = 0; mode < 3; ++mode) {
+    const pid_t child = fork();
+    if (child == 0) {
+      if (mode == 2) {
+        if (munmap(mem, page * 2)) _exit(2);
+      } else if (mprotect(mem, page * 2, mode == 0 ? PROT_NONE : PROT_READ)) {
+        _exit(2);
+      }
+      _exit(read_value(dst, page) == static_cast<int32_t>(0xe00002c2) ? 0 : 1);
+    }
+    int status = 0;
+    expect(mode == 0 ? "surface PROT_NONE copyout returns an error without a signal" :
+           mode == 1 ? "surface read-only copyout returns an error without a signal" :
+                       "surface unmapped copyout returns an error without a signal",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  iosurface::g_reply.clear();
+  expect("empty surface OOL reply does not touch destination", read_value(1, page), 0);
+  munmap(mem, page * 2);
+}
 int main() {
   test_swap();
   const char* tmp = getenv("TMPDIR");
@@ -1000,6 +1069,7 @@ int main() {
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
+  test_surface_copyout();
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's

@@ -44,6 +44,7 @@
 #include "scaler.h"
 #include "shm.h"
 #include "signals.h"
+#include "trap.h"
 #include "vm.h"
 #include "wifi.h"
 
@@ -3750,12 +3751,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnNoSpace;
             return true;
           }
-          if (!so.empty()) {
-            if (!vm::range_in_guest(ool_addr, so.size())) {
-              out.ret = kIOReturnBadArgument;
-              return true;
-            }
-            memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          if (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
           }
           ool_written = so.size();
           inband_out = 0;
