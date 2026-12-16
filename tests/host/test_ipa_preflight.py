@@ -286,6 +286,32 @@ class Staging(Installer):
                         else:
                             self.assertEqual((out / root / "Demo").read_bytes(), thin())
 
+    def test_trailing_slash_directory_link_before_dotdot(self):
+        root = "Payload/Demo.app/"
+        for reverse in (False, True):
+            for cryptid in (None, 0, 1):
+                with self.subTest(reverse=reverse, cryptid=cryptid):
+                    entries = [(self.link(root + "Resources/"), b"Versions/Assets"),
+                               (self.link(root + "Demo"), b"Resources/../Demo.bin")]
+                    with zipfile.ZipFile(self.ipa, "w") as archive:
+                        info = dict(CFBundleIdentifier="dev.demo", CFBundleExecutable="Demo")
+                        archive.writestr(root + "Info.plist", plistlib.dumps(info))
+                        archive.writestr(root + "Demo.bin", thin())
+                        archive.writestr(root + "Versions/Assets/", b"")
+                        if cryptid is not None:
+                            archive.writestr(root + "Versions/Demo.bin", thin(cryptid))
+                        for name, contents in reversed(entries) if reverse else entries:
+                            archive.writestr(name, contents)
+                    out = self.root / f"trailing-{reverse}-{cryptid}"
+                    out.mkdir()
+                    result = self.preflight("--extract", out)
+                    code = 3 if cryptid is None else 2 if cryptid else 0
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    if code:
+                        self.assertFalse((out / "Payload").exists())
+                    else:
+                        self.assertEqual((out / root / "Demo").read_bytes(), thin())
+
     def test_indirect_external_link_is_not_staged(self):
         root = "Payload/Demo.app/"
         for reverse in (False, True):
