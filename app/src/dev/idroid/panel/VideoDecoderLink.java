@@ -264,17 +264,24 @@ final class VideoDecoderLink implements Closeable {
     private static boolean startWithFormat(MediaCodec codec, MediaFormat format) {
         if (Build.VERSION.SDK_INT >= 31
                 && MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME))) {
-            String order = "vendor.qti-ext-dec-picture-order.enable";
-            boolean supported = false;
+            String param = null;
+            int value = 0;
             try {
-                supported = codec.getSupportedVendorParameters().contains(order);
+                java.util.List<String> params = codec.getSupportedVendorParameters();
+                if (params.contains("vendor.qti-ext-dec-picture-order.enable")) {
+                    param = "vendor.qti-ext-dec-picture-order.enable";
+                    value = 1;
+                } else if (params.contains("vendor.sec-dec-output.display-delay.value")) {
+                    param = "vendor.sec-dec-output.display-delay.value";
+                    value = 0;
+                }
             } catch (IllegalArgumentException | IllegalStateException e) {
                 Log.w(TAG, "Could not query AVC decode order", e);
             }
-            if (supported) {
+            if (param != null) {
                 // 仅在解码器明确支持时请求按解码顺序返回，时间戳标签仍交给客体配对。
                 MediaFormat ordered = new MediaFormat(format);
-                ordered.setInteger(order, 1);
+                ordered.setInteger(param, value);
                 try {
                     codec.configure(ordered, null, null, 0);
                     codec.start();
