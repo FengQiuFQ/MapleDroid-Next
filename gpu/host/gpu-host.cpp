@@ -104,9 +104,19 @@
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "surface_writes.hpp"
+#include "surface_flow.hpp"
 #include "queue_waiters.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+
+struct FlowWire {
+  using Command = RgfxCommandBuffer;
+  using Op = RgfxOpHeader;
+  using Use = RgfxOpSurfaceUse;
+  using Wait = RgfxSurfaceOrderWait;
+  enum { kCommand = RGFX_CMD_COMMAND_BUFFER, kUse = RGFX_OP_SURFACE_USE,
+         kSurface = RGFX_OP_SURFACE_ORDER, kCommit = RGFX_OP_COMMIT_ORDER };
+};
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -224,6 +234,7 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_surface_flow = false;  // numeric declarations only, exclusive of verbose content tracing
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 bool g_early_frame_hint = false;
@@ -999,7 +1010,7 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
+            if (g_verbose || g_surface_flow) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             if (note_completed(*c, q, complete, producer))
               queue_waiters_.completed(q.create.obj_id, q.completed);
@@ -2479,7 +2490,7 @@ class Host {
   void note_posted(Client& c, Queue& q) {
     // Keep the decision outside the op loop. The normal -v scan needs neither
     // the trace's snapshot nor its per-op formatting and texture lookups.
-    if (g_trace) scan_posted<true>(c, q);
+    if (g_trace || g_surface_flow) scan_posted<true>(c, q);
     else scan_posted<false>(c, q);
   }
 
@@ -2517,6 +2528,13 @@ class Host {
         }
       }
       if (bytes) {
+        const uint64_t flow_epoch = g_surface_flow ? surface_flow_.epoch() : 0;
+        if (g_surface_flow && length > SurfaceFlow<FlowWire>::kMaxBytes) {
+          say("flow %llu %llu %zu ?", (unsigned long long)q.create.obj_id,
+              (unsigned long long)seqno, length);
+          at += words[1];
+          continue;
+        }
         // -v only counts tags. Copy each op header once, never its payload. Tracing also
         // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
         std::vector<uint8_t> large_record;
@@ -2529,6 +2547,13 @@ class Host {
             RgfxMsgHeader mh;
             memcpy(&mh, bytes, sizeof mh);
             seqno = mh.seqno;
+          }
+          if (g_surface_flow) {
+            const auto line = surface_flow_.scan(bytes, length, q.create.obj_id, seqno, flow_epoch);
+            say("flow %llu %llu %zu %s", (unsigned long long)q.create.obj_id,
+                (unsigned long long)seqno, length, line.c_str());
+            at += words[1];
+            continue;
           }
         }
         ++c.posted_buffers;
@@ -2950,6 +2975,7 @@ class Host {
     }
     hold.lock();
     b.making = false;
+    if (g_surface_flow) surface_flow_.live(offset, b.serial);
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
     share.header.type = RGFX_CMD_BLOCK_SHARE;
@@ -3027,6 +3053,7 @@ class Host {
       begin_reclaim();
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
+        if (g_surface_flow) surface_flow_.live(offset, 0);
         surface_writes_.forget(surfaces_.at(surface).writes);
         surfaces_.erase(surface);
       }
@@ -3616,6 +3643,7 @@ class Host {
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
   SurfaceWrites surface_writes_;
+  SurfaceFlow<FlowWire> surface_flow_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
@@ -3761,6 +3789,8 @@ int main(int argc, char** argv) {
       surface_ram_mib = strtoull(argv[++arg], nullptr, 0);
     } else if (!strcmp(argv[arg], "--trace")) {
       g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--surface-flow")) {
+      g_surface_flow = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--env") && arg + 1 < argc) {
@@ -3790,7 +3820,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws|--surface-flow] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint|--early-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -3801,6 +3831,7 @@ int main(int argc, char** argv) {
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
+            "  --surface-flow   numeric surface/order declarations only; exclusive of -v/--trace/--trace-draws\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
@@ -3810,6 +3841,10 @@ int main(int argc, char** argv) {
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
+    return 2;
+  }
+  if (g_surface_flow && g_verbose) {
+    fprintf(stderr, "gpu-host: --surface-flow is exclusive of verbose tracing\n");
     return 2;
   }
   const char* path = argv[arg];
