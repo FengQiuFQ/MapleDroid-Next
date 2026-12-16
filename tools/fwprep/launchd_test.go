@@ -2365,3 +2365,33 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 		t.Errorf("jobCmd did not create override: %v", err)
 	}
 }
+
+// Only phone jobs should return on demand. The watch must continue to
+// suppress them even when a phone and watch use the same prune stamp.
+func TestPhoneOnlyDemandJobs(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		for _, label := range []string{"com.apple.homed", "com.apple.biomed", "com.apple.spotlight.IndexAgent"} {
+			job := map[string]any{
+				"Label":        label,
+				"MachServices": map[string]any{label: true},
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"LaunchEvents": map[string]any{},
+			}
+			jobs := map[string]any{label: job}
+			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
+			if watch {
+				if _, ok := jobs[label]; ok {
+					t.Errorf("watch kept %s", label)
+				}
+				continue
+			}
+			if jobs[label] == nil || !reflect.DeepEqual(job, map[string]any{
+				"Label":        label,
+				"MachServices": map[string]any{label: true},
+			}) {
+				t.Errorf("expected only an on-demand job for %s: %v", label, jobs)
+			}
+		}
+	}
+}
