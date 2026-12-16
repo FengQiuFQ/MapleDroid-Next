@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:43:20 +0000
+Subject: [PATCH] qa: time vulkan calls in render finish
+
+QA only. Time monotonic intervals under the opt-in trace. Preserve command ordering and outputs.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs | 53 +++++++++++++++++++++--
+ 1 file changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 58750bf56639174d6602be46b25048c31ad92f27..b4f8fe16a30e86d8c267856d08604d2b6932e5ae 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -131,6 +131,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+ // fresh lowers, links, modules. Path: 0 early error, 1 RAM, 2 miss, 3 record, 4 stale.
+ std::thread_local! {
+     static PSO: std::cell::Cell<Option<[u64; 15]>> = const { std::cell::Cell::new(None) };
++    // One finish, main/other form: first driver entry, last return, sum and count.
++    static DRIVER: std::cell::Cell<Option<[u64; 8]>> = const { std::cell::Cell::new(None) };
+ }
+ 
+ impl RenderPipelineState {
+@@ -139,6 +141,25 @@ impl RenderPipelineState {
+     pub fn qa_pso(start: bool) -> [u64; 15] {
+         PSO.with(|p| p.replace(start.then_some([0; 15])).unwrap_or_default())
+     }
++
++    /// QA only. Scope Vulkan call timing to a render finish, never to first draw.
++    #[doc(hidden)]
++    pub fn qa_driver(start: bool) -> [u64; 8] {
++        DRIVER.with(|p| p.replace(start.then_some([0; 8])).unwrap_or_default())
++    }
++}
++
++fn qa_merge(offset: usize, d: &[u64]) {
++    DRIVER.with(|cell| {
++        if let Some(mut row) = cell.get() {
++            let slot = &mut row[offset..offset + 4];
++            if slot[3] == 0 { slot[0] = d[0]; }
++            slot[1] = d[1];
++            slot[2] += d[2];
++            slot[3] += d[3];
++            cell.set(Some(row));
++        }
++    });
+ }
+ 
+ pub(crate) fn pso_add(index: usize, value: u64) {
+@@ -2898,15 +2919,33 @@ impl RenderCompiled {
+             let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
+             self.ahead(cells, (class, raster), make)
+         };
++        let timed = DRIVER.with(|cell| cell.get().is_some());
+         let (made, other) = std::thread::scope(|scope| {
+             let helper =
+-                (std::thread::Builder::new().name("m2v-form".into())).spawn_scoped(scope, other);
++                (std::thread::Builder::new().name("m2v-form".into())).spawn_scoped(scope, || {
++                    if timed { RenderPipelineState::qa_driver(true); }
++                    let result = other();
++                    (result, RenderPipelineState::qa_driver(false))
++                });
+             let made = self.formed(|| self.make_twinned(class, raster, inputs));
+             let other = match helper {
+                 Ok(helper) => {
+-                    (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++                    let (result, row) =
++                        (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic));
++                    if row[3] != 0 { qa_merge(4, &row); }
++                    result
++                }
++                Err(_) => {
++                    if timed {
++                        let own = RenderPipelineState::qa_driver(true);
++                        let result = other();
++                        let row = DRIVER.with(|cell| cell.replace(Some(own)).unwrap_or_default());
++                        if row[3] != 0 { qa_merge(4, &row); }
++                        result
++                    } else {
++                        other()
++                    }
+                 }
+-                Err(_) => other(),
+             };
+             (made, other)
+         });
+@@ -3244,7 +3283,13 @@ impl RenderCompiled {
+             // SAFETY: the modules, the layout and the cache are the device's; each module holds
+             // its constants fixed; the formats are the attachments' the translator maps for the
+             // device, for the features device creation enabled.
+-            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            let start = DRIVER.with(|cell| cell.get().is_some()).then(host_time);
++            let result = unsafe { core.device.create_graphics_pipelines(cache, &[info], None) };
++            if let Some(start) = start {
++                let end = host_time();
++                qa_merge(0, &[start, end, end.saturating_sub(start), 1]);
++            }
++            result
+         });
+         if made.is_err() {
+             eprintln!("metal2vulkan: pipeline not made: {}", described());

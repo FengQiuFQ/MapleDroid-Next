@@ -324,7 +324,7 @@ jobs:
           # The integration branch is not tagged. Keep component checks and release versions intact.
           if [[ "$GITHUB_BASE_REF" == Maple-iDroid-Next || "$GITHUB_REF" == refs/heads/Maple-iDroid-Next ]]; then
             export VERSION_NAME="Maple-Next-$(git rev-parse --short=8 HEAD)"
-          elif [[ "$GITHUB_REF" == refs/heads/qa/maple-v09-pso-parts ]]; then
+          elif [[ "$GITHUB_REF" == refs/heads/qa/maple-v09-pso-tail ]]; then
             export VERSION_NAME="Maple-QA-PSO-$(git rev-parse --short=8 HEAD)"
           fi
           scripts/build-apk.sh | tee build/apk.log

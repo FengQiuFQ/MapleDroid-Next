@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:43:20 +0000
+Subject: [PATCH] qa: join waited pipeline tickets to store and finish
+
+QA only. Time monotonic intervals under the opt-in trace. Preserve command ordering and outputs.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ .../src/rt_platform/render_pipeline.rs        |  8 ++++-
+ crates/reims-vgpu/src/graphics.rs             | 22 +++++++++++++-
+ crates/reims-vgpu/src/graphics/compile.rs     | 29 +++++++++++++++++--
+ 3 files changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 5b5a6ae230380cae789e3382c046950e54bcfe1a..17ed1efbbfa7c54b4de896c63d42f566c4ac36f2 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -645,7 +645,13 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+     /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
+     /// that make fails too.
+     fn finish(&self) -> Result<(), String> {
+-        super::pipeline::finished(self.rt.finish_pipeline())
++        if !trace::on() {
++            return super::pipeline::finished(self.rt.finish_pipeline());
++        }
++        rt::RenderPipelineState::qa_driver(true);
++        let result = super::pipeline::finished(self.rt.finish_pipeline());
++        trace::event("qadriver", &rt::RenderPipelineState::qa_driver(false));
++        result
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 0053348587c647352fccf5614f48079ace560cdf..bd3552dde5265efd27f8b0561db1e5d714dd2feb 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -4656,7 +4656,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // The pipelines it names that were still compiling as it was begun, waited for out
+                 // of the lane's walks; its views then name those stored since.
+                 if matches!(&begun, Ok(Ok(_))) && !awaited.is_empty() {
+-                    decoder.waiting(|| control.pending.wait_on_lane(&awaited));
++                    decoder.waiting(|| {
++                        control.pending.wait_on_lane(
++                            &awaited,
++                            poster.queue_obj_id().unwrap_or(0),
++                            message_identity(&message).1,
++                        )
++                    });
+                     // Of a queue the device's reset ended as it waited: nothing of it is carried
+                     // out, and nothing is owed.
+                     if poster.stale() {
+@@ -5009,18 +5015,32 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             ticket,
+             ..
+         } = creating;
++        use reims_vgpu_vulkan::core::trace;
+         let live = || self.pending.live(ticket);
++        let tracing = trace::on();
++        let stamp = || if tracing { trace::now() } else { 0 };
++        let start = stamp();
+         let failed = live() && !compiled.finish(seqno);
++        let finished = stamp();
+         if let Some(key) = key {
+             let made = (!compiled.is_refused() && !failed).then_some(&compiled.reflection);
+             self.answers.observe(&key, made);
+         }
++        let observed = stamp();
+         // Stored where no destroy, close or reset cancelled it and its ticket is its id's newest,
+         // under the lock of its table, which its destroy removes from after cancelling it; a reset
+         // waits for the store.
+         let _carried = self.reset_gate.read();
+         (self.decoder()).finish_pipeline_if(compiled, Some(seen_from), live);
++        let stored = stamp();
+         self.pending.finish(ticket);
++        let done = stamp();
++        drop(_carried);
++        if tracing {
++            trace::event_at(done, "qastore", &[
++                seqno, ticket.n, start, finished, observed, stored, u64::from(failed),
++            ]);
++        }
+     }
+ 
+     /// A library lookup from ring 0, answered at once: a hit binds the library's new id to the
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 110e305b7e46dadac5ec3dbcb4ec45a6d427043f..1f7d594c43ff9ee5b5e15afa7dfb0655fc46d647 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -769,7 +769,7 @@ pub(crate) struct Ticket {
+     /// The pipeline's id.
+     obj_id: u64,
+     /// The create's number, from 0 in the order the device's creates began.
+-    n: u64,
++    pub(super) n: u64,
+ }
+ 
+ /// The pipelines being compiled, by id: each id's newest create, by its ticket ([`Ticket`]), and
+@@ -914,13 +914,38 @@ impl Pending {
+ 
+     /// Waits, on a command buffer's lane, until none of the pipelines `named` is pending and not
+     /// cancelled, or the device's reset begins ([`Self::resetting`]).
+-    pub(crate) fn wait_on_lane(&self, named: &[u64]) {
++    pub(crate) fn wait_on_lane(&self, named: &[u64], queue: u64, seq: u64) {
++        // Capture the exact tickets that were still live before the final sleep.
++        // Fixed storage; never log under the pending-table lock. Flag truncation by count.
++        let enabled = trace::on();
++        let mut row = [0_u64; 15];
++        if enabled {
++            row[..3].copy_from_slice(&[queue, seq, trace::now()]);
++        }
+         let mut ids = self.ids.lock();
+         while self.resetting.load(Ordering::Acquire) == 0
+             && named.iter().any(|&id| uncancelled(&ids, id))
+         {
++            if enabled {
++                row[3] += 1;
++                row[4] = trace::now();
++                row[5..].fill(0);
++                let mut count = 0;
++                for id in named {
++                    if let Some(&(false, n)) = ids.get(id) {
++                        if count < 8 { row[6 + count] = n; }
++                        count += 1;
++                    }
++                }
++                row[5] = count as u64;
++            }
+             self.done.wait(&mut ids);
+         }
++        if enabled {
++            row[14] = self.resetting.load(Ordering::Acquire) as u64;
++            drop(ids);
++            trace::event("qawait", &row);
++        }
+     }
+ }
+ 
