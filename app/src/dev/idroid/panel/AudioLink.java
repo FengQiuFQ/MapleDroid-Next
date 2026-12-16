@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTimestamp;
@@ -58,17 +59,24 @@ final class AudioLink {
     private long lastSound, lastWrite;
     private Runnable onData, onEnd;
     private Interruption interrupted;
+    private AudioFocusRequest returning;
+    private volatile Interruption returnLoss;
 
-    // Readers share only the result for one burst. Idle and later bursts
-    // belong to the individual reader, even when an old query returns late.
+    // Replacements inherit the exact burst, including a late aligned idle.
+    // A later interruption gets its own burst and cannot be released by it.
     static final class Burst {
         final int boot;
         final CountDownLatch checked;
-        volatile boolean normal;
+        volatile boolean complete;
 
         Burst(int boot, boolean checking) {
             this.boot = boot;
             checked = new CountDownLatch(checking ? 1 : 0);
+        }
+
+        void finish() {
+            complete = true;
+            checked.countDown();
         }
     }
 
@@ -83,7 +91,7 @@ final class AudioLink {
 
         Burst forBoot(int boot) {
             Burst burst = pending;
-            return burst != null && burst.boot == boot ? burst : null;
+            return burst != null && !burst.complete && burst.boot == boot ? burst : null;
         }
     }
 
@@ -95,9 +103,10 @@ final class AudioLink {
 
     synchronized boolean hold(Runnable data, Runnable ended) {
         long now = android.os.SystemClock.elapsedRealtime();
-        if (!running || boot != Kernel.generation() || active == null
+        if (!running || boot != Kernel.generation() || active == null || returnLoss != null
                 || active.getPlayState() != AudioTrack.PLAYSTATE_PLAYING
                 || now - lastWrite >= IDLE_MS || now - lastSound >= HANDOFF_MS) return false;
+        returning = null;
         onData = data;
         onEnd = ended;
         return true;
@@ -114,9 +123,20 @@ final class AudioLink {
         return true;
     }
 
-    synchronized boolean takeBack(File current) {
+    synchronized boolean takeBack(File current, AudioFocusRequest focus) {
         if (!current.equals(path) || !confirm()) return false;
+        returning = focus;
         onEnd = null;
+        return true;
+    }
+
+    // The main queue may already contain a loss for the reclaimed burst.
+    synchronized boolean finishReturn(AudioFocusRequest focus, Interruption loss) {
+        if (returning != focus || focus == null) return false;
+        returning = null;
+        if (loss == null || !running || active == null || boot != Kernel.generation()) return false;
+        returnLoss = loss;
+        active = null;
         return true;
     }
 
@@ -157,6 +177,11 @@ final class AudioLink {
     // A hidden speaker may finish its current burst, never reconnect or
     // start the next one. The callback only posts to the service's main thread.
     private synchronized void endBurst() {
+        returning = null;
+        if (returnLoss != null) {
+            interrupted = returnLoss;
+            returnLoss = null;
+        }
         active = null;
         onData = null;
         if (onEnd != null) {
@@ -182,7 +207,6 @@ final class AudioLink {
     synchronized void start(File path) {
         if (!running || started || path == null) return;
         this.path = path;
-        boot = Kernel.generation();
         started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
@@ -210,9 +234,14 @@ final class AudioLink {
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {
             AudioTrack track = null;
+            // A reclaimed foreground reader can reconnect after Kernel.boot
+            // replaced the guest. Never relabel its existing socket.
+            int connectingBoot = Kernel.generation();
             try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {
                     if (!running) break;
+                    if (connectingBoot != Kernel.generation()) continue;
+                    boot = connectingBoot;
                     socket = s;
                 }
                 DataInputStream in = new DataInputStream(s.getInputStream());
@@ -257,8 +286,8 @@ final class AudioLink {
                 boolean trackActive = false;
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
-                // start() observes the generation after Kernel.boot(), which
-                // may differ from the one observed when the panel opened.
+                // The connected guest may differ from the one observed when
+                // the panel opened.
                 Burst discard = interrupted == null ? null : interrupted.forBoot(boot);
                 boolean firstChunk = true;
                 if (discard != null) s.setSoTimeout(IDLE_MS);
@@ -291,12 +320,23 @@ final class AudioLink {
                     } catch (SocketTimeoutException e) {
                         n = 0;
                     }
+                    if (returnLoss != null) {
+                        interrupted = returnLoss;
+                        returnLoss = null;
+                        discard = interrupted.forBoot(boot);
+                        if (trackActive) {
+                            track.pause();
+                            track.flush();
+                            trackActive = false;
+                            latencyMs = 0;
+                        }
+                    }
                     if (n > 0 && discard != null && carry == 0) {
                         // Hold the first chunk briefly for an inherited mode
                         // query. If it runs longer, recheck on subsequent reads.
                         if (firstChunk) discard.checked.await(IDLE_MS, TimeUnit.MILLISECONDS);
                         firstChunk = false;
-                        if (discard.normal) discard = null;
+                        if (discard.complete) discard = null;
                     }
                     if (n > 0 && discard == null && interrupted != null) {
                         // Publish the new burst before getMode() can block. A
@@ -307,16 +347,13 @@ final class AudioLink {
                             discard = new Burst(boot, true);
                             interrupted.pending = discard;
                         }
-                        try {
-                            discard.normal = interrupted.audio.getMode() == AudioManager.MODE_NORMAL;
-                        } finally {
-                            discard.checked.countDown();
-                        }
-                        if (discard.normal) {
+                        if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
+                            discard.finish();
                             interrupted.pending = null;
                             interrupted = null;
                             discard = null;
                         } else {
+                            discard.checked.countDown();
                             s.setSoTimeout(IDLE_MS);
                         }
                     }
@@ -326,6 +363,7 @@ final class AudioLink {
                         // discarded bytes until an idle, frame-aligned boundary.
                         carry = (carry + n) % frame;
                         if (n > 0 || carry != 0) continue;
+                        discard.finish();
                         discard = null;
                         // The old burst ended even if the call is still active.
                         // Check the mode again when the next bytes arrive.
@@ -337,7 +375,7 @@ final class AudioLink {
                     // Drain on EOF too, before release discards the queued frames.
                     if (n <= 0) {
                         if (trackActive && running) {
-                            synchronized (this) { active = null; }  // already draining
+                            synchronized (this) { active = null; returning = null; }  // already draining
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -456,7 +494,7 @@ final class AudioLink {
                     }
                     synchronized (this) {
                         lastWrite = android.os.SystemClock.elapsedRealtime();
-                        if (sound) {
+                        if (sound && returnLoss == null) {
                             active = track;
                             lastSound = lastWrite;
                         }

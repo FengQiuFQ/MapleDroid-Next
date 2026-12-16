@@ -131,6 +131,7 @@ class AudioTrack {
     boolean getTimestamp(AudioTimestamp t){return false;}
     int write(byte[] b,int o,int n){frames+=n/4;lastSample=b[o];return n;}
     void play(){state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){}
+    void pause(){state=2;} void flush(){if(state!=2)throw new AssertionError();frames=0;}
     static class Builder {
         Builder setAudioAttributes(AudioAttributes a){return this;} Builder setAudioFormat(AudioFormat f){return this;}
         Builder setBufferSizeInBytes(int n){return this;} Builder setTransferMode(int m){return this;}
@@ -151,6 +152,8 @@ class HostSocket extends InputStream {
     static HostSocket current;
     final BlockingQueue<Integer> chunks = new LinkedBlockingQueue<>();
     final Semaphore reads = new Semaphore(0);
+    final Semaphore idleObserved = new Semaphore(0), publishIdle = new Semaphore(0);
+    Thread idleReader;
     volatile boolean closed;
     boolean header=true;
     int nextLength;
@@ -169,6 +172,12 @@ class HostSocket extends InputStream {
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
         if(value==-1)return -1;
         if(value==-2)throw new SocketTimeoutException();
+        if(value==-3){
+            idleReader=Thread.currentThread();
+            idleObserved.release();
+            publishIdle.acquireUninterruptibly();
+            throw new SocketTimeoutException();
+        }
         if(nextLength>0){
             if(nextLength>len)throw new AssertionError();
             len=nextLength;nextLength=0;
@@ -324,6 +333,51 @@ class Test {
             interrupted=next;
         }
         s.power.interactive=true;a.hide();stopped(interrupted);s.power.interactive=false;
+        // Pause the old reader at a frame-aligned timeout until its
+        // replacement has inherited the very same interrupted burst.
+        for(int i=0;i<2;i++){
+            HostSocket song=music(1);a.hide();confirm(song);
+            s.audio.held.listener.accept(-2);stopped(song);
+            HostSocket previous=music(1);check(AudioTrack.current.frames==0);
+            previous.chunks.add(-3);
+            HostSocket replacement;
+            try {
+                check(previous.idleObserved.tryAcquire(3,TimeUnit.SECONDS));
+                s.power.interactive=true;a.hide();stopped(previous);s.power.interactive=false;
+                replacement=music(1);check(AudioTrack.current.frames==0);
+                if(i==1){
+                    replacement.write(-2,1);
+                    s.audio.mode=AudioManager.MODE_IN_CALL;
+                    replacement.write(3,1);check(AudioTrack.current.frames==0);
+                    s.audio.mode=AudioManager.MODE_NORMAL;
+                }
+            } finally {
+                previous.publishIdle.release();
+            }
+            previous.idleReader.join(3000);check(!previous.idleReader.isAlive());
+            replacement.write(4,1);
+            if(i==1){
+                check(AudioTrack.current.frames==0);
+                replacement.write(-2,1);replacement.write(4,1);
+            }
+            check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==4);
+            replacement.write(-2,1);check(AudioTrack.current.state==1);
+            replacement.write(5,1);check(AudioTrack.current.lastSample==5);
+            s.power.interactive=true;a.hide();stopped(replacement);s.power.interactive=false;
+        }
+        HostSocket returning=music(1);a.hide();confirm(returning);
+        AudioFocusRequest revoked=s.audio.held;
+        Handler.queue.add(()->revoked.listener.accept(-2));
+        a.enter();event().run();event().run();
+        returning.write(3,1);check(AudioTrack.current.frames==0 && s.audio.held==null);
+        returning.write(-2,1);returning.write(4,1);
+        check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==4);
+        a.hide();confirm(returning);a.enter();event().run();
+        Kernel.boot++;a.sound.start(AudioLink.socketPath(a));
+        HostSocket reconnected=HostSocket.current=new HostSocket();
+        returning.chunks.add(-1);reconnected.waitForRead();reconnected.write(1,1);
+        a.hide();confirm(reconnected);
+        reconnected.chunks.add(-2);event().run();stopped(reconnected);
         HostSocket call=music(10);a.hide();confirm(call);
         AudioFocusRequest lost=s.audio.held;
         s.audio.mode=AudioManager.MODE_IN_CALL;
@@ -355,7 +409,7 @@ class Test {
         late.run();check(s.audio.held==null);event().run();fast.waitForRead();check(s.audio.held!=null);
         s.power.interactive=true;
         s.receiver.onReceive(s,new Intent("unlock"));
-        a.enter();check(a.sound==originalFast && s.audio.held==null);
+        a.enter();event().run();check(a.sound==originalFast && s.audio.held==null);
         s.power.interactive=false;a.hide();confirm(fast);Handler.delayed.remove().run();check(!fast.closed);
         fast.chunks.add(-1);event().run();stopped(fast);
         for(int i=0;i<13;i++){
@@ -366,7 +420,8 @@ class Test {
             confirm(socket);
             socket.write(2,130);
             AudioFocusRequest old=s.audio.held;
-            a.enter();check(a.sound==original && s.audio.held==null && s.type==1);
+            a.enter();event().run();check(a.sound==original && s.audio.held==null && s.type==1);
+            old.listener.accept(-1); // after intentional release
             a.sound.start(AudioLink.socketPath(a));
             socket.write(2,2);check(HostSocket.connections==connections);
             a.hide();confirm(socket);old.listener.accept(-1);check(!socket.closed); // stale loss after second handoff
@@ -390,7 +445,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), lock/unlock, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss, pause/resume, queued focus loss, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {

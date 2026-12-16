@@ -83,7 +83,10 @@ public final class BackgroundService extends Service {
         if (p != null) {
             if (p.audio.getMode() != AudioManager.MODE_NORMAL) {
                 p.interrupt();
-            } else if (!s.stopping && p.link.takeBack(AudioLink.socketPath(c))) {
+            } else if (!s.stopping && p.link.takeBack(AudioLink.socketPath(c), p.focus)) {
+                // Let focus losses already queued on this handler run before
+                // abandoning the request. A later handoff has its own identity.
+                if (p.focus != null) s.main.post(p::releaseFocus);
                 p.detach();
                 return p.link;
             } else {
@@ -173,21 +176,31 @@ public final class BackgroundService extends Service {
         }
 
         void interrupt() {
-            if (playback != this) return;
-            interrupted = new AudioLink.Interruption(new AudioLink.Burst(boot, false), audio);
-            stop();
+            AudioLink.Interruption loss = new AudioLink.Interruption(new AudioLink.Burst(boot, false), audio);
+            if (playback == this) {
+                interrupted = loss;
+                stop();
+            } else if (link.finishReturn(focus, loss)) {
+                interrupted = loss;
+            }
         }
 
         void stop() {
             if (playback != this) return;
             link.stop();
+            if (focus != null) releaseFocus();
             detach();
+        }
+
+        void releaseFocus() {
+            link.finishReturn(focus, null);
+            audio.abandonAudioFocusRequest(focus);
+            focus = null;
         }
 
         void detach() {
             playback = null;
             if (registered) unregisterReceiver(this);
-            if (focus != null) audio.abandonAudioFocusRequest(focus);
             if (!stopping) {
                 try {
                     foreground(false);
