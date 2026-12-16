@@ -858,7 +858,7 @@ func ownJobs(root string, lds map[string]any) bool {
 	return changed
 }
 
-func jobCmd(args []string) error {
+func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
@@ -906,8 +906,12 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// A staged app failure still defers all cache work.
-	if stageErr != nil {
+	// Old roots used to ignore index errors and still run independent
+	// maintenance. Keep that path, but report the error for migration retry.
+	// Malformed bundles still defer cache work.
+	if errors.Is(stageErr, errLaunchIndex) {
+		defer func() { result = errors.Join(stageErr, result) }()
+	} else if stageErr != nil {
 		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
 		}
@@ -975,7 +979,8 @@ func jobCmd(args []string) error {
 	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
-	// The app runs this before every boot.
-	clearSetAside(*root)
+	if stageErr == nil {
+		clearSetAside(*root)
+	}
 	return nil
 }

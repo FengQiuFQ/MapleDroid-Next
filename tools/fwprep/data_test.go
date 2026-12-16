@@ -3,6 +3,8 @@
 package main
 
 import (
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -514,9 +516,47 @@ func TestLegacyStoreIndependentJobRetry(t *testing.T) {
 	if err := os.WriteFile(cache, []byte("blocked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	prefs := filepath.Join(root, scPrefsRelPath)
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	stamps := filepath.Join(root, "System/Library/Caches/idroid")
+	for _, d := range []string{filepath.Dir(prefs), dir, stamps} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(prefs, map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A matching UUID and current stamps must not hide the missing subcache.
+	overlay := filepath.Join(dir, cpuFile)
+	for path, value := range map[string]string{
+		filepath.Join(stamps, "cache-patches.version"): phoneCachePatchVersion,
+		filepath.Join(stamps, "soft-pacga.version"):    softPacgaVersion,
+		filepath.Join(dir, "dyld_shared_cache_arm64e"): string(make([]byte, 0x58)) + string(id),
+		overlay: "uuid " + phoneCacheUUID + "\n10040 11110000\nend\n",
+	} {
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	run := func() error { return jobCmd([]string{"-root", root}) }
-	if err := run(); err == nil {
-		t.Fatal("moved Music despite an unreadable cache directory")
+	if err := run(); !errors.Is(err, errLaunchIndex) {
+		t.Fatalf("lost index failure: %v", err)
+	}
+	services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
+	if services[wifiServiceID] == nil {
+		t.Error("index failure stranded en0")
+	}
+	if _, err := os.Stat(overlay); !os.IsNotExist(err) {
+		t.Errorf("index failure left stale overlay: %v", err)
+	}
+	// Remove the incomplete synthetic cache before testing a clean retry.
+	if err := os.Remove(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
 		t.Fatal("retry source lost", err)

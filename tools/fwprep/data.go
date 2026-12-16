@@ -277,6 +277,8 @@ func stageIntoBundleContainer(src, bundlesDir, bundleID string, existing map[str
 	return nil
 }
 
+var errLaunchIndex = errors.New("invalidate LaunchServices caches")
+
 func clearLaunchServicesCaches(root string) error {
 	guest, err := os.OpenRoot(root)
 	if err != nil {
@@ -348,7 +350,7 @@ func stageSystemApps(root string) error {
 		// leaves the source in /Applications so the next job can retry.
 		if !replace && !cleared {
 			if err := clearLaunchServicesCaches(root); err != nil {
-				return fmt.Errorf("invalidate LaunchServices caches: %w", err)
+				return fmt.Errorf("%w: %w", errLaunchIndex, err)
 			}
 			cleared = true
 		}
