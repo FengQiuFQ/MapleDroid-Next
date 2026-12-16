@@ -7,50 +7,120 @@ on:
 permissions:
   contents: read
 jobs:
-  pso:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - pr: 111
-            tip: 79c7b79900b2a68eb949f5bc9b44845a444f46cb
-            tree: edd0f387b74d70c5f3e220775efdf81616afb8aa
-    runs-on: ubuntu-26.04
-    timeout-minutes: 22
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      RUSTFLAGS: --cfg m2v_cpu_icd
+  replies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ matrix.tip }}
+          ref: 50b31cc01641bf89a13599526f53bdd8ba20941e
           persist-credentials: false
-      - name: Replay the checked stage cache after the driver trace
+      - name: Replay the actual series and run the two native tests
         run: |
           set -euo pipefail
-          IDROID_GPU_PATCH_REPOS=metal2vulkan scripts/test-gpu-patches.sh series
-          cd build/gpu-patches/metal2vulkan
-          test "$(git rev-parse 'HEAD^{tree}')" = ${{ matrix.tree }}
-          rustup toolchain install
-      - name: Check two disk records on a CPU Vulkan device
-        working-directory: build/gpu-patches/metal2vulkan
+          IDROID_GPU_PATCH_REPOS=reims-vgpu scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/reims-vgpu
+          git show -s --format='%H %T %s'
+          test "$(git rev-parse HEAD:guest/kext/src/RgfxDeferredAnswers.hpp)" = "$(git hash-object guest/kext/src/RgfxDeferredAnswers.hpp)"
+          git show HEAD^:guest/kext/src/RgfxDeferredAnswers.hpp > /tmp/before.hpp
+          test "$(git hash-object /tmp/before.hpp)" = 331f4a939fdbceadc3fdc9023ab6ce3bceac0669
+          for name in shared_pipelines deferred_answers; do
+            clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Iguest/kext/src -Icrates/reims-vgpu-graphics/include guest/kext/tests/${name}_test.cpp -o /tmp/native
+            /tmp/native
+          done
+      - name: Check identical traffic and count slot probes on the same input
+        working-directory: build/gpu-patches/reims-vgpu
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends llvm-21 mesa-vulkan-drivers vulkan-validationlayers
-          export METAL2VULKAN_LLVM_AS=/usr/bin/llvm-as-21
-          "$METAL2VULKAN_LLVM_AS" --version
-          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
-          test -f "$VK_DRIVER_FILES"
-          export VK_LAYER_PATH=/usr/share/vulkan/explicit_layer.d
-          cargo test -p metal2vulkan-runtime --lib -- --exact \
-            tests::render::on_device::different_blend_records_read_their_shared_stages_once_per_device \
-            tests::render::on_device::every_device_takes_a_render_content_by_its_record_without_specializing \
-            tests::render::on_device::every_device_misses_a_record_for_each_kind_of_input_that_changes_a_lowering \
-            tests::cache::a_record_reads_only_as_its_own_content_s \
-            tests::cache::a_torn_file_is_a_miss_and_is_removed \
-            tests::cache::a_variant_refusal_is_read_back_in_one_lookup_of_its_file \
-            render::only_a_missing_feedback_loop_can_drop_the_compiled_bare_variant \
-            --test-threads=1 --nocapture 2>&1 | tee /tmp/stages.log
-          grep 'test result: ok. 7 passed' /tmp/stages.log
-          test "$(grep -c 'two records, four stage references, 4 lookups' /tmp/stages.log)" -eq 2
+          python3 - <<'PY'
+          from pathlib import Path
+          for f, name in [('/tmp/before.hpp','Before'), ('guest/kext/src/RgfxDeferredAnswers.hpp','After')]:
+              code=Path(f).read_text().replace('RGFX_DEFERRED_ANSWERS_HPP_',name+'_H').replace('RgfxDeferredAnswers',name)
+              # Account for every loop iteration, including the first-hole search.
+              for bound in ('N', 'm_end'):
+                  code=code.replace('i < '+bound+';', 'i < '+bound+' && (++visits, true);')
+              assert code.count('++visits') == 7
+              code=code.replace('m_end && m_slots[m_end - 1].context == 0','m_end && (++visits, m_slots[m_end - 1].context == 0)')
+              code=code.replace('public:', 'public:\n    static inline uint64_t visits = 0;')
+              Path('/tmp/'+name+'.hpp').write_text(code)
+          PY
+          cat >/tmp/diff.cpp <<'EOF'
+          #include "Before.hpp"
+          #include "After.hpp"
+          #include <array>
+          #include <cassert>
+          #include <cstdio>
+          #include <random>
+          using A=Before<256,64,128>;
+          using B=After<256,64,128>;
+          A a;
+          B b;
+          uint64_t seq[256]{};
+          int reserve(unsigned c,uint64_t s,bool keyed=true) {
+            uint8_t key[32]={uint8_t(c),uint8_t(s)};
+            auto k=keyed ? key : nullptr;
+            int i=a.reserve(c,k);
+            assert(b.reserve(c,k)==i);
+            if(i>=0) {
+              seq[i]=s;
+              __atomic_store_n(a.seqnoOf(i),s,__ATOMIC_RELEASE);
+              __atomic_store_n(b.seqnoOf(i),s,__ATOMIC_RELEASE);
+            }
+            return i;
+          }
+          void answer(uint64_t s,int n,int status=RGFX_PIPELINE_OK) {
+            RgfxMsgHeader h{}; h.type=RGFX_EVT_PIPELINE_REFLECTION; h.size=n+sizeof(h); h.seqno=s;
+            uint8_t body[192]{};
+            memcpy(body+offsetof(RgfxPipelineReflection,status)-sizeof(h),&status,4);
+            std::array<uint8_t,32> ka{},kb{};
+            bool ra=false,rb=false;
+            bool found=a.answer(h,body,n,&ra,ka.data());
+            assert(b.answer(h,body,n,&rb,kb.data())==found);
+            assert(ra==rb && ka==kb);
+          }
+          unsigned take(unsigned c,unsigned cap) {
+            std::array<uint8_t,8192> x{},y{};
+            uint32_t p=0,q=0;
+            auto n=a.take(c,x.data(),cap,&p);
+            assert(b.take(c,y.data(),cap,&q)==n && p==q && x==y);
+            return p;
+          }
+          int main() {
+            for(int n : {1,16,32,64}) {
+              A::visits=B::visits=0;
+              for(int i=0;i<n;i++) assert(reserve(1,i+1,i%2)==i);
+              auto ax=A::visits,bx=B::visits;
+              for(int i=n;i>0;i--) answer(i,112);
+              auto ac=A::visits,bc=B::visits;
+              unsigned drained=0,k;
+              do {k=take(1,4096);drained+=k;} while(k);
+              assert(drained==unsigned(n));
+              printf("batch=%d reserve=%llu/%llu drain=%llu/%llu bytes=%zu/%zu\n",n,
+                  (unsigned long long)ax,(unsigned long long)bx,
+                  (unsigned long long)(A::visits-ac),(unsigned long long)(B::visits-bc),sizeof(a),sizeof(b));
+              assert(bx<ax && B::visits-bc<A::visits-ac);
+            }
+            for(unsigned i=0;i<256;i++) assert(reserve(1+i%4,i+1000)==int(i));
+            assert(reserve(5,2000)<0);
+            for(int i=255;i>=0;i--) answer(i+1000,112);
+            for(unsigned i=1;i<=4;i++) assert(take(i,8192)==64);
+            std::mt19937 g(194);
+            for(unsigned round=0;round<100000;round++) {
+              unsigned c=g()%9,slot=g()%256;
+              uint64_t s=seq[slot];
+              switch(g()%12) {
+                case 0:a.drop(c); b.drop(c);break;
+                case 1:a.cancel(slot); b.cancel(slot);break;
+                case 2:a.forget(s); b.forget(s);break;
+                case 3:case 4:take(c,g()%4100);break;
+                case 5:case 6:case 7:answer(s,g()%170,g()%2);break;
+                default:reserve(c,round+2048,g()%2);
+              }
+              assert(int(a.state(c,s))==int(b.state(c,s)));
+              assert(a.held(0)==b.held(0) && a.held(c)==b.held(c));
+            }
+            puts("PASS 100000 differential operations");
+          }
+          EOF
+          clang++ -std=c++17 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Icrates/reims-vgpu-graphics/include /tmp/diff.cpp -o /tmp/diff
+          /tmp/diff
