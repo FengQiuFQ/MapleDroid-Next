@@ -204,6 +204,10 @@ jobs:
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
 
+      - name: Network DNS publication tests
+        if: needs.plan.outputs.android == 'true'
+        run: python3 tests/host/test_network_dns.py
+
   build-ikernel:
     needs: plan
     if: needs.plan.outputs.guest == 'true' || needs.plan.outputs.host == 'true'
