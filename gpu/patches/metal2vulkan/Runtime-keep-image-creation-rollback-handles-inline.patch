@@ -45,10 +45,10 @@ index 593f368e831e572f8cbe77f0b1282ee072dafd2a..de58b051d07b645a9005c49c7825154b
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index a2b2bae8c237ac7d16da969037c21c6e438f0a99..636bd2e3a71e7b71e53116216a424befcfc268cf 100644
+index b9068cbffa73a8ae97d96f8ab9417ca899b5bedb..013561818a1e295eee9a9294608429e300194ddf 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -5898,7 +5898,9 @@ fn heap_place(
+@@ -5902,7 +5902,9 @@ fn heap_place(
  struct Made {
      image: Option<vk::Image>,
      backing: Option<Backing>,
@@ -59,7 +59,7 @@ index a2b2bae8c237ac7d16da969037c21c6e438f0a99..636bd2e3a71e7b71e53116216a424bef
  }
  
  impl Made {
-@@ -6071,7 +6073,7 @@ impl Made {
+@@ -6075,7 +6077,7 @@ impl Made {
                      plan.own_views(usage),
                  )
              }?;
@@ -68,7 +68,7 @@ index a2b2bae8c237ac7d16da969037c21c6e438f0a99..636bd2e3a71e7b71e53116216a424bef
              (Some(view), Some(StorageView::Sampled))
          } else {
              // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
-@@ -6099,15 +6101,12 @@ impl Made {
+@@ -6103,15 +6105,12 @@ impl Made {
          usage: vk::ImageUsageFlags,
      ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>), Error> {
          let own = plan.own_views(usage);
@@ -87,7 +87,7 @@ index a2b2bae8c237ac7d16da969037c21c6e438f0a99..636bd2e3a71e7b71e53116216a424bef
              Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
                  view(shape.view_type, (plan.format, own), components, aspect)?,
              ),
-@@ -6115,7 +6114,7 @@ impl Made {
+@@ -6119,7 +6118,7 @@ impl Made {
          };
          // A texture written through its storage alias has no storage view here: its alias's views
          // are the run of level elements a slot reads (`TextureObject::hold_levels`).
@@ -96,7 +96,7 @@ index a2b2bae8c237ac7d16da969037c21c6e438f0a99..636bd2e3a71e7b71e53116216a424bef
              Some(format) => Some(view(
                  storage_view_type(shape.view_type),
                  format,
-@@ -6124,7 +6123,7 @@ impl Made {
+@@ -6128,7 +6127,7 @@ impl Made {
              )?),
              None => None,
          };
@@ -105,7 +105,7 @@ index a2b2bae8c237ac7d16da969037c21c6e438f0a99..636bd2e3a71e7b71e53116216a424bef
      }
  
      /// Destroys what was made, the allocation's gauge falling with it.
-@@ -6136,7 +6135,7 @@ impl Made {
+@@ -6140,7 +6139,7 @@ impl Made {
          let device = &core.device;
          // SAFETY: the caller's contract.
          unsafe {
