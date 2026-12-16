@@ -31,74 +31,41 @@ void idroid::fatal(const char*, ...) { std::abort(); }
 uint32_t idroid::g_log_mask;
 void idroid::logf(const char*, ...) {}
 
-static void check_main_literals() {
-  const uint32_t page = sysconf(_SC_PAGESIZE), len = 3 * page;
-  int fd = static_cast<int>(syscall(SYS_memfd_create, "literal-pages", 1));
-  if (fd < 0 || ftruncate(fd, len)) std::abort();
-  auto* p = static_cast<uint8_t*>(mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
+// Compare the fused scan with the old two walks. Keep the last word at
+// a guard page so an SVC without a successor cannot read past the segment.
+static void check_dyld_scan() {
+  using namespace idroid::loader;
+  const size_t page = sysconf(_SC_PAGESIZE), len = 2 * page;
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "dyld-scan", 1));
+  if (fd < 0 || ftruncate(fd, len + page)) std::abort();
+  auto* w = static_cast<uint32_t*>(mmap(nullptr, len + page, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
   close(fd);
-  if (p == MAP_FAILED) std::abort();
-  const auto addr = reinterpret_cast<uint64_t>(p);
-  constexpr uint64_t base = 0x100000000ull;
-  uint8_t seg[72 + 3 * 80]{};
-  auto put = [](uint8_t* dst, auto value) { memcpy(dst, &value, sizeof value); };
-  memcpy(seg + 8, "__TEXT", 6);
-  put(seg + 24, base);
-  put(seg + 32, uint64_t{len});
-  put(seg + 48, uint64_t{len});
-  put(seg + 64, 3u);
-  auto section = [&](uint32_t i, uint32_t off, uint64_t size, uint32_t flags) {
-    auto* s = seg + 72 + i * 80;
-    memcpy(s + 16, seg + 8, 16);
-    put(s + 32, base + off);
-    put(s + 40, size);
-    put(s + 48, off);
-    put(s + 64, flags);
-  };
-  section(0, page - 4, 4, 0x80000000);
-  section(2, 2 * page, 4, 0x400);
-  auto run = [&](uint32_t bytes) {
-    idroid::loader::rewrite_main_text(addr, len, seg, bytes, 32 + sizeof seg);
-  };
-  auto word = [&](uint32_t off) { return idroid::loader::rd<uint32_t>(p + off); };
-  // A full scan would fault. Rewrites and instruction-cache maintenance must
-  // reach the words on both sides without accessing the file page between.
-  if (mprotect(p + page, page, PROT_NONE)) std::abort();
-  for (unsigned type : {2u, 3u, 4u, 14u}) {
-    section(1, page, page, type);
-    put(p + page - 4, 0xd53bd061u);
-    put(p + 2 * page, 0xd53bd042u);
-    run(sizeof seg);
-    assert(word(page - 4) == 0xaa1203e1u && word(2 * page) == 0xaa1f03e2u);
+  if (w == MAP_FAILED || mprotect(w + len / 4, page, PROT_NONE)) std::abort();
+  const auto addr = reinterpret_cast<uint64_t>(w);
+  constexpr uint32_t words[] = {
+      kSvcInsn, 0xd65f03c0, kSvcInsn, 0xd65f0fff, kSvcInsn, 0xd65f0bff,
+      kSvcInsn, 0x54000003, kSvcInsn, 0x54000002, kSvcInsn, 0xd53bd063,
+      kSvcInsn, 0xd53bd042, kSvcInsn, kSvcInsn, 0xd65f03c0, kSvcInsn};
+  for (size_t i = 0; i < len / 4; ++i) w[i] = words[i % (sizeof words / 4)];
+  w[page / 4 - 1] = kSvcInsn;
+  w[page / 4] = 0xd65f03c0;
+  w[len / 4 - 1] = kSvcInsn;
+  std::vector<uint32_t> expected(w, w + len / 4);
+  for (auto& x : expected) {
+    if ((x & 0xffffffe0u) == 0xd53bd060u) x = 0xaa1203e0u | (x & 31);
+    else if ((x & kMrsTpidrMask) == kMrsTpidrEl0) x = kMovFromXzr | (x & 31);
   }
-  if (mprotect(p + page, page, PROT_READ | PROT_WRITE)) std::abort();
-  constexpr uint32_t literal = 0xd53bd063u;
-  section(1, page + 1, page - 2, 2);
-  put(p + page + 4, literal);
-  run(sizeof seg);
-  assert(word(page + 4) == literal);
-  auto full = [&](uint32_t bytes) {
-    put(p + page + 4, literal);
-    run(bytes);
-    assert(word(page + 4) == 0xaa1203e3u);
-  };
-  full(sizeof seg - 1);
-  section(1, page, page, 0x402);  // instructions take precedence
-  full(sizeof seg);
-  section(1, page, page + 1, 2);  // overlap the next section
-  full(sizeof seg);
-  section(1, page, page - 4, 2);
-  put(seg + 72 + 80 + 48, page + 4);
-  full(sizeof seg);
-  section(1, page, page, 2);
-  section(0, page - 4, 4, 0);
-  section(2, 2 * page, 4, 0);
-  full(sizeof seg);  // no designated instructions
-  section(0, page - 4, 4, 0x80000000);
-  section(1, page, UINT64_MAX, 2);
-  full(sizeof seg);
-  munmap(p, len);
-  printf("main text skipped %u protected file bytes for 4 literal types, fallback ok\n", page);
+  std::vector<uint64_t> old, sites;
+  for (size_t i = 0; i + 1 < expected.size(); ++i)
+    if (expected[i] == kSvcInsn && is_safe_svc_next(expected[i + 1])) old.push_back(addr + i * 4);
+  rewrite_text<true>(addr, len, &sites);
+  assert(!old.empty() && sites == old && !memcmp(w, expected.data(), len));
+  // No section metadata can suppress a substitution on either path.
+  memcpy(w, words, sizeof words);
+  rewrite_tpidrro(addr, sizeof words);
+  assert(!memcmp(w, expected.data(), sizeof words));
+  printf("dyld scan: %zu file bytes, %zu sites match two passes, guard ok\n", len, sites.size());
+  munmap(w, len + page);
 }
 
 static void check_cache_writes() {
@@ -150,7 +117,7 @@ static void check_reset() {
 int main() {
   using namespace idroid::loader;
   check_cache_writes();
-  check_main_literals();
+  check_dyld_scan();
   auto register_paths = [] {
     for (uint64_t i = 0; i < 16; ++i) register_file(1, i, "/inherited/path");
   };

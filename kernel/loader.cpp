@@ -735,18 +735,28 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+// Standalone dyld also needs the SVC locations. Collect them during the
+// mandatory pass over every executable word, before the image can run.
+template <bool collect_svc>
+static void rewrite_text(uint64_t addr, uint64_t len, std::vector<uint64_t>* sites) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
+  bool after_svc = false;
   for (uint64_t i = 0; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
+    uint32_t word = w[i];
+    if ((word & 0xFFFFFFE0u) == 0xD53BD060u) {
+      w[i] = word = 0xAA1203E0u | (word & 31);
       ++hits;
-    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
-      w[i] = kMovFromXzr | (w[i] & 31);
+    } else if ((word & kMrsTpidrMask) == kMrsTpidrEl0) {
+      w[i] = word = kMovFromXzr | (word & 31);
       ++hits;
+    }
+    if constexpr (collect_svc) {
+      // Test the rewritten successor, just as the separate pass did.
+      if (after_svc && is_safe_svc_next(word)) sites->push_back(addr + (i - 1) * 4);
+      after_svc = word == kSvcInsn;
     }
   }
   if (hits) {
@@ -755,42 +765,8 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
-// The main image's executable __TEXT also maps strings and numeric literals.
-// Leave complete words of those sections demand-paged. Use the load commands
-// already read for mapping, and keep the full scan for ambiguous layouts.
-static void rewrite_main_text(uint64_t addr, uint64_t len, const uint8_t* seg,
-                              uint32_t cmdsize, uint64_t header_end) {
-  const uint32_t count = rd<uint32_t>(seg + 64);
-  const uint64_t base = rd<uint64_t>(seg + 24);
-  constexpr uint32_t instructions = 0x80000400u;  // PURE or SOME_INSTRUCTIONS
-  bool have_code = false;
-  uint64_t prev = header_end;
-  if (72 + 80ull * count != cmdsize || len > rd<uint64_t>(seg + 32))
-    return rewrite_tpidrro(addr, len);
-  for (uint32_t i = 0; i < count; ++i) {
-    const auto* s = seg + 72 + 80ull * i;
-    const uint64_t off = rd<uint32_t>(s + 48), size = rd<uint64_t>(s + 40);
-    if (off < prev || off > len || size > len - off || memcmp(s + 16, seg + 8, 16) ||
-        rd<uint64_t>(s + 32) < base || rd<uint64_t>(s + 32) - base != off)
-      return rewrite_tpidrro(addr, len);
-    prev = off + size;
-    if (size && (rd<uint32_t>(s + 64) & instructions)) have_code = true;
-  }
-  if (!have_code) return rewrite_tpidrro(addr, len);
-
-  uint64_t cursor = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    const auto* s = seg + 72 + 80ull * i;
-    const uint32_t flags = rd<uint32_t>(s + 64), type = flags & 0xff;
-    // Mach-O S_CSTRING_LITERALS and S_{4,8,16}BYTE_LITERALS.
-    if ((flags & instructions) || (type != 2 && type != 3 && type != 4 && type != 0xe)) continue;
-    const uint64_t off = rd<uint32_t>(s + 48);
-    const uint64_t lo = (off + 3) & ~3ull, hi = (off + rd<uint64_t>(s + 40)) & ~3ull;
-    if (lo >= hi) continue;
-    if (cursor < lo) rewrite_tpidrro(addr + cursor, lo - cursor);
-    cursor = hi;
-  }
-  if (cursor < len) rewrite_tpidrro(addr + cursor, len - cursor);
+void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+  rewrite_text<false>(addr, len, nullptr);
 }
 
 // Look only in mapped dyld data segments. An absent or inconsistent section
@@ -958,8 +934,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            if (filetype == 2 && !fileoff && initprot == 5 && !strcmp(name, "__TEXT"))
-              rewrite_main_text(vmaddr, filesize, c, size, uint64_t{macho::kHeaderSize} + sizeofcmds);
+            std::vector<uint64_t> sites;
+            if (filetype == 7 && dyld_tramp)
+              rewrite_text<true>(vmaddr, filesize, &sites);
             else
               rewrite_tpidrro(vmaddr, filesize);
             // write_code restores permissions a whole guest page at a time.
@@ -968,12 +945,6 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
-              std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
-              }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
                   emit_svc_trampoline(dyld_tramp, vm::kPage, sites)) {
