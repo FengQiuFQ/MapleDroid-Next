@@ -473,6 +473,79 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 
 // A root gets its cache's patches of this version once, a phone's where its cache is (the OS
 // cryptex) and a watch's too; a root that has no cache yet is left alone.
+// A cache version bump must not strand network setup on a reused root.
+// The synthetic cache path is a directory until the retry, even under root.
+func TestAppLibraryUpgradeKeepsMediaServices(t *testing.T) {
+	for _, version := range []string{"phone-6\n", phoneCachePatchVersion} {
+		t.Run(strings.TrimSpace(version), func(t *testing.T) {
+			root := t.TempDir()
+			writeJobProduct(t, root, "iPhone OS")
+			live := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			prefs := filepath.Join(root, scPrefsRelPath)
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			main := filepath.Join(root, iosCacheDir, "dyld_shared_cache_arm64e")
+			for _, dir := range []string{filepath.Dir(live), filepath.Dir(prefs), filepath.Dir(stamp), main} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writePlist(prefs, map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}}); err != nil {
+				t.Fatal(err)
+			}
+			jobs := map[string]any{}
+			for _, label := range []string{"com.apple.appstored", "com.apple.jetpackassetd", "com.apple.itunesstored", "com.apple.itunescloudd", "com.apple.spotlight.IndexAgent"} {
+				jobs[label] = map[string]any{"Label": label, "MachServices": map[string]any{"test." + label: true}}
+			}
+			if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
+				t.Fatal(err)
+			}
+			if err := pruneLaunchdCache(root); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stamp, []byte(version), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run := func() error { return jobCmd([]string{"-root", root}) }
+			err := run()
+			if version == phoneCachePatchVersion {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), filepath.Base(main)) {
+				t.Fatalf("missing cache error: %v", err)
+			}
+			if b, err := os.ReadFile(stamp); err != nil || string(b) != version {
+				t.Fatalf("unexpected stamp %q: %v", b, err)
+			}
+			services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
+			if services[wifiServiceID] == nil {
+				t.Error("cache refresh stranded en0 registration")
+			}
+			if err := os.Remove(main); err != nil {
+				t.Fatal(err)
+			}
+			// A non-cache fixture tests the stamp and service lifecycle only.
+			if err := os.WriteFile(main, make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
+					t.Fatalf("cache retry stamp %q: %v", b, err)
+				}
+				active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+				for key, want := range jobs {
+					if !reflect.DeepEqual(active[key], want) {
+						t.Errorf("changed on-demand service %s", key)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	mk := func(product string, cache bool) string {
 		root := t.TempDir()
