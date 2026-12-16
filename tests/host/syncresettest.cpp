@@ -18,6 +18,32 @@ void idroid::memobj::reset_lock_after_fork() { ++fork_resets; }
 
 using namespace idroid::trap;
 
+// Record the bytes the loader would dirty, independent of the host page size.
+static std::vector<std::pair<uint64_t, size_t>> writes;
+bool idroid::vm::write_code(uint64_t addr, const void* bytes, size_t n) {
+  writes.emplace_back(addr, n);
+  memcpy(reinterpret_cast<void*>(addr), bytes, n);
+  return true;
+}
+void idroid::fatal(const char*, ...) { std::abort(); }
+
+static void check_cache_writes() {
+  constexpr size_t page = idroid::vm::kPage;
+  alignas(page) static uint8_t data[2 * page];
+  static uint8_t expected[sizeof data];
+  memset(data, 0x5a, sizeof data);
+  memcpy(expected, data, sizeof data);
+  const auto base = reinterpret_cast<uint64_t>(data);
+  std::vector<std::pair<uint64_t, uint32_t>> patches{
+      {base + page, 3}, {base + page - 4, 2}, {base + page - 16, 1}};
+  for (auto [addr, word] : patches) memcpy(expected + (addr - base), &word, sizeof word);
+  idroid::loader::patch_pages_words(patches);
+  assert(!memcmp(data, expected, sizeof data));
+  assert(writes.size() == 2);
+  assert(writes[0].first == base + page - 16 && writes[0].second == 16);
+  assert(writes[1].first == base + page && writes[1].second == 4);
+}
+
 // A store of the same value still makes a private copy after fork. Protect
 // only pages wholly inside tables that need no writes; leave adjacent globals alone.
 static void protect_tables(int prot) {
@@ -45,6 +71,7 @@ static void check_reset() {
 
 int main() {
   using namespace idroid::loader;
+  check_cache_writes();
   auto register_paths = [] {
     for (uint64_t i = 0; i < 16; ++i) register_file(1, i, "/inherited/path");
   };
