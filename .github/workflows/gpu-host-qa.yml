@@ -6,7 +6,9 @@ name: GPU Host source QA
 on:
   pull_request:
     paths: ['gpu/host/**', 'gpu/perf/**', 'tests/host/framehinttest.cpp',
-            'tests/host/surfaceflowtest.cpp', '.github/workflows/gpu-host-qa.yml']
+            'tests/host/surfaceflowtest.cpp', 'tests/host/queuewaiterstest.cpp',
+            'tests/host/surfacewritestest.cpp', 'tests/host/queueownerstest.cpp',
+            '.github/workflows/gpu-host-qa.yml']
   workflow_dispatch:
 
 permissions:

@@ -2,6 +2,7 @@
 // Run with --bench for three ABBA rounds of 100,000 operations per batch.
 // Active means a client holds a queue, even if the queue is idle.
 #include "../../gpu/host/queue_owners.hpp"
+#include "../../gpu/host/queue_waiters.hpp"
 #include "../../gpu/host/surface_writes.hpp"
 
 #include <cassert>
@@ -153,6 +154,20 @@ void surface_reconnect() {
     idroid::SurfaceWrites::List writes;
   } block;
   idroid::SurfaceWrites index;
+  idroid::QueueWaiters waiting;
+  std::mutex mutex;
+  std::atomic<bool> closed{false};
+  auto read = [&](const idroid::SurfaceWrites::List& writes) {
+    idroid::SurfaceWrites::Targets targets;
+    for (auto write : writes) targets.add(write);
+    std::unique_lock<std::mutex> lock(mutex);
+    return waiting.wait_for_read(lock, 3, closed, [&] {
+      return targets.pending([&](uint64_t watch, uint64_t seq) {
+        return s.owners.still_runs(watch >> 40, watch, seq);
+      });
+    }, [] { return false; });
+  };
+  using Read = idroid::QueueWaiters::Read;
   assert(!index.report(block, old.id, 0, a, 4));
   assert(!index.report(block, next.id, 32, b, 4));
   assert(!index.report(block, old.id, 32, 0, 4));
@@ -164,6 +179,7 @@ void surface_reconnect() {
   assert(index.report(block, old.id, 32, a, 4));
   const auto snapshot = block.writes;
   assert(s.owners.still_runs(7, a, 4));
+  assert(read(snapshot) == Read::Timeout);  // a genuine unfinished writer still blocks
   old.queues.clear();
   s.owners.removed(old);
   if (!s.owners.add(next, Queue{{wire}, 0, b})) std::abort();
@@ -175,9 +191,15 @@ void surface_reconnect() {
   index.downloaded(block.writes, snapshot);
   index.retire(a, 4);
   assert(block.writes.size() == 1 && block.writes[0].first == b);
+  assert(block.written && read(snapshot) == Read::Ready);
+  // The old queue's disappearance cannot authorize the replacement's write.
+  assert(read(block.writes) == Read::Timeout);
   assert(s.owners.still_runs(7, b, 4));
   next.queues.front().completed = 4;
   assert(!s.owners.still_runs(7, b, 4));
+  assert(read(block.writes) == Read::Ready);  // a fresh import can retry after progress
+  closed = true;
+  assert(read(block.writes) == Read::Closed);
   index.retire(b, 4);
   assert(block.writes.empty());
 }
