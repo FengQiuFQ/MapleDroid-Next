@@ -28,7 +28,7 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  3 files changed, 49 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 243b2a44dfeba35e909caa4a251bdee8e622f17a..ecd34098f4f7ee471f0371c64d0e379778200509 100644
+index fa3e2437f468cb9686892660999558b603c6d713..717a0410c13c201b94aa6e75b46b57603a67dac6 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1283,10 +1283,17 @@ impl Pass {
