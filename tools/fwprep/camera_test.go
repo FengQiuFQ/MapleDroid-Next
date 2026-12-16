@@ -13,6 +13,31 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestPanoramaPreferencePreservesOtherKeys(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const file = "com.apple.act.plist"
+	path := filepath.Join(dir, file)
+	if err := writePlist(path, map[string]any{"other": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCameraPreference(root, file, "robustPano.enable", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prefs map[string]any
+	if _, err := plist.Unmarshal(raw, &prefs); err != nil || len(prefs) != 2 ||
+		prefs["other"] != true || prefs["robustPano.enable"] != false {
+		t.Fatalf("panorama preference merge = %v, error %v", prefs, err)
+	}
+}
+
 func TestCameraInstallAndUpgrade(t *testing.T) {
 	root := t.TempDir()
 	profilePath := filepath.Join(root, cameraProfile)
