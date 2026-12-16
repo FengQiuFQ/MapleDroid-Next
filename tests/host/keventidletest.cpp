@@ -7,6 +7,8 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <cerrno>
 #include <unistd.h>
 
 #include <atomic>
@@ -30,8 +32,13 @@ namespace idroid {
 
 ThreadHost* current_thread() { return nullptr; }
 
+static std::atomic<int> created_helpers{0};
+static std::atomic<bool> fail_helpers{false};
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
-  return pthread_create(t, attr, main, arg);
+  if (fail_helpers.load()) return EAGAIN;
+  int error = pthread_create(t, attr, main, arg);
+  if (!error) ++created_helpers;
+  return error;
 }
 
 namespace ipc {
@@ -45,14 +52,16 @@ void clear_ready_hook(uint32_t, uint64_t) {}
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
 static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
-int32_t self_pid() { return 100; }
+static int32_t test_pid = 100;
+int32_t self_pid() { return test_pid; }
 std::atomic<uint32_t>* events_word() { return &g_proc_events; }
 void post_signal(int32_t, int) {}
-uint32_t signal_posts(int32_t, int) { return 0; }
+static std::atomic<uint32_t> test_signals{0};
+uint32_t signal_posts(int32_t, int) { return test_signals.load(); }
 void set_signal_watched(bool) {}
-uint32_t watch_signal(int32_t) { return 0; }
+uint32_t watch_signal(int32_t) { return test_signals.load(); }
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
-  if (pid != 101) return false;
+  if (pid < 101 || pid > 118) return false;
   *execs = g_execs.load();
   *forks = 0;
   *exited = false;
@@ -157,7 +166,88 @@ struct DarwinTimespec {
 
 }  // namespace
 
-int main() {
+// Isolate helper counts and reset controls from the older idle/wakeup checks.
+// Failure keeps subscriptions registered; retry is tested across 18 PROC watches,
+// without relying on or changing worker receipt capacity.
+void lazy_watcher(bool init, bool signal = false) {
+  using namespace idroid;
+  pid_t child = fork();
+  if (!child) {
+    alarm(12);
+    proc::test_pid = init ? 1 : 100;
+    auto queue = kevent::kqueue_create();
+    if (queue.err || created_helpers.load() != (init ? 3 : 2)) _exit(1);
+    if (init) _exit(0);
+    if (signal) {
+      trap::Ctx ctx{};
+      Kevent64 watch{12, -6, 1, 0, 0, 0, {}}, event{};
+      uint64_t args[8] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1, 0, 0, 0, 0, 0, 0};
+      auto added = kevent::kevent(ctx, 369, args);
+      ++proc::test_signals;
+      ++proc::g_proc_events;
+      shm::wake_all(&proc::g_proc_events);
+      DarwinTimespec timeout{2, 0};
+      args[2] = 0;
+      args[3] = reinterpret_cast<uint64_t>(&event);
+      args[4] = 1;
+      args[6] = reinterpret_cast<uint64_t>(&timeout);
+      auto delivered = kevent::kevent(ctx, 369, args);
+      _exit(!added.err && !delivered.err && delivered.v0 == 1 && event.ident == 12 &&
+            event.filter == -6 && event.data == 1 && created_helpers.load() == 3 ? 0 : 8);
+    }
+    // A real fork discards inherited helper state and preserves the newer mmap
+    // table reset. The guest pid double intentionally remains unchanged.
+    pid_t reset_child = fork();
+    if (!reset_child) {
+      created_helpers.store(0);
+      kevent::reset_after_fork();
+      auto q = kevent::kqueue_create();
+      _exit(!q.err && created_helpers.load() == 2 ? 0 : 2);
+    }
+    int status;
+    if (waitpid(reset_child, &status, 0) != reset_child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(3);
+    fail_helpers.store(true);
+    trap::Ctx ctx{};
+    Kevent64 watch[18]{};
+    for (unsigned i = 0; i < 18; ++i)
+      watch[i] = {101 + i, -5, 1, 0x20000000, 0, 0, {}}; // PROC / NOTE_EXEC
+    uint64_t args[8] = {queue.v0, reinterpret_cast<uint64_t>(watch), 18, 0, 0, 0, 0, 0};
+    auto added = kevent::kevent(ctx, 369, args);
+    if (added.err || created_helpers.load() != 2) _exit(4);
+    proc::g_execs.fetch_add(1);
+    fail_helpers.store(false);
+    kevent::wake_timers();
+    Kevent64 event{};
+    DarwinTimespec timeout{2, 0};
+    args[2] = 0;
+    args[3] = reinterpret_cast<uint64_t>(&event);
+    args[4] = 1;
+    args[6] = reinterpret_cast<uint64_t>(&timeout);
+    uint32_t seen = 0;
+    for (unsigned i = 0; i < 18; ++i) {
+      auto r = kevent::kevent(ctx, 369, args);
+      if (r.err || r.v0 != 1 || event.ident < 101 || event.ident > 118 ||
+          !(event.fflags & 0x20000000)) _exit(5);
+      seen |= 1u << (event.ident - 101);
+    }
+    if (seen != (1u << 18) - 1 || created_helpers.load() != 3) _exit(6);
+    // Same-process reset retains the already-live timer and process watcher.
+    sleep_ms(50);
+    kevent::reset_after_fork();
+    auto after = kevent::kqueue_create();
+    _exit(!after.err && created_helpers.load() == 4 ? 0 : 7);
+  }
+  int status = 0;
+  bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+  check(ok, init ? "PID 1 retains its pressure watcher" : signal ? "first signal demand starts its watcher" :
+                  "leaf omits watcher; real fork, failed-start retry and exec retention work");
+}
+
+int main(int argc, char** argv) {
+  lazy_watcher(false);
+  lazy_watcher(true);
+  lazy_watcher(false, true);
+  if (argc == 2 && !strcmp(argv[1], "--lazy-only")) return failures ? 1 : 0;
   using namespace idroid;
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();
