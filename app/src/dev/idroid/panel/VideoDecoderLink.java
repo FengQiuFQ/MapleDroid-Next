@@ -151,6 +151,10 @@ final class VideoDecoderLink implements Closeable {
         try {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000); // LocalSocket sets both SO_RCVTIMEO and SO_SNDTIMEO
+            try {
+                socket.setSendBufferSize(4 * 1024 * 1024);
+                socket.setReceiveBufferSize(512 * 1024);
+            } catch (IOException ignored) {}
             // connect() alone cannot distinguish a busy listener. Only an admitted
             // client should take over from the guest's existing decoder factory.
             int mask = capabilities();
@@ -206,12 +210,18 @@ final class VideoDecoderLink implements Closeable {
                 if (!caps.isFormatSupported(format)) continue;
                 int required = tenBit ? CodecCapabilities.COLOR_FormatYUVP010 :
                         CodecCapabilities.COLOR_FormatYUV420Flexible;
-                boolean readable = false;
-                for (int color : caps.colorFormats)
+                boolean readable = false, semiPlanar = false;
+                for (int color : caps.colorFormats) {
                     if (color == required) readable = true;
+                    if (color == CodecCapabilities.COLOR_FormatYUV420SemiPlanar) semiPlanar = true;
+                }
                 if (!readable) continue;
                 if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                if (!tenBit && semiPlanar && format.containsKey(MediaFormat.KEY_WIDTH)) {
+                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+                    if (!caps.isFormatSupported(format)) format.setInteger(MediaFormat.KEY_COLOR_FORMAT, required);
+                }
                 return info.getName();
             }
         }
@@ -225,9 +235,33 @@ final class VideoDecoderLink implements Closeable {
         throw new IOException("No compatible hardware decoder");
     }
 
+    private static boolean isSemiPlanar(MediaFormat format) {
+        return format.containsKey(MediaFormat.KEY_COLOR_FORMAT)
+                && format.getInteger(MediaFormat.KEY_COLOR_FORMAT) == CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
+    }
+
+    private static boolean reclaimed(RuntimeException e) {
+        return e instanceof MediaCodec.CodecException && ((MediaCodec.CodecException) e)
+                .getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED;
+    }
+
+    static boolean startDecoder(MediaCodec codec, MediaFormat format) {
+        try {
+            return startWithFormat(codec, format);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            // An advertised preference can fail at configure/start. Retry the
+            // original flexible format, including AVC decode order if supported.
+            if (!isSemiPlanar(format) || reclaimed(e)) throw e;
+            Log.w(TAG, "Retrying decoder with flexible YUV output", e);
+            codec.reset();
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
+            return startWithFormat(codec, format);
+        }
+    }
+
     // The guest knows the presentation times. A player can wait for each
     // picture before it submits the next sample, even with B frames.
-    static boolean startDecoder(MediaCodec codec, MediaFormat format) {
+    private static boolean startWithFormat(MediaCodec codec, MediaFormat format) {
         if (Build.VERSION.SDK_INT >= 31
                 && MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME))) {
             String order = "vendor.qti-ext-dec-picture-order.enable";
@@ -246,8 +280,7 @@ final class VideoDecoderLink implements Closeable {
                     codec.start();
                     return true;
                 } catch (IllegalArgumentException | IllegalStateException e) {
-                    if (e instanceof MediaCodec.CodecException && ((MediaCodec.CodecException) e)
-                            .getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED) throw e;
+                    if (isSemiPlanar(format) || reclaimed(e)) throw e;
                     Log.w(TAG, "AVC decode order unavailable, retrying the default configuration", e);
                     codec.reset();
                 }
@@ -266,7 +299,7 @@ final class VideoDecoderLink implements Closeable {
         private CameraYuv packer;
         private byte[] pixels;
         private long delivered;
-        private boolean outputEos, fullRange;
+        private boolean outputEos, fullRange, semiPlanar;
 
         void run(LocalSocket socket) throws IOException, ErrnoException {
             stream = new AvcProtocol(new DataInputStream(socket.getInputStream()));
@@ -290,6 +323,7 @@ final class VideoDecoderLink implements Closeable {
             codec = decoder(format, mime, stream.tenBit);
             try {
                 decodeOrder = startDecoder(codec, format);
+                semiPlanar = !stream.tenBit && isSemiPlanar(format);
                 if (!stream.tenBit) packer = new CameraYuv(stream.width, stream.height, 0);
                 pixels = new byte[stream.width * stream.height * 3 / (stream.tenBit ? 1 : 2)];
                 Log.i(TAG, name + " decoder=" + codec.getName());
@@ -353,6 +387,8 @@ final class VideoDecoderLink implements Closeable {
                 MediaFormat format = codec.getOutputFormat();
                 fullRange = format.containsKey(MediaFormat.KEY_COLOR_RANGE)
                         && format.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL;
+                if (!stream.tenBit && format.containsKey(MediaFormat.KEY_COLOR_FORMAT))
+                    semiPlanar = isSemiPlanar(format);
                 return true;
             }
             if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER;
@@ -392,6 +428,13 @@ final class VideoDecoderLink implements Closeable {
                 if (p[0].getPixelStride() != 2 || p[1].getPixelStride() != 4 || p[2].getPixelStride() != 4)
                     throw new IOException("Bad P010 pixel strides");
                 stream.packP010(pixels, y, p[0].getRowStride(), u, p[1].getRowStride(), v, p[2].getRowStride());
+                return;
+            }
+            if (semiPlanar && p[0].getPixelStride() == 1
+                    && CameraYuv.isInterleavedNv12(u, p[1].getRowStride(), p[1].getPixelStride(),
+                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height)) {
+                packer.copyNv12Direct(pixels, 0, y, p[0].getRowStride(),
+                        u, p[1].getRowStride(), v, p[2].getRowStride());
                 return;
             }
             packer.copy(pixels, 0, y, p[0].getRowStride(), p[0].getPixelStride(),
