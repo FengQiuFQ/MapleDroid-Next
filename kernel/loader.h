@@ -42,6 +42,10 @@ struct Image {
   uint64_t all_image_info_addr = 0;  // slid __DATA/__DATA_DIRTY,__all_image_info (dyld)
   uint64_t all_image_info_size = 0;
   uint64_t dev = 0, ino = 0;
+  uint64_t host_dev = 0, slice_offset = 0, slice_size = 0;  // host file and slice actually mapped
+  int64_t size = 0, ctime_sec = 0, ctime_nsec = 0;
+  bool has_entitlements_hash = false;
+  uint8_t entitlements_hash[32] = {};  // sampled before mapping on request
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
@@ -49,7 +53,7 @@ int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
-int map_executable(const char* guest_path, Image* out);
+int map_executable(const char* guest_path, Image* out, bool record_identity = false);
 
 // Allocates the main thread's stack and writes KernelArgs:
 //   [mh] [argc] argv... 0 envp... 0 apple... 0

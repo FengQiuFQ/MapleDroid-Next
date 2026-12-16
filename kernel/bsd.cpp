@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "bili_snapshot.h"
 #include "bluetooth.h"
 #include "avc.h"
 #include "bsd_aio.h"
@@ -95,6 +96,10 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
+  if (panel::bili_snapshot_file(fd)) {
+    strcpy(out, panel::kBiliPath);
+    return true;
+  }
   char proc[64], host[path::kMax];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
@@ -311,6 +316,12 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
+  if (panel::bili_snapshot_path(host_path)) {
+    if ((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_TRUNC | O_APPEND | O_CREAT)))
+      return Sys::fail(d::EROFS_);
+    // The guest name identifies the sealed file itself, not a guest symlink.
+    return host(open(panel::bili_host, O_RDONLY | (lflags & O_CLOEXEC)));
+  }
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
@@ -475,7 +486,8 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
     st = *pre_st;
     r = 0;
   } else {
-    r = follow ? stat(host_path, &st) : lstat(host_path, &st);
+    r = (follow || panel::bili_snapshot_path(host_path))
+            ? stat(host_path, &st) : lstat(host_path, &st);
   }
   bool raw;
   uint32_t rdev;
@@ -1762,6 +1774,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int e = n == B_readlink ? path::resolve(gstr(a[0]), false, hp)
                               : at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
       if (e) return Sys::fail(e);
+      if (panel::bili_snapshot_path(hp)) return Sys::fail(d::EINVAL_);
       return n == B_readlink ? host(readlink(hp, gp<char>(a[1]), a[2]))
                              : host(readlink(hp, gp<char>(a[2]), a[3]));
     }

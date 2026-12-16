@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bili_client.h"
 #include "bluetooth.h"
 #include "bsd_aio.h"
 #include "fileport.h"
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -188,6 +190,7 @@ bool may_fork() {
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
+const char* g_bili_profile = nullptr;
 
 // At exec: holds the executable at guest path `gpath` open and records which file it is,
 // for csops to read its signature from that file for as long as the process runs.
@@ -339,8 +342,12 @@ char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra
   size_t n = 0;
   while (v && v[n]) ++n;
   char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
-  for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
-  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
+  size_t used = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (extra && panel::bili_inherited(v[i])) continue;  // only envp, never argv
+    r[used++] = strdup(reinterpret_cast<const char*>(v[i]));
+  }
+  for (int i = 0; i < nextra; ++i) r[used++] = strdup(extra[i]);
   return r;
 }
 
@@ -385,6 +392,7 @@ void* shared_slot(const char* name, size_t size) {
 }
 
 void init_first(int32_t pid) {
+  g_bili_profile = getenv("IDROID_PANEL_BILI_PROFILE");
   g = shm::make<Table>();
   g->proc_hi = 1;
   g->next_pid = pid + 1;
@@ -458,7 +466,8 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
-  if (int e = loader::map_executable(path_buf, &exe)) {
+  const bool video = g_bili_profile && identity::phone() && std::string_view(path_buf).ends_with(".app/bili-universal");
+  if (int e = loader::map_executable(path_buf, &exe, video)) {
     logf("ikernel: cannot load %s: errno %d", path_buf, e);
     on_exit(127 << 8);
     _exit(127);
@@ -492,8 +501,17 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   th->stopped = 0;
   guest_signals_on_exec(th);
 
-  uint64_t lo, hi;
-  uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
+  uint64_t lo, hi, sp;
+  {
+    // Only after mapping do we know which file and slice will actually run.
+    // Filter the full snapshot, including entries inherited across another exec.
+    std::vector<const char*> filtered;
+    const char* const* active = envp;
+    if (g_bili_profile)
+      active = panel::bili_profile(g_bili_profile, path::root(), path_buf, envp, identity::phone(),
+                                   g_image_fd, exe, filtered);
+    sp = loader::build_stack(exe, path_buf, argc, argv, active, &lo, &hi, th->thread_port);
+  }
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
 
@@ -1969,7 +1987,7 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
   return true;
 }
 
-bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; }
+bool is_image_fd(int fd) { return fd >= 0 && (fd == g_image_fd || fd == panel::bili_fd); }
 
 bool update_dyld_info(uint64_t addr, uint64_t size) {
   shm::Hold h(g->lock);
