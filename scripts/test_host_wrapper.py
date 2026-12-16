@@ -21,6 +21,7 @@ EXPECTED_HOST_ORDER = [
     "fdtest",
     "waittest",
     "socktest",
+    "storefetchtest",
     "stattest",
     "xattrtest",
     "bundletest",
