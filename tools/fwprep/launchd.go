@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/blacktop/go-plist"
@@ -17,12 +18,12 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v20\n"
+const launchdPruneVersion = "p1-2-v22\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
-// proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
+// proactive / Duet schedulers, and non-essential system services (Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
 // Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
 //
@@ -120,7 +121,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
 	"com.apple.suggestd",
@@ -137,8 +137,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.activityawardsd",
 	"com.apple.activitysharingd",
 
-	// HomeKit / Thread.
-	"com.apple.homed",
+	// Thread.
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
@@ -214,7 +213,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -313,7 +311,17 @@ var accountServiceLabels = []string{
 //	com.apple.dmd: ScreenTimeAgent opens a DMFConnection (CATXPCTransport) to com.apple.dmd
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
-var launchdReenabledLabels = append([]string{
+//	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
+//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
+//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
+//	Both start on demand only.
+var phoneDemandLabels = []string{
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
+	"com.apple.homed",
+}
+
+var launchdReenabledLabels = slices.Concat(phoneDemandLabels, []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -340,7 +348,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
-}, accountServiceLabels...)
+}, accountServiceLabels)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
 // the wallpaper PosterBoard shows is whichever poster the Data volume has chosen, which can be
@@ -441,10 +449,14 @@ func binaryLaunchdJobs(path string) (map[string]any, bool) {
 // Legacy roots have no per-label owner in disabled.plist. Only migrate a
 // previous prune when the firmware had the job and the old cache dropped
 // it. An existing job, a fresh install or missing evidence keeps the deny.
-func previouslyPruned(root string) []string {
+func syncLaunchdOverrides(root string) error {
 	xpc := filepath.Join(root, "System/Library/xpc")
-	if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == launchdPruneVersion {
-		return nil
+	dir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	product := productName(root)
+	watch := product == "Watch OS"
+	stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned"))
+	if err == nil && string(stamp) == launchdPruneVersion {
+		return disableDaemons(dir, watch, nil)
 	}
 	labels := func(name string) map[string]bool {
 		raw, err := os.ReadFile(filepath.Join(xpc, name))
@@ -469,17 +481,40 @@ func previouslyPruned(root string) []string {
 		return have
 	}
 	original := labels("launchd.plist.orig")
-	if original == nil {
-		return nil
-	}
 	current := labels("launchd.plist")
+	var disabled map[string]any
+	for _, label := range phoneDemandLabels {
+		if product == "" && (original[label] || current[label]) {
+			return fmt.Errorf("restore SystemVersion.plist before choosing launchd policy for %s", label)
+		}
+		if watch || current != nil || !original[label] {
+			continue
+		}
+		if disabled == nil {
+			// A rebuild would erase the last chance to tell a user deny
+			// from an old prune. Do not change either file on ambiguity.
+			raw, err := os.ReadFile(filepath.Join(dir, "disabled.plist"))
+			if os.IsNotExist(err) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+				return fmt.Errorf("read legacy disabled.plist: %w", err)
+			}
+		}
+		if disabled[label] == true {
+			return fmt.Errorf("restore the previous launchd.plist to reconcile the disabled override for %s", label)
+		}
+	}
 	var restored []string
 	for _, label := range launchdReenabledLabels {
 		if current != nil && original[label] && !current[label] {
 			restored = append(restored, label)
 		}
 	}
-	return restored
+	return disableDaemons(dir, watch, restored)
 }
 
 // Android may still boot this phone root. Independent checks can run even
@@ -564,8 +599,20 @@ func pruneLaunchdCache(root string) error {
 	}
 	// Check the table ensureOwnJobs needs before saving a first backup or
 	// replacing live jobs. A pruned cache cannot stand in for a broken original.
-	watch := isWatch(root)
+	product := productName(root)
+	watch := product == "Watch OS"
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	// This also covers a damaged live cache with a current stamp, where
+	// syncLaunchdOverrides did not need to inspect the firmware table.
+	if product == "" {
+		for _, rawJob := range lds {
+			job, _ := rawJob.(map[string]any)
+			label, _ := job["Label"].(string)
+			if slices.Contains(phoneDemandLabels, label) {
+				return fmt.Errorf("restore SystemVersion.plist before choosing launchd policy for %s", label)
+			}
+		}
+	}
 	if !watch && (!ok || !hasNativeJobs(lds)) {
 		if current && source == cachePath && format == plist.BinaryFormat {
 			canReconcile = lds != nil
@@ -573,6 +620,15 @@ func pruneLaunchdCache(root string) error {
 		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
 	}
 	if source == cachePath {
+		// A previous prune can leave many native jobs yet lack every
+		// newly restored service. Never promote that table to firmware.
+		if !os.IsNotExist(stampErr) {
+			err := fmt.Errorf("restore the matching firmware's launchd.plist.orig before pruning a previously prepared root")
+			if !watch && format == plist.BinaryFormat {
+				return launchdSourceError{error: err}
+			}
+			return err
+		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
 		}
@@ -614,10 +670,10 @@ var watchOwnLabels = map[string]bool{
 // Disabled on a watch only: healthlited asserts the Mach timebase is the Apple chips' 125/3,
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
-var watchDisabledLabels = []string{
+var watchDisabledLabels = append([]string{
 	"com.apple.healthlited",
 	"com.apple.locationd",
-}
+}, phoneDemandLabels...)
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
 func productName(root string) string {
@@ -864,7 +920,7 @@ func jobCmd(args []string) error {
 	// The app boots even if job fails. A broken staged bundle must not strand
 	// the independent launchd migration (including the Store's on-demand jobs).
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), previouslyPruned(*root))
+	jobErr := syncLaunchdOverrides(*root)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}

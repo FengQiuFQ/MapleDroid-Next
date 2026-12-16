@@ -501,16 +501,15 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     if (g_opens == 0) return kIOReturnNotOpen;
   }
   if (bad_args) return kIOReturnBadArgument;
+  gpulink::Request rq{};
+  rq.scalars_in = static_cast<uint32_t>(in.size());
   if (need_surface_prep) {
     // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
-    uint64_t at = 0, length = 0;
-    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
+    static_assert(gpulink::kScalars >= 8);
+    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &rq.in[6], &rq.in[7]))
       return kIOReturnUnsupported;
-    std::vector<uint64_t> more(in);
-    more.push_back(at);
-    more.push_back(length);
-    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op, require_open);
+    rq.scalars_in = 8;
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
@@ -530,11 +529,9 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   int fd = take_connection(&generation, require_open);
   if (fd == -2) return kIOReturnNotOpen;
   if (fd < 0) return kIOReturnNotReady;
-  gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
   rq.selector = selector;
-  rq.scalars_in = static_cast<uint32_t>(in.size());
   rq.scalars_out = static_cast<uint32_t>(out.size());
   rq.struct_in_size = static_cast<uint32_t>(struct_in.size());
   rq.struct_out_max = struct_out_max;
@@ -934,6 +931,25 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 }
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
+
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value) {
+  uint64_t out = 0;
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
+                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
+  // A lost reply may follow a completed present. Do not replay it.
+  const auto reply = gpulink::swap_reply(result == 0, out);
+  if (reply == gpulink::SwapResult::Unconfirmed) {
+    // Order the hide after the producer, but do not give this source to the panel.
+    // We cannot tell whether the host already signalled the compositor.
+    event_wait(wait_name, wait_value, timeout_ms);
+    // A completed swap can leave the host layer covering the panel.
+    present_surface(0);
+  }
+  return reply;
+}
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;

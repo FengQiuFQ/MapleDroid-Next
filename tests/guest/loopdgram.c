@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <signal.h>
 #include <sys/time.h>
@@ -305,6 +306,14 @@ int main(void) {
     printf("server: getsockname is not 127.0.0.1:53\n");
     bad = 1;
   }
+  // A named shared memory object and a private UDP listener have independent
+  // lifetimes. Remove only the object created by this test, then use the listener.
+  int object = shm_open("udp53", O_RDWR | O_CREAT | O_EXCL, 0600);
+  if (object < 0 || shm_unlink("udp53") != 0) {
+    printf("server: independent shared memory name: errno %d\n", errno);
+    bad = 1;
+  }
+  if (object >= 0) close(object);
   bad |= exchange(srv, 0, 0);
   bad |= exchange(srv, 1, 0);
   bad |= exchange(srv, 0, EV_CLEAR);

@@ -98,6 +98,9 @@ uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t, uint64_t) {}
+gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
+  return gpulink::SwapResult::Separate;
+}
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 }  // namespace gpu
 
@@ -556,7 +559,37 @@ static void* use_services(void* arg) {
   return nullptr;
 }
 
+static void test_swap() {
+  using Result = gpulink::SwapResult;
+  auto check = [](bool ready, bool shown, bool copy, bool signaled, Result want, int calls) {
+    int order = 0;
+    auto got = gpulink::run_swap(
+        [&] { order = order * 10 + 1; return ready; },
+        [&](uint64_t* copied) {
+          order = order * 10 + 2;
+          *copied = copy;
+          return shown;
+        },
+        [&] { order = order * 10 + 3; return signaled; });
+    expect("swap result", static_cast<int32_t>(got), static_cast<int32_t>(want));
+    expect("swap call order", order, calls);
+  };
+  check(false, true, true, true, Result::WaitFailed, 1);
+  check(true, false, true, true, Result::Panel, 12);
+  check(true, true, false, true, Result::Held, 12);
+  check(true, true, true, false, Result::Copied, 123);
+  check(true, true, true, true, Result::Released, 123);
+  const auto released = static_cast<uint64_t>(Result::Released);
+  expect("lost swap reply cannot authorize panel read",
+         gpulink::swap_reply(false, released) == Result::Unconfirmed, 1);
+  expect("missing swap result", gpulink::swap_reply(true, 0) == Result::Unconfirmed, 1);
+  expect("invalid swap result", gpulink::swap_reply(true, released + 2) == Result::Unconfirmed, 1);
+  for (uint64_t value = 1; value <= released; ++value)
+    expect("acknowledged swap result", gpulink::swap_reply(true, value) == static_cast<Result>(value), 1);
+}
+
 int main() {
+  test_swap();
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char root[path::kMax];
@@ -648,21 +681,45 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
+      // Force the first service and its queried properties past a full read chunk.
+      {"padding", Val::data(std::string(65536, 'p'))},
       {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, accelerator, powerSource, platform, dtRoot})},
   });
-  std::string registry = std::string("\xd3\x00\x00\x00", 4);
-  encode(rootVal, true, registry);
-  if (FILE* f = fopen(file, "wb")) {
-    fwrite(registry.data(), 1, registry.size(), f);
-    fclose(f);
-  } else {
-    fprintf(stderr, "cannot write %s\n", file);
-    return 2;
-  }
-
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  auto write_registry = [&](const std::string& bytes) {
+    FILE* f = fopen(file, "wb");
+    if (!f) return false;
+    size_t written = fwrite(bytes.data(), 1, bytes.size(), f);
+    return fclose(f) == 0 && written == bytes.size();
+  };
+  // A registry from another writer may refer to a previously decoded
+  // dictionary. Object 0 is the root, 1 the first key and 2 its value.
+  pid_t reader = fork();
+  if (reader == 0) {
+    std::string ref("\xd3\0\0\0", 4);
+    encode(Val::dictOf({{"seed", Val::dictOf({{"Flag", Val(true)}})}, {"props", Val(false)}}), true, ref);
+    ref.resize(ref.size() - 4);
+    put32(ref, 0x8c000002);
+    if (!write_registry(ref)) _exit(2);
+    std::string key, value;
+    putCStr(key, "Flag");
+    put32(key, 16);
+    _exit(ask(2812, 0, key, &value) == 0 && value.size() >= 8 &&
+          value.substr(4, 4) == std::string("Yes\0", 4) ? 0 : 1);
+  }
+  int result = 0;
+  expect("registry with a referenced property dictionary",
+         reader > 0 && waitpid(reader, &result, 0) == reader && result == 0, 1);
+
+  std::string registry("\xd3\0\0\0", 4);
+  encode(rootVal, true, registry);
+  if (!write_registry(registry)) {
+    fprintf(stderr, "cannot write %s\n", file);
+    return 2;
+  }
 
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.

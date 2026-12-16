@@ -68,7 +68,7 @@ func TestJobCommCenterRollback(t *testing.T) {
 				must(writePlist(cache, map[string]any{"LaunchDaemons": own}))
 			}
 			before := jobs(cache)
-			must(disableDaemons(db, false, previouslyPruned(root)))
+			must(syncLaunchdOverrides(root))
 			if readDict(t, filepath.Join(db, "disabled.plist"))[cc] != true ||
 				!reflect.DeepEqual(jobs(cache), before) {
 				t.Fatalf("%s: expected only a Data override", stage)

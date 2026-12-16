@@ -65,6 +65,8 @@ public final class AvcOrder {
         byte[] pixels = new byte[w * h * 3 / 2];
         MediaCodec codec = VideoDecoderLink.decoder(format, AVC, false);
         try {
+            // Selection may prefer semi-planar. Change only the picture order in this comparison.
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
             if (!codec.getSupportedVendorParameters().contains(ORDER))
                 throw new IOException("Selected hardware AVC decoder does not advertise " + ORDER);
             System.out.println("decoder=" + codec.getName() + " mode=" + (baseline ? "default" : "decode-order"));
