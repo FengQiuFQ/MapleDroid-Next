@@ -31,8 +31,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // Replaces the guest image and enters dyld. The path is copied before reset.
 // argv, envp and their strings must be host storage (main's arguments or
 // copy_strings snapshots), valid until build_stack copies them into the new image.
-[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp,
-                             bool replacing = false);
+[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
@@ -83,29 +82,11 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
-// Publish a valid sample independently of extension counts, swap usage or cooldowns.
-int32_t record_memory_level(long total_kb, long avail_kb);
-
-// A process may change its image while pid 1 checks the cooldown outside the table lock.
-struct PressureTarget {
-  int32_t pid, host;
-  uint64_t start;
-  uint32_t execs;
-
-  bool matches(int32_t guest_pid, int32_t host_pid, uint64_t started, uint32_t generation) const {
-    return pid == guest_pid && host == host_pid && start == started && execs == generation;
-  }
-};
+// A missing or inconsistent sample leaves the last published level unchanged.
+int32_t memory_level(long total_kb, long avail_kb);
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
-// Early candidates at 12-35% MemAvailable: widgets and complications only.
-// Neither poster renderers nor interactive extensions are eligible at this level.
-bool is_early_shed_appex(const char* path);
-// Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
-// and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
-bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
-                       int tier0_appex_count);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();

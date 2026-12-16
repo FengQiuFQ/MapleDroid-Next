@@ -15,7 +15,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <initializer_list>
 
 #include <sys/mman.h>
 
@@ -286,6 +285,18 @@ int main() {
   s->lock.lock();
   s->lock.unlock();
 
+  // Missing counters must never request a severe pressure scan. Healthy
+  // samples remain independent of extension counts and swap usage.
+  if (proc::memory_level(0, 0) != -1 || proc::memory_level(100, -1) != -1 ||
+      proc::memory_level(100, 101) != -1 || proc::memory_level(10000, 0) != 0 ||
+      proc::memory_level(10000, 599) != 5 || proc::memory_level(10000, 600) != 6 ||
+      proc::memory_level(10000, 1199) != 11 || proc::memory_level(10000, 1200) != 12 ||
+      proc::memory_level(10000, 2500) != 25 || proc::memory_level(10000, 3499) != 34 ||
+      proc::memory_level(10000, 10000) != 100) {
+    printf("host memory samples: FAILED\n");
+    failures++;
+  }
+
   // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
   const char* must_protect[] = {
       "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
@@ -321,90 +332,6 @@ int main() {
       printf("protected_daemon(%s): FAILED (expected false)\n", p ? p : "null");
       failures++;
     }
-  }
-  // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
-  if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
-      !proc::is_early_shed_appex("/Applications/Clock.app/PlugIns/ClockComplication.appex/ClockComplication")) {
-    printf("is_early_shed_appex(widget/complication): FAILED (expected true)\n");
-    failures++;
-  }
-  if (proc::is_early_shed_appex(nullptr) ||
-      proc::is_early_shed_appex("") ||
-      proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share") ||
-      proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Folder.appex/Folder") ||
-      proc::is_early_shed_appex("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent") ||
-      proc::is_early_shed_appex("/Applications/MobileSafari.app/MobileSafari")) {
-    printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
-    failures++;
-  }
-  // Poster processes can still be rendering the lock screen even under high ZRAM usage.
-  if (proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
-      proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
-      proc::is_early_shed_appex("/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension") ||
-      proc::is_early_shed_appex("/Extensions/WallpaperWidget.appex/WallpaperWidget") ||
-      proc::is_early_shed_appex("/Widgets.app/PlugIns/Share.appex/Share")) {
-    printf("is_early_shed_appex(poster/wallpaper/parent): FAILED (expected false)\n");
-    failures++;
-  }
-  // ZRAM-aware tier-0 .appex shedding policy:
-  if (proc::should_shed_tier0(0, 0, 0, 0, 100)) {
-    printf("should_shed_tier0(total_kb=0): FAILED (expected false)\n");
-    failures++;
-  }
-  if (!proc::should_shed_tier0(16000000, 1600000, 0, 0, 0)) {
-    printf("should_shed_tier0(pct=10%%): FAILED (expected true)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(16000000, -1, 16000000, 0, 40) ||
-      proc::should_shed_tier0(16000000, 1920000, 16000000, -1, 17) ||
-      proc::should_shed_tier0(16000000, 1920000, 0, 0, 16) ||
-      !proc::should_shed_tier0(16000000, 1919999, 0, 0, 0)) {
-    printf("should_shed_tier0(incomplete counters / 12%% boundary): FAILED\n");
-    failures++;
-  }
-  // An early batch (including one entirely on cooldown) must not lower
-  // the guest's reported percentage or turn a normal level into a warning.
-  for (int pct : {25, 29, 34}) {
-    if (proc::record_memory_level(10000, pct * 100) != pct ||
-        !proc::should_shed_tier0(10000, pct * 100, 8000, 5000, 17) ||
-        proc::memorystatus_level() != pct || proc::record_memory_level(10000, -1) != -1 ||
-        proc::memorystatus_level() != pct) {
-      printf("early pressure changed the guest level at %d: FAILED\n", pct);
-      failures++;
-    }
-  }
-  // Same host pid after exec, or the same arena slot reused after exit.
-  const proc::PressureTarget target{23, 456, 1000, 7};
-  if (!target.matches(23, 456, 1000, 7) || target.matches(23, 456, 1000, 8) ||
-      target.matches(23, 456, 1001, 7) || target.matches(24, 456, 1000, 7) ||
-      target.matches(23, 457, 1000, 7)) {
-    printf("stale pressure target: FAILED\n");
-    failures++;
-  }
-  // Paired swap-threshold boundary test (independent of the >32 count trigger):
-  if (proc::should_shed_tier0(16000000, 3520000, 16000000, 12000001, 17)) {
-    printf("should_shed_tier0(swap_used=3999999 < 25%% + 17 appex at 22%% avail): FAILED (expected false)\n");
-    failures++;
-  }
-  if (!proc::should_shed_tier0(16000000, 3520000, 16000000, 12000000, 17)) {
-    printf("should_shed_tier0(swap_used=4000000 == 25%% + 17 appex at 22%% avail): FAILED (expected true)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(15447572, 3423420, 16777212, 4600000, 16)) {
-    printf("should_shed_tier0(ZRAM 78%% but <=16 appex): FAILED (expected false)\n");
-    failures++;
-  }
-  if (!proc::should_shed_tier0(16000000, 3520000, 0, 0, 33)) {
-    printf("should_shed_tier0(no swap + 33 appex at 22%% avail): FAILED (expected true)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(16000000, 3520000, 0, 0, 32)) {
-    printf("should_shed_tier0(no swap + 32 appex at 22%% avail): FAILED (expected false)\n");
-    failures++;
-  }
-  if (proc::should_shed_tier0(16000000, 5600000, 16000000, 8000000, 48)) {
-    printf("should_shed_tier0(35%% avail): FAILED (expected false)\n");
-    failures++;
   }
 
   // 7. shm::quiesce_others() drains active sibling shm::Lock holders (including nested

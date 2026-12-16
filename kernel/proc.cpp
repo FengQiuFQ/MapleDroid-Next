@@ -241,6 +241,16 @@ void set_comm(Proc& p, const char* full_path) {
   snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
 }
 
+// An exec of a running process (not a spawned child's first image): NOTE_EXEC.
+void note_exec() {
+  {
+    shm::Hold h(g->lock);
+    self().dyld = {};  // Never report the old image after NOTE_EXEC.
+    self().execs++;
+  }
+  shm::wake_all(&g->events);
+}
+
 Proc* by_pid(int32_t pid) {
   for (auto& p : allocated_procs())
     if (p.used && p.pid == pid) return &p;
@@ -421,8 +431,7 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
-                bool replacing) {
+void exec_image(const char* path_in, const char* const* argv, const char* const* envp) {
   // Only the path may still point into the old guest image. Both guest
   // callers already snapshot argv and envp with copy_strings before exec.
   char path_buf[1024];
@@ -431,19 +440,8 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   while (argv && argv[argc]) ++argc;
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
-  {
-    // Publish the name and generation together. A pressure scan must never
-    // select the previous path with the replacement's NOTE_EXEC count.
-    shm::Hold h(g->lock);
-    Proc& p = self();
-    snprintf(p.path, sizeof p.path, "%s", path_buf);
-    set_comm(p, path_buf);
-    if (replacing) {
-      p.dyld = {};
-      ++p.execs;
-    }
-  }
-  if (replacing) shm::wake_all(&g->events);
+  snprintf(self().path, sizeof self().path, "%s", path_buf);
+  set_comm(self(), path_buf);
   hold_image(path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
@@ -565,16 +563,14 @@ void on_exit(int status) {
 // and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 // MemAvailable and under pressure kills restartable guest processes: on-demand extensions
-// (widgets and complications first under swap pressure, other non-WebKit .appex below 12%),
+// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
-int32_t record_memory_level(long total_kb, long avail_kb) {
+int32_t memory_level(long total_kb, long avail_kb) {
   if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return -1;
-  const int32_t pct = static_cast<int32_t>(avail_kb * 100 / total_kb);
-  g->mem_level = pct;
-  return pct;
+  return static_cast<int32_t>(avail_kb * 100 / total_kb);
 }
 
 bool host_mem_available_bytes(uint64_t* out) {
@@ -654,37 +650,6 @@ bool is_webkit_helper(std::string_view gp) {
          gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
 }
 
-}  // namespace
-
-bool is_early_shed_appex(const char* path) {
-  if (!path || !*path) return false;
-  const std::string_view gp(path);
-  const size_t appex = gp.find(".appex/");
-  if (appex == std::string_view::npos || is_webkit_helper(gp)) return false;
-  const size_t slash = gp.rfind('/', appex);
-  const std::string_view bundle =
-      (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
-  // A live poster may be drawing the notification shade. There is no idle bit here.
-  if (bundle.find("Poster") != std::string_view::npos ||
-      bundle.find("Wallpaper") != std::string_view::npos) return false;
-  return bundle.find("Widget") != std::string_view::npos ||
-         bundle.find("Complication") != std::string_view::npos;
-}
-
-bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
-                       int tier0_appex_count) {
-  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return false;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < 12) return true;
-  if (pct >= 35 || tier0_appex_count <= 16) return false;
-  long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
-                          ? (swap_total_kb - swap_free_kb)
-                          : 0;
-  return (swap_used_kb * 100 / total_kb) >= 25 || tier0_appex_count > 32;
-}
-
-namespace {
-
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -695,37 +660,30 @@ void shed_under_pressure() {
   // exactly while events churn.
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
-  // Only pid 1 polls pressure. Share its scratch space instead of reserving 134 KiB
-  // in every thread. A slow pass can outlive its tick; don't race the snapshot or
-  // cooldown entries, or block another poll_children caller behind it.
+  // Only guest pid 1 uses this scratch space. A slow pass can outlive
+  // its time slot. Do not let a second poller race the snapshot or cooldowns.
   static std::mutex scan;
   std::unique_lock guard(scan, std::try_to_lock);
   if (!guard || !last_ns.compare_exchange_strong(last, now)) return;
 
-  // Missing counters must not look like zero available RAM or a full swap device.
-  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = -1;
-  int seen = 0;
-  if (FILE* f = fopen("/proc/meminfo", "re")) {
+  long total_kb = 0, avail_kb = -1;
+  if (FILE* f = fopen("/proc/meminfo", "r")) {
     char line[128];
-    while (seen < 4 && fgets(line, sizeof line, f)) {
-      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) { ++seen; continue; }
-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) { ++seen; continue; }
-      if (sscanf(line, "SwapTotal: %ld", &swap_total_kb) == 1) { ++seen; continue; }
-      if (sscanf(line, "SwapFree: %ld", &swap_free_kb) == 1) { ++seen; continue; }
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
     }
     fclose(f);
   }
-  const int32_t pct = record_memory_level(total_kb, avail_kb);
-  if (pct < 0 || pct >= 35) return;
-
-  // ZRAM can leave MemAvailable high while many restartable extensions accumulate.
-  // Count and select from the same snapshot, with no second pass under the table lock.
-  const bool low_mem = pct < 12;
+  const int32_t pct = memory_level(total_kb, avail_kb);
+  if (pct < 0) return;
+  g->mem_level = pct;
+  if (pct >= 12) return;
   const bool severe = pct < 6;
 
   struct Victim {
-    Proc* slot;  // Fixed arena address, but its occupant may change.
-    PressureTarget target;
+    int32_t pid;
+    int32_t host;
     int tier;
     char path[256];
   };
@@ -737,10 +695,7 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (!low_mem) {
-        if (!is_early_shed_appex(p.path)) continue;
-        tier = 0;
-      } else if (gp.find(".appex/") != std::string_view::npos) {
+      if (gp.find(".appex/") != std::string_view::npos) {
         if (is_webkit_helper(gp)) {
           if (!severe) continue;
           tier = 1;  // active WebKit helper: only shed under severe memory pressure
@@ -753,16 +708,13 @@ void shed_under_pressure() {
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
       else
         continue;
-      victims[n].slot = &p;
-      victims[n].target = {p.pid, p.host_pid, p.start_abstime, p.execs};
+      victims[n].pid = p.pid;
+      victims[n].host = p.host_pid;
       victims[n].tier = tier;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
   }
-  const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, n);
-  if (!shed_tier0) return;
-
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
   // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
@@ -795,24 +747,14 @@ void shed_under_pressure() {
           free_slot = j;
       }
       if (recent) continue;
-      const PressureTarget& target = victims[i].target;
-      {
-        // Serialize the last identity check and signal with exec and slot reuse.
-        // Never charge an obsolete snapshot to this path's cooldown or budget.
-        shm::Hold h(g->lock);
-        const Proc& p = *victims[i].slot;
-        if (!p.used || p.exited || !target.matches(p.pid, p.host_pid, p.start_abstime, p.execs))
-          continue;
-        if (!low_mem && !is_early_shed_appex(p.path)) continue;
-        if (::kill(p.host_pid, SIGKILL) != 0) continue;
-      }
+      if (::kill(victims[i].host, SIGKILL) != 0) continue;
       ++killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           target.pid, victims[i].path, target.host, g->mem_level.load(), avail_kb, total_kb);
+           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
     }
   }
 }
@@ -1249,8 +1191,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
+  if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp, setexec);
+  exec_image(gpath, argv, envp);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1350,8 +1293,9 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync(/*forked=*/false);
+  note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(path_copy, argv, envp, /*replacing=*/true);
+  exec_image(path_copy, argv, envp);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
