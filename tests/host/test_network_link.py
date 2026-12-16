@@ -436,11 +436,11 @@ public class Replay {
         listener.onServiceStateChanged(off);
         expect("radio-off", 0x076d, "via gateway");
         Files.createDirectory(blocked);
-        Path obstacle = Files.createFile(blocked.resolve("recovery"));
+        Path blockedRecovery = Files.createFile(blocked.resolve("recovery"));
         listener.onServiceStateChanged(registered);
         expect("radio-recovery-blocked", 0x076d, "via gateway");
         Handler.retry();
-        Files.delete(obstacle);
+        Files.delete(blockedRecovery);
         Files.delete(blocked);
         Handler.retry();  // No additional service or route callback.
         expect("radio-recovered", 0x07ed, "via gateway");
