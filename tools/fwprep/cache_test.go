@@ -897,3 +897,47 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+
+// A current dyld stamp skips refreshCachePatches. A boot after a job error
+// must still discard stale CPU overlays independently of the launchd backup.
+func TestJobCPUOverlayAfterLaunchdError(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	stamps := filepath.Join(root, "System/Library/Caches/idroid")
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	for _, d := range []string{filepath.Dir(cache), stamps, dir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(cache+".orig", "truncated")
+	write(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), launchdPruneVersion)
+	write(filepath.Join(stamps, "cache-patches.version"), phoneCachePatchVersion)
+	write(filepath.Join(stamps, "soft-pacga.version"), softPacgaVersion)
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dir, "dyld_shared_cache_arm64e"), string(make([]byte, 0x58))+string(id))
+	// The matching UUID alone is not enough: the subcache is absent.
+	for _, name := range []string{cpuFile, cpuAppsFile} {
+		write(filepath.Join(dir, name), "uuid "+phoneCacheUUID+"\n10040 11110000\nend\n")
+	}
+	if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
+		t.Fatalf("lost original error: %v", err)
+	}
+	for _, name := range []string{cpuFile, cpuAppsFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s not discarded: %v", name, err)
+		}
+	}
+}

@@ -815,6 +815,11 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
+	// The host can interrupt cache work on its boot deadline. If staging failed,
+	// publish the available guest daemons before starting that work.
+	if stageErr != nil && jobErr == nil {
+		jobErr = ensureOwnJobs(*root)
+	}
 	// Android can boot after a failed job. Shared-cache maintenance depends
 	// on neither a successful launchd rebuild nor app staging.
 	cacheErr := refreshCachePatches(*root)
@@ -822,8 +827,12 @@ func jobCmd(args []string) error {
 		cacheErr = refreshSoftPacga(*root, pacgaByCore)
 	}
 	if stageErr != nil || jobErr != nil || cacheErr != nil {
-		if jobErr == nil {
+		if stageErr == nil && jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
+		}
+		// A current cache stamp does not validate the separate CPU overlay.
+		if cacheErr == nil {
+			cacheErr = saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir))
 		}
 		return errors.Join(stageErr, jobErr, cacheErr)
 	}
