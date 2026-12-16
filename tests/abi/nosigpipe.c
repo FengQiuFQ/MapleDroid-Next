@@ -44,8 +44,9 @@ static void partial(void) {
       _exit(read(p[0], data, 1) == 1 ? 0 : 1);
     }
     close(p[0]);
-    struct iovec v = {data, sizeof data};
-    ssize_t n = vector ? writev(p[1], &v, 1) : write(p[1], data, sizeof data);
+    // Cross the inline-vector boundary with the final non-empty segment.
+    struct iovec v[9] = {{data, 1}, [8] = {data + 1, sizeof data - 1}};
+    ssize_t n = vector ? writev(p[1], v, 9) : write(p[1], data, sizeof data);
     int err = errno;
     close(p[1]);
     int st;

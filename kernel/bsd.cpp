@@ -608,12 +608,16 @@ bool anonymous_pipe(int fd) {
   return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
 }
 
+bool pipe_nosigpipe(int fd) {
+  int flags = fcntl(fd, F_GETFL);
+  return flags >= 0 && (flags & O_NOATIME) && anonymous_pipe(fd);
+}
+
 // A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
 // consume only a newly pending signal before restoring the thread's mask.
 template <typename Write, typename ShortWrite>
-ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
-  int flags = fcntl(fd, F_GETFL);
-  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) return op();
+ssize_t pipe_write(bool suppress, Write op, ShortWrite short_write) {
+  if (!suppress) return op();
   sigset_t set, old, pending;
   sigemptyset(&set);
   sigaddset(&set, SIGPIPE);
@@ -1553,7 +1557,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = pipe_write(fd, [&] { return write(fd, buf, len); },
+      long r = pipe_write(pipe_nosigpipe(fd), [&] { return write(fd, buf, len); },
                           [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
@@ -1614,6 +1618,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // EMSGSIZE for too many. Keep writev's count check before either.
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      const bool suppress = !dgram && pipe_nosigpipe(fd);
+      // A blocking write may outlive the guest's vector. Only opted-in pipes
+      // need the lengths after writev, and small vectors need no heap storage.
+      iovec small[8];
+      std::vector<iovec> large;
+      if (suppress) {
+        if (count > 8) large.resize(count);
+        v = count > 8 ? large.data() : small;
+        if (!copy_in(v, args[0], count * sizeof(*v))) return Sys::fail(d::EFAULT_);
+      }
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
@@ -1626,17 +1640,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (dgram) return net_dgram_write(fd, v, count);
       auto short_write = [&](size_t written) {
-        // Only consulted on a pending SIGPIPE. The guest may have unmapped the
-        // vector by now. Do not fault or consume a signal on an unreadable one.
         for (int i = 0; i < count; ++i) {
-          iovec part;
-          if (!copy_in(&part, args[0] + i * sizeof part, sizeof part)) return false;
-          if (part.iov_len > written) return true;
-          written -= part.iov_len;
+          if (v[i].iov_len > written) return true;
+          written -= v[i].iov_len;
         }
         return false;
       };
-      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, v, count); }, short_write)));
+      return transfer(fd, true, host(pipe_write(suppress, [&] { return writev(fd, v, count); }, short_write)));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
