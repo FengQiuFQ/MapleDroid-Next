@@ -28,10 +28,10 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  2 files changed, 37 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 3bac7f76ab1c866eff5affebaf7d540b9181ef69..4d8d12dd932e81b873df18aa86ed1ad9ac4bac81 100644
+index 68cea6ac9cbb4293df978144e96e8eb6ca1532e7..755a9fa05db8e6dd540c971ef0ac7187ce139fd0 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -564,13 +564,13 @@ struct InPlace {
+@@ -579,13 +579,13 @@ struct InPlace {
      /// Each slot of the fragment function of `Draws::in_place_textures` whose texture is such a
      /// colour's, with the colour.
      slots: Vec<(u32, u32)>,
@@ -48,10 +48,10 @@ index 3bac7f76ab1c866eff5affebaf7d540b9181ef69..4d8d12dd932e81b873df18aa86ed1ad9
      }
  }
  
-@@ -4506,12 +4506,15 @@ impl RenderCommandEncoder {
-             && self.drew
+@@ -4600,12 +4600,15 @@ impl RenderCommandEncoder {
          {
-             (self.owed, self.in_place_owed) = (true, true);
+             self.pixel_owed = true;
+             self.owed |= !self.pixel_regions();
 -            let fetched: Vec<u32> = (draws.fetched.iter())
 +            // Look up fetched slots only if there are shadows. Each matching shadow
 +            // gets one barrier even if several slots alias it.
@@ -69,7 +69,7 @@ index 3bac7f76ab1c866eff5affebaf7d540b9181ef69..4d8d12dd932e81b873df18aa86ed1ad9
              }
          }
          let reads = match self.facts.attachments {
-@@ -5614,7 +5617,7 @@ impl RenderCommandEncoder {
+@@ -5723,7 +5726,7 @@ impl RenderCommandEncoder {
                  && draws.in_place_colors.binary_search(&color).is_ok()
                  && in_place_emulation
              {
@@ -78,7 +78,7 @@ index 3bac7f76ab1c866eff5affebaf7d540b9181ef69..4d8d12dd932e81b873df18aa86ed1ad9
                  continue;
              }
              let texture = &target.texture;
-@@ -6881,7 +6884,7 @@ fn fill_push(
+@@ -7096,7 +7099,7 @@ fn fill_push(
              // The pass's attachment's texture's second element, which the draw's attachment reads
              // checked (`attachment_reads`), or, where it reads the colour in place, bit 31.
              FieldValue::FetchedColor(color) => {
@@ -88,10 +88,10 @@ index 3bac7f76ab1c866eff5affebaf7d540b9181ef69..4d8d12dd932e81b873df18aa86ed1ad9
                      false => (pass.colors.get(color as usize))
                          .and_then(Option::as_ref)
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index 19278a7b830f7b4bcaf17809e5a09bad5aab5b78..c81ad944fad3766fea16dcf80fa30e8b113fb5f6 100644
+index e5c780bd7767fa2b79012cfeb84c7442875fa365..0458efeeaca18a0205e69379272510adafd403f8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -374,8 +374,9 @@ mod on_device {
+@@ -428,8 +428,9 @@ pub(crate) mod on_device {
          });
      }
  
@@ -103,7 +103,7 @@ index 19278a7b830f7b4bcaf17809e5a09bad5aab5b78..c81ad944fad3766fea16dcf80fa30e8b
      #[test]
      fn splitting_a_fetch_draw_keeps_earlier_writes_visible_to_its_shadow() {
          let Some(vertex) = examples() else { return };
-@@ -385,7 +386,7 @@ target triple = "air64_v28-apple-macosx26.0.0"
+@@ -439,7 +440,7 @@ target triple = "air64_v28-apple-macosx26.0.0"
  
  define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %shadow) memory(none) {
    %first = add <4 x i32> %in_place, splat (i32 1)
@@ -112,7 +112,7 @@ index 19278a7b830f7b4bcaf17809e5a09bad5aab5b78..c81ad944fad3766fea16dcf80fa30e8b
    %a = insertvalue <{ <4 x i32>, <4 x i32> }> poison, <4 x i32> %first, 0
    %b = insertvalue <{ <4 x i32>, <4 x i32> }> %a, <4 x i32> %last, 1
    ret <{ <4 x i32>, <4 x i32> }> %b
-@@ -423,14 +424,12 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+@@ -477,14 +478,12 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
          )));
          desc.color_attachments[4] = Some(ColorAttachmentDescriptor::new(format));
          each_device(Label::FetchMixed, |name, _, device| {
@@ -129,7 +129,7 @@ index 19278a7b830f7b4bcaf17809e5a09bad5aab5b78..c81ad944fad3766fea16dcf80fa30e8b
                  return;
              }
              let state = state(name, &device, &desc);
-@@ -467,16 +466,26 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+@@ -521,16 +520,26 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
              encoder
                  .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
                  .expect("seed the shadow");

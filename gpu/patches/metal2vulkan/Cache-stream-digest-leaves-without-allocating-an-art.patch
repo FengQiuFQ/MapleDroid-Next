@@ -23,7 +23,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  3 files changed, 88 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
-index b10a38e8545587d81d991658745dd2e8f492adf3..8f470ee71ac980d72a0f77812bf354767ac5536b 100644
+index 342831c7592b2fccccd41695590bf7ff36074b90..8a50170ae8fc2aa7aa55a209ba4c6aaa7650ee70 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
 @@ -85,12 +85,17 @@ use super::PipelineKey;
