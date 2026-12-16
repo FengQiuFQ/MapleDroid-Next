@@ -486,8 +486,7 @@ func previouslyPruned(root string) []string {
 // when the live jobs must be left alone. "data" still reports the failure.
 type launchdSourceError struct {
 	error
-	reconciled bool
-	backupDir  string // a first backup here was withheld, not written
+	stagingDir string // set only after reconciling a current dictionary
 }
 
 func (e launchdSourceError) Unwrap() error { return e.error }
@@ -508,11 +507,9 @@ func pruneLaunchdCache(root string) error {
 	if os.IsNotExist(cacheErr) && os.IsNotExist(origErr) {
 		return nil
 	}
-	source := cachePath
-	if origErr == nil {
-		source = origPath
-	} else if !os.IsNotExist(origErr) {
-		return origErr
+	source := origPath
+	if os.IsNotExist(origErr) {
+		source = cachePath
 	}
 
 	// The stamp identifies a reused root even if its backup is missing.
@@ -520,7 +517,7 @@ func pruneLaunchdCache(root string) error {
 	stamp, stampErr := os.ReadFile(stampPath)
 	current := stampErr == nil && string(stamp) == launchdPruneVersion
 	canReconcile := false
-	if current && source == origPath {
+	if current && origErr == nil {
 		jobs, binary := binaryLaunchdJobs(cachePath)
 		if binary && (hasNativeJobs(jobs) || isWatch(root)) {
 			return nil
@@ -528,20 +525,28 @@ func pruneLaunchdCache(root string) error {
 		canReconcile = jobs != nil
 	}
 
-	// A current binary dictionary can carry our jobs even if a native
-	// value is malformed. Leave that value intact; never promote or stamp it.
 	sourceError := func(err error) error {
-		if !canReconcile {
-			return err
+		if canReconcile {
+			// A current binary dictionary can carry our jobs even if a
+			// native value is malformed. Never promote it or stamp a retry.
+			if jobErr := ensureOwnJobs(root); jobErr != nil {
+				return errors.Join(err, jobErr)
+			}
+			return launchdSourceError{error: err, stagingDir: xpcDir}
 		}
-		if jobErr := ensureOwnJobs(root); jobErr != nil {
-			return errors.Join(err, jobErr)
+		// A separate original and native live jobs identify a reused root
+		// even if the stamp was lost. Leave the live bytes intact regardless
+		// of whether the original failed to read, decode or validate.
+		if source == origPath && !current && !isWatch(root) {
+			if jobs, _ := binaryLaunchdJobs(cachePath); hasNativeJobs(jobs) {
+				err = fmt.Errorf("%w; restore the matching firmware's original launchd.plist as launchd.plist.orig and retry", err)
+				return launchdSourceError{error: err}
+			}
 		}
-		failure := launchdSourceError{error: err, reconciled: true}
-		if source == cachePath {
-			failure.backupDir = xpcDir
-		}
-		return failure
+		return err
+	}
+	if source == origPath && origErr != nil {
+		return sourceError(origErr)
 	}
 	raw, err := os.ReadFile(source)
 	if err != nil {
@@ -557,19 +562,10 @@ func pruneLaunchdCache(root string) error {
 	watch := isWatch(root)
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
 	if !watch && (!ok || !hasNativeJobs(lds)) {
-		err := fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source))
-		// An older prune can have a better live table than its backup.
-		// Keep both and the old stamp until a matching original is restored.
-		if source == origPath && !current && stampErr == nil && len(stamp) != 0 {
-			if jobs, _ := binaryLaunchdJobs(cachePath); hasNativeJobs(jobs) {
-				err = fmt.Errorf("%w; restore the matching firmware's original launchd.plist as launchd.plist.orig and retry", err)
-				return launchdSourceError{error: err}
-			}
-		}
 		if current && source == cachePath && format == plist.BinaryFormat {
 			canReconcile = lds != nil
 		}
-		return sourceError(err)
+		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
 	}
 	if source == cachePath {
 		if err := writeFileAtomic(origPath, raw); err != nil {
@@ -858,17 +854,17 @@ func jobCmd(args []string) error {
 	// Only a reconciled current table can resume in-place work after a
 	// source error. An older live table permits just preferences and the
 	// independent overlay check, neither of which writes the dyld cache.
-	inPlace := jobErr == nil || source.reconciled
-	if source.backupDir != "" {
+	inPlace := jobErr == nil
+	if source.stagingDir != "" {
 		// An already correct installer makes ensureOwnJobs a no-op. Check
-		// that backup staging can start without publishing a bad original.
-		tmp, err := os.CreateTemp(source.backupDir, "launchd.plist.orig.tmp-*")
+		// staging for both missing and invalid originals without replacing either.
+		tmp, err := os.CreateTemp(source.stagingDir, "launchd.plist.orig.tmp-*")
 		if err == nil {
 			err = errors.Join(tmp.Close(), os.Remove(tmp.Name()))
 		}
+		inPlace = err == nil
 		if err != nil {
 			jobErr = errors.Join(jobErr, err)
-			inPlace = false
 		}
 	}
 	var cacheErr error

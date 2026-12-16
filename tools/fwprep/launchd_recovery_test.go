@@ -6,15 +6,24 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// A successful no-op registration doesn't prove that XPC could have
-// accepted a missing backup. The separate cache directory is writable.
+// A successful no-op registration doesn't prove that XPC accepts staging.
+// The separate cache directory is writable.
 func TestJobMissingBackupReadOnly(t *testing.T) {
+	checkReadOnlyXPC(t, false)
+}
+
+func TestJobInvalidBackupReadOnly(t *testing.T) {
+	checkReadOnlyXPC(t, true)
+}
+
+func checkReadOnlyXPC(t *testing.T, haveBackup bool) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permissions")
 	}
@@ -34,6 +43,19 @@ func TestJobMissingBackupReadOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	wantFiles := 2
+	var backup []byte
+	if haveBackup {
+		if err := writePlist(live+".orig", map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		backup, err = os.ReadFile(live + ".orig")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFiles++
+	}
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
 	b := patchCacheFile(0x48)
 	old, active := codePatches, activePatches
@@ -51,7 +73,11 @@ func TestJobMissingBackupReadOnly(t *testing.T) {
 		if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), "no usable LaunchDaemons") {
 			t.Fatalf("lost source error: %v", err)
 		}
-		if _, err := os.Stat(live + ".orig"); !os.IsNotExist(err) {
+		if haveBackup {
+			if got, err := os.ReadFile(live + ".orig"); err != nil || !bytes.Equal(got, backup) {
+				t.Fatal("changed invalid original")
+			}
+		} else if _, err := os.Stat(live + ".orig"); !os.IsNotExist(err) {
 			t.Fatal("saved own jobs as the original")
 		}
 	}
@@ -72,7 +98,7 @@ func TestJobMissingBackupReadOnly(t *testing.T) {
 	if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
 		t.Fatalf("cache did not resume: %q, %v", b, err)
 	}
-	if entries, err := os.ReadDir(xpc); err != nil || len(entries) != 2 {
+	if entries, err := os.ReadDir(xpc); err != nil || len(entries) != wantFiles {
 		t.Fatalf("unexpected XPC files after retry: %v, %v", entries, err)
 	}
 }
@@ -80,6 +106,15 @@ func TestJobMissingBackupReadOnly(t *testing.T) {
 // Android may still boot an older root after a failed rebuild. Its live
 // jobs are not a backup, but preference and overlay checks do not need one.
 func TestJobOldStampIndependentMaintenance(t *testing.T) {
+	for _, kind := range []string{"empty", "truncated", "unreadable", "no-stamp", "blank-stamp"} {
+		t.Run(kind, func(t *testing.T) { checkIndependentMaintenance(t, kind) })
+	}
+}
+
+func checkIndependentMaintenance(t *testing.T, kind string) {
+	if kind == "unreadable" && os.Geteuid() == 0 {
+		t.Skip("root ignores file read permissions")
+	}
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
 	live := filepath.Join(xpc, "launchd.plist")
@@ -106,7 +141,13 @@ func TestJobOldStampIndependentMaintenance(t *testing.T) {
 		}
 		return b
 	}
-	write(stamp, []byte("p1-2-v19\n"))
+	version := "p1-2-v19\n"
+	if kind == "blank-stamp" {
+		version = ""
+	}
+	if kind != "no-stamp" {
+		write(stamp, []byte(version))
+	}
 	write(patches, []byte(phoneCachePatchVersion))
 	write(filepath.Join(filepath.Dir(patches), "soft-pacga.version"), []byte(softPacgaVersion))
 	for path, doc := range map[string]map[string]any{
@@ -122,7 +163,20 @@ func TestJobOldStampIndependentMaintenance(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	original, backup := read(live), read(live+".orig")
+	orig := live + ".orig"
+	if kind == "truncated" {
+		write(orig, []byte("bplist00"))
+	}
+	original, backup := read(live), read(orig)
+	if kind == "unreadable" {
+		if err := os.Chmod(orig, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(orig, 0o644)
+		if _, err := os.ReadFile(orig); !os.IsPermission(err) {
+			t.Fatalf("expected an unreadable backup, got %v", err)
+		}
+	}
 	id, err := hex.DecodeString(phoneCacheUUID)
 	if err != nil {
 		t.Fatal(err)
@@ -154,11 +208,30 @@ func TestJobOldStampIndependentMaintenance(t *testing.T) {
 			write(patches, []byte(wantStamp))
 		}
 		err := jobCmd(args)
-		if err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") || !strings.Contains(err.Error(), "unexpected CPU patch target") {
+		if err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") ||
+			!strings.Contains(err.Error(), "restore the matching firmware") ||
+			!strings.Contains(err.Error(), "unexpected CPU patch target") {
 			t.Errorf("expected source and target errors, got %v", err)
 		}
-		if !bytes.Equal(read(live), original) || !bytes.Equal(read(live+".orig"), backup) || string(read(stamp)) != "p1-2-v19\n" {
-			t.Fatal("changed live jobs, backup or stamp")
+		if !bytes.Equal(read(live), original) {
+			t.Fatal("changed live jobs")
+		}
+		if kind == "no-stamp" {
+			if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+				t.Fatal("created launchd stamp")
+			}
+		} else if string(read(stamp)) != version {
+			t.Fatal("changed launchd stamp")
+		}
+		if kind == "unreadable" {
+			if !errors.Is(err, os.ErrPermission) {
+				t.Errorf("lost permission error: %v", err)
+			}
+			if _, err := os.ReadFile(orig); !os.IsPermission(err) {
+				t.Fatal("changed backup permissions")
+			}
+		} else if !bytes.Equal(read(orig), backup) {
+			t.Fatal("changed backup")
 		}
 		if _, err := os.Stat(filepath.Join(dir, cpuFile)); !os.IsNotExist(err) {
 			t.Error("stale CPU overlay survived")
@@ -174,6 +247,11 @@ func TestJobOldStampIndependentMaintenance(t *testing.T) {
 		names, _ := system["System"].(map[string]any)
 		if iface["DeviceName"] != "en0" || names["ComputerName"] != wantName {
 			t.Errorf("preference repair (opt=%v): en0=%v name=%v", opt, iface["DeviceName"], names["ComputerName"])
+		}
+	}
+	if kind == "unreadable" {
+		if err := os.Chmod(orig, 0o644); err != nil || !bytes.Equal(read(orig), backup) {
+			t.Fatal("changed unreadable backup")
 		}
 	}
 }
