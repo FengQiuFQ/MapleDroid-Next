@@ -943,6 +943,8 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   if (result != 0 || !out) {
     // Recheck the producer before the panel reads the surface.
     event_wait(wait_name, wait_value, timeout_ms);
+    // A completed swap can leave the host layer covering the panel.
+    present_surface(0);
     return gpulink::SwapResult::Panel;
   }
   return static_cast<gpulink::SwapResult>(out);
