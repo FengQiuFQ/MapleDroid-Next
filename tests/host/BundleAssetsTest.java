@@ -149,6 +149,32 @@ public final class BundleAssetsTest {
         check(Arrays.equals(data, Files.readAllBytes(bin)) && perms(bin.toFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
     }
 
+    private static void blockChecks(Path tmp) throws IOException {
+        // Empty and multi-read entries; a difference in only the last byte still needs replacement.
+        byte[] payload = new byte[65537];
+        new java.util.Random(75).nextBytes(payload);
+        File apk = tmp.resolve("blocks.apk").toFile();
+        File blocks = tmp.resolve("blocks").toFile();
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(apk))) {
+            ZipEntry empty = new ZipEntry("assets/test/empty");
+            empty.setMethod(ZipEntry.STORED);
+            empty.setSize(0);
+            empty.setCrc(0);
+            zos.putNextEntry(empty);
+            zos.closeEntry();
+            addEntry(zos, "assets/test/data", payload);
+        }
+        check(BundleAssets.install(tmp.toFile(), apk, "assets/test/", blocks, false) == 2);
+        check(Files.size(blocks.toPath().resolve("empty")) == 0);
+        Path data = blocks.toPath().resolve("data");
+        byte[] changed = Files.readAllBytes(data);
+        check(Arrays.equals(payload, changed));
+        changed[changed.length - 1] ^= 1;
+        Files.write(data, changed);
+        check(BundleAssets.install(tmp.toFile(), apk, "assets/test/", blocks, false) == 2);
+        check(Arrays.equals(payload, Files.readAllBytes(data)));
+    }
+
     private static Set<PosixFilePermission> perms(File f) throws IOException {
         return Files.getPosixFilePermissions(f.toPath());
     }
@@ -233,6 +259,7 @@ public final class BundleAssetsTest {
 
             streamChecks();
             replaceChecks(tmp);
+            blockChecks(tmp);
             System.out.println("BundleAssetsTest passed: fresh, permissions, macOS, clip, traversal, short reads, atomic replacement");
         } finally {
             deleteTree(tmp);
