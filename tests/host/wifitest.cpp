@@ -422,17 +422,27 @@ void test_socket_and_security() {
   check(!wifi::powered() && !wifi::associated(), "host refresh preserves guest power setting");
   check(a80211_get(390, scan.data(), scan.size()).err == darwin::ENOENT_ &&
         a80211_set(10, scan_req.data(), scan_req.size()).err == darwin::EIO_, "no scans when off");
+  // The earlier scan and an empty UI cache can each create a request.
+  // Isolate the POWER write from both before testing the marker.
+  const std::string refresh = std::string(dir) + "/wlan-refresh";
+  unlink(refresh.c_str());
   power[2] = 1;
   check(!a80211_set(19, power, sizeof power).err && wifi::associated(), "restore current host link");
+  check(!unlink(refresh.c_str()), "guest re-enable requested a fresh scan");
   check(!a80211_get(390, scan.data(), scan.size()).err && scan[0x60] == 8,
         "re-enable starts a fresh UI enumeration");
-  const std::string refresh = std::string(dir) + "/wlan-refresh";
-  check(!unlink(refresh.c_str()), "guest re-enable requested a fresh scan");
+  unlink(refresh.c_str());
   wifi::report({});
   check(!a80211_set(19, power, sizeof power).err && !wifi::powered(),
         "guest on request cannot power up Android");
   check(access(refresh.c_str(), F_OK) < 0 && errno == ENOENT,
         "host-off POWER request leaves no scan marker");
+  power[2] = 0;
+  check(!a80211_set(19, power, sizeof power).err, "remember guest off with host off");
+  power[2] = 1;
+  check(!a80211_set(19, power, sizeof power).err &&
+        access(refresh.c_str(), F_OK) < 0 && errno == ENOENT,
+        "masked guest re-enable leaves no scan marker");
   unlink(refresh.c_str());
   wifi::report(host);
   rmdir(path::test_root.c_str());
