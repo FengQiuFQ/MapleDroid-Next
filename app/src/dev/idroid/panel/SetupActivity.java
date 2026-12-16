@@ -58,6 +58,8 @@ public final class SetupActivity extends Activity {
     private static Gpu.Probe gpu;
     private static Device gpuFor;
     private static boolean probing;
+    // A recreated page can be waiting for the previous activity's probe.
+    private boolean waitingForGpu;
 
     // The firmware step's moving parts, updated in place while a download runs.
     private ProgressBar progress;
@@ -172,7 +174,8 @@ public final class SetupActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            if (shownCleaning != DownloadService.cleaning()
+            if ((waitingForGpu && !probing)
+                    || shownCleaning != DownloadService.cleaning()
                     || (!shownCleaning && DownloadService.running() && step != Step.FIRMWARE)
                     || (!shownCleaning && step == Step.DEVICE && shownStaging != hasStaging())) {
                 render();
@@ -196,6 +199,7 @@ public final class SetupActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
+        waitingForGpu = false;
         progress = null;
         // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
         shownCleaning = DownloadService.cleaning();
@@ -504,7 +508,7 @@ public final class SetupActivity extends Activity {
                 gpu = p;
                 gpuFor = asked;
                 probing = false;
-                if (!isFinishing()
+                if (!isFinishing() && !isDestroyed()
                         && (step == Step.GPU || step == Step.FIRMWARE))
                     render();
             });
@@ -529,6 +533,7 @@ public final class SetupActivity extends Activity {
         }
         askGpu();
         if (gpu == null || gpuFor != Device.current(this)) {
+            waitingForGpu = true;
             ProgressBar spinner = new ProgressBar(this);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
             body.addView(spinner, wrap(dp(16)));
