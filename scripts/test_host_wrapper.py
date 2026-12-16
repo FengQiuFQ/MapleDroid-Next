@@ -58,6 +58,7 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "keventservicetest",
     "keventdeletetest",
+    "procpathtest",
     "workqtest",
     "locktest",
 ]

@@ -28,6 +28,11 @@ void* shared_slot(const char* name, size_t size);
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
 
+// Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
+// fails), opens and holds the executable for csops, and stores path, comm, and image under the
+// process table lock. Writes the stored path to `canonical_out` when non-null.
+void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
+
 // Replaces the guest image and enters dyld. The path is copied before reset.
 // argv, envp and their strings must be host storage (main's arguments or
 // copy_strings snapshots), valid until build_stack copies them into the new image.
@@ -44,7 +49,7 @@ trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 trap::Sys getppid();
-// The guest path of a process's executable (false: no such process).
+// The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
