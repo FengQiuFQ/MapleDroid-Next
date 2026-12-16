@@ -110,7 +110,10 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 Check Today, Search and the Music catalog with normal settings first. For a
 separate diagnostic run use `--log store-net` alone with a file-backed boot
-log. Pipes and terminals disable this option. Only standard /Applications
+log. Pipes and terminals disable this option at boot and image selection.
+Guest output may share the file. These rows are diagnostic hints only.
+Do not use them as authenticated evidence or an acceptance criterion.
+Only standard /Applications
 and UUID bundle-container launch paths qualify. Other spellings, including
 paths with dot components, give no observations. Keep only numeric
 `store-net APP STAGE RESULT ORDINAL` counts. APP is 1 for AppStore and 2 for

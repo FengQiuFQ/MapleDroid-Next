@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "log.h"
+#include "store_net.h"
 
 #include <sys/stat.h>
 
@@ -24,6 +25,13 @@ uint32_t g_full = 0;
 uint32_t g_log_full_mask() { return g_full; }
 
 void log_program(const char* base) {
+  // Spawn file actions precede image selection. Recheck the actual sink
+  // before a child or replacement image can issue network calls.
+  constexpr uint32_t store = static_cast<uint32_t>(Log::kStoreNet);
+  if (((g_full | g_log_mask) & store) && !store_net::regular_log(kLogFd)) {
+    g_full &= ~store;
+    g_log_mask &= ~store;
+  }
   if (!g_log_only[0]) return;
   if (!g_full) g_full = g_log_mask;
   constexpr uint32_t kDetail = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter) |
