@@ -114,7 +114,12 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	if err := stageSystemApps(root); err != nil {
-		return err
+		if !errors.Is(err, errLaunchIndex) {
+			return err
+		}
+		// The legacy bundle is still in /Applications. Retry on the next boot
+		// without blocking launchd preparation on this one.
+		fmt.Fprintln(os.Stderr, "fwprep: LaunchServices index unavailable, deferring legacy app migration")
 	}
 	if err := markMigrated(root, v); err != nil {
 		return err

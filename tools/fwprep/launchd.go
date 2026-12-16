@@ -979,8 +979,6 @@ func jobCmd(args []string) (result error) {
 	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
-	if stageErr == nil {
-		clearSetAside(*root)
-	}
+	clearSetAside(*root)
 	return nil
 }
