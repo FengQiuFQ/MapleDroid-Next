@@ -834,6 +834,12 @@ const cpuAppsFile = "idroid-cpu-apps"
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
+	return updateCPUOverlay(dir, true)
+}
+
+// When registration failed, only a proven target mismatch warrants
+// removing an overlay. Never publish files for that incomplete update.
+func updateCPUOverlay(dir string, publish bool) error {
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
 	f, err := os.Open(main)
 	if os.IsNotExist(err) {
@@ -850,12 +856,12 @@ func saveCPUOverlay(dir string) error {
 		return nil
 	}
 	if id == phoneCacheUUID {
-		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile))
+		return errors.Join(updateCPUFile(main, dir, id, cpuFile, publish), updateCPUFile(main, dir, id, cpuAppsFile, publish))
 	}
-	return saveCPUFile(main, dir, id, cpuFile)
+	return updateCPUFile(main, dir, id, cpuFile, publish)
 }
 
-func saveCPUFile(main, dir, id, name string) error {
+func updateCPUFile(main, dir, id, name string, publish bool) error {
 	path := filepath.Join(dir, name)
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
@@ -864,9 +870,12 @@ func saveCPUFile(main, dir, id, name string) error {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
+			if !publish && !errors.Is(err, errCPUTarget) {
+				return err
+			}
 			// An app boot can continue after a failed job. Discard a stale overlay.
 			if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
-				return e
+				return errors.Join(err, e)
 			}
 			return err
 		}
@@ -874,12 +883,17 @@ func saveCPUFile(main, dir, id, name string) error {
 			fmt.Fprintf(&out, "%x %08x\n", p.addr+4*uint64(i), w)
 		}
 	}
+	if !publish {
+		return nil
+	}
 	out.WriteString("end\n")
 	if old, err := os.ReadFile(path); err == nil && string(old) == out.String() {
 		return nil
 	}
 	return writeFileAtomic(path, []byte(out.String()))
 }
+
+var errCPUTarget = errors.New("unexpected CPU patch target")
 
 func checkCPUCode(path string, p codePatch) error {
 	f, err := os.Open(path)
@@ -910,7 +924,7 @@ func checkCPUCode(path string, p codePatch) error {
 			}
 		}
 	}
-	return fmt.Errorf("%s: unexpected CPU patch target at %#x", filepath.Base(path), p.addr)
+	return fmt.Errorf("%s: %w at %#x", filepath.Base(path), errCPUTarget, p.addr)
 }
 
 var activePatches = codePatches
@@ -1196,15 +1210,16 @@ const (
 	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
 )
 
-func refreshCachePatches(root string) error {
+// An empty dir means there is no pending refresh. The independent target
+// check must use the same cache and version as the in-place update.
+func pendingCachePatches(root string) (dir, stamp, version string) {
 	if isMac(root) {
-		return nil // refreshMacCachePatches
+		return "", "", "" // refreshMacCachePatches
 	}
-	version := phoneCachePatchVersion
+	version = phoneCachePatchVersion
 	if isWatch(root) {
 		version = watchCachePatchVersion
 	}
-	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
@@ -1214,10 +1229,18 @@ func refreshCachePatches(root string) error {
 		}
 	}
 	if dir == "" {
-		return nil // no cache yet: an install prepares it with this list
+		return "", "", "" // no cache yet: an install prepares it with this list
 	}
-	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	stamp = filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
+		return "", "", ""
+	}
+	return dir, stamp, version
+}
+
+func refreshCachePatches(root string) error {
+	dir, stamp, version := pendingCachePatches(root)
+	if dir == "" {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {

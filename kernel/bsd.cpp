@@ -1005,6 +1005,7 @@ struct RwQueue {
   uint32_t prepost_count = 0, prepost_lseq = 0, prepost_sseq = kRwsS;
   int64_t used_at = 0;  // seconds
 
+  bool operator==(const RwQueue&) const = default;
   bool in_use() const { return count[0] || count[1] || prepost_count; }
   void clear() {
     next_seq = kRwsS, overlap_guard = false;
@@ -1246,11 +1247,17 @@ void reset_sync(bool forked) {
   if (forked) memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
+  // Only the fork child is single-threaded. Leave pristine slots alone there:
+  // even a store of the same value copies the parent's page. Check the whole
+  // slot, since a fork can catch another thread partway through an update.
   for (auto& g : g_mutex_grants) {
+    if (forked && !g.addr.load(std::memory_order_relaxed) && !g.grants.load(std::memory_order_relaxed))
+      continue;
     g.addr.store(0);
     g.grants.store(0);
   }
-  for (auto& q : g_rw_queues) q = RwQueue{};
+  for (auto& q : g_rw_queues)
+    if (!forked || q != RwQueue{}) q = RwQueue{};
   g_rw_lock.store(0);
 }
 

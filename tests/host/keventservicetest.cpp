@@ -320,9 +320,20 @@ namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { std::abort(); }
+namespace shm {
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { std::abort(); }
+}
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
+namespace trap {
+bool necp_has_route_watch() { std::abort(); }
+void necp_route_event() { std::abort(); }
+void necp_route_tick() { std::abort(); }
+}
 namespace proc {
+std::atomic<uint32_t>* events_word() { std::abort(); }
+bool poll_children() { std::abort(); }
 int32_t self_pid() { return 100; }
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
 }  // namespace proc

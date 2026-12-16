@@ -9,10 +9,12 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -210,6 +212,26 @@ static void test_fsync_waits_for_write(int wfd, int sfd, int sync_op, off_t off,
   snprintf(label, sizeof label, "%s: aio_cancel on in-flight write returns AIO_NOTCANCELED", tag);
   check(run(B_aio_cancel, static_cast<uint64_t>(wfd), ptr(&wcb)).v0 == kAioNotCanceled, label);
 
+  // A spawn child resets on both fork and exec. It can reuse the same aiocb
+  // while the parent's write is still pending, without consuming that write.
+  pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    reset();
+    if (run(B_aio_error, ptr(&wcb)).err != d::EINVAL_) _exit(1);
+    reset();
+    wcb.nbytes = 0;  // Do not enter the parent's write gate.
+    _exit(run(B_aio_write, ptr(&wcb)).err || run(B_aio_return, ptr(&wcb)).err);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child > 0) {
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  }
+  check(waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+            run(B_aio_error, ptr(&wcb)).v0 == d::EINPROGRESS_,
+        "child resets and reuses an in-flight aiocb independently");
+
   FsyncThreadArgs fargs{sync_op, wfd, off, &fcb};
   pthread_t ftid{};
   check(pthread_create(&ftid, nullptr, fsync_thread_fn, &fargs) == 0, "spawn fsync thread");
@@ -253,6 +275,25 @@ static void test_fsync_waits_for_write(int wfd, int sfd, int sync_op, off_t off,
         label);
   snprintf(label, sizeof label, "%s: reap write and fsync results", tag);
   check(run(B_aio_return, ptr(&wcb)).v0 == 4 && run(B_aio_return, ptr(&fcb)).v0 == 0, label);
+}
+
+static void test_full_reset(int fd) {
+  DarwinAiocb table[256];
+  char buf;
+  for (auto& cb : table) cb = make_cb(fd, 0, &buf, 0);
+  DarwinAiocb extra = table[0];
+  for (int round = 0; round < 2; ++round) {
+    bool filled = true;
+    for (auto& cb : table) filled &= run(B_aio_read, ptr(&cb)).err == 0;
+    check(filled && run(B_aio_read, ptr(&extra)).err == d::EAGAIN_, "all 256 slots filled");
+    check(!run(B_aio_return, ptr(&table[127])).err && !run(B_aio_read, ptr(&extra)).err,
+          "reuse a hole in the full table");
+    reset();
+    bool cleared = run(B_aio_return, ptr(&extra)).err == d::EINVAL_;
+    for (auto& cb : table) cleared &= run(B_aio_error, ptr(&cb)).err == d::EINVAL_;
+    check(cleared, "reset discards every completion including the reused slot");
+    reset();
+  }
 }
 
 int main() {
@@ -596,6 +637,7 @@ int main() {
         "aio_suspend timeout on unmatched aiocbp returns EAGAIN");
   reset();
   check(run(B_aio_error, ptr(&kcb)).err == d::EINVAL_, "reset() clears pending/done requests");
+  test_full_reset(fd);
 
   close(fd);
   if (failures) return 1;
