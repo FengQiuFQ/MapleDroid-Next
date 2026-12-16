@@ -26,7 +26,11 @@ namespace proc {
 std::atomic<uint32_t>* events_word() { std::abort(); }
 bool poll_children() { std::abort(); }
 int32_t self_pid() { return 100; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+bool event_state(int32_t, uint32_t* execs, uint32_t* forks, bool*, int32_t*) {
+  // No valid counter result when the target has been reaped.
+  *execs = *forks = 0;
+  return false;
+}
 }  // namespace proc
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
@@ -58,6 +62,28 @@ bool peek(uint32_t name, uint32_t*, uint32_t* member) {
 }  // namespace ipc
 
 namespace kevent {
+bool reaped_process() {
+  KevHold hold;
+  int q = workq_kq(), i = free_knote();
+  if (q < 0 || i < 0) std::abort();
+  Knote& k = g_knotes[i];
+  k = {};
+  attach_knote(i, q);
+  k.kev.filter = EVFILT_PROC;
+  k.kev.fflags = NOTE_EXIT | NOTE_EXITSTATUS | NOTE_EXEC | NOTE_FORK;
+  k.enabled = true;
+  k.p_execs = 2;
+  k.p_forks = 3;
+  k.p_status = 7 << 8;
+  proc_check(i);
+  Kev ev{};
+  bool ok = k.p_execs == 2 && k.p_forks == 3;
+  int n = collect(q, &ev, 1, nullptr, 0, false);
+  ok = ok && n == 1 && ev.fflags == NOTE_EXIT && ev.data == (7 << 8) && !k.used;
+  printf("reaped watch reports only exit: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 // A retired close may outlive exec. Stop EV_ADD at the descriptor barrier,
 // reset the table, and check both an empty slot and a new queue in that slot.
 bool exec_watch(bool reuse) {
@@ -150,7 +176,7 @@ bool busy_delete(bool reuse, bool specific) {
 
 int main() {
   alarm(10);
-  bool ok = true;
+  bool ok = idroid::kevent::reaped_process();
   for (bool reuse : {false, true})
     for (bool specific : {false, true}) ok &= idroid::kevent::busy_delete(reuse, specific);
   for (bool reuse : {false, true}) ok &= idroid::kevent::exec_watch(reuse);
