@@ -237,6 +237,7 @@ bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's 
 bool g_surface_flow = false;  // numeric declarations only, exclusive of verbose content tracing
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
+bool g_early_frame_hint = false;
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -588,7 +589,7 @@ class Host {
           rp.scalars_out = 1;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           const auto result = gpulink::run_swap(
-              [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess; },
+              [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now, true) == kIOReturnSuccess; },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
                 return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch) == kIOReturnSuccess;
@@ -3326,7 +3327,7 @@ class Host {
   }
 
   int32_t display_wait(int fd, const PeerWatcher::Watch* peer, uint64_t name, uint64_t value,
-                       uint64_t timeout_ms, uint64_t* now) {
+                       uint64_t timeout_ms, uint64_t* now, bool swap = false) {
     // An unrelated import can hold display_lock_ across a control-ring reply.
     // Once imported, both the value and the port's lifetime are covered by lock_.
     std::unique_lock<std::mutex> hold(lock_);
@@ -3338,6 +3339,7 @@ class Host {
     constexpr auto kEventPeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kEventPeerCheck;
     if (!hold.owns_lock()) hold.lock();
+    bool hint_checked = false;
     for (;;) {
       auto it = events_.find(name);
       if (it == events_.end()) return kIOReturnAborted;
@@ -3346,6 +3348,16 @@ class Host {
       *now = it->second.value;
       if (*now >= value) return kIOReturnSuccess;
       if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
+      // Only a validated combined swap with an imported, pending event is
+      // eligible. Standalone socket waits and rejected imports spend no hint.
+      // Do not hold the service lock across a performance-service call.
+      if (!hint_checked && swap && g_early_frame_hint && g_frame_hint && display_out_) {
+        hint_checked = true;
+        hold.unlock();
+        frame_hint_.before_wait([this] { return display_out_->showing(/*try_only=*/true); });
+        hold.lock();
+        continue;  // recheck cancellation, event completion and the original deadline
+      }
       if (use_watch) {
         events_changed_.wait_until(hold, deadline);
       } else {
@@ -3800,6 +3812,8 @@ int main(int argc, char** argv) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
+    } else if (!strcmp(argv[arg], "--early-frame-hint")) {
+      g_early_frame_hint = true;
     } else {
       break;
     }
@@ -3807,7 +3821,7 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws|--surface-flow] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--no-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
+            "                [--no-frame-hint|--early-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3821,6 +3835,7 @@ int main(int argc, char** argv) {
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
+            "  --early-frame-hint  try the idle resume notification before the swap's event waits\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
