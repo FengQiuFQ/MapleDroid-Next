@@ -323,6 +323,50 @@ static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 
   return true;
 }
 
+static void spawn_net_fds() {
+  auto ctl = call(B_socket, {32, SOCK_DGRAM, 2});
+  auto necp = call(B_necp_open, {});
+  int gate[2];
+  if (ctl.err || necp.err || pipe(gate)) abort();
+  int control = int(ctl.v0), original = int(necp.v0), alias = dup(original);
+  if (alias < 0 || alias >= 1024) abort();
+  trap::necp_duplicated(original, alias);
+  trap::necp_before_fork();
+  pid_t child = fork();
+  trap::necp_after_fork();
+  if (child == 0) {
+    // Wait for the parent to retire its own records before taking the snapshot.
+    close(gate[1]);
+    char byte;
+    if (read(gate[0], &byte, 1) != 0) _exit(1);
+    trap::necp_reset(trap::NecpReset::Spawn);
+    // Reuse clears the inert bit but leaves the control's peer record behind.
+    close(control);
+    auto reused = call(B_socket, {1, SOCK_DGRAM, 0});
+    if (reused.err || reused.v0 != ctl.v0 || close(control)) _exit(2);
+    trap::SpawnNetFds network;
+    network.snapshot();
+    for (int fd = 0; fd < 1024; ++fd)
+      if (network.contains(fd) != (fd == control || fd == alias)) _exit(3);
+    trap::net_fd_closed(control);
+    trap::net_fd_closed(alias);
+    close(alias);
+    network.snapshot();
+    for (int fd = 0; fd < 1024; ++fd)
+      if (network.contains(fd)) _exit(4);
+    _exit(0);
+  }
+  for (int fd : {control, original, alias}) {
+    trap::net_fd_closed(fd);
+    close(fd);
+  }
+  close(gate[0]);
+  close(gate[1]);
+  int status;
+  check("spawn tracks stale control and NECP alias, not CLOFORK or retired records",
+        child > 0 && waitpid(child, &status, 0) == child && status == 0);
+}
+
 static void necp_monitor() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -340,7 +384,10 @@ static void necp_monitor() {
     // COPY_UPDATED_RESULT, wildcard. The first TLV holds the path flags.
     memset(gmem + kPeer, 0, 16);
     auto result = call(B_necp_client_action, {uint64_t(fd), 16, G(kPeer), 16, G(2048), 256});
-    if (result.err || result.v0 < 9 || gmem[2048] != 7 || !!(gmem[2053] & 0x20) != up) return false;
+    if (result.err || result.v0 < 9 || gmem[2048] != 7) return false;
+    uint32_t flags = 0;
+    memcpy(&flags, gmem + 2053, 4);
+    if (!!(flags & 0x20) != up || !!(flags & 0x100000) != up) return false;
     if (generation) {
       // The final TLV is INTERFACE {generation, index} when satisfied.
       if (result.v0 < 13 || gmem[2048 + result.v0 - 13] != 8) return false;
@@ -634,6 +681,7 @@ static void ipv4_metadata() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  spawn_net_fds();
   loopback_handoff();
   loopback_handoff(true);
   check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
