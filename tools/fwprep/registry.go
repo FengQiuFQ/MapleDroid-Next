@@ -509,9 +509,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// never gets as far as serving its clients, and they wait for it forever. Without the
 	// node the job is not loaded and lookups of its services fail at once.
 	drop(tree, "wlan")
-	// No modem either: without the baseband node launchd loads CommCenter's non-cellular
-	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
-	// for a baseband that never boots.
+	// No modem is exposed. Removing the node alone would select the
+	// non-cellular variant, but launchd.go also prunes the shared
+	// CommCenter label, so neither variant provides its Mach services.
 	drop(tree, "baseband")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.

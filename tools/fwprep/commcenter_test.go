@@ -3,6 +3,7 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,6 +26,57 @@ func TestJobCommCenterRollback(t *testing.T) {
 		dir + mobile + ".plist": map[string]any{"Label": mobile},
 		dir + helper + ".plist": map[string]any{"Label": helper},
 	}
+	// Isolate the first point at which both service declarations disappear.
+	t.Run("cache stages", func(t *testing.T) {
+		root := t.TempDir()
+		cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+		db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(os.MkdirAll(filepath.Dir(cache), 0o755))
+		const wifi = dir + "com.apple.wifid.plist"
+		firmware := maps.Clone(original)
+		firmware[wifi] = map[string]any{"Label": "com.apple.wifid", "RunAtLoad": true}
+		must(writePlist(cache, map[string]any{"LaunchDaemons": firmware}))
+		jobs := func(path string) map[string]any {
+			return readDict(t, path)["LaunchDaemons"].(map[string]any)
+		}
+		for _, stage := range []string{"install", "upgrade"} {
+			if stage == "upgrade" {
+				// The old live cache has just one variant. Rebuild from .orig.
+				must(writePlist(filepath.Join(db, "disabled.plist"), map[string]any{cc: false}))
+				must(os.WriteFile(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), []byte("older"), 0o644))
+				must(writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{noncell: original[noncell]}}))
+			}
+			before := jobs(cache)
+			must(disableDaemons(db, false, previouslyPruned(root)))
+			if readDict(t, filepath.Join(db, "disabled.plist"))[cc] != true ||
+				!reflect.DeepEqual(jobs(cache), before) {
+				t.Fatalf("%s: expected only a Data override", stage)
+			}
+			must(pruneLaunchdCache(root))
+			live := jobs(cache)
+			if !reflect.DeepEqual(jobs(cache+".orig"), firmware) || !reflect.DeepEqual(live[wifi], firmware[wifi]) {
+				t.Fatalf("%s: lost firmware declarations or the Wi-Fi job", stage)
+			}
+			for path, raw := range live {
+				job := raw.(map[string]any)
+				m, _ := job["MachServices"].(map[string]any)
+				if job["Label"] == cc || m[ct] != nil || m[xpc] != nil {
+					t.Fatalf("%s: still in cache after pruning: %s", stage, path)
+				}
+			}
+			must(ensureOwnJobs(root))
+			if !reflect.DeepEqual(jobs(cache), live) {
+				t.Fatalf("%s: registration changed the already-pruned cache", stage)
+			}
+		}
+	})
+
 	root := t.TempDir()
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	stamp := filepath.Join(filepath.Dir(cache), ".launchd.pruned")
