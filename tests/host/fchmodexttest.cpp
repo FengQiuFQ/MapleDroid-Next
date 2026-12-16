@@ -111,6 +111,19 @@ int main() {
   check(guest_state(fd, &mode, &uid, &gid) && mode == 0600 && uid == 601 && gid == 602,
         "the guest sees both of them");
 
+  const uint32_t protected_flags[] = {0x2u, 0x4u, 0x20000u, 0x40000u};
+  for (uint32_t flag : protected_flags) {
+    check(darwin::set_guest_flags(nullptr, fd, flag) == 0, "set a guest protection flag");
+    check(fchmod_extended(fd, 0xffffffffu, 0xffffffffu, -1) == 0, "protected no-op still succeeds");
+    check(fchmod_extended(fd, 0xffffffffu, 0xffffffffu, 0644) == EPERM,
+          "a protection flag prevents a mode change");
+    check(fchmod_extended(fd, 703, 704, 0644) == EPERM,
+          "a protection flag prevents both writes even for root");
+    check(guest_state(fd, &mode, &uid, &gid) && uid == 601 && gid == 602 && mode == 0600,
+          "both protected attributes are unchanged");
+    check(darwin::set_guest_flags(nullptr, fd, 0) == 0, "clear the guest protection flag");
+  }
+  check(fcntl(closed, F_GETFD) == -1 && errno == EBADF, "temporary descriptor released on every return");
   check(fchmod_extended(-1, 0xffffffffu, 0xffffffffu, 0644) == EBADF, "a bad descriptor is EBADF");
   check(fchmod_extended(closed, 501, 502, 0644) == EBADF, "a closed descriptor is EBADF");
 

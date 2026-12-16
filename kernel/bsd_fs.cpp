@@ -45,6 +45,9 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
+// UF_IMMUTABLE, UF_APPEND, SF_IMMUTABLE, SF_APPEND.
+constexpr uint32_t kNoChange = 0x2u | 0x4u | 0x20000u | 0x40000u;
+
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
@@ -814,7 +817,6 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   // A file that is immutable or append-only (UF_IMMUTABLE, UF_APPEND, SF_IMMUTABLE,
   // SF_APPEND) has nothing else changed, the superuser's or not, except by the call that
   // changes one of those flags. The host knows nothing of them: they are checked here.
-  constexpr uint32_t kNoChange = 0x2u | 0x4u | 0x20000u | 0x40000u;
   if ((old_flags & kNoChange) && !(has_flags && ((new_flags ^ old_flags) & kNoChange)) &&
       (has_times || has_mode || has_uid || has_gid || has_flags))
     return Sys::fail(d::EPERM_);
@@ -1073,12 +1075,20 @@ int32_t volume_dev(int fd) {
 // fchmod_extended(fd, uid, gid, mode, xsecurity): the owner and the mode of a descriptor in
 // one call, as chmod_extended() does for a path. An id or a mode of -1 leaves it alone, and
 // ACLs are not kept. 0 or a Darwin errno.
-int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
+int fchmod_extended(int original, uint32_t uid, uint32_t gid, int32_t mode) {
+  // As in fsetattrlist, hold the same file through authorization and both writes.
+  const int fd = fcntl(original, F_DUPFD_CLOEXEC, 0);
+  if (fd < 0) return d::err(errno);
+  struct HeldFile {
+    int fd;
+    ~HeldFile() { close(fd); }
+  } held{fd};
   struct stat st;
   if (fstat(fd, &st) != 0) return d::err(errno);
   // Nothing asked for: no attribute is set and none is authorized, so this succeeds for
   // anyone with the descriptor.
   if (uid == 0xffffffffu && gid == 0xffffffffu && mode == -1) return 0;
+  if (d::is_macos_sealed_fd(fd)) return d::EROFS_;
   d::apply_guest_mode(st, nullptr, fd);
   const proc::Cred& cr = proc::cred();
   // As fchown()'s and setattrlist's: the owner is the superuser's to move, and the group is
@@ -1094,6 +1104,7 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
     if ((mode & S_ISGID) && (gid == 0xffffffffu ? st.st_gid : gid) != cr.egid)
       return d::EPERM_;
   }
+  if (d::get_guest_flags(nullptr, fd) & kNoChange) return d::EPERM_;
   int r = 0;
   if (uid != 0xffffffffu || gid != 0xffffffffu)
     r = d::set_owner(nullptr, fd, uid == 0xffffffffu ? st.st_uid : uid,
