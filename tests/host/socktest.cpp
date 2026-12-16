@@ -508,6 +508,7 @@ static void ipv4_control_prefix() {
       msg = {0, 0, 0, P<iovec>(kPeer), 1, 0, G(kData), room, 0};
       memset(gmem + kData, 0xa5, sizeof expected + 2);
       if (sendto(fd, "p", 1, 0, reinterpret_cast<sockaddr*>(&addr), size) != 1) return false;
+      if (!readable(fd, 1000)) return false;
       auto result = call(B_recvmsg, {static_cast<uint64_t>(fd), G(kAddr), 0x80});
       bool cut = false;
       for (uint32_t at = 0; at < total;) {
