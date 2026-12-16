@@ -486,7 +486,8 @@ func previouslyPruned(root string) []string {
 // when the live jobs must be left alone. "data" still reports the failure.
 type launchdSourceError struct {
 	error
-	stagingDir string // set only after reconciling a current dictionary
+	stagingDir      string // set only after reconciling a current dictionary
+	preferencesOnly bool   // registration failed after reading the current table
 }
 
 func (e launchdSourceError) Unwrap() error { return e.error }
@@ -530,7 +531,11 @@ func pruneLaunchdCache(root string) error {
 			// A current binary dictionary can carry our jobs even if a
 			// native value is malformed. Never promote it or stamp a retry.
 			if jobErr := ensureOwnJobs(root); jobErr != nil {
-				return errors.Join(err, jobErr)
+				joined := errors.Join(err, jobErr)
+				if _, failedWrite := jobErr.(ownJobWriteError); failedWrite && source == origPath {
+					return launchdSourceError{error: joined, preferencesOnly: true}
+				}
+				return joined
 			}
 			return launchdSourceError{error: err, stagingDir: xpcDir}
 		}
@@ -710,6 +715,11 @@ func locationJob() map[string]any {
 	}
 }
 
+// Distinguish a failed publication from losing the live dictionary on reread.
+type ownJobWriteError struct{ error }
+
+func (e ownJobWriteError) Unwrap() error { return e.error }
+
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
@@ -741,7 +751,7 @@ func ensureOwnJobs(root string) error {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+		return ownJobWriteError{fmt.Errorf("write launchd.plist: %w", err)}
 	}
 	return nil
 }
@@ -880,6 +890,9 @@ func jobCmd(args []string) error {
 		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
+	}
+	if source.preferencesOnly {
+		return jobErr // Data is independent; a failed registration still blocks the overlay.
 	}
 	if jobErr != nil || cacheErr != nil {
 		if jobErr == nil {

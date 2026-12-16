@@ -255,3 +255,85 @@ func checkIndependentMaintenance(t *testing.T, kind string) {
 		}
 	}
 }
+
+// Data can still be writable when registering the staged installer fails.
+// Only preferences may be repaired, not overlays or in-place cache state.
+func TestJobPreferencesAfterRegistrationWriteFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permissions")
+	}
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	live := filepath.Join(xpc, "launchd.plist")
+	stamp := filepath.Join(xpc, ".launchd.pruned")
+	prefs := filepath.Join(root, scPrefsRelPath)
+	name := filepath.Join(root, lockdownNamePath)
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	keep := filepath.Join(root, "private/var/dirs_cleaner/keep")
+	patches := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	for _, path := range []string{xpc, filepath.Dir(prefs), filepath.Dir(name), dir, filepath.Dir(keep)} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installer := installerJob()
+	installer["Label"] = "outdated"
+	for path, doc := range map[string]map[string]any{
+		live:  {"LaunchDaemons": map[string]any{installerJobKey: installer}},
+		name:  {"-DeviceName": "Fixture"},
+		prefs: {"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}},
+	} {
+		if err := writePlist(path, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The missing subcache would invalidate the overlay if checked.
+	fixed := map[string][]byte{
+		live + ".orig": []byte("bplist00"),
+		stamp:          []byte(launchdPruneVersion),
+		keep:           []byte("kept"),
+		filepath.Join(dir, "dyld_shared_cache_arm64e"): append(make([]byte, 0x58), id...),
+		filepath.Join(dir, cpuFile):                    []byte("overlay"),
+	}
+	for path, data := range fixed {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixed[live], err = os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(xpc, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(xpc, 0o755)
+	for range 2 {
+		err := jobCmd([]string{"-root", root, "-bluetooth-name"})
+		if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "unmarshal launchd.plist.orig") ||
+			!strings.Contains(err.Error(), "write launchd.plist:") {
+			t.Fatalf("lost source or registration error: %v", err)
+		}
+		for path, want := range fixed {
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("unexpected change to %s: %v", path, err)
+			}
+		}
+		if _, err := os.Stat(patches); !os.IsNotExist(err) {
+			t.Fatal("unexpected cache refresh")
+		}
+		doc := readDict(t, prefs)
+		services, _ := doc["NetworkServices"].(map[string]any)
+		svc, _ := services[wifiServiceID].(map[string]any)
+		iface, _ := svc["Interface"].(map[string]any)
+		system, _ := doc["System"].(map[string]any)
+		names, _ := system["System"].(map[string]any)
+		if iface["DeviceName"] != "en0" || names["ComputerName"] != "Fixture" {
+			t.Error("independent preferences not repaired")
+		}
+	}
+}
