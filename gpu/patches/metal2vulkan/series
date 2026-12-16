@@ -69,3 +69,4 @@ Runtime-keep-own-inputs-on-bare-fetch-refusal.patch
 Runtime-skip-the-idle-long-scan-below-the-class-boun.patch
 Cache-order-struct-digest-fields-at-compile-time.patch
 Runtime-skip-partial-units-for-whole-block-requests.patch
+Runtime-return-empty-units-after-racing-placements.patch
