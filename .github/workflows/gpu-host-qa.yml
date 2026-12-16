@@ -27,9 +27,12 @@ jobs:
       - name: Numeric diagnostics regression
         run: |
           mkdir -p build/gpu-host-qa
-          c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror \
-            tests/host/surfaceflowtest.cpp -o build/gpu-host-qa/surfaceflowtest
-          build/gpu-host-qa/surfaceflowtest | tee build/gpu-host-qa/surfaceflow.log
+          for test in framehinttest surfaceflowtest; do
+            [ -f "tests/host/$test.cpp" ] || continue
+            c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror \
+              "tests/host/$test.cpp" -ldl -o "build/gpu-host-qa/$test"
+            "build/gpu-host-qa/$test" | tee "build/gpu-host-qa/$test.log"
+          done
           python3 -m unittest discover -s gpu/perf 2>&1 | tee build/gpu-host-qa/perf.log
       - name: Pinned GPU headers
         run: scripts/gpu-sources.sh reims-vgpu
