@@ -24,7 +24,7 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  2 files changed, 20 insertions(+), 11 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/make_parts.rs b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
-index 28799f508a6c40069fd18021d742342c1f019928..3136554033774ccc357a574f669780422ec7b43c 100644
+index 593f368e831e572f8cbe77f0b1282ee072dafd2a..de58b051d07b645a9005c49c7825154b943c62a6 100644
 --- a/crates/metal2vulkan-runtime/src/tests/make_parts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
 @@ -112,6 +112,16 @@ mod on_device {
@@ -45,10 +45,10 @@ index 28799f508a6c40069fd18021d742342c1f019928..3136554033774ccc357a574f66978042
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 892231dde5e9a7276052b857f3835683ab34c63d..0b1fa350e30abeb12c36aea4ee49f0ff4fd0b8bb 100644
+index b9068cbffa73a8ae97d96f8ab9417ca899b5bedb..013561818a1e295eee9a9294608429e300194ddf 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -5227,7 +5227,9 @@ fn heap_place(
+@@ -5902,7 +5902,9 @@ fn heap_place(
  struct Made {
      image: Option<vk::Image>,
      backing: Option<Backing>,
@@ -59,7 +59,7 @@ index 892231dde5e9a7276052b857f3835683ab34c63d..0b1fa350e30abeb12c36aea4ee49f0ff
  }
  
  impl Made {
-@@ -5373,7 +5375,7 @@ impl Made {
+@@ -6075,7 +6077,7 @@ impl Made {
                      plan.own_views(usage),
                  )
              }?;
@@ -68,7 +68,7 @@ index 892231dde5e9a7276052b857f3835683ab34c63d..0b1fa350e30abeb12c36aea4ee49f0ff
              (Some(view), Some(StorageView::Sampled))
          } else {
              // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
-@@ -5401,15 +5403,12 @@ impl Made {
+@@ -6103,15 +6105,12 @@ impl Made {
          usage: vk::ImageUsageFlags,
      ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>), Error> {
          let own = plan.own_views(usage);
@@ -87,7 +87,7 @@ index 892231dde5e9a7276052b857f3835683ab34c63d..0b1fa350e30abeb12c36aea4ee49f0ff
              Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
                  view(shape.view_type, (plan.format, own), components, aspect)?,
              ),
-@@ -5417,7 +5416,7 @@ impl Made {
+@@ -6119,7 +6118,7 @@ impl Made {
          };
          // A texture written through its storage alias has no storage view here: its alias's views
          // are the run of level elements a slot reads (`TextureObject::hold_levels`).
@@ -96,7 +96,7 @@ index 892231dde5e9a7276052b857f3835683ab34c63d..0b1fa350e30abeb12c36aea4ee49f0ff
              Some(format) => Some(view(
                  storage_view_type(shape.view_type),
                  format,
-@@ -5426,7 +5425,7 @@ impl Made {
+@@ -6128,7 +6127,7 @@ impl Made {
              )?),
              None => None,
          };
@@ -105,7 +105,7 @@ index 892231dde5e9a7276052b857f3835683ab34c63d..0b1fa350e30abeb12c36aea4ee49f0ff
      }
  
      /// Destroys what was made, the allocation's gauge falling with it.
-@@ -5438,7 +5437,7 @@ impl Made {
+@@ -6140,7 +6139,7 @@ impl Made {
          let device = &core.device;
          // SAFETY: the caller's contract.
          unsafe {
