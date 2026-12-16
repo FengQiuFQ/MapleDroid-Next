@@ -211,9 +211,20 @@ bool overflow_watches(bool workloop) {
 int main() {
   using namespace idroid;
   // Run cases requiring fresh process state before starting any threads.
-  for (int role : {1, 2, 3, 4, 5, 6, 7, 8}) {
+  for (int role : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}) {
     pid_t child = fork();
     if (!child) {
+      if (role == 9 || role == 10) {
+        if (kevent::kqueue_create().err || helpers != 2) _exit(2);
+        kevent::reset_after_fork(/*forked=*/false);
+        // No new queue syscall between exec and the first child.
+        if (role == 10) fail_starts = 1;
+        kevent::watch_processes();
+        for (int i = 0; i < 100 && (!proc::g_child_scans.load() || helpers < 3); ++i) sleep_ms(10);
+        if (!proc::g_child_scans.load() || helpers != 3) _exit(7);
+        // Reopen epoll, not another timer or process watcher.
+        _exit(!kevent::kqueue_create().err && helpers == 4 ? 0 : 8);
+      }
       if (role >= 7) _exit(overflow_watches(role == 8) ? 0 : 6);
       if (role == 5) {
         // kevent_id can install an EVFILT_PROC before any ordinary kqueue.
@@ -249,7 +260,9 @@ int main() {
           role == 5 ? "kevent_id starts the watcher without a kqueue fd" :
           role == 6 ? "child monitoring retries after a transient thread creation failure" :
           role == 7 ? "workqueue retains watches beyond its error batch" :
-          "workloop retains watches beyond its error batch");
+          role == 8 ? "workloop retains watches beyond its error batch" :
+          role == 9 ? "in-place exec monitors the next child without reopening a queue" :
+          "the surviving timer retries a failed watcher after in-place exec");
   }
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();

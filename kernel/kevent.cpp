@@ -291,6 +291,7 @@ std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
+bool g_timer_live = false;  // Unlike the epoll fd, the timer survives in-place exec.
 bool g_threads_started = false;
 bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
@@ -853,6 +854,8 @@ bool start_proc_watcher() {
 }
 
 void start_threads() {
+  if (!g_timer_live)
+    g_timer_live = create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr) == 0;
   if (g_threads_started) {
     if (g_proc_requested && !g_proc_started) start_proc_watcher();
     return;
@@ -860,7 +863,6 @@ void start_threads() {
   g_threads_started = true;
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   // Pid 1 also checks memory pressure. Leaf processes need no parked watcher.
   if (proc::events_word() && proc::self_pid() <= 1) g_proc_requested = true;
   if (g_proc_requested && !start_proc_watcher()) kick_timers();
@@ -2092,7 +2094,8 @@ int fd_closed(int fd, bool replacing) {
 
 void reset_after_fork(bool forked) {
   if (forked) {
-    // In-place exec keeps both the children and the live host watcher.
+    // In-place exec keeps the children and live host helpers.
+    g_timer_live = false;
     g_proc_requested = g_proc_started = false;
     new (&g_fd_change) Lock();
     new (&g_lock) Lock();
@@ -2173,7 +2176,7 @@ void watch_processes() {
   if (proc::self_pid() <= 1) return;
   KevHold h;
   g_proc_requested = true;
-  if (g_threads_started && !start_proc_watcher()) kick_timers();
+  if ((g_threads_started || g_timer_live) && !start_proc_watcher()) kick_timers();
 }
 
 bool watch_network(int fd) {
