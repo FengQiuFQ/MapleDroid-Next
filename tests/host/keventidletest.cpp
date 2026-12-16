@@ -387,10 +387,10 @@ int main() {
   watch.flags = 0x41;
   fail_starts = 1;
   auto failed = kevent::kevent(ctx, 369, proc_args);
-  check(!failed.err && failed.v0 == 1 && event.flags == 0x4000 && event.data == darwin::EAGAIN_,
+  check(!failed.err && failed.v0 == 1 && event.flags == (watch.flags | 0x4000) && event.data == darwin::EAGAIN_,
         "watcher startup failure is reported to the caller");
   auto added = kevent::kevent(ctx, 369, proc_args);
-  check(!added.err && added.v0 == 1 && event.flags == 0x4000 && !event.data, "EVFILT_PROC registered");
+  check(!added.err && added.v0 == 1 && event.flags == (watch.flags | 0x4000) && !event.data, "EVFILT_PROC registered");
   // Send immediately: the watcher may not have entered its first scan.
   ++proc::g_execs;
   shm::wake_all(&proc::g_proc_events);
