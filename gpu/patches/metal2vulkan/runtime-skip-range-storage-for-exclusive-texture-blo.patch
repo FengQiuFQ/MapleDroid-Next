@@ -127,10 +127,10 @@ index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1
  
  /// A block's free ranges, `start..end` by offset, no two adjacent.
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 78168c045c3da6a112d6b83a89c322c46bd36c93..7bed788b169b8a1cf9cc8ec7ea45989927748b7b 100644
+index 15b3e946b4619b502c0fe613c41974eaad10e192..30d02186da6db886c84b1a9f2ae6a7165441a451 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -642,6 +642,7 @@ labels! {
+@@ -672,6 +672,7 @@ labels! {
      LodClampVariantsFull = "lod_clamp_variants_full",
      LodClampVariantsKept = "lod_clamp_variants_kept",
      LodClampVariantsLoop = "lod_clamp_variants_loop",
@@ -138,7 +138,7 @@ index 78168c045c3da6a112d6b83a89c322c46bd36c93..7bed788b169b8a1cf9cc8ec7ea459899
      LoopEnables = "loop_enables",
      LostWritesDiscard = "lost_writes_discard",
      LostWritesEarlyTests = "lost_writes_early_tests",
-@@ -779,6 +780,7 @@ labels! {
+@@ -813,6 +814,7 @@ labels! {
      OwnCommandBuffers = "own_command_buffers",
      OwnImageMoves = "own_image_moves",
      OwnThreadWaits = "own_thread_waits",

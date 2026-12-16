@@ -15,7 +15,10 @@ struct EntrySlots {
   int insert(Entry (&entries)[N], const Entry& entry) {
     for (int i = std::max(first, 1); i < static_cast<int>(N); ++i) {
       if (entries[i].used) continue;
+      // A maps scan may still hold the previous occupant's generation.
+      const auto generation = entries[i].gen;
       entries[i] = entry;
+      entries[i].gen = generation + 1;
       first = i + 1;
       return i;
     }

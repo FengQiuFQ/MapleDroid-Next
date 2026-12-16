@@ -1,26 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
  <cnmsgkqing@hotmail.com>
-Date: Wed, 16 Dec 2026 12:46:44 +0000
+Date: Wed, 16 Dec 2026 16:15:36 +0000
 Subject: [PATCH] Runtime: skip partial units for whole block requests
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-A unit or longer take can land only in an idle allocation of the same rounded length. Filter before first-fit under the pool lock so a long take skips every hole in smaller units. Keep small takes and the first matching allocation in their original order.
+Only idle allocations of the same rounded length can serve a unit or longer take. Filter before first fit, preserving the order for smaller takes. Exercise both classes with synthetic handles and check reuse after the last block returns.
+
+Adapted from 8a0c327b (MapleDroid-Next #147) to the new pool.
 
 Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
- crates/metal2vulkan-runtime/src/memory.rs     | 21 ++++++++++++++++---
- .../metal2vulkan-runtime/src/tests/memory.rs  |  5 +++++
- 2 files changed, 23 insertions(+), 3 deletions(-)
+ crates/metal2vulkan-runtime/src/memory.rs | 40 +++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 11586e4f5c88112415a863b7f47e1a76ba819fb9..35e8b903f1717a43a0d48c61ac1b9ac49b0fde83 100644
+index dadc2d27b54125f8f20d13b074c0321d3de85018..28c4b97bf573e850e187008e1b580958d110f798 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -871,10 +871,17 @@ impl Allocation {
+@@ -907,10 +907,44 @@ impl Allocation {
          self.len <= ALLOCATION_LEN
      }
  
@@ -38,37 +39,33 @@ index 11586e4f5c88112415a863b7f47e1a76ba819fb9..35e8b903f1717a43a0d48c61ac1b9ac4
 +        } else {
 +            self.len == len && self.live == 0
 +        }
++    }
++}
++
++/// A live unit still serves small takes, but a whole take skips its free ranges.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn whole_takes_skip_partial_units() {
++    for class in MemoryClass::ALL {
++        let pool = Pool::new(None, Counters::new(), 1, 16);
++        pool.stock_for_test(class, 2);
++        let take = |len| pool.land_for_test(class, len).expect("a take that lands");
++        let small = take(GRANULE);
++        let first = small.memory;
++        {
++            let mut state = pool.lock();
++            let unit = state.find(class, first).unwrap();
++            assert!(unit.serves(GRANULE));
++            assert!(!unit.serves(ALLOCATION_LEN));
++            assert!(!unit.serves(24_248_320));
++        }
++        let whole = take(ALLOCATION_LEN);
++        assert_ne!(whole.memory, first);
++        pool.give_back(small);
++        let again = take(ALLOCATION_LEN);
++        assert_eq!(again.memory, first);
++        pool.give_back(again);
++        pool.give_back(whole);
      }
  }
  
-@@ -1805,6 +1812,14 @@ impl Pool {
-         self.lock().whole(class)
-     }
- 
-+    /// For the device tests: whether a take would search this block's allocation.
-+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-+    pub(crate) fn searches(&self, block: &BlockInfo, len: u64) -> bool {
-+        self.lock().allocations[block.class.index()]
-+            .iter()
-+            .any(|a| a.id == block.allocation && a.serves(len))
-+    }
-+
-     /// For the device tests: whether the block-maker thread marked the class failed
-     /// ([`State::failed`]), so it makes nothing ahead of need for it until the class's next take
-     /// or give-back.
-diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
-index fa622442116e7a0dab200a057815c275db1dbf81..62d085a0166d625fcbaca76d386fc643bf8ba19b 100644
---- a/crates/metal2vulkan-runtime/src/tests/memory.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
-@@ -876,6 +876,11 @@ mod on_device {
-                 let start = counters.metrics();
-                 let small = (device.take_block(class, 1))
-                     .unwrap_or_else(|error| panic!("{name}: a small {class:?} block: {error}"));
-+                if small.len < len {
-+                    assert!(core.pool.searches(&small, small.len));
-+                }
-+                assert!(!core.pool.searches(&small, len));
-+                assert!(!core.pool.searches(&small, 2 * len));
-                 // The class's first allocation, made in the device's making, is not one the
-                 // block-maker thread made ahead while the class held no wholly free unit.
-                 assert_eq!(
