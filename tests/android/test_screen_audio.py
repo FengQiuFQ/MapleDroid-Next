@@ -371,9 +371,11 @@ class Test {
         // A returned track can have queued frames even though it no longer
         // qualifies for a new handoff. Exercise both orders around reclaim.
         for(int i=0;i<2;i++){
-            HostSocket draining=music(1);a.hide();confirm(draining);
-            AudioFocusRequest loss=s.audio.held;
+            HostSocket draining=music(0);
+            // Freeze the playback head before it can consume the first write.
             AudioTrack.current.stall=true;
+            draining.write(1,1);a.hide();confirm(draining);
+            AudioFocusRequest loss=s.audio.held;
             if(i==0)draining.write(-2,1);
             Handler.queue.add(()->loss.listener.accept(-2));
             a.enter();
