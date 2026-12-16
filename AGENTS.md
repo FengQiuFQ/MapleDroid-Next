@@ -27,14 +27,20 @@ enabled. Match the run SHA and artifact checksum. This builds the isolated
 Keep Daily signing files private. Preserve the installed package and data
 until the package ID, version and signing certificate match the intended
 upgrade. The normal APK and release paths retain their original identity.
-Record the before/after evidence or a concrete blocker. Continue with the next
-hot path; route cross-branch review to one owner rather than every developer.
 
-Mark the draft ready when the fix reproduces against the baseline, the relevant
-tests pass and dependencies are clear. State what still needs hardware. The
-integrator batches compatible changes for device testing and keeps separate
-same-base A/B builds for risky rendering or synchronization changes. Review
-readiness is not a claim of real-device improvement.
+Each owner takes their change through diagnosis, implementation, targeted
+regression, a signed-off PR, review fixes, merge and verification on the remote
+Next branch. Resolve overlaps with the other owner before merging. Check the
+tested head and dependencies again after a base update. Record the result,
+remaining device checks and a rollback point. If blocked, name the exact
+dependency and advance independent work in the same area.
+
+Batch compatible changes in one device candidate. The release owner coordinates
+the package, data preservation and exclusive device access. Each contributor
+prepares their checks, runs them in the assigned window or reuses a shared
+capture, analyzes the result and fixes regressions. Share one gesture sequence
+across performance teams. Keep risky rendering or synchronization changes
+independently reversible. Record code integration and device acceptance separately.
 
 Prioritize visible stalls during app launch, switching, notification animations and
 rapid scroll reversals on SM8850 / Adreno 840. Investigate CPU waits, memory pressure,
