@@ -345,19 +345,23 @@ func stageSystemApps(root string) error {
 	placeholders := filepath.Join(root, "System/Library/AppPlaceholders")
 
 	var existing map[string]string
-	cleared := false
+	var indexErr error
+	indexChecked := false
 	stage := func(src string, replace bool) error {
 		bundleID, err := appBundleID(src)
 		if err != nil {
 			return fmt.Errorf("read %s Info.plist: %w", filepath.Base(src), err)
 		}
-		// Invalidate before the first legacy path disappears. A failed removal
-		// leaves the source in /Applications so the next job can retry.
-		if !replace && !cleared {
+		// Invalidate once before the first legacy path disappears. If blocked,
+		// still check each remaining Info.plist but move no legacy bundles.
+		if !replace && !indexChecked {
 			if err := clearLaunchServicesCaches(root); err != nil {
-				return fmt.Errorf("%w: %w", errLaunchIndex, err)
+				indexErr = fmt.Errorf("%w: %w", errLaunchIndex, err)
 			}
-			cleared = true
+			indexChecked = true
+		}
+		if indexErr != nil {
+			return nil
 		}
 		if existing == nil {
 			existing = existingBundleContainers(bundles)
@@ -411,7 +415,7 @@ func stageSystemApps(root string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return nil
+	return indexErr
 }
 
 // markMigrated records the current firmware build as already migrated when no migration
