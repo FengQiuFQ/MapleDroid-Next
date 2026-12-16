@@ -98,22 +98,62 @@ static int interfaces(void) {
 
 // A route reply follows the socket through dup and fork, including after the
 // original descriptor closes. A timeout bounds the test if there is no reply.
+static int check_route_type(int fd) {
+  const int expected = SOCK_RAW;
+  for (socklen_t size = 0; size <= sizeof expected; ++size) {
+    unsigned char buf[sizeof expected + 1];
+    memset(buf, 0xa5, sizeof buf);
+    socklen_t len = size;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, buf, &len) || len != size ||
+        memcmp(buf, &expected, size) || buf[size] != 0xa5) return 1;
+  }
+  return 0;
+}
+
+// Fork before opening any route socket so the receiver has no local route history.
+static int transferred_route(void) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 1;
+  char byte = 0;
+  struct iovec iov = {&byte, 1};
+  union { struct cmsghdr hdr; char buf[CMSG_SPACE(sizeof(int))]; } ctrl = {0};
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctrl.buf,
+                       .msg_controllen = sizeof ctrl.buf};
+  pid_t child = fork();
+  if (!child) {
+    close(pair[0]);
+    if (recvmsg(pair[1], &msg, 0) != 1) _exit(1);
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len != CMSG_LEN(sizeof(int))) _exit(1);
+    int fd;
+    memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    _exit(check_route_type(fd));
+  }
+  close(pair[1]);
+  if (child < 0) { close(pair[0]); return 1; }
+  int fd = socket(PF_ROUTE, SOCK_RAW, 0);
+  struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  int bad = fd < 0 || sendmsg(pair[0], &msg, 0) != 1;
+  if (fd >= 0) close(fd);
+  close(pair[0]);
+  int status;
+  return waitpid(child, &status, 0) != child || status || bad;
+}
+
 static int routing_socket(void) {
   int orig = socket(PF_ROUTE, SOCK_RAW, 0);
   if (orig < 0) { perror("PF_ROUTE"); return 1; }
-  int type = -1;
-  socklen_t type_len = sizeof type;
-  int bad = getsockopt(orig, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0 ||
-            type_len != sizeof type || type != SOCK_RAW;
-  if (bad) printf("routing socket SO_TYPE: %d\n", type);
+  int bad = check_route_type(orig);
   // Reuse a closed kqueue's number. Fork must not close the replacement.
   int fd = kqueue();
   if (fd < 0 || close(fd) || dup2(orig, fd) != fd) { close(orig); return 1; }
   close(orig);
-  type = -1;
-  type_len = sizeof type;
-  bad |= getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0 ||
-         type_len != sizeof type || type != SOCK_RAW;
+  bad |= check_route_type(fd);
   uint8_t query[92] = {92, 0, 5, 4};
   if (write(fd, query, 1) != -1 || errno != EINVAL) { close(fd); return 1; }
   pid_t child = fork();
@@ -199,7 +239,8 @@ static int checked(const char* name, int bad) {
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-  int bad = checked("udp4", datagram((struct sockaddr*)&v4));
+  int bad = checked("route-transfer", transferred_route());
+  bad |= checked("udp4", datagram((struct sockaddr*)&v4));
   bad |= checked("udp6", datagram((struct sockaddr*)&v6));
   bad |= checked("sockopts", sockopts_and_close_reuse());
   bad |= checked("listener", listener());

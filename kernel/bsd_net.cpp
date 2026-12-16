@@ -50,7 +50,6 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
-bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
@@ -103,6 +102,16 @@ constexpr int kIpOutIf = 0x25e0;
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
 std::atomic<bool> g_has_routes{false};
+
+bool route_address(int fd) {
+  sockaddr_un local{}, peer{};
+  socklen_t len = sizeof local, n = sizeof peer;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
+         len <= sizeof local && !local.sun_path[0] &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
+         !memcmp(&local, &peer, len);
+}
 
 Sys open_route_socket(int type) {
   if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
@@ -1579,7 +1588,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
   // such as libuv use it to decide how those descriptors carry stdio.
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
-  const bool route_type = type_query && net_route_fd(fd);
+  // SCM_RIGHTS can transfer a route socket to a process that never opened one.
+  if (type_query && route_address(fd)) return option_result(a, int{SOCK_RAW});
   if (domain != AF_INET && domain != AF_INET6 &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -1840,14 +1850,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (route_type) {
-    if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
-    if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
-    int type = SOCK_RAW;
-    memcpy(gp<void>(a[3]), &type, sizeof type);
-    *len = sizeof type;
-    return Sys::ok();
-  }
   if (out_if || nosigpipe || policy) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
@@ -2377,14 +2379,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_route_fd(int fd) {
-  if (!g_has_routes) return false;
-  sockaddr_un local{}, peer{};
-  socklen_t len = sizeof local, n = sizeof peer;
-  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
-         len <= sizeof local && !local.sun_path[0] &&
-         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
-         !memcmp(&local, &peer, len);
+  return g_has_routes && route_address(fd);
 }
 
 // write and writev are sends too. Keep the whole vector in one datagram and

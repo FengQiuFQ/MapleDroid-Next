@@ -26,7 +26,7 @@ passed() {
   if [ "$1" != network ]; then grep -q '^done$'; return; fi
   LC_ALL=C awk '
     /^done$/ { ok = 1; exit }
-    /^network failed: (udp4|udp6|sockopts|listener|listener-replay|dup|dup-edge|evfilt-sock|interfaces|route|pair-stream|pair-dgram|refused|http)$/ {
+    /^network failed: (udp4|udp6|sockopts|listener|listener-replay|dup|dup-edge|evfilt-sock|interfaces|route|route-transfer|pair-stream|pair-dgram|refused|http)$/ {
       if (!seen[$3]++) failures = failures " " $3
     }
     END {
