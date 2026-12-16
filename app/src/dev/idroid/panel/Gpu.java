@@ -16,6 +16,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -659,25 +660,32 @@ final class Gpu {
         File marker = new File(dir, ".cache-version");
         List<String> prev = Kernel.lines(marker);
         if (!prev.isEmpty() && fp.equals(prev.get(0).trim())) return;
+        try {
+            resetCaches(dir, marker, fp);
+        } catch (IOException e) {
+            Log.w(TAG, "GPU cache invalidation incomplete; will retry", e);
+        }
+    }
+
+    static void resetCaches(File dir, File marker, String fp) throws IOException {
         File cacheDir = new File(dir, ".cache");
+        if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !Files.isDirectory(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("invalid GPU cache directory " + cacheDir);
         deleteTree(new File(cacheDir, "reims-vgpu-rt"));
         deleteTree(new File(cacheDir, "mesa"));
         try (FileOutputStream out = new FileOutputStream(marker)) {
             out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            Log.w(TAG, "cannot write gpu cache version marker", e);
         }
     }
 
-    private static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
-        if (!Files.isSymbolicLink(f.toPath())) {
+    private static void deleteTree(File f) throws IOException {
+        if (Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             File[] children = f.listFiles();
-            if (children != null) {
-                for (File child : children) deleteTree(child);
-            }
+            if (children == null) throw new IOException("cannot enumerate " + f);
+            for (File child : children) deleteTree(child);
         }
-        f.delete();
+        Files.deleteIfExists(f.toPath());
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
