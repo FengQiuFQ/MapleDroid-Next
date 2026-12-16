@@ -98,11 +98,19 @@ void port_gone(uint32_t id) {
 }
 }
 namespace mig {
-bool parse(Request&) { return false; }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
+constexpr uint32_t kTestRequest = 0x7373;
+constexpr uint32_t kTestSize = 4096 + 512;
+bool parse(Request& rq) { return rq.id == kTestRequest; }
+uint64_t serve(trap::Ctx&, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap, uint32_t* out_size,
                uint64_t* reply_notifier) {
   *out_size = 0;
   *reply_notifier = 0;
+  if (kind == Kobj::kIoObject && rq.kobj_data == 42 && cap >= kTestSize) {
+    uint32_t header[6] = {0, kTestSize, 0, 0, 0, rq.id + 100};
+    memcpy(out, header, sizeof header);
+    memset(out + sizeof header, 0x12, kTestSize - sizeof header);
+    *out_size = kTestSize;
+  }
   return 0;
 }
 }  // namespace mig
@@ -680,6 +688,28 @@ int main() {
     send(a);
     check(!receive(sizeof buf) && member == a && more, "new receive rechecks earlier members");
     check(!receive(sizeof buf) && member == c && !more, "last member drains set");
+  }
+
+  // The reply buffer belongs to the kobject handler. Delivery must still
+  // reach the receive phase after that handler returns.
+  {
+    trap::Ctx ctx{};
+    uint32_t buf[mig::kTestSize / 4 + 2]{};
+    ipc::MsgArgs a{};
+    a.options = 1 | 2 | 0x100;  // send, receive, zero timeout
+    a.bits = 19 | (21 << 8);  // COPY_SEND, MAKE_SEND_ONCE
+    a.remote = ipc::kobject_port(mig::Kobj::kIoObject, 42);
+    a.rcv_name = a.local = ipc::port_allocate(1);
+    a.send_size = 24;
+    a.buf = reinterpret_cast<uint64_t>(buf);
+    a.rcv_size = sizeof buf;
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_DATA, "kobject parse error precedes receive");
+    a.id = mig::kTestRequest;
+    check(!ipc::mach_msg(ctx, a) && buf[1] == mig::kTestSize && buf[5] == a.id + 100 &&
+              buf[6] == 0x12121212 && buf[mig::kTestSize / 4 - 1] == 0x12121212,
+          "full kobject reply survives handler return");
+    ipc::kobject_destroy(a.remote);
+    ipc::port_destruct(a.local, 0, 0);
   }
 
   if (failures) {
