@@ -128,7 +128,19 @@ final class CameraYuv {
             for (int y = 0; y < h; y++) {
                 src.position(first + row * y);
                 src.get(scratch, 0, w);
-                for (int x = 0; x < w; x++) dst[at - x] = scratch[x];
+                // Reverse eight luma samples per iteration. A camera row can end mid-group.
+                int x = 0;
+                for (; x <= w - 8; x += 8) {
+                    dst[at - x] = scratch[x];
+                    dst[at - x - 1] = scratch[x + 1];
+                    dst[at - x - 2] = scratch[x + 2];
+                    dst[at - x - 3] = scratch[x + 3];
+                    dst[at - x - 4] = scratch[x + 4];
+                    dst[at - x - 5] = scratch[x + 5];
+                    dst[at - x - 6] = scratch[x + 6];
+                    dst[at - x - 7] = scratch[x + 7];
+                }
+                for (; x < w; x++) dst[at - x] = scratch[x];
                 at -= w;
             }
             return;
