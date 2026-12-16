@@ -723,7 +723,8 @@ int main() {
         push_u32(oversized, (i == 15 ? 0x80000000u : 0u) | (12u << 24) | 2u);
       push_str_tok(oversized, 8, true, "OverBudget");
       const uint32_t before_oversized = st_word(0x20);
-      check(iosurface::method(9, {}, oversized, nullptr, out, reply) != 0 &&
+      check(iosurface::method(9, {}, oversized, nullptr, out, reply) ==
+                static_cast<int32_t>(0xe00002c2) &&
             st_word(0x20) == before_oversized, "reject over-budget attachment without changing the seed");
 
       // A completed reference still has to fit at the point it is expanded.
