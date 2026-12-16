@@ -36,6 +36,7 @@ HOST_TESTS="
   fdtest
   waittest
   socktest
+  storefetchtest
   stattest
   xattrtest
   bundletest
@@ -70,6 +71,7 @@ HOST_TESTS="
   threadinfotest
   shmtest
   inocachetest
+  fchmodexttest
 "
 
 have_prebuilt_tests() {
@@ -148,6 +150,7 @@ if [ -x "$CXX" ]; then
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
   link_test socktest       -Wl,--wrap=unlink tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test storefetchtest tests/host/storefetchtest.cpp
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
@@ -183,6 +186,7 @@ if [ -x "$CXX" ]; then
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -208,6 +212,9 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/storefetchtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 tests/host/storefetchtest.cpp -o build/host/storefetchtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -330,6 +337,13 @@ if [ "$TARGET" = local ] && [ ! -x build/host/inocachetest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
     -o build/host/inocachetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/fchmodexttest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/fchmodexttest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

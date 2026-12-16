@@ -1036,6 +1036,10 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
       if (!e->recv) return false;
       e->recv = false;
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
+      // As for a port-destroyed handoff, the queue travels with the
+      // receive right. The old receiver's sets and watch stay behind.
+      leave_sets(id);
+      p.hook_task = -1;
       p.recv_task = -1;
       if (!e->send_urefs && !e->sonce) free_name(name);
       *right_out = R_RECEIVE;
@@ -1420,17 +1424,20 @@ uint32_t next_ready_member(const Port& set, uint32_t& next) {
   return 0;
 }
 
-uint32_t ready_port(uint32_t name, bool* bad, uint32_t& next) {
+uint32_t ready_port(uint32_t name, bool* bad, uint32_t& next, uint64_t key) {
   *bad = false;
   Entry* e = entry(name);
-  if (!e) { *bad = true; return 0; }
+  if (!e || (!e->recv && !e->pset) || (key && port_key(e->port) != key)) {
+    *bad = true;
+    return 0;
+  }
   if (e->pset) return next_ready_member(g->ports[e->port], next);
-  if (!e->recv) { *bad = true; return 0; }
   return g->ports[e->port].head ? e->port : 0;
 }
 
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr) {
+                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
+                 uint64_t key = 0) {
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1447,7 +1454,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       IpcHold h;
       bool bad;
       uint32_t next = 0;
-      uint32_t id = ready_port(name, &bad, next);
+      uint32_t id = ready_port(name, &bad, next, key);
       if (bad) {
         if (out_more) *out_more = false;
         return MACH_RCV_INVALID_NAME;
@@ -3030,11 +3037,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   return MACH_MSG_SUCCESS;
 }
 
-bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
+bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
   IpcHold h;
   bool bad;
   uint32_t next = 0;
-  uint32_t id = ready_port(name, &bad, next);
+  uint32_t id = ready_port(name, &bad, next, key);
   if (!id) return false;
   if (size) *size = msg_size(g->ports[id].head);
   if (member_name) {
@@ -3045,32 +3052,59 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size,
-                      uint32_t* out_member, bool* out_more) {
+                      uint32_t* out_member, bool* out_more, uint64_t key) {
   return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size, out_member,
-                 out_more);
+                 out_more, key);
 }
 
 void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }
 
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>* live) {
-  bool ready = false;
-  {
-    IpcHold h;
-    // EV_DELETE can run while the installer has dropped the kevent lock.
-    if (live && live->load(std::memory_order_relaxed) != cookie) return;
-    Entry* e = entry(name);
-    if (!e || e->port == kDead) return;
-    g_hook.store(hook, std::memory_order_release);
-    Port& p = g->ports[e->port];
+bool rearm_ready_hook(uint32_t name, uint64_t key, uint64_t cookie, const std::atomic<uint64_t>& live) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || (!e->recv && !e->pset) || port_key(e->port) != key ||
+      live.load(std::memory_order_relaxed) != cookie)
+    return false;
+  Port& p = g->ports[e->port];
+  if (e->pset) {
+    uint32_t next = 0;
+    return next_ready_member(p, next) != 0;
+  }
+  // MOVE_RECEIVE removed our hook. Do not replace a newer registration.
+  if (p.hook_task < 0) {
     p.hook_task = g_task;
     p.hook_cookie = cookie;
     p.hook_posted = false;
-    ready = p.head != nullptr;
-    if (p.kind == Kind::kSet)
-      for (uint32_t i = 0; i < p.nmembers; ++i) ready |= g->ports[p.members[i]].head != nullptr;
+  }
+  return p.head != nullptr;
+}
+
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>* live) {
+  bool ready = false;
+  uint64_t key;
+  {
+    IpcHold h;
+    // EV_DELETE can run while the installer has dropped the kevent lock.
+    if (live && live->load(std::memory_order_relaxed) != cookie) return 0;
+    Entry* e = entry(name);
+    if (!e || e->port == kDead) return 0;
+    key = port_key(e->port);
+    g_hook.store(hook, std::memory_order_release);
+    // A retained send name can regain receive authority. Start its watcher
+    // below, but never replace the current receiver's hook on its behalf.
+    if (e->recv || e->pset) {
+      Port& p = g->ports[e->port];
+      p.hook_task = g_task;
+      p.hook_cookie = cookie;
+      p.hook_posted = false;
+      ready = p.head != nullptr;
+      if (p.kind == Kind::kSet)
+        for (uint32_t i = 0; i < p.nmembers; ++i) ready |= g->ports[p.members[i]].head != nullptr;
+    }
   }
   start_watch();
   if (ready) hook(cookie);
+  return key;
 }
 
 void clear_ready_hook(uint32_t name, uint64_t cookie) {

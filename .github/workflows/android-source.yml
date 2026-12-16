@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Check Android sources while the full APK waits for the guest SDK.
+name: Android source
+
+on:
+  pull_request:
+    branches: [Maple-iDroid-Next]
+    paths: ['app/src/**', 'app/res/**', 'app/AndroidManifest.xml', '.github/workflows/android-source.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-source-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Link resources and compile the panel
+        run: |
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          if [ ! -f "$JAR" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          OUT="$RUNNER_TEMP/panel"
+          mkdir -p "$OUT/gen" "$OUT/classes"
+          "$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
+          "$BT/aapt2" link --debug-mode -o "$OUT/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml \
+            --java "$OUT/gen" --version-code 350 --version-name Next "$OUT/res.zip"
+          find app/src "$OUT/gen" -name '*.java' > "$OUT/sources"
+          javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" "@$OUT/sources"

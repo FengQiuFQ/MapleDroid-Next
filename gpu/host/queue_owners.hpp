@@ -60,9 +60,16 @@ class QueueOwners {
     --size_;
   }
 
-  bool still_runs(uint32_t context, uint64_t queue, uint64_t seqno) const {
-    // Context numbers wrap. Keep the original first-match order even when
-    // several clients have the same context or a queue create is still pending.
+  // Surface reports name wire IDs. Only a successfully created queue of the
+  // reporting client can supply the host watch used by writes and retirements.
+  static uint64_t watch(const Client& c, uint64_t queue) {
+    for (const auto& q : c.queues)
+      if (q.create.obj_id == queue && q.accepted) return q.registration;
+    return 0;
+  }
+
+  bool still_runs(uint32_t context, uint64_t registration, uint64_t seqno) const {
+    // Contexts and wire IDs may be reused. A snapshot follows only its own watch.
     auto it = contexts_.begin();
     const auto last = it + size_;
     if (size_ > 1)
@@ -70,7 +77,7 @@ class QueueOwners {
                             [](const Client* c, uint32_t key) { return c->context < key; });
     for (; it != last && (*it)->context == context; ++it)
       for (const auto& q : (*it)->queues)
-        if (q.create.obj_id == queue) return q.completed < seqno;
+        if (q.registration == registration) return q.completed < seqno;
     return false;
   }
 

@@ -109,11 +109,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final ZoomButton zoomButton;  // iPad only
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
+    static final String PAD_ZOOM = "pad_zoom_panel";  // panel prefs: two fingers zoom the view, not iPadOS
     private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
     private boolean zooming;          // main thread: the gesture under way is the view's
-    private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: where the gesture began
+    private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: the panel point between the fingers
     private Runnable onLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
     /**
@@ -222,9 +223,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final SharedPreferences.OnSharedPreferenceChangeListener macTouchChanged = (prefs, key) -> {
         if (key == null || MAC_TRACKPAD.equals(key)) refreshMacTouchMode();
     };
+    private final SharedPreferences padPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener padZoomChanged = (prefs, key) -> {
+        if (key == null || PAD_ZOOM.equals(key)) applyZoomTakes(prefs.getBoolean(PAD_ZOOM, true));
+    };
     private boolean relativeTouch;     // main thread: mode of the live contacts
     private final boolean[] pressurePen = new boolean[MAX_FINGERS];
-    private final SharedPreferences padPrefs;
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
     /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
@@ -232,6 +236,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int stylusPointerId = -1;
     private float stylusX, stylusY;
     private boolean mouseHasLast;
+    private final float[] mousePoint = new float[2];  // guarded by lock
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
@@ -318,6 +323,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             macTouchPrefs.registerOnSharedPreferenceChangeListener(macTouchChanged);
             refreshMacTouchMode();
         }
+        if (padPrefs != null) {
+            padPrefs.registerOnSharedPreferenceChangeListener(padZoomChanged);
+            applyZoomTakes(padPrefs.getBoolean(PAD_ZOOM, true));
+        }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         if (requestedHz > 0) applyRateNow();
@@ -329,6 +338,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
         }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
+        if (padPrefs != null) padPrefs.unregisterOnSharedPreferenceChangeListener(padZoomChanged);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -1026,11 +1036,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             super(context);
             setVisibility(INVISIBLE);
             setContentDescription(context.getString(R.string.pad_zoom_guest));
-            setOnClickListener(v -> {
-                zoomTakes = !zoomTakes;
-                setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
-                invalidate();
-            });
+            setOnClickListener(v -> padPrefs.edit().putBoolean(PAD_ZOOM, !zoomTakes).apply());
         }
 
         @Override
@@ -1059,6 +1065,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    /** SharedPreferences delivers changes on the main thread. Keep the current gesture's owner. */
+    private void applyZoomTakes(boolean takes) {
+        if (zoomTakes == takes) return;
+        zoomTakes = takes;
+        zoomButton.setContentDescription(getContext().getString(takes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
+        zoomButton.invalidate();
+    }
+
     /**
      * Two fingers that are the view's: the panel grows by how far
      * they part and goes where they go, the point of it that was between them staying between
@@ -1066,12 +1080,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private boolean zoomTouch(MotionEvent e) {
         int action = e.getActionMasked();
-        if (!zoomTakes) return false;
+        if (action == MotionEvent.ACTION_DOWN) zooming = false;
         if (!zooming) {
-            if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() != 2) return false;
+            if (!zoomTakes || action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() != 2
+                    || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER
+                    || e.getToolType(1) != MotionEvent.TOOL_TYPE_FINGER) return false;
             cancelTouches();  // the first finger's touch was iOS's until now: it ends there
             zooming = true;
-            zoomSpan = 0;  // measured at the first move
         }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             zooming = false;
@@ -1085,6 +1100,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float x0 = e.getX(0), y0 = e.getY(0), x1 = e.getX(1), y1 = e.getY(1);
         float span = (float) Math.hypot(x1 - x0, y1 - y0), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
         int width = getWidth(), height = getHeight();
+        boolean reset;
         synchronized (lock) {
             if (zoomSpan <= 0 || screen.isEmpty()) {
                 zoomSpan = Math.max(1f, span);
@@ -1095,11 +1111,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             float to = Math.max(1f, Math.min(ZOOM_MOST, zoomFrom * span / zoomSpan));
             float w = screen.width() / zoom * to, h = screen.height() / zoom * to;
+            reset = zoom > 1f && to == 1f;
             zoom = to;
-            // The point that was between the fingers is between them still.
+            // The point that was between the fingers is between them still: the midpoint's travel pans.
             zoomX = (width / 2f - (mx - zoomAtX * w)) / w;
             zoomY = (height / 2f - (my - zoomAtY * h)) / h;
+            // No side of the view goes empty that the panel could fill: the pan is bounded as
+            // layoutScreen bounds it, so a fling cannot push the panel's edge past the view's.
+            zoomX = w <= width ? 0.5f : Math.max(width / (2f * w), Math.min(1f - width / (2f * w), zoomX));
+            zoomY = h <= height ? 0.5f : Math.max(height / (2f * h), Math.min(1f - height / (2f * h), zoomY));
+            // Anchor on the view as clamped, so the next move pans from where the panel stands:
+            // a drag back from past the edge is not held by the overshoot.
+            zoomAtX = (mx - (width / 2f - zoomX * w)) / w;
+            zoomAtY = (my - (height / 2f - zoomY * h)) / h;
+            if (to <= 1f) {  // back to whole: centre it again so no pan strands it off-screen
+                zoomX = zoomY = 0.5f;
+            }
         }
+        if (reset) cancelTouches();
         layoutScreen(width, height);
         draw();
         return true;
@@ -1360,6 +1389,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (cpu) draw();
     }
 
+    private int guestBrightness = -1;  // under lock, cleared for every connection
+
+    void applyBrightness(Activity a) {
+        int level;
+        synchronized (lock) { level = connected ? guestBrightness : -1; }
+        WindowBrightness.apply(a, level);
+    }
+
+    @Override
+    public void onBrightness(PanelLink source, int percent) {
+        synchronized (lock) {
+            if (link != source || !connected) return;
+            guestBrightness = percent >= 0 && percent <= 100 ? percent : -1;
+        }
+        refreshBrightness();
+    }
+
+    private void refreshBrightness() {
+        post(() -> {
+            // Read the current connection and lifecycle on delivery, not a queued old value.
+            if (getContext() instanceof MainActivity) ((MainActivity) getContext()).applyPanelBrightness();
+        });
+    }
+
     @Override
     public void onPower(PanelLink source, boolean on, int hz) {
         // A stopped reader may finish a packet after the replacement has sent its state.
@@ -1485,10 +1538,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean wasUp = up(now);
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
+            guestBrightness = -1;
             connectedAt = now;
             if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
+        refreshBrightness();
         if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;
@@ -1876,7 +1931,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
-    boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
+    boolean handleMouseEvent(MotionEvent e, int viewW, int viewH, boolean fromExternal) {
         if (!mac || link == null || !isMouseEvent(e)) return false;
         int action = e.getActionMasked();
         synchronized (lock) {
@@ -1931,18 +1986,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int buttons = mouseButtonMask(e);
         float nx, ny;
         synchronized (lock) {
-            if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
-                nx = (x - screen.left) / screen.width();
-                ny = (y - screen.top) / screen.height();
-            } else if (viewW > 0 && viewH > 0) {
-                nx = x / viewW;
-                ny = y / viewH;
-            } else {
+            if (!ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
+                    externalHolder != null, fromExternal,
+                    screen.left, screen.top, screen.width(), screen.height(), mousePoint)) {
                 return true;
             }
+            nx = mousePoint[0];
+            ny = mousePoint[1];
         }
-        nx = Math.max(0f, Math.min(1f, nx));
-        ny = Math.max(0f, Math.min(1f, ny));
         if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
             mouseLastX = nx;
             mouseLastY = ny;
@@ -1969,7 +2020,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 || action == MotionEvent.ACTION_HOVER_EXIT
                 || action == MotionEvent.ACTION_BUTTON_PRESS
                 || action == MotionEvent.ACTION_BUTTON_RELEASE) {
-            if (handleMouseEvent(e, getWidth(), getHeight())) return true;
+            if (handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         }
         return super.onGenericMotionEvent(e);
     }
@@ -2073,7 +2124,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
+        if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came

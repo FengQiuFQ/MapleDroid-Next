@@ -58,6 +58,7 @@ public final class SettingsActivity extends Activity {
     private boolean resumedOnce;
     private boolean micEnabled;
     private boolean restartingMac;
+    private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private String lastMacDisplayDesc = "";
     private TextView back, title;
     private LinearLayout body;
@@ -67,12 +68,15 @@ public final class SettingsActivity extends Activity {
     private AlertDialog crashes;
     private static final int REQUEST_LAN = 37;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
-    private TextView lanDetail;
+    private TextView lanDetail, locationDetail;
     private DisplayManager displayManager;
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
                 if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+                // Rebuild only after the switch callback, including changes from the panel button.
+                if (padZoomShown != null && (key == null || PanelView.PAD_ZOOM.equals(key)))
+                    body.post(this::refreshPadZoomIfVisible);
             };
     private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
@@ -100,18 +104,27 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void refreshPadZoomIfVisible() {
+        if (padZoomShown != null && padZoomShown != panelPrefs.getBoolean(PanelView.PAD_ZOOM, true))
+            render();
+    }
+
     @Override protected void onStart() {
         super.onStart();
         BluetoothLink.checkPermission(this);
         diagnostics.resume();
-        if (Device.current(this) == Device.MAC) {
+        Device current = Device.current(this);
+        if (current == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
                 displayManager.registerDisplayListener(desktopDisplayListener, new Handler(Looper.getMainLooper()));
             }
+        }
+        if (current == Device.MAC || current == Device.PAD) {
             if (panelPrefs == null) panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
             panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefListener);
-            refreshMacTouchIfVisible();
+            if (current == Device.MAC) refreshMacTouchIfVisible();
+            else refreshPadZoomIfVisible();  // changes while stopped are not replayed
         }
     }
 
@@ -126,6 +139,7 @@ public final class SettingsActivity extends Activity {
             } else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
+        if (locationDetail != null) locationDetail.setText(locationSummary());
         resumedOnce = true;
     }
 
@@ -232,8 +246,11 @@ public final class SettingsActivity extends Activity {
     }
 
     private void render() {
+        if (isFinishing() || isDestroyed()) return;  // a preference change can outlive the page
         body.removeAllViews();
+        locationDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
+        padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -297,6 +314,10 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        ui.row(g, getString(R.string.settings_download_connections),
+                FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
+                R.string.settings_download_connections_help,
+                v -> FirmwareConnectionChooser.show(this, ui, this::render));
         if (current == Device.MAC) {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
@@ -321,6 +342,8 @@ public final class SettingsActivity extends Activity {
                     v -> { Installer.recover(this); InstallHistory.show(this); });
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
+            locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
+                    v -> appPermissions());
         }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
@@ -390,8 +413,19 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.panel_ambient), getString(R.string.panel_ambient_detail),
                 panelPrefs.getBoolean(WindowBrightness.AMBIENT, false),
                 (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply());
+        if (current == Device.PHONE) {
+            ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
+                    panelPrefs.getBoolean(WindowBrightness.GUEST, false),
+                    (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply());
+        }
         if (current == Device.PAD) {
-            ui.switchRow(group(null), getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
+            LinearLayout input = group(null);
+            boolean on = panelPrefs.getBoolean(PanelView.PAD_ZOOM, true);
+            padZoomShown = on;
+            ui.switchRow(input, getString(R.string.settings_pad_zoom),
+                    getString(on ? R.string.settings_pad_zoom_on : R.string.settings_pad_zoom_off), on,
+                    (button, checked) -> panelPrefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply());
+            ui.switchRow(input, getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
                     panelPrefs.getBoolean(PenContact.KEY, false),
                     (button, checked) -> panelPrefs.edit().putBoolean(PenContact.KEY, checked).apply());
         }
@@ -449,6 +483,10 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+            if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
+                ui.switchRow(guest, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
+                        prefs.getBoolean(CameraLink.PREFER_WIDE, false),
+                        (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
             row(guest, getString(R.string.bt_title), getString(R.string.bt_detail),
                     v -> BluetoothSettings.show(this));
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
@@ -1369,7 +1407,15 @@ public final class SettingsActivity extends Activity {
             requestPermissions(new String[]{LAN}, REQUEST_LAN);
             return;
         }
-        // Users can revoke access here, or enable it after Android stops prompting.
+        appPermissions();
+    }
+
+    private int locationSummary() {
+        return LocationLink.granted(this) ? R.string.location_allowed : R.string.location_denied;
+    }
+
+    // Users can revoke access here, or enable it after Android stops prompting.
+    private void appPermissions() {
         try {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     android.net.Uri.fromParts("package", getPackageName(), null)));

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "bili_snapshot.h"
+#include "codesign_parse.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -735,24 +737,38 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+// Standalone dyld also needs the SVC locations. Collect them during the
+// mandatory pass over every executable word, before the image can run.
+template <bool collect_svc>
+static void rewrite_text(uint64_t addr, uint64_t len, std::vector<uint64_t>* sites) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
+  bool after_svc = false;
   for (uint64_t i = 0; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
+    uint32_t word = w[i];
+    if ((word & 0xFFFFFFE0u) == 0xD53BD060u) {
+      w[i] = word = 0xAA1203E0u | (word & 31);
       ++hits;
-    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
-      w[i] = kMovFromXzr | (w[i] & 31);
+    } else if ((word & kMrsTpidrMask) == kMrsTpidrEl0) {
+      w[i] = word = kMovFromXzr | (word & 31);
       ++hits;
+    }
+    if constexpr (collect_svc) {
+      // Test the rewritten successor, just as the separate pass did.
+      if (after_svc && is_safe_svc_next(word)) sites->push_back(addr + (i - 1) * 4);
+      after_svc = word == kSvcInsn;
     }
   }
   if (hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
+}
+
+void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+  rewrite_text<false>(addr, len, nullptr);
 }
 
 // Look only in mapped dyld data segments. An absent or inconsistent section
@@ -775,14 +791,18 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool record_identity = false) {
   *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st) != 0) {
+    int e = darwin::err(errno);
+    close(fd);
+    return e;
+  }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t fat[8];
   if (pread(fd, fat, 8, 0) == 8) {
@@ -830,6 +850,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   // The header states the command table's size; it has to be in the slice, and the
   // commands inside it (XNU checks both before it reads any command).
   uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
+  if (record_identity)
+    out->has_entitlements_hash = trap::codesign_parse::entitlements_hash(fd, base, limit, out->entitlements_hash);
   if (!macho::commands_in_file(sizeofcmds, limit)) {
     close(fd);
     return 8;  // ENOEXEC
@@ -920,19 +942,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            std::vector<uint64_t> sites;
+            if (filetype == 7 && dyld_tramp)
+              rewrite_text<true>(vmaddr, filesize, &sites);
+            else
+              rewrite_tpidrro(vmaddr, filesize);
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
-              std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
-              }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
                   emit_svc_trampoline(dyld_tramp, vm::kPage, sites)) {
@@ -977,10 +997,18 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
+  out->host_dev = st.st_dev;
+  out->size = st.st_size;
+  out->ctime_sec = st.st_ctim.tv_sec;
+  out->ctime_nsec = st.st_ctim.tv_nsec;
+  out->slice_offset = base;
+  out->slice_size = limit;
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
+int map_executable(const char* guest_path, Image* out, bool record_identity) {
+  return map_macho(guest_path, 2, out, record_identity);
+}
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
@@ -1045,6 +1073,12 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   for (int i = 0; i < argc; ++i) ptrs[np++] = push_str(argv[i]);
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
+  if (panel::bili_fd >= 0 && nenv >= 2) {
+    // The two panel entries were appended last. Preserve their provenance
+    // through a subsequent exec without filtering caller-owned equal strings.
+    panel::bili_mode_addr = ptrs[np - 2];
+    panel::bili_library_addr = ptrs[np - 1];
+  }
   ptrs[np++] = 0;
   ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);

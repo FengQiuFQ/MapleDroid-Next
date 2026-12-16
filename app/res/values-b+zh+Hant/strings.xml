@@ -167,6 +167,9 @@
 
     <string name="pad_zoom_guest">將雙指手勢交給 iPadOS</string>
     <string name="pad_zoom_panel">用雙指縮放 iPad 螢幕</string>
+    <string name="settings_pad_zoom">面板縮放</string>
+    <string name="settings_pad_zoom_on">用雙指縮放及平移 iPad 螢幕。關閉後將捏合手勢交給 iPadOS</string>
+    <string name="settings_pad_zoom_off">雙指作為捏合手勢交給 iPadOS。開啟後可縮放及平移 iPad 螢幕</string>
 
     <string name="local_open">開啟本地 IPSW</string>
     <string name="local_install">正在從本地 IPSW 準備系統</string>
@@ -188,8 +191,14 @@
     <string name="settings_nav_bar">安卓導航欄</string>
     <string name="settings_nav_bar_on">始終顯示在螢幕下方，從底部邊緣上滑總是交給 iOS</string>
     <string name="settings_nav_bar_off">隱藏；從底部邊緣滑動可能會讓它重新出現</string>
+    <string name="location_access">Android 定位權限</string>
+    <string name="location_allowed">已允許。仍需在客體系統中為各 App 授權。</string>
+    <string name="location_denied">未允許。如需在地圖中定位，請點一下此處，前往「權限 → 位置」，允許僅在使用 iDroid 時存取。</string>
     <string name="settings_camera">iPhone 相機</string>
     <string name="settings_camera_detail">不使用相機時可關閉此功能，減少記憶體和 GPU 佔用。下次啟動 iOS 時生效。</string>
+    <string name="camera_permission_off">請在 Android 的 iDroid 應用程式設定中允許使用相機。</string>
+    <string name="camera_wide">優先使用超廣角</string>
+    <string name="camera_wide_detail">下次開啟 iPhone 後置相機時使用最廣視角。iOS 中的變焦標籤維持不變。</string>
     <string name="settings_pip">畫中畫</string>
     <string name="settings_pip_on">返回安卓桌面時，在小窗中顯示 %1$s</string>
     <string name="settings_pip_off">返回安卓桌面時，將 %1$s 放到後臺</string>

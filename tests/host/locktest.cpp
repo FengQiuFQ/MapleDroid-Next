@@ -23,6 +23,7 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/ulock_waiters.h"
 #include "../../kernel/vm.h"
 
 static std::atomic<int> g_recoveries{0};
@@ -126,10 +127,34 @@ static void check_query(const char* what, const char* path, int fd, int cmd, DFl
   if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) failures++;
 }
 
+static bool unfair_waiters() {
+  trap::UlockWaiters w;
+  for (int i = 1; i <= 512; ++i) w.enter(4 * i);
+  // A full table still counts another waiter at an existing address.
+  w.enter(2048);
+  w.enter(2052);
+  w.enter(2052);
+  if (w.leave(2052) != 0 || w.leave(4) != 0) return false;
+  // Removing the first entry moved the last. Reuse the space without
+  // losing the moved count or keeping a second copy of the address.
+  w.enter(2052);
+  w.enter(2052);
+  w.enter(2048);
+  if (w.leave(2048) != 2 || w.leave(2052) != 1 || w.leave(2048) != 1) return false;
+  w.enter(8);
+  w.clear();  // after fork
+  w.enter(8);
+  return w.leave(8) == 0 && w.leave(2048) == 0;
+}
+
 int main() {
   shm::init();
   Shared* s = shm::make<Shared>();
   int failures = 0;
+  if (!unfair_waiters()) {
+    printf("unfair lock waiter counts: FAILED\n");
+    failures++;
+  }
 
   // A bad counter rate stretches both the lock spin window and guest deadlines.
   timespec before, after;
@@ -284,6 +309,19 @@ int main() {
   // 5. And the lock works afterwards.
   s->lock.lock();
   s->lock.unlock();
+
+  // Missing counters must never request a severe pressure scan. Healthy
+  // samples remain independent of extension counts and swap usage.
+  const proc::MemoryPressure prior{80, false};
+  if (!prior.sample(0, 0).incomplete || !prior.sample(100, -1).incomplete ||
+      !prior.sample(100, 101).incomplete || prior.sample(10000, 0).level != 0 ||
+      prior.sample(10000, 599).level != 5 || prior.sample(10000, 600).level != 6 ||
+      prior.sample(10000, 1199).level != 11 || prior.sample(10000, 1200).level != 12 ||
+      prior.sample(10000, 2500).level != 25 || prior.sample(10000, 3499).level != 34 ||
+      prior.sample(10000, 10000).level != 100) {
+    printf("host memory samples: FAILED\n");
+    failures++;
+  }
 
   // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
   const char* must_protect[] = {

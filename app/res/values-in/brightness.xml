@@ -2,4 +2,6 @@
 <resources>
     <string name="panel_brightness">Kecerahan iDroid</string>
     <string name="panel_brightness_follow">Ikuti kecerahan sistem</string>
+    <string name="panel_guest">Gunakan kecerahan tamu</string>
+    <string name="panel_guest_detail">Saat cahaya sekitar nonaktif, gunakan Pusat Kontrol iPhone untuk kecerahan jendela di depan. Dijeda dalam gambar-dalam-gambar.</string>
 </resources>

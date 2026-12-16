@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 )
 
 // The shared cache, prepared for a host that maps it itself. ikernel maps the cache at its
@@ -199,8 +200,15 @@ var codePatches = []codePatch{
 	{addr: 0x2270457B8, phone: true, sum: "e26ea49c68fc940479701a30b6461dce4be53b016e1445afb0df5e47c2106f55",
 		words: []uint32{0xB5000099, branch(0x2270457BC, 0x22813F3C0) | 0x80000000,
 			0xAA1F03F7, branch(0x2270457C4, 0x227045888)}},
+	// SpringBoardHome's App Library normally uses Spotlight, whose
+	// indexers are disabled in launchd.go. In _setupLibrary load the
+	// SBHIconLibraryPredicateQueryEngine class from the 24B156 ObjC
+	// class list (0x1E181BD08) to search the icon model locally.
+	{addr: appLibraryPC, phone: true, sum: "b0c79a243ffeb5d6ee97e482931b92dfe3b5e0f526decef9d8d7066d70e32da5",
+		words: []uint32{0xD00DE828, 0xF9468500}},
 }
 
+const appLibraryPC = 0x1C5B15168
 const posterPC = 0x222D56470
 
 // 24B156 PBFHomeScreenPreviewImageBuilder holds the view in x24, its scale in
@@ -958,6 +966,9 @@ func applyCodePatches(b []byte) (int, error) {
 			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
+			if p.addr == appLibraryPC && (len(p.words) != 2 || uintptr(unsafe.Pointer(&b[off]))%8 != 0) {
+				return 0, fmt.Errorf("expected an aligned App Library instruction pair")
+			}
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
@@ -979,10 +990,21 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	replaced.Lock()
 	for _, l := range todo {
-		for i, w := range l.p.words {
-			if replaced.uuid != "" {
+		if replaced.uuid != "" {
+			for i := range l.p.words {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
+		}
+		if l.p.addr == appLibraryPC {
+			// Keep process interruption from leaving half a pair on a live
+			// upgrade. A mixed pair would fail the original digest on retry.
+			var pair [8]byte
+			le.PutUint32(pair[:], l.p.words[0])
+			le.PutUint32(pair[4:], l.p.words[1])
+			atomic.StoreUint64((*uint64)(unsafe.Pointer(&b[l.off])), binary.NativeEndian.Uint64(pair[:]))
+			continue
+		}
+		for i, w := range l.p.words {
 			le.PutUint32(b[l.off+uint64(i)*4:], w)
 		}
 	}
@@ -1206,8 +1228,8 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
+	watchCachePatchVersion = "2\n"               // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-7-library\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search
 )
 
 // An empty dir means there is no pending refresh. The independent target

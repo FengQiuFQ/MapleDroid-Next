@@ -858,7 +858,7 @@ func ownJobs(root string, lds map[string]any) bool {
 	return changed
 }
 
-func jobCmd(args []string) error {
+func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
@@ -895,6 +895,9 @@ func jobCmd(args []string) error {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// The app still boots after unrelated job/cache failures. This independent iOS
+	// repair must run on those returns too, without interrupting the other jobs.
+	defer func() { result = errors.Join(result, quarantineBrokenPosters(*root)) }()
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written. A current stamp alone
@@ -906,8 +909,12 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// A staged app failure still defers all cache work.
-	if stageErr != nil {
+	// Old roots used to ignore index errors and still run independent
+	// maintenance. Keep that path, but report the error for migration retry.
+	// Malformed bundles still defer cache work.
+	if errors.Is(stageErr, errLaunchIndex) {
+		defer func() { result = errors.Join(stageErr, result) }()
+	} else if stageErr != nil {
 		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
 		}
@@ -940,9 +947,9 @@ func jobCmd(args []string) error {
 			cacheErr = refreshSoftPacga(*root, pacgaByCore)
 		}
 	}
-	if cacheErr == nil && !isWatch(*root) {
-		// Wi-Fi registration can retry next boot. A damaged preferences
-		// file must not prevent DNS registration or the CPU overlay refresh.
+	if !isWatch(*root) {
+		// Android can boot after a failed cache refresh. Keep en0 registration
+		// independent and return the cache error below so the next boot retries.
 		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
@@ -975,7 +982,6 @@ func jobCmd(args []string) error {
 	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
-	// The app runs this before every boot.
 	clearSetAside(*root)
 	return nil
 }
