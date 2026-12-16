@@ -40,7 +40,7 @@ final class Kernel {
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
-    enum State { NO_FIRMWARE, RUNNING, FAILED }
+    enum State { NO_FIRMWARE, RUNNING, FAILED, GPU_REQUIRED }
 
     private Kernel() { }
 
@@ -66,6 +66,9 @@ final class Kernel {
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
+        // Check before stopping a working guest. Safe boot itself skips the GPU.
+        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
+            throw new IOException(c.getString(R.string.gpu_required));
         offline(c);
         return boot(c, true);
     }
@@ -164,8 +167,15 @@ final class Kernel {
             cmd.add("0");
         }
         java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
-        cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
+        if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
+                && !BootStats.requestsGpu(withProgram(extra))) {
+            // No guest has started. Let the guide offer the choice without reporting a crash.
+            synchronized (boot) { boot.failed = true; }
+            Log.e(TAG, "GPU unavailable for " + device.system + " (files/gpu-host.log)");
+            return State.GPU_REQUIRED;
+        }
+        cmd.addAll(gpu);
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
@@ -247,6 +257,14 @@ final class Kernel {
             video.close();
             video = null;
         }
+    }
+
+    /** ikernel.args as requestsGpu reads a command, after the program name. */
+    private static java.util.List<String> withProgram(java.util.List<String> args) {
+        java.util.List<String> command = new java.util.ArrayList<>();
+        command.add("ikernel");
+        command.addAll(args);
+        return command;
     }
 
     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {

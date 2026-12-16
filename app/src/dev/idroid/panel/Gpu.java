@@ -122,6 +122,25 @@ final class Gpu {
         }
     }
 
+    /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
+    private static final String CPU_PREF = "cpu_rendering";
+
+    static boolean cpuChosen(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);
+    }
+
+    static void chooseCpu(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(CPU_PREF, on).apply();
+    }
+
+    /**
+     * The guide offers CPU fallback after the app-capable drivers fail. Settings
+     * can revoke that choice. A development boot can still omit the GPU explicitly.
+     */
+    static boolean cpuAllowed(Context c, File home) {
+        return cpuChosen(c) || new File(home, "no-gpu").exists();
+    }
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
@@ -299,7 +318,14 @@ final class Gpu {
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly);
+        return attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+    }
+
+    /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
+        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
+        return order;
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
