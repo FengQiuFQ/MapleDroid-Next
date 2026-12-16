@@ -1479,17 +1479,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_shm_open: case B_shm_unlink: {
-      // POSIX shared memory objects: files shared by every process through the host
-      // file system.
+      // POSIX names share a boot directory, not a namespace, with private UDP
+      // listeners and other kernel objects. Open and unlink use the same prefix.
       const char* nm = gstr(a[0]);
-      char safe[256];
-      size_t k = 0;
-      for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+      if (!nm) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (!*nm) { *out = Sys::fail(d::EINVAL_); return true; }
+      char safe[NAME_MAX + 1] = "shm-";
+      size_t k = strlen(safe);
+      for (const char* q = nm; *q; ++q) {
+        if (k == sizeof safe - 1) { *out = Sys::fail(d::ENAMETOOLONG_); return true; }
+        safe[k++] = *q == '/' ? '_' : *q;
+      }
       safe[k] = 0;
-      // A host directory outside the guest root: the guest cannot list or clean it.
       const char* hdir = path::shm_dir();
+      int len = snprintf(hp, sizeof hp, "%s/%s", hdir, safe);
+      if (len < 0 || static_cast<size_t>(len) >= sizeof hp) { *out = Sys::fail(d::ENAMETOOLONG_); return true; }
       mkdir(hdir, 0777);
-      snprintf(hp, sizeof hp, "%s/%s", hdir, safe);
       if (n == B_shm_unlink) { *out = host(unlink(hp)); return true; }
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
       return true;
