@@ -953,9 +953,11 @@ void drop(int i) {
   if (k.kev.filter == EVFILT_MACHPORT) {
     uint32_t name = static_cast<uint32_t>(k.kev.ident);
     uint64_t cookie = g_mach_cookie[i].exchange(0, std::memory_order_relaxed);
+    const auto epoch = g_queue_epoch;
     temp_unlock();
     ipc::clear_ready_hook(name, cookie);
     g_lock.lock();
+    if (epoch != g_queue_epoch) return;  // exec already retired this slot
   }
   if (k.in_epoll) {
     k.in_epoll = false;
@@ -999,12 +1001,14 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     // A knote being produced by another thread is deleted once that event is out.
     if (g_knotes[i].busy) {
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
+      const auto epoch = g_queue_epoch;
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
         uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
         temp_unlock();
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
+        if (epoch != g_queue_epoch) return d::EBADF_;  // reset retired the waiters
         if (c.filter == EVFILT_MACHPORT) {
           // A new udata-specific watch can now be first for the same port.
           // Check the original slot: drop clears its cookie before unlocking.
@@ -1045,17 +1049,25 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
         ipc::set_ready_batch_hook(ports_ready);
         uint64_t key = ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
         g_lock.lock();
-        g_knotes[i].watch_key = key;
-        g_knotes[i].busy = false;
+        // In-place exec can retire and reuse the slot while the hook is installed.
+        if (!k.used || g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) {
+          temp_unlock();
+          ipc::clear_ready_hook(static_cast<uint32_t>(c.ident), cookie);
+          g_lock.lock();
+          return d::EBADF_;
+        }
         if (g_busy_waiters > 0) {
           g_busy_seq.fetch_add(1, std::memory_order_release);
           queue_wake(&g_busy_seq, true);
         }
-        if (g_knotes[i].used && (g_knotes[i].dying || g_kqs[kq].fd == -2)) {
+        if (k.dying || g_kqs[kq].fd == -2) {
+          const bool closed = g_kqs[kq].fd == -2;
           drop(i);
-          return g_kqs[kq].fd == -2 ? d::EBADF_ : 0;
+          return closed ? d::EBADF_ : 0;
         }
-        if (g_knotes[i].used && g_knotes[i].enabled && g_knotes[i].active) activate(i);
+        k.watch_key = key;
+        k.busy = false;
+        if (k.enabled && k.active) activate(i);
         break;
       }
       case EVFILT_TIMER:
@@ -1256,6 +1268,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     }
     case EVFILT_MACHPORT: {
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
+      const uint64_t key = k.watch_key;
+      if (!key) {
+        k.active = false;
+        return false;
+      }
       uint32_t size = 0, member = name;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
       // the knote (port_ready / ports_ready), and what is found here must not undo that:
@@ -1272,7 +1289,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         temp_unlock();
         uint32_t got = 0;
         bool more = false;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more);
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, key);
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
           k.active = (r == 0x10004003) && (k.activations != seen);
@@ -1295,7 +1312,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         k.active = more || k.activations != seen;
       } else {
         temp_unlock();
-        bool ready = ipc::peek(name, &size, &member);
+        bool ready = ipc::peek(name, &size, &member, key);
         if (!ready) {
           g_lock.lock();
           k.active = k.activations != seen;
@@ -2112,6 +2129,10 @@ void reset_after_fork(bool forked) {
   Hold h(g_lock);
   ++g_queue_epoch;
   g_kev_wakes = nullptr;
+  if (!forked && g_busy_waiters) {
+    g_busy_seq.fetch_add(1, std::memory_order_release);
+    queue_wake(&g_busy_seq, true);
+  }
   g_busy_waiters = 0;
   for (auto& w : g_sock_connecting)
     if (w) w = 0;
@@ -2131,6 +2152,8 @@ void reset_after_fork(bool forked) {
       // Never leave a closed descriptor there: its number may be reused.
       const int edge = g_knotes[i].edge_fd;
       if (edge >= 0) close(edge);
+      if (!forked && g_knotes[i].kev.filter == EVFILT_MACHPORT)
+        g_mach_cookie[i].store(0, std::memory_order_relaxed);
       if (!forked || edge >= 0) g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;

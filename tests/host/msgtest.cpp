@@ -959,6 +959,19 @@ int main() {
           "send after rearming returned receive right");
     for (int w = 0; w < 100 && last_cookie.load() != returned; ++w) usleep(2000);
     check(last_cookie.load() == returned, "returned right signals current registration");
+    const uint64_t old_key = key + (1ull << 32);
+    check(!ipc::rearm_ready_hook(port, old_key, returned, live) &&
+              !ipc::rearm_ready_hook(port, key, stale, live) &&
+              ipc::rearm_ready_hook(port, key, returned, live),
+          "queued rearm requires matching key and live cookie");
+    omore = true;
+    check(!ipc::peek(port, &osz, nullptr, old_key) &&
+              ipc::receive_into(port, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz,
+                                nullptr, &omore, old_key) == ipc::MACH_RCV_INVALID_NAME &&
+              !omore && ipc::peek(port, &osz, nullptr, key) &&
+              !ipc::receive_into(port, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz,
+                                 nullptr, &omore, key) && osz == sizeof request && !omore,
+          "stale generation cannot peek or consume a queued request");
     ipc::clear_ready_hook(port, returned);
     check(!ipc::port_destroy(ipc::current_task(), port) &&
               !ipc::port_destroy(ipc::current_task(), inbox), "release returned right and inbox");
