@@ -140,6 +140,7 @@ class HostSocket extends InputStream {
     final Semaphore reads = new Semaphore(0);
     volatile boolean closed;
     boolean header=true;
+    int nextLength;
     static HostSocket connect(File path){connections++;return current;}
     void setSoTimeout(int ms){}
     InputStream getInputStream(){return this;}
@@ -155,6 +156,10 @@ class HostSocket extends InputStream {
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
         if(value==-1)return -1;
         if(value==-2)throw new SocketTimeoutException();
+        if(nextLength>0){
+            if(nextLength>len)throw new AssertionError();
+            len=nextLength;nextLength=0;
+        }
         java.util.Arrays.fill(data,off,off+len,(byte)value);
         SystemClock.now+=10;
         return len;
@@ -163,6 +168,7 @@ class HostSocket extends InputStream {
     void write(int value,int count)throws Exception{
         for(int i=0;i<count;i++){chunks.add(value);waitForRead();}
     }
+    void fragment(int value,int bytes)throws Exception{nextLength=bytes;write(value,1);}
     public void close()throws IOException{closed=true;chunks.offer(-1);}
 }
 class MainActivity extends Context {
@@ -214,10 +220,11 @@ class Test {
         }
         s.deny=false;s.audio.deny=false;
         int requests=s.audio.requests;
-        HostSocket shortSound=music(40); a.hide();shortSound.chunks.add(-2);event().run();stopped(shortSound);
+        HostSocket shortSound=music(1);a.hide();shortSound.chunks.add(-2);event().run();stopped(shortSound);
         HostSocket zeros=music(0);zeros.write(0,140);a.hide();stopped(zeros);
         HostSocket paused=music(120);paused.write(-2,1);a.hide();stopped(paused);
         HostSocket recent=music(120);SystemClock.now+=60;a.hide();stopped(recent);
+        HostSocket stale=music(120);stale.write(0,25);a.hide();stopped(stale);
         HostSocket halted=music(120);AudioTrack.current.stop();a.hide();stopped(halted);
         HostSocket drain=music(120);AudioTrack.current.stall=true;drain.write(-2,1);a.hide();stopped(drain);
         HostSocket tail=music(120);a.hide();tail.write(0,24);tail.chunks.add(0);event().run();stopped(tail);
@@ -232,8 +239,15 @@ class Test {
         check(!waking.closed && a.sound==pending);a.hide();stopped(waking);
         s.power.interactive=false;
         check(s.audio.requests==requests);
+        HostSocket quiet=music(120);quiet.write(0,6);a.hide();confirm(quiet);
+        quiet.chunks.add(-2);event().run();stopped(quiet);
+        requests=s.audio.requests;
         HostSocket immediate=music(1);a.hide();confirm(immediate);
         AudioTrack playing=AudioTrack.current;
+        // Wake to a secure lock screen, before USER_PRESENT or onStart.
+        s.power.interactive=true;immediate.write(2,1);
+        check(!immediate.closed && s.audio.held!=null && Handler.delayed.isEmpty());
+        s.power.interactive=false;
         immediate.write(0,3000);check(playing.lastSample==0);immediate.write(2,10);
         check(playing==AudioTrack.current && playing.lastSample==2 && s.audio.requests==requests+1);
         immediate.chunks.add(-2);event().run();stopped(immediate);
@@ -250,6 +264,18 @@ class Test {
         a.hide();confirm(back);lost.listener.accept(-1);check(!back.closed);
         s.audio.held.listener.accept(-1);stopped(back);
         HostSocket after=music(10);check(AudioTrack.current.frames==0);a.hide();stopped(after);
+        // Reopen repeatedly before idle. A timeout inside a 4-byte stereo
+        // frame must not rearm playback or clear the interruption.
+        for(int split=1;split<4;split++){
+            HostSocket retry=music(1);check(AudioTrack.current.frames==0);
+            retry.fragment(3,split);retry.write(-2,1);retry.fragment(4,4-split);
+            retry.fragment(5,4);check(AudioTrack.current.frames==0);
+            if(split==3){
+                retry.write(-2,1);retry.fragment(6,4);
+                check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==6);
+            }
+            s.power.interactive=true;a.hide();stopped(retry);s.power.interactive=false;
+        }
         HostSocket fast=music(1);AudioLink originalFast=a.sound;a.hide();
         fast.chunks.add(1);Runnable late=event();
         synchronized(originalFast){
@@ -293,7 +319,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start, 30s silent PCM, drain, calls, unlock races, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, calls, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {

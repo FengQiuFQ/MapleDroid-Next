@@ -53,20 +53,34 @@ final class AudioLink {
     private volatile int latencyMs;
     private int boot;
     private AudioTrack active;
-    private long lastSound;
+    private long lastSound, lastWrite;
     private Runnable onData, onEnd;
-    private AudioManager interrupted;
+    private Interruption interrupted;
+
+    // One token per replacement reader. An old reader reaching idle late
+    // must never clear the next reader's interruption.
+    static final class Interruption {
+        final int boot;
+        final AudioManager audio;
+        volatile boolean pending = true;
+
+        Interruption(int boot, AudioManager audio) {
+            this.boot = boot;
+            this.audio = audio;
+        }
+    }
 
     // Reopening the panel after an interruption must not restart the mix that
     // lost focus. Discard it through the next idle boundary, including on calls.
-    synchronized void skipInterruptedBurst(AudioManager audio) {
-        interrupted = audio;
+    synchronized void skipInterruptedBurst(Interruption interruption) {
+        interrupted = interruption;
     }
 
     synchronized boolean hold(Runnable data, Runnable ended) {
+        long now = android.os.SystemClock.elapsedRealtime();
         if (!running || boot != Kernel.generation() || active == null
                 || active.getPlayState() != AudioTrack.PLAYSTATE_PLAYING
-                || android.os.SystemClock.elapsedRealtime() - lastSound >= IDLE_MS) return false;
+                || now - lastWrite >= IDLE_MS || now - lastSound >= HANDOFF_MS) return false;
         onData = data;
         onEnd = ended;
         return true;
@@ -257,8 +271,15 @@ final class AudioLink {
                     }
                     if (discard) {
                         if (n < 0) break;
-                        if (n > 0) continue;
+                        // A socket timeout can split a frame. Keep counting
+                        // discarded bytes until an idle, frame-aligned boundary.
+                        carry = (carry + n) % frame;
+                        if (n > 0 || carry != 0) continue;
                         discard = false;
+                        if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
+                            interrupted.pending = false;
+                            interrupted = null;
+                        }
                         s.setSoTimeout(0);
                         continue;
                     }
@@ -324,12 +345,13 @@ final class AudioLink {
                         continue;
                     }
                     if (!trackActive && interrupted != null) {
-                        if (interrupted.getMode() != AudioManager.MODE_NORMAL) {
+                        if (interrupted.audio.getMode() != AudioManager.MODE_NORMAL) {
                             discard = true;
-                            carry = 0;
+                            carry = rem;
                             s.setSoTimeout(IDLE_MS);
                             continue;
                         }
+                        interrupted.pending = false;
                         interrupted = null;
                     }
                     boolean sound = audible(buf, usable);
@@ -392,10 +414,11 @@ final class AudioLink {
                             latencyMs = clampSyncMs(halLatencyMs + queuedMs);
                         }
                     }
-                    if (sound) {
-                        synchronized (this) {
+                    synchronized (this) {
+                        lastWrite = android.os.SystemClock.elapsedRealtime();
+                        if (sound) {
                             active = track;
-                            lastSound = android.os.SystemClock.elapsedRealtime();
+                            lastSound = lastWrite;
                         }
                     }
                     if (rem > 0) System.arraycopy(buf, usable, buf, 0, rem);

@@ -39,7 +39,7 @@ public final class BackgroundService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private Notification notification;
     private Playback playback;
-    private int interruptedBoot = -1;
+    private AudioLink.Interruption interrupted;
     private volatile boolean stopping;
 
     static void start(Context c) {
@@ -93,9 +93,14 @@ public final class BackgroundService extends Service {
         AudioLink link = new AudioLink();
         if (s != null) {
             AudioManager audio = s.getSystemService(AudioManager.class);
-            if (s.interruptedBoot == Kernel.generation() || audio.getMode() != AudioManager.MODE_NORMAL)
-                link.skipInterruptedBurst(audio);
-            s.interruptedBoot = -1;
+            int boot = Kernel.generation();
+            if ((s.interrupted != null && s.interrupted.boot == boot && s.interrupted.pending)
+                    || audio.getMode() != AudioManager.MODE_NORMAL) {
+                s.interrupted = new AudioLink.Interruption(boot, audio);
+                link.skipInterruptedBurst(s.interrupted);
+            } else {
+                s.interrupted = null;
+            }
         }
         return link;
     }
@@ -120,6 +125,8 @@ public final class BackgroundService extends Service {
             IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
             filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
             filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            // Waking to the lock screen keeps an established stream playing.
+            // Only an actual unlock starts the bounded return to the panel.
             filter.addAction(Intent.ACTION_USER_PRESENT);
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(this, filter, RECEIVER_NOT_EXPORTED);
             else registerReceiver(this, filter);
@@ -168,7 +175,7 @@ public final class BackgroundService extends Service {
 
         void interrupt() {
             if (playback != this) return;
-            interruptedBoot = boot;
+            interrupted = new AudioLink.Interruption(boot, audio);
             stop();
         }
 
