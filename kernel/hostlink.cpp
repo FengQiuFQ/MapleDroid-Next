@@ -258,8 +258,13 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
       vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
       vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
+      // XOR cancels equal halves of a 16-pixel block, so flat video regions
+      // could change colour without ever leaving the previous (even black) frame.
+      // Mix each BGRA pair asymmetrically while the scanout bytes are in registers.
+      const auto mix = [](uint8x16_t a, uint8x16_t b) {
+        return vreinterpretq_u64_u32(vmlaq_n_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b), 0x9e3779b1u));
+      };
+      const uint64x2_t q0 = mix(v0, v2), q1 = mix(v1, v3);
       h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
       h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
       h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;

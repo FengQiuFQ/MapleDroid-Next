@@ -525,6 +525,39 @@ static bool test_lock_scanout(hostlink::Picture* pic) {
 
 static void test_unlock_scanout() { pthread_mutex_unlock(&g_scan_lock); }
 
+// A paused video starts on black. Change only the left 16 pixels, keeping
+// both halves of the vector block identical and the rest of the panel still.
+static uint32_t g_video[32];
+
+static bool video_scanout(hostlink::Picture* pic) {
+  pthread_mutex_lock(&g_scan_lock);
+  *pic = {reinterpret_cast<const uint8_t*>(g_video), 32, 1, sizeof g_video, false};
+  return true;
+}
+
+static void check_video_frames(int fd) {
+  hostlink::set_scanout(video_scanout, test_unlock_scanout);
+  constexpr uint32_t frames[] = {0xff000000u, 0xff112233u, 0xff000000u};
+  for (uint32_t color : frames) {
+    pthread_mutex_lock(&g_scan_lock);
+    for (int i = 0; i < 16; ++i) g_video[i] = color;
+    pthread_mutex_unlock(&g_scan_lock);
+    hostlink::changed();
+    uint32_t hdr[4], pixels[32];
+    if (!recv_exact_timeout(fd, hdr, sizeof hdr, 1000) || hdr[0] != 0x42464449u ||
+        hdr[1] != 32 || hdr[2] != 1 || !recv_exact_timeout(fd, pixels, sizeof pixels, 1000)) {
+      check(false, "panel dropped a changed video block");
+      break;
+    }
+    const uint32_t rgba = color == 0xff000000u ? color : 0xff332211u;
+    check(pixels[0] == rgba && pixels[15] == rgba && pixels[16] == 0xff000000u,
+          "panel sends video pixels and preserves the black border");
+  }
+  hostlink::changed();
+  pollfd pfd = {fd, POLLIN, 0};
+  check(poll(&pfd, 1, 100) == 0, "panel still deduplicates an unchanged frame");
+}
+
 // Covers panel cursor protocol compatibility ('IDCU' opt-in) and immediate timedwait wakeup
 // of cursor packets during the 30 Hz CPU scanout interval.
 static void test_panel_cursor_protocol() {
@@ -553,7 +586,9 @@ static void test_panel_cursor_protocol() {
     hostlink::cursor_pos(11, 22, 2, 2, 1920, 1080, true);
     pollfd pfd = {fd_a, POLLIN, 0};
     check(poll(&pfd, 1, 60) == 0, "Client A without IDCU never receives IDCB/IDCP");
+    check_video_frames(fd_a);
     close(fd_a);
+    hostlink::set_scanout(test_lock_scanout, test_unlock_scanout);
   }
 
   // Client B sends 'IDCU' opt-in and verifies IDCB, IDCP, and immediate wakeup during scanout gap.

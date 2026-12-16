@@ -32,8 +32,13 @@ on:
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['tests/host/**', 'tests/guest/**', 'tests/abi/**', 'gpu/perf/**', 'site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
+    inputs:
+      next_qa:
+        description: Build the Next device-test package with a temporary certificate (branches only)
+        type: boolean
+        default: false
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
@@ -50,6 +55,7 @@ permissions:
 # a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
 # paths and times differ from runner to runner (gpu/README.md).
 env:
+  NEXT_QA: ${{ github.event_name == 'workflow_dispatch' && inputs.next_qa && github.ref_type == 'branch' }}
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
@@ -237,6 +243,21 @@ jobs:
           rustup toolchain install   # the one its rust-toolchain.toml names
           rustup target add aarch64-linux-android
 
+      # Both ends of the display socket and the JNI names must change together.
+      # This edits only this runner's checkout, after restoring the shared GPU inputs.
+      - name: Select the Next device-test identity
+        if: env.NEXT_QA == 'true'
+        run: |
+          set -euo pipefail
+          grep -Fq '"idroid-display"' kernel/display_link.h
+          sed -i 's/"idroid-display"/"maple-framelab-display"/' kernel/display_link.h
+          sed -i 's/Java_dev_idroid_panel_/Java_dev_maple_framelab_/g' app/jni/display.c
+          sed -i 's/android:label="iDroid"/android:label="Maple Next"/' app/AndroidManifest.xml
+          git ls-files -z -- 'app/*.java' 'app/*.xml' tests/android/GpuDriverTest.java |
+            xargs -0 sed -i 's/dev\.idroid\.panel/dev.maple.framelab/g'
+          echo "VERSION_NAME=Maple-Next-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=350" >> "$GITHUB_ENV"
+
       - name: ikernel
         run: scripts/build.sh
 
@@ -307,7 +328,7 @@ jobs:
       - name: Signing key
         id: key
         env:
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE: ${{ github.event_name != 'pull_request' && env.NEXT_QA != 'true' && secrets.ANDROID_KEYSTORE || '' }}
         run: |
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
@@ -323,15 +344,26 @@ jobs:
         id: apk
         run: |
           # The integration branch is not tagged. Keep component checks and release versions intact.
-          if [[ "$GITHUB_BASE_REF" == Maple-iDroid-Next || "$GITHUB_REF" == refs/heads/Maple-iDroid-Next ]]; then
+          if [[ "$NEXT_QA" != true && ( "$GITHUB_BASE_REF" == Maple-iDroid-Next || "$GITHUB_REF" == refs/heads/Maple-iDroid-Next ) ]]; then
             export VERSION_NAME="Maple-Next-$(git rev-parse --short=8 HEAD)"
           fi
+          set -o pipefail
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
+          if [[ "$NEXT_QA" == true ]]; then
+            NAME="MapleDroid-Next-QA-${GITHUB_SHA:0:8}-temporary-key"
+            BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+            "$BT/aapt2" dump badging build/apk/idroid.apk > build/badging
+            grep -F "package: name='dev.maple.framelab' versionCode='350' versionName='$VERSION_NAME'" build/badging
+            grep -F "native-code: 'arm64-v8a'" build/badging
+            "$BT/apksigner" verify --print-certs build/apk/idroid.apk > build/certs
+            grep 'certificate SHA-256 digest:' build/certs
+            echo "Temporary signing key. Do not install over Daily. Source: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
           (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
@@ -341,7 +373,9 @@ jobs:
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/gpu-tests
           javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
-          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+          package=dev.idroid.panel
+          if [[ "$NEXT_QA" == true ]]; then package=dev.maple.framelab; fi
+          java -cp "build/gpu-tests:$CP" "$package.GpuDriverTest"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -382,7 +416,7 @@ jobs:
   # as a release's (UpdateCheck.notes), list main's commits since the latest release.
   beta:
     if: >-
-      !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main'
+      !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' && !inputs.next_qa
       && needs.build.outputs.signed == 'true'
     needs: build
     runs-on: ubuntu-latest
