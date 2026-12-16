@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 18:05:40 +0000
+Subject: [PATCH] Runtime: skip impossible whole allocation scans
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Check the class idle bytes under the existing lock in State::fit. The first lookup and the texture retry both need a wholly idle allocation for requests of one unit or more. Keep the ordinary search for small ranges and for exact fits after a return.
+
+Refs #5
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 36 ++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index fb46b5cc99c3cba9dbce2aa176f894e9a47039e6..42edf6d5b20ece8de392f387324ccd74a0e5ebf9 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -948,6 +948,36 @@ fn whole_takes_skip_partial_units() {
+     }
+ }
+ 
++/// Idle bytes bound whole takes, but a small take can still use a live unit.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn whole_takes_need_enough_idle_bytes_in_their_class() {
++    const LONG: u64 = 24_248_320;
++    for class in MemoryClass::ALL {
++        let pool = Pool::new(None, Counters::new(), 1, 16);
++        pool.stock_for_test(class, 1);
++        pool.stock_sized_for_test(class, 1, LONG);
++        let take = |len| pool.land_for_test(class, len);
++        let long = take(LONG).unwrap();
++        assert_eq!(pool.lock().shares[class.index()].idle, ALLOCATION_LEN);
++        assert!(take(LONG).is_none());
++        let first = take(GRANULE).unwrap();
++        assert_eq!(pool.lock().shares[class.index()].idle, 0);
++        assert!(take(ALLOCATION_LEN).is_none());
++        let second = take(GRANULE).unwrap();
++        assert_eq!(first.allocation, second.allocation);
++        pool.give_back(long);
++        let again = take(LONG).unwrap();
++        assert_eq!(again.allocation, long.allocation);
++        pool.give_back(second);
++        pool.give_back(first);
++        let unit = take(ALLOCATION_LEN).unwrap();
++        assert_eq!(unit.allocation, first.allocation);
++        pool.give_back(unit);
++        pool.give_back(again);
++    }
++}
++
+ /// The first fit missed. Return the matching block before reserving an allocation.
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ #[test]
+@@ -2366,7 +2396,6 @@ impl Pool {
+             if texture
+                 && !state.stop
+                 && !state.unmapped
+-                && state.shares[index].idle >= len
+                 && (len == ALLOCATION_LEN || state.wakes != wakes)
+             {
+                 fit = state.fit(class, len, align, texture);
+@@ -2965,6 +2994,11 @@ impl State {
+         texture: bool,
+     ) -> Option<(Carve, Option<Stamp>, bool, bool)> {
+         let index = class.index();
++        // A whole take needs an idle allocation of exactly len. Check the class
++        // total under this lock on both the first lookup and the texture retry.
++        if len >= ALLOCATION_LEN && self.shares[index].idle < len {
++            return None;
++        }
+         let (allocation, base) = (self.allocations[index].iter_mut())
+             .filter(|allocation| allocation.serves(len))
+             .find_map(|allocation| {
