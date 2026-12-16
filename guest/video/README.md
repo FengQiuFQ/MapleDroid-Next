@@ -18,7 +18,7 @@ The regular APK omits both the library and profiles. The original installer
 for builds 686 and 721 uses a different library and startup configuration.
 
 With the phone guest stopped, stage `idroid-bili-next.dylib` in the panel's
-private `files/root/usr/libexec/` directory. Place one profile in
+private `files/` directory outside the guest root. Place one profile in
 `files/bili-video.profile` last, keeping its bytes intact. Leave any
 existing experiment files intact until their owner has removed them.
 
@@ -39,7 +39,15 @@ The panel never edits `ikernel.args` or `ikernel.run`. Decoder-only flags
 can coexist. Other custom arguments, a custom program, an existing loader
 override, the original adapter or its staging directory suppress this
 comparison. Safe boot skips it too. An existing independent loader remains
-under its owner's control.
+under its owner's control. The panel passes the selected mode and digest
+privately to the kernel. It consumes no guest environment slots and leaves
+the developer's trace filter unchanged.
+
+The kernel checks a fresh copy against the selected SHA-256 on each
+eligible launch. The player sees a sealed memory file under the library's
+install name for the lifetime of that image. Editing or replacing the
+staging file cannot change those bytes. A missing file, symlink, hash
+mismatch or unavailable seal leaves the original player settings intact.
 
 After mapping the executable, the kernel requires its host device, inode
 and selected slice to match the held image used to read the declared

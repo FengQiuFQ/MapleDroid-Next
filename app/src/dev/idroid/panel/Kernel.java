@@ -192,10 +192,6 @@ final class Kernel {
             cmd.add(customSerial);
         }
         int beforeExtra = cmd.size();
-        // Decoder flags have already been separated. Leave custom boots and
-        // developer environment selection entirely under their owner's control.
-        if (!safe && device == Device.PHONE && program.isEmpty() && extra.isEmpty())
-            BiliSample.append(home, cmd);
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
@@ -212,6 +208,8 @@ final class Kernel {
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"));
+            BiliSample.configure(home, cmd, builder.environment(),
+                    !safe && device == Device.PHONE && program.isEmpty() && extra.isEmpty());
             builder.environment().remove("IDROID_BT_SOCKET");
             if (device == Device.PHONE) BluetoothLink.start(c, builder);
             process = builder.start();

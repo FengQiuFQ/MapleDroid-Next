@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../kernel/bili_client.h"
+#include "../../kernel/path.h"
 
 #include <fcntl.h>
 
@@ -47,22 +48,40 @@ idroid::loader::Image mapped(int fd) {
   return exe;
 }
 
+namespace panel = idroid::panel;
+std::string root;
+// SHA-256 of "abc" (FIPS 180 example).
+constexpr auto sample = "sample ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+constexpr auto soft = "sample-software ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
 void check(int held, const idroid::loader::Image& exe, bool allowed, const char* path = program,
-           bool phone = true, const char* selection = mode) {
-  const char* env[] = {"A=1", selection, "B=2", library, nullptr};
+           bool phone = true, const char* selection = sample) {
+  const char* env[] = {"A=1", "B=2", nullptr};
   std::vector<const char*> filtered;
-  auto result = idroid::panel::restrict_bili_profile(path, env, phone, held, exe, filtered);
-  assert((result == env) == allowed);
-  assert(result[0] == env[0] && result[allowed ? 2 : 1] == env[2] && !result[allowed ? 4 : 2]);
+  auto result = panel::bili_profile(selection, root.c_str(), path, env, phone, held, exe, filtered);
+  assert((result != env) == allowed && (panel::bili_fd >= 0) == allowed);
+  assert(result[0] == env[0] && result[1] == env[1]);
+  if (allowed) {
+    assert(!strcmp(result[2], !strcmp(selection, soft) ? software : mode));
+    assert(!strcmp(result[3], library) && !result[4]);
+  }
+  panel::reset_bili_snapshot();
 }
 }  // namespace
 
 int main() {
+  char home[] = "/tmp/bili-panel-XXXXXX";
+  assert(mkdtemp(home));
+  root = std::string(home) + "/root";
+  assert(mkdir(root.c_str(), 0700) == 0);
+  std::string source = std::string(home) + "/idroid-bili-next.dylib";
+  int staged = open(source.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+  assert(staged >= 0 && write(staged, "abc", 3) == 3);
   char path[] = "/tmp/bili-image-XXXXXX", other[] = "/tmp/bili-update-XXXXXX";
   int fd = image(path, official);
   auto exe = mapped(fd);
   check(fd, exe, true);
-  check(fd, exe, true, program, true, software);
+  check(fd, exe, true, program, true, soft);
   check(fd, exe, false, program, true, "IDROID_BILI_VIDEO=unknown");
   check(fd, exe, false, program, false);
   check(fd, exe, false, "/usr/bin/bili-universal");
@@ -121,11 +140,42 @@ int main() {
   const char* incomplete[] = {library, nullptr};
   const char* off[] = {custom, nullptr};
   for (auto env : {inherited, duplicates, incomplete, off}) {
-    std::vector<const char*> filtered;
-    auto result = idroid::panel::restrict_bili_profile(program, env, true, fd, exe, filtered);
-    if (env == inherited || env == off) assert(result[0] == custom && !result[1]);
-    else assert(!result[0]);
+    for (const char* setting : {static_cast<const char*>(nullptr), sample}) {
+      std::vector<const char*> filtered;
+      assert(panel::bili_profile(setting, root.c_str(), program, env, true, fd, exe, filtered) == env);
+      assert(panel::bili_fd < 0);
+    }
   }
+  const char* clean[] = {"A=1", nullptr};
+  std::vector<const char*> active, next;
+  auto result = panel::bili_profile(sample, root.c_str(), program, clean, true, fd, exe, active);
+  assert(result != clean && panel::bili_fd >= idroid::fileport::kPrivate);
+  assert(pwrite(staged, "bad", 3, 0) == 3);
+  assert(pwrite(panel::bili_fd, "bad", 3, 0) < 0 && ftruncate(panel::bili_fd, 0) < 0);
+  // A guest-side replacement at the install name must never win a later lookup.
+  idroid::path::set_root(root.c_str());
+  assert(symlink("/unrelated", (root + "/usr").c_str()) == 0);
+  char resolved[idroid::path::kMax];
+  assert(idroid::path::resolve(panel::kBiliPath, true, resolved) == 0);
+  assert(!strcmp(resolved, panel::bili_host));
+  int reader = open(resolved, O_RDONLY);
+  char bytes[3];
+  assert(reader >= 0 && panel::bili_snapshot_file(reader) && !panel::bili_snapshot_file(staged));
+  assert(read(reader, bytes, 3) == 3 && !memcmp(bytes, "abc", 3));
+  close(reader);
+  result = panel::bili_profile(sample, root.c_str(), "/bin/other", result, true, fd, exe, next);
+  assert(result[0] == clean[0] && !result[1] && panel::bili_fd < 0);
+  assert(idroid::path::resolve(panel::kBiliPath, true, resolved) == 0);
+  assert(std::string(resolved) == root + "/unrelated/libexec/idroid-bili-next.dylib");
+  assert(unlink((root + "/usr").c_str()) == 0);
+  check(fd, exe, false);  // staged copy changed since boot
+  assert(pwrite(staged, "abc", 3, 0) == 3);
+  close(staged);
+  std::string moved = source + ".old";
+  assert(rename(source.c_str(), moved.c_str()) == 0);
+  assert(symlink(moved.c_str(), source.c_str()) == 0);
+  check(fd, exe, false);
+  assert(unlink(source.c_str()) == 0 && rename(moved.c_str(), source.c_str()) == 0);
   close(fd);
   const char* ids[] = {nullptr, "IDROIDAPPS.tv.danmaku.bilianime",
                        "746845GC96.tv.danmaku.bilianime.extra", "IDROIDAPPS.org.example.Other"};
@@ -136,5 +186,6 @@ int main() {
     check(fd, mapped(fd), id == ids[1]);
     close(fd);
   }
-  puts("Playback profile: mapped file, replaced path, slice, identity and environment passed");
+  assert(unlink(source.c_str()) == 0 && rmdir(root.c_str()) == 0 && rmdir(home) == 0);
+  puts("Playback profile: slice, identity, developer environment, replacement and sealed snapshot passed");
 }

@@ -15,6 +15,9 @@ on:
       - .github/workflows/bili-sample.yml
       - guest/video/bili-sample.c
       - kernel/bili_client.h
+      - kernel/bili_snapshot.h
+      - kernel/bsd.cpp
+      - kernel/path.cpp
       - kernel/loader.cpp
       - kernel/loader.h
       - kernel/codesign_parse.h
@@ -55,7 +58,8 @@ jobs:
           fi
       - name: Check guest app identity before loading
         run: |
-          c++ -std=c++20 -Wall -Wextra -Werror tests/host/bili-client-test.cpp -o "$RUNNER_TEMP/bili-client"
+          c++ -std=c++20 -Wall -Wextra -Werror -c tests/host/bili-client-test.cpp -o "$RUNNER_TEMP/client.o"
+          c++ -std=c++20 "$RUNNER_TEMP/client.o" kernel/path.cpp kernel/darwin.cpp kernel/log.cpp -o "$RUNNER_TEMP/bili-client"
           "$RUNNER_TEMP/bili-client"
       - name: Check renderer and Picture in Picture behavior
         run: bash tests/host/bili-sample-test.sh

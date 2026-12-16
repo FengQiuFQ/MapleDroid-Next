@@ -188,6 +188,7 @@ bool may_fork() {
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
+const char* g_bili_profile = nullptr;
 
 // At exec: holds the executable at guest path `gpath` open and records which file it is,
 // for csops to read its signature from that file for as long as the process runs.
@@ -385,6 +386,7 @@ void* shared_slot(const char* name, size_t size) {
 }
 
 void init_first(int32_t pid) {
+  g_bili_profile = getenv("IDROID_PANEL_BILI_PROFILE");
   g = shm::make<Table>();
   g->proc_hi = 1;
   g->next_pid = pid + 1;
@@ -498,8 +500,9 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     // Filter the full snapshot, including entries inherited across another exec.
     std::vector<const char*> filtered;
     const char* const* active = envp;
-    if (g_log_only[0] && !strcmp(g_log_only, "bili-universal"))
-      active = panel::restrict_bili_profile(path_buf, envp, identity::phone(), g_image_fd, exe, filtered);
+    if (g_bili_profile)
+      active = panel::bili_profile(g_bili_profile, path::root(), path_buf, envp, identity::phone(),
+                                   g_image_fd, exe, filtered);
     sp = loader::build_stack(exe, path_buf, argc, argv, active, &lo, &hi, th->thread_port);
   }
   loader::Image dyld;
@@ -1974,7 +1977,7 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
   return true;
 }
 
-bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; }
+bool is_image_fd(int fd) { return fd >= 0 && (fd == g_image_fd || fd == panel::bili_fd); }
 
 bool update_dyld_info(uint64_t addr, uint64_t size) {
   shm::Hold h(g->lock);

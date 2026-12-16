@@ -21,7 +21,7 @@ state and actual refresh. Do not change resolution, effects or decoder flags.
 3. **A, default**. Check that `files/bili-video.profile` is absent.
    Boot normally. Complete the matrix below. Stop the guest.
 4. **B, sample**. Stage the verified library only at
-   `files/root/usr/libexec/idroid-bili-next.dylib`. Verify its digest there.
+   `files/idroid-bili-next.dylib`. Verify its digest there.
    Copy `sample.profile` last, via a temporary file in `files/`, then
    rename it to `bili-video.profile` and verify its digest. Boot normally.
    Run the same matrix. This requests the player's sample-buffer renderer

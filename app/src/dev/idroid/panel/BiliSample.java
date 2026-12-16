@@ -9,37 +9,35 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /** Optional phone playback comparison. Never writes the guest or its boot options. */
 final class BiliSample {
-    private static final String LIBRARY = "/usr/libexec/idroid-bili-next.dylib";
+    private static final String LIBRARY = "idroid-bili-next.dylib";
+    static final String PROFILE = "IDROID_PANEL_BILI_PROFILE";
 
     private BiliSample() { }
 
-    static void append(File home, List<String> command) {
+    static void configure(File home, List<String> command, Map<String, String> host, boolean eligible) {
+        host.remove(PROFILE);
+        if (!eligible) return;
         Path dir = home.toPath();
         Path profile = dir.resolve("bili-video.profile");
         if (!Files.isRegularFile(profile, NOFOLLOW_LINKS)) return;
-        // --only also scopes every developer --guest-env. Never repurpose
-        // another boot's filter or mix this with the upstream installer.
+        // Keep developer launches and the upstream installer independent.
         if (command.contains("--only") || command.contains("--guest-env")
                 || !Files.notExists(dir.resolve("ikernel.run"), NOFOLLOW_LINKS)
                 || !Files.notExists(dir.resolve(".idroid-bili-sample.stage"), NOFOLLOW_LINKS)
-                || !Files.notExists(dir.resolve("root/usr/libexec/idroid-bili-sample.dylib"), NOFOLLOW_LINKS))
+                || !Files.notExists(dir.resolve("root/usr/libexec/idroid-bili-sample.dylib"), NOFOLLOW_LINKS)
+                || !Files.notExists(dir.resolve("root/usr/libexec/" + LIBRARY), NOFOLLOW_LINKS))
             return;
-        int env = 0;
         for (String option : command) {
             if (option.startsWith("DYLD_INSERT_LIBRARIES=") || option.startsWith("IDROID_BILI_VIDEO=")) return;
-            if (option.equals("--system-env")) ++env;
         }
-        if (env > 14) return;  // two of ikernel's 16 entries
-        Path library = dir.resolve("root" + LIBRARY);
-        for (Path parent = library.getParent(); !parent.equals(dir); parent = parent.getParent())
-            if (!Files.isDirectory(parent, NOFOLLOW_LINKS)) return;
+        Path library = dir.resolve(LIBRARY);
         try {
             if (Files.size(profile) > 96 || !Files.isRegularFile(library, NOFOLLOW_LINKS)) return;
             long size = Files.size(library);
@@ -53,9 +51,8 @@ final class BiliSample {
                 expected.append(Character.forDigit(b & 15, 16));
             }
             if (!spec.equals(expected.append('\n').toString())) return;
-            Collections.addAll(command, "--only", "bili-universal",
-                    "--guest-env", "IDROID_BILI_VIDEO=" + mode,
-                    "--guest-env", "DYLD_INSERT_LIBRARIES=" + LIBRARY);
+            // Host-only. No trace filter, guest environment slot or path from the profile.
+            host.put(PROFILE, spec.substring(0, spec.length() - 1));
         } catch (IOException | NoSuchAlgorithmException ignored) {
             // A missing or incomplete comparison must not prevent normal startup.
         }
