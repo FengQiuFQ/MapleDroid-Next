@@ -557,6 +557,59 @@ static void necp_monitor() {
 
 // Connect to a port held but not listening. Each attempt leaves one real
 // ECONNREFUSED for Darwin SO_ERROR, even if the caller asks for only a byte.
+// Check Darwin's truncated SO_TYPE result and the byte after the output.
+static bool socket_type(int fd, int expected) {
+  for (uint32_t len = 0; len <= sizeof expected; ++len) {
+    memset(gmem + kData, 0xa5, sizeof expected + 1);
+    *P<uint32_t>(kLen) = len;
+    auto r = call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1008, G(kData), G(kLen)});
+    if (r.err || *P<uint32_t>(kLen) != len || memcmp(gmem + kData, &expected, len) ||
+        gmem[kData + len] != 0xa5) return false;
+  }
+  return true;
+}
+
+static bool received_route_type() {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+  char byte = 0;
+  iovec iov{&byte, 1};
+  alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  // Only the sender opens a Darwin route socket. No process-local hint
+  // is available to the parent when it queries the received descriptor.
+  pid_t sender = fork();
+  if (!sender) {
+    close(pair[0]);
+    auto route = call(B_socket, {17, SOCK_RAW, 0});
+    if (route.err) _exit(1);
+    int fd = static_cast<int>(route.v0);
+    auto* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof fd);
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    _exit(sendmsg(pair[1], &msg, 0) == 1 ? 0 : 2);
+  }
+  close(pair[1]);
+  bool received = sender > 0 && readable(pair[0], 3000) && recvmsg(pair[0], &msg, 0) == 1;
+  close(pair[0]);
+  int status;
+  if (sender < 0 || waitpid(sender, &status, 0) != sender || status || !received) return false;
+  auto* c = CMSG_FIRSTHDR(&msg);
+  if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+      c->cmsg_len != CMSG_LEN(sizeof(int))) return false;
+  int fd;
+  memcpy(&fd, CMSG_DATA(c), sizeof fd);
+  bool ok = socket_type(fd, SOCK_RAW);
+  close(fd);
+  return ok;
+}
+
 static void pending_error() {
   int server = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};
@@ -750,6 +803,15 @@ static void ipv4_metadata() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    int pair[2];
+    if (socketpair(AF_UNIX, type, 0, pair)) return 1;
+    check(type == SOCK_STREAM ? "stream SO_TYPE prefixes" : "datagram SO_TYPE prefixes",
+          socket_type(pair[0], type));
+    close(pair[0]);
+    close(pair[1]);
+  }
   spawn_net_fds();
   loopback_handoff();
   loopback_handoff(true);
