@@ -804,9 +804,6 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            // Finish the camera probe on this worker before booting the first guest.
-            // Its first torch status must not race camera enumeration.
-            TorchLink.start(app);
             Kernel.State state = Kernel.boot(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
