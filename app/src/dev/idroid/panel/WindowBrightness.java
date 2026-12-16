@@ -38,9 +38,14 @@ final class WindowBrightness {
     }
 
     static void apply(Activity a, int guest) {
-        if (guest >= 0 && prefs(a).getBoolean(GUEST, false) && Device.current(a) == Device.PHONE)
+        if (guest >= 0 && guest <= 100 && prefs(a).getBoolean(GUEST, false)
+                && !ambientEnabled(a) && Device.current(a) == Device.PHONE)
             set(a.getWindow(), guest);
         else apply(a);
+    }
+
+    static void release(Activity a) {
+        set(a.getWindow(), -1);
     }
 
     static void apply(Activity a) {
@@ -50,6 +55,10 @@ final class WindowBrightness {
 
     static final String AMBIENT = "panelAmbient";
 
+    static boolean ambientEnabled(Activity a) {
+        return prefs(a).getBoolean(AMBIENT, false);
+    }
+
     // One listener per foreground panel. The existing policy is the fallback until
     // the first valid sample arrives, including on devices with no light sensor.
     static final class Ambient implements SensorEventListener {
@@ -58,8 +67,9 @@ final class WindowBrightness {
         private int level = -1;
 
         void start(Activity a) {
-            if (!prefs(a).getBoolean(AMBIENT, false)) {
-                stop(a);
+            if (!ambientEnabled(a)) {
+                stop();
+                apply(a);
                 return;
             }
             if (manager != null) return;
@@ -75,13 +85,11 @@ final class WindowBrightness {
             } catch (SecurityException ignored) { /* Device policy may restrict sensors. */ }
         }
 
-        void stop(Activity a) {
+        void stop() {
             if (manager != null) manager.unregisterListener(this);
             manager = null;
             window = null;
             level = -1;
-            if (a.isInPictureInPictureMode()) set(a.getWindow(), -1);
-            else apply(a);
         }
 
         @Override public void onSensorChanged(SensorEvent event) {

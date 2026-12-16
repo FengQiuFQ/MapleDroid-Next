@@ -654,9 +654,8 @@ public final class MainActivity extends Activity {
         NetworkLink.panel(resumed && !small && Device.current(this).ios() ? this : null);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
+        applyPanelBrightness();
         if (panel == null) return;
-        if (small) ambient.stop(this);
-        else if (resumed) ambient.start(this);
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
@@ -694,9 +693,18 @@ public final class MainActivity extends Activity {
         if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
-    private void applyPanelBrightness() {
-        if (panel != null) panel.applyBrightness(this);
-        else WindowBrightness.apply(this);
+    void applyPanelBrightness() {
+        if (!resumed || !hasWindowFocus() || isInPictureInPictureMode()) {
+            ambient.stop();
+            WindowBrightness.release(this);
+        } else if (WindowBrightness.ambientEnabled(this)) {
+            // Preserve the selected ambient owner; guest packets must not overwrite it.
+            ambient.start(this);
+        } else {
+            ambient.stop();
+            if (panel != null) panel.applyBrightness(this);
+            else WindowBrightness.apply(this);
+        }
     }
 
     @Override
@@ -717,7 +725,6 @@ public final class MainActivity extends Activity {
         updatePip();
         NetworkLink.panel(!isInPictureInPictureMode() && Device.current(this).ios() ? this : null);
         applyPanelBrightness();
-        if (!isInPictureInPictureMode()) ambient.start(this);
         applyImmersiveMode();
         syncPerformanceOverlay(isInPictureInPictureMode());
     }
@@ -728,7 +735,7 @@ public final class MainActivity extends Activity {
         if (!mac && !watch) getSystemService(InputManager.class).unregisterInputDeviceListener(guestKeyboard);
         guestKeyboard.release();
         NetworkLink.panel(null);
-        ambient.stop(this);
+        applyPanelBrightness();
         returnKey.cancel();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
@@ -776,11 +783,10 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
+        applyPanelBrightness();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
-            applyPanelBrightness();
-            if (resumed && !isInPictureInPictureMode()) ambient.start(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();

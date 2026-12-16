@@ -4,6 +4,7 @@
 // from a small tree answers the registry MIG routines as XNU's IOUserClient does.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -109,6 +110,7 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 }  // namespace gpu
 
 static int g_changed_calls = 0;
+static uint32_t g_brightness_calls, g_brightness_slider;
 
 static struct {
   int img_calls = 0;
@@ -126,7 +128,7 @@ static InputSink deliver_input;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
-void brightness(uint32_t) {}
+void brightness(uint32_t slider) { ++g_brightness_calls; g_brightness_slider = slider; }
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 void changed(bool) { ++g_changed_calls; }
@@ -765,7 +767,8 @@ int main() {
                               serviceNode("AppleM2ScalerCSCDriver", 10, Val::dictOf({})),
                               serviceNode("AppleKeyStore", 11, Val::dictOf({})),
                               serviceNode("IOMedia", 12, Val::dictOf({{"Size", Val(1)}})),
-                              serviceNode("AppleAPFSVolume", 13, Val::dictOf({{"Size", Val(2)}}))})},
+                              serviceNode("AppleAPFSVolume", 13, Val::dictOf({{"Size", Val(2)}})),
+                              serviceNode("AppleARMBacklight", 14, Val::dictOf({}))})},
   });
   shm::init();
   iokit::init();
@@ -827,6 +830,54 @@ int main() {
   for (pthread_t t : threads) pthread_join(t, nullptr);
   expect("threads at once: matches of another's iterator", g_wrong_match.load(), 0);
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
+
+  // Real io_registry_entry_set_properties decoding: fixed-point integers alone reach
+  // hostlink. Use a mapped guest-range address rather than a host-heap OOL pointer.
+  {
+    std::string match;
+    putCStr(match, "<dict><key>IOProviderClass</key><string>AppleARMBacklight</string></dict>");
+    std::vector<uint32_t> ports;
+    expect("match backlight", ask(2873, 0, match, nullptr, mig::Kobj::kIoMain, &ports), 0);
+    expect("backlight found", !ports.empty(), 1);
+    void* memory = mmap(reinterpret_cast<void*>(vm::kAllocHint), vm::kPage,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    expect("backlight OOL mapped in guest range",
+           memory != MAP_FAILED && vm::range_in_guest(reinterpret_cast<uint64_t>(memory), vm::kPage), 1);
+    if (!ports.empty() && memory != MAP_FAILED && vm::range_in_guest(reinterpret_cast<uint64_t>(memory), vm::kPage)) {
+      auto publish = [&](const Val& value, uint32_t node) {
+        std::string data("\xd3\0\0\0", 4);
+        encode(Val::dictOf({{"DisplayBrightnessSliderPosition", value}}), true, data);
+        memcpy(memory, data.data(), data.size());
+        uint8_t body[20] = {};
+        const uint32_t count = 1, size = static_cast<uint32_t>(data.size());
+        const uint64_t addr = reinterpret_cast<uint64_t>(memory);
+        memcpy(body, &count, 4);
+        memcpy(body + 4, &addr, 8);
+        body[15] = 1;
+        memcpy(body + 16, &size, 4);
+        mig::Request rq{};
+        rq.id = 2828;
+        rq.bits = 0x80000000u;
+        rq.size = 44;
+        rq.body = body;
+        rq.kobj_data = node;
+        mig::ReplySpec out;
+        expect("backlight property reply", iokit::serve(mig::Kobj::kIoObject, rq, out) && out.ret == 0, 1);
+      };
+      const uint32_t node = ports[0] - 0x4000;
+      for (int slider : {0, 32768, 65536}) {
+        const uint32_t before = g_brightness_calls;
+        publish(Val(slider), node);
+        expect("integer slider publishes once", g_brightness_calls, before + 1);
+        expect("slider retains 16.16 precision", g_brightness_slider, slider);
+      }
+      const uint32_t before = g_brightness_calls;
+      for (const Val& bad : {Val(65537), Val(-1), Val("0.5"), Val(true)}) publish(bad, node);
+      publish(Val(16384), 0);  // A non-backlight service does not own brightness.
+      expect("invalid or unrelated properties do not publish", g_brightness_calls, before);
+    }
+    if (memory != MAP_FAILED) munmap(memory, vm::kPage);
+  }
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
 

@@ -1421,6 +1421,7 @@ void torch_after_fork(bool child) {
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
 
 void brightness(uint32_t slider) {
+  if (slider > 65536) return;
   pthread_mutex_lock(&g_lock);
   if (g_brightness != slider + 1) {
     g_brightness = slider + 1;

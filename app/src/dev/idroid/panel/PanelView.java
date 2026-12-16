@@ -1389,20 +1389,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (cpu) draw();
     }
 
-    private int guestBrightness = -1;  // main thread
+    private int guestBrightness = -1;  // under lock, cleared for every connection
 
     void applyBrightness(Activity a) {
-        WindowBrightness.apply(a, guestBrightness);
+        int level;
+        synchronized (lock) { level = connected ? guestBrightness : -1; }
+        WindowBrightness.apply(a, level);
     }
 
     @Override
     public void onBrightness(PanelLink source, int percent) {
+        synchronized (lock) {
+            if (link != source || !connected) return;
+            guestBrightness = percent >= 0 && percent <= 100 ? percent : -1;
+        }
+        refreshBrightness();
+    }
+
+    private void refreshBrightness() {
         post(() -> {
-            synchronized (lock) {
-                if (link != source) return;
-            }
-            guestBrightness = percent;
-            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+            // Read the current connection and lifecycle on delivery, not a queued old value.
+            if (getContext() instanceof MainActivity) ((MainActivity) getContext()).applyPanelBrightness();
         });
     }
 
@@ -1531,11 +1538,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean wasUp = up(now);
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
+            guestBrightness = -1;
             connectedAt = now;
             if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
-        if (!isConnected) onBrightness(source, -1);
+        refreshBrightness();
         if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;

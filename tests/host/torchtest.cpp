@@ -578,6 +578,8 @@ static void test_panel_cursor_protocol() {
     uint32_t hdr[4] = {};
     check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u,
           "Client A received IDPW");
+    const uint32_t panel_on = hdr[1], panel_rate = hdr[2];
+    check(hdr[3] == 0, "IDPW brightness initially unavailable for old clients");
     check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x42464449u,
           "Client A received IDFB instead of cursor");
     uint8_t fbuf[4 * 4 * 4] = {};
@@ -586,6 +588,16 @@ static void test_panel_cursor_protocol() {
     pollfd pfd = {fd_a, POLLIN, 0};
     check(poll(&pfd, 1, 60) == 0, "Client A without IDCU never receives IDCB/IDCP");
     check_video_frames(fd_a);
+    for (uint32_t slider : {0u, 32768u, 65536u}) {
+      hostlink::brightness(slider);
+      check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u &&
+                hdr[1] == panel_on && hdr[2] == panel_rate && hdr[3] == slider + 1,
+            "brightness-only IDPW preserves power, rate and fixed-point endpoints");
+    }
+    hostlink::brightness(65536);
+    hostlink::brightness(65537);
+    hostlink::brightness(UINT32_MAX);
+    check(poll(&pfd, 1, 60) == 0, "duplicate or invalid brightness emits no packet");
     close(fd_a);
     hostlink::set_scanout(test_lock_scanout, test_unlock_scanout);
   }
@@ -603,6 +615,7 @@ static void test_panel_cursor_protocol() {
       if (!recv_exact_timeout(fd_b, hdr, sizeof hdr, 1000)) break;
       if (hdr[0] == 0x57504449u) {
         saw_pw = true;
+        check(hdr[3] == 65537, "reconnected client receives current brightness");
       } else if (hdr[0] == 0x42434449u) {
         check(hdr[1] == 2 && hdr[2] == 2, "IDCB 2x2 dimensions");
         uint8_t got_rgba[16] = {};
