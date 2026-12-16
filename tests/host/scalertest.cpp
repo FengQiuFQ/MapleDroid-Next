@@ -369,6 +369,32 @@ int main() {
     }
   }
 
+  // A video rectangle under transparent UI, with one opaque playback control.
+  // Reuse the panel target for a second frame and check the video changes.
+  for (uint32_t fmt : {k420v, k420f, kX420, kXf20}) {
+    const auto src = yuv(16, 8, fmt), panel = bgra(32, 16);
+    std::vector<uint8_t> video(src.alloc_size), ui(panel.alloc_size), screen(panel.alloc_size);
+    const bool ten = fmt == kX420 || fmt == kXf20, full = fmt == k420f || fmt == kXf20;
+    const int neutral = ten ? 512 : 128;
+    const size_t control = 8 * panel.bytes_per_row + 16 * 4;
+    ui[control + 2] = ui[control + 3] = 255;
+    bool ok = scaler::knows(src);
+    for (bool white : {false, true}) {
+      const int luma = full ? (white ? (ten ? 1023 : 255) : 0) : (white ? 235 : 16) * (ten ? 4 : 1);
+      fill_yuv(src, video, luma, neutral, neutral);
+      scaler::copy(src, video.data(), {0, 0, 16, 8}, panel, screen.data(), {4, 2, 24, 12}, 0);
+      scaler::copy(panel, ui.data(), {0, 0, 32, 16}, panel, screen.data(), {0, 0, 32, 16}, 0, true);
+      int px[4], level = white ? 255 : 0;
+      rgba_at(panel, screen, 15, 8, px);
+      ok &= near(px, level, level, level, 2) && px[3] == 255;
+      rgba_at(panel, screen, 16, 8, px);
+      ok &= near(px, 255, 0, 0) && px[3] == 255;
+      rgba_at(panel, screen, 3, 8, px);
+      ok &= near(px, 0, 0, 0);
+    }
+    expect(ok, "video changes behind clear UI while the control and border stay put");
+  }
+
   // Over: a premultiplied picture half transparent over grey.
   {
     const iosurface::Props s = bgra(4, 4), d = bgra(4, 4);
