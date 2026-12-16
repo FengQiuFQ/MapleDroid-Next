@@ -719,8 +719,8 @@ void* timer_main(void*) {
       KevHold h;
       uint64_t now = commpage::absolute_time();
       const uint64_t sec = ns_to_abs(1000000000ull);
-      // A published child cannot be rolled back if pthread_create failed.
-      // Retry without needing another syscall. No periodic wake in a leaf.
+      // A child or a watch retained by a full worker batch needs a watcher
+      // even without another syscall. No periodic wake in an idle leaf.
       if (g_proc_requested && !g_proc_started) {
         if (!proc_retry_at) proc_retry_at = now + ns_to_abs(50000000ull);
         if (now >= proc_retry_at && !start_proc_watcher()) proc_retry_at = now + sec;
@@ -971,7 +971,7 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 }
 
 // Applies one change; returns 0 or a Darwin errno.
-int apply(int kq, const Kev& c) {
+int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
   if (kq == g_workq_kq) ++g_workq_revision;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
@@ -1085,8 +1085,15 @@ int apply(int kq, const Kev& c) {
         k.p_forks = forks;
         k.p_status = status;
         if (!start_proc_watcher()) {
-          detach_knote(i);
-          return d::EAGAIN_;
+          if (!retain_proc_on_failure) {
+            detach_knote(i);
+            return d::EAGAIN_;
+          }
+          // No room to report another error to this worker. Keep the
+          // original counters so a later start observes intervening events.
+          g_proc_requested = true;
+          if (!g_threads_started) start_threads();
+          else kick_timers();
         }
         if (exited) {
           k.p_pending = NOTE_EXIT;
@@ -1752,7 +1759,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch);
+    int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch, nerr == 16);
     if (epoch != g_queue_epoch) {
       *data_left = data_size;
       return 0;
@@ -2450,7 +2457,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = apply(kq, ch);
+    int err = apply(kq, ch, nerr == 16);
     if (epoch != g_queue_epoch) {
       if (pending) *pending = false;
       *data_left = data_size;
@@ -2482,7 +2489,7 @@ void workq_apply(uint64_t changes, int nchanges) {
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = apply(kq, ch);
+    int err = apply(kq, ch, /*retain_proc_on_failure=*/true);
     if (epoch != g_queue_epoch) return;
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }

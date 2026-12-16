@@ -32,10 +32,10 @@ namespace idroid {
 ThreadHost* current_thread() { return nullptr; }
 
 static std::atomic<int> helpers{0};
-static bool fail_next_start;
+static int fail_starts;
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
-  if (fail_next_start) {
-    fail_next_start = false;
+  if (fail_starts) {
+    --fail_starts;
     return EAGAIN;
   }
   int err = pthread_create(t, attr, main, arg);
@@ -160,14 +160,61 @@ struct DarwinTimespec {
   int64_t nsec;
 };
 
+// Return buffers hold 16 events. The last two watches must survive even
+// when all 18 attempts to create the watcher fail in this batch.
+bool overflow_watches(bool workloop) {
+  using namespace idroid;
+  if (kevent::kqueue_create().err) return false;
+  KeventQos changes[19]{};
+  for (int i = 0; i < 18; ++i) {
+    changes[i].ident = 101;
+    changes[i].filter = -5;
+    changes[i].flags = 0x101;  // EV_ADD | EV_UDATA_SPECIFIC
+    changes[i].udata = i;
+    changes[i].fflags = 0x20000000;
+  }
+  changes[18].ident = 42;
+  changes[18].filter = -10;
+  changes[18].flags = 0x11;
+  changes[18].fflags = 0x01000000;
+  struct { uint64_t id; KeventQos events[16]; } batch{};
+  auto collect = [&](int n) {
+    uint64_t left = 0, input = reinterpret_cast<uint64_t>(changes), output = reinterpret_cast<uint64_t>(batch.events);
+    return workloop ? kevent::workloop_collect(49, input, n, output, 0, 0, &left, true, 0x203)
+                    : kevent::workq_collect(input, n, output, 0, 0, &left, false);
+  };
+  fail_starts = 18;
+  if (collect(19) != 16) return false;
+  for (int i = 0; i < 16; ++i) {
+    const auto& e = batch.events[i];
+    if (!(e.flags & 0x4000) || e.data != darwin::EAGAIN_ || e.udata != static_cast<uint64_t>(i)) return false;
+  }
+  ++proc::g_execs;
+  shm::wake_all(&proc::g_proc_events);
+  unsigned seen = 0;
+  for (int tries = 0; tries < 100 && seen != 7; ++tries) {
+    sleep_ms(10);
+    int n = collect(0);
+    for (int i = 0; i < n; ++i) {
+      const auto& e = batch.events[i];
+      if (e.filter == -10 && e.ident == 42) seen |= 4;
+      else if (e.filter == -5 && e.fflags == 0x20000000 && (e.udata == 16 || e.udata == 17))
+        seen |= 1u << (e.udata - 16);
+      else return false;
+    }
+  }
+  return seen == 7 && collect(0) == 0;
+}
+
 }  // namespace
 
 int main() {
   using namespace idroid;
   // Run cases requiring fresh process state before starting any threads.
-  for (int role : {1, 2, 3, 4, 5, 6}) {
+  for (int role : {1, 2, 3, 4, 5, 6, 7, 8}) {
     pid_t child = fork();
     if (!child) {
+      if (role >= 7) _exit(overflow_watches(role == 8) ? 0 : 6);
       if (role == 5) {
         // kevent_id can install an EVFILT_PROC before any ordinary kqueue.
         KeventQos ch{};
@@ -181,7 +228,7 @@ int main() {
       }
       if (role == 6) {
         if (kevent::kqueue_create().err) _exit(2);
-        fail_next_start = true;
+        fail_starts = 1;
         kevent::watch_processes();
         // No more kevent calls or unrelated process notifications.
         for (int i = 0; i < 100 && (!proc::g_child_scans.load() || helpers < 3); ++i) sleep_ms(10);
@@ -200,7 +247,9 @@ int main() {
           role == 1 ? "pid 1 monitors pressure" : role == 2 ? "child before kqueue" :
           role == 3 ? "fork clears demand" : role == 4 ? "child after kqueue" :
           role == 5 ? "kevent_id starts the watcher without a kqueue fd" :
-          "child monitoring retries after a transient thread creation failure");
+          role == 6 ? "child monitoring retries after a transient thread creation failure" :
+          role == 7 ? "workqueue retains watches beyond its error batch" :
+          "workloop retains watches beyond its error batch");
   }
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();
@@ -298,7 +347,7 @@ int main() {
   watch.ident = 101;
   watch.flags = 1;  // EV_ADD with no receipt or output buffer.
   uint64_t no_out[8] = {kq, reinterpret_cast<uint64_t>(&watch), 1};
-  fail_next_start = true;
+  fail_starts = 1;
   auto silent = kevent::kevent(ctx, 369, no_out);
   check(silent.err == darwin::EAGAIN_ && helpers == 2,
         "a failed process watch without an output slot returns EAGAIN");
@@ -309,11 +358,11 @@ int main() {
   changes[1] = changes[0];
   changes[1].ident = 101;
   uint64_t one_slot[8] = {48, reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(results), 1};
-  fail_next_start = true;
+  fail_starts = 1;
   auto full = kevent::kevent(ctx, 375, one_slot);
   check(full.err == darwin::EAGAIN_ && results[0].data == darwin::ESRCH_ && helpers == 2,
         "kevent_id reports failed watcher startup even after a previous error fills the list");
-  fail_next_start = true;
+  fail_starts = 1;
   bool pending = true;
   int count = kevent::workq_collect(reinterpret_cast<uint64_t>(&changes[1]), 1,
                                     reinterpret_cast<uint64_t>(results), reinterpret_cast<uint64_t>(data_buf),
@@ -322,7 +371,7 @@ int main() {
             results[0].data == darwin::EAGAIN_ && !pending && data_left == sizeof data_buf && helpers == 2,
         "workqueue returns a failed watch as EV_ERROR and consumes no stack data");
   watch.flags = 0x41;
-  fail_next_start = true;
+  fail_starts = 1;
   auto failed = kevent::kevent(ctx, 369, proc_args);
   check(!failed.err && failed.v0 == 1 && event.flags == 0x4000 && event.data == darwin::EAGAIN_,
         "watcher startup failure is reported to the caller");

@@ -17,6 +17,11 @@ bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { std::abort(); }
 }
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
+namespace trap {
+bool necp_has_route_watch() { std::abort(); }
+void necp_route_event() { std::abort(); }
+void necp_route_tick() { std::abort(); }
+}
 namespace proc {
 std::atomic<uint32_t>* events_word() { std::abort(); }
 bool poll_children() { std::abort(); }
