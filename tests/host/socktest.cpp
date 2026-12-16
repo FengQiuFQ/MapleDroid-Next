@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -229,6 +230,27 @@ static void loopback_handoff() {
   char dir[4096];
   snprintf(dir, sizeof dir, "%s/idroid-loopback-XXXXXX", tmp);
   if (!mkdtemp(dir)) { check("loopback temporary directory", false); return; }
+  sockaddr_un name{};
+  name.sun_family = AF_UNIX;
+  int len = snprintf(name.sun_path, sizeof name.sun_path, "%s/probe", dir);
+  if (len < 0 || static_cast<size_t>(len) >= sizeof name.sun_path) {
+    check("private UDP probe path fits", false);
+    rmdir(dir);
+    return;
+  }
+  int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  int bound = probe >= 0 ? bind(probe, reinterpret_cast<sockaddr*>(&name), sizeof name) : -1;
+  int error = errno;
+  if (probe >= 0) close(probe);
+  if (bound < 0) {
+    if (probe >= 0 && (error == EACCES || error == EPERM))
+      printf("private UDP handoff: skipped (host denies pathname socket binds)\n");
+    else
+      check("private UDP pathname socket probe", false);
+    rmdir(dir);
+    return;
+  }
+  unlink(name.sun_path);
   test_root = dir;
   darwin_in(kAddr, htons(53), htonl(INADDR_LOOPBACK));
   auto claim = [](int fd) { return call(B_bind, {uint64_t(fd), G(kAddr), 16}).err; };
