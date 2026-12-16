@@ -42,11 +42,11 @@ inline bool range_in_guest(uint64_t a, uint64_t len) {
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();
-// Only the forking thread survives in the child. No other thread can release its bitmap lock.
-void reset_bitmap_lock_after_fork();
 
 // Drops every guest mapping and starts over (exec).
 void reset();
+void before_fork();
+void after_fork();
 
 struct Range { uint64_t lo, hi; };  // page-aligned [lo, hi)
 // Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited

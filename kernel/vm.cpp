@@ -195,8 +195,6 @@ ReclaimGuard::ReclaimGuard() {
 
 ReclaimGuard::~ReclaimGuard() { g_reclaim_lock.clear(std::memory_order_release); }
 
-void reset_bitmap_lock_after_fork() { g_lock.clear(std::memory_order_relaxed); }
-
 void reset() {
   ReclaimGuard guard;
   ipc::set_reclaim_buffer(0, 0);
@@ -888,6 +886,16 @@ int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp
   if (timestamp_out) *timestamp_out = commpage::absolute_time();
   return 0;
 }
+
+void before_fork() {
+  while (g_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+  }
+}
+
+void after_fork() { g_lock.clear(std::memory_order_release); }
 
 void reset_reclaim_lock_after_fork() { g_reclaim_lock.clear(); }
 
