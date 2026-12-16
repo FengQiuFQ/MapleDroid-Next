@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// A successful no-op registration doesn't prove that XPC could have
+// accepted a missing backup. The separate cache directory is writable.
+func TestJobMissingBackupReadOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permissions")
+	}
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	live := filepath.Join(xpc, "launchd.plist")
+	dir := filepath.Join(root, iosCacheDir)
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	for _, d := range []string{xpc, dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(live, map[string]any{"LaunchDaemons": map[string]any{installerJobKey: installerJob()}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	b := patchCacheFile(0x48)
+	old, active := codePatches, activePatches
+	defer func() { codePatches, activePatches = old, active }()
+	codePatches = []codePatch{{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0x22222222}}}
+	if err := os.WriteFile(main, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(xpc, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(xpc, 0o755)
+	run := func() {
+		t.Helper()
+		if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), "no usable LaunchDaemons") {
+			t.Fatalf("lost source error: %v", err)
+		}
+		if _, err := os.Stat(live + ".orig"); !os.IsNotExist(err) {
+			t.Fatal("saved own jobs as the original")
+		}
+	}
+	run()
+	if got, err := os.ReadFile(main); err != nil || !bytes.Equal(got, b) {
+		t.Errorf("changed shared cache with read-only XPC: %v", err)
+	}
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatal("updated shared cache despite read-only XPC")
+	}
+	if err := os.Chmod(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if got, err := os.ReadFile(main); err != nil || le.Uint32(got[0x1040:]) != 0x22222222 {
+		t.Errorf("did not update shared cache on retry: %v", err)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
+		t.Fatalf("cache did not resume: %q, %v", b, err)
+	}
+	if entries, err := os.ReadDir(xpc); err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected XPC files after retry: %v, %v", entries, err)
+	}
+}
+
+// Android may still boot an older root after a failed rebuild. Its live
+// jobs are not a backup, but preference and overlay checks do not need one.
+func TestJobOldStampIndependentMaintenance(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	live := filepath.Join(xpc, "launchd.plist")
+	stamp := filepath.Join(xpc, ".launchd.pruned")
+	prefs := filepath.Join(root, scPrefsRelPath)
+	name := filepath.Join(root, lockdownNamePath)
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	patches := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	write := func(path string, b []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	write(stamp, []byte("p1-2-v19\n"))
+	write(patches, []byte(phoneCachePatchVersion))
+	write(filepath.Join(filepath.Dir(patches), "soft-pacga.version"), []byte(softPacgaVersion))
+	for path, doc := range map[string]map[string]any{
+		live:           {"LaunchDaemons": map[string]any{"native": map[string]any{"Label": "com.apple.amsaccountsd"}}},
+		live + ".orig": {"LaunchDaemons": map[string]any{}},
+		name:           {"-DeviceName": "Fixture"},
+		prefs:          {"CurrentSet": "/Sets/A", "Sets": map[string]any{"A": map[string]any{}}},
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(path, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, backup := read(live), read(live+".orig")
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(main, append(make([]byte, 0x58), id...))
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	sum := sha256.Sum256(b[0x1040:0x1044])
+	old := codePatches
+	defer func() { codePatches = old }()
+	codePatches = []codePatch{{cpuSubcache: ".17", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}}}
+	write(main+".17", b)
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, cpuFile)); err != nil {
+		t.Fatal(err)
+	}
+	b[0x1040]++
+	write(main+".17", b)
+	for _, opt := range []bool{false, true} {
+		args := []string{"-root", root}
+		wantStamp := phoneCachePatchVersion
+		var wantName any
+		if opt {
+			args = append(args, "-bluetooth-name")
+			wantName = "Fixture"
+			wantStamp = "old"
+			write(patches, []byte(wantStamp))
+		}
+		err := jobCmd(args)
+		if err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") || !strings.Contains(err.Error(), "unexpected CPU patch target") {
+			t.Errorf("expected source and target errors, got %v", err)
+		}
+		if !bytes.Equal(read(live), original) || !bytes.Equal(read(live+".orig"), backup) || string(read(stamp)) != "p1-2-v19\n" {
+			t.Fatal("changed live jobs, backup or stamp")
+		}
+		if _, err := os.Stat(filepath.Join(dir, cpuFile)); !os.IsNotExist(err) {
+			t.Error("stale CPU overlay survived")
+		}
+		if string(read(patches)) != wantStamp || !bytes.Equal(read(main+".17"), b) {
+			t.Fatal("unexpected in-place cache maintenance")
+		}
+		doc := readDict(t, prefs)
+		services, _ := doc["NetworkServices"].(map[string]any)
+		svc, _ := services[wifiServiceID].(map[string]any)
+		iface, _ := svc["Interface"].(map[string]any)
+		system, _ := doc["System"].(map[string]any)
+		names, _ := system["System"].(map[string]any)
+		if iface["DeviceName"] != "en0" || names["ComputerName"] != wantName {
+			t.Errorf("preference repair (opt=%v): en0=%v name=%v", opt, iface["DeviceName"], names["ComputerName"])
+		}
+	}
+}

@@ -482,11 +482,15 @@ func previouslyPruned(root string) []string {
 	return restored
 }
 
-// The current phone dictionary was reconciled, but it is not a firmware
-// source. Report the original failure even if pre-boot maintenance finishes.
-type ownJobsOnlyError struct{ error }
+// Android may still boot this phone root. Independent checks can run even
+// when the live jobs must be left alone. "data" still reports the failure.
+type launchdSourceError struct {
+	error
+	reconciled bool
+	backupDir  string // a first backup here was withheld, not written
+}
 
-func (e ownJobsOnlyError) Unwrap() error { return e.error }
+func (e launchdSourceError) Unwrap() error { return e.error }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
@@ -533,7 +537,11 @@ func pruneLaunchdCache(root string) error {
 		if jobErr := ensureOwnJobs(root); jobErr != nil {
 			return errors.Join(err, jobErr)
 		}
-		return ownJobsOnlyError{err}
+		failure := launchdSourceError{error: err, reconciled: true}
+		if source == cachePath {
+			failure.backupDir = xpcDir
+		}
+		return failure
 	}
 	raw, err := os.ReadFile(source)
 	if err != nil {
@@ -549,10 +557,19 @@ func pruneLaunchdCache(root string) error {
 	watch := isWatch(root)
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
 	if !watch && (!ok || !hasNativeJobs(lds)) {
+		err := fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source))
+		// An older prune can have a better live table than its backup.
+		// Keep both and the old stamp until a matching original is restored.
+		if source == origPath && !current && stampErr == nil && len(stamp) != 0 {
+			if jobs, _ := binaryLaunchdJobs(cachePath); hasNativeJobs(jobs) {
+				err = fmt.Errorf("%w; restore the matching firmware's original launchd.plist as launchd.plist.orig and retry", err)
+				return launchdSourceError{error: err}
+			}
+		}
 		if current && source == cachePath && format == plist.BinaryFormat {
 			canReconcile = lds != nil
 		}
-		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
+		return sourceError(err)
 	}
 	if source == cachePath {
 		if err := writeFileAtomic(origPath, raw); err != nil {
@@ -827,21 +844,39 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// Do not start in-place cache writes after a failed preparation. A
-	// current, reconciled phone table already reached maintenance before
-	// we started reporting its missing native jobs.
+	// A staged app failure still defers all cache work.
 	if stageErr != nil {
 		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
 		}
 		return errors.Join(stageErr, jobErr)
 	}
-	if _, reconciled := jobErr.(ownJobsOnlyError); jobErr != nil && !reconciled {
+	source, recoverable := jobErr.(launchdSourceError)
+	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	cacheErr := refreshCachePatches(*root)
-	if cacheErr == nil {
-		cacheErr = refreshSoftPacga(*root, pacgaByCore)
+	// Only a reconciled current table can resume in-place work after a
+	// source error. An older live table permits just preferences and the
+	// independent overlay check, neither of which writes the dyld cache.
+	inPlace := jobErr == nil || source.reconciled
+	if source.backupDir != "" {
+		// An already correct installer makes ensureOwnJobs a no-op. Check
+		// that backup staging can start without publishing a bad original.
+		tmp, err := os.CreateTemp(source.backupDir, "launchd.plist.orig.tmp-*")
+		if err == nil {
+			err = errors.Join(tmp.Close(), os.Remove(tmp.Name()))
+		}
+		if err != nil {
+			jobErr = errors.Join(jobErr, err)
+			inPlace = false
+		}
+	}
+	var cacheErr error
+	if inPlace {
+		cacheErr = refreshCachePatches(*root)
+		if cacheErr == nil {
+			cacheErr = refreshSoftPacga(*root, pacgaByCore)
+		}
 	}
 	if cacheErr == nil && !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
