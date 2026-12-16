@@ -25,6 +25,7 @@ EXPECTED_HOST_ORDER = [
     "storefetchtest",
     "stattest",
     "xattrtest",
+    "pkgspawntest",
     "bundletest",
     "audiolinktest",
     "torchtest",
