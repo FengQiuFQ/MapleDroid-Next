@@ -157,6 +157,12 @@ void surface_reconnect() {
   assert(!index.report(block, next.id, 32, b, 4));
   assert(!index.report(block, old.id, 32, 0, 4));
   assert(!index.report(block, old.id, 32, a, 0));
+  block.making = true;
+  assert(!index.report(block, old.id, 32, a, 4));
+  block.making = false;
+  block.holds[old.id] = 0;
+  assert(!index.report(block, old.id, 32, a, 4));
+  block.holds[old.id] = 1;
   block.releasing = true;
   assert(!index.report(block, old.id, 32, a, 4));
   block.releasing = false;
@@ -179,7 +185,40 @@ void surface_reconnect() {
   next.queues.front().completed = 4;
   assert(!s.owners.still_runs(7, b, 4));
   index.retire(b, 4);
-  assert(block.writes.empty());
+  assert(block.writes.empty() && block.written);
+  std::puts("surface owner: acknowledged queues, exact grants and old snapshots passed");
+}
+
+// These are limits of the existing wire contract, not desired import policy.
+// Keep #105's stronger timeout behavior separate until both histories can be
+// distinguished by real per-command publication and lifetime evidence.
+void publication_boundary() {
+  State s;
+  auto& c = s.open(1, 7);
+  constexpr uint64_t wire = (uint64_t{7} << 40) | 9;
+  const uint64_t a = wire + 1, b = wire + 2;
+  if (!s.owners.add(c, Queue{{wire}, 0, a})) std::abort();
+  struct Block {
+    uint64_t offset = 32;
+    bool making = false, releasing = false, written = false;
+    std::map<uint64_t, int> holds{{1, 1}};
+    idroid::SurfaceWrites::List writes;
+  } block;
+  idroid::SurfaceWrites index;
+  // Nothing posts a command in this fixture. Ownership and a nonzero sequence
+  // alone still admit the report, exactly as the legacy selector does.
+  assert(index.report(block, c.id, 32, s.owners.watch(c, wire), 4));
+  assert(s.owners.still_runs(7, a, 4));
+  index.retire(a, UINT64_MAX);
+  c.queues.clear();
+  s.owners.removed(c);
+  if (!s.owners.add(c, Queue{{wire}, 0, b})) std::abort();
+  assert(index.report(block, c.id, 32, s.owners.watch(c, wire), 4));
+  // A delayed wire retirement has no old registration. Resolving its identical
+  // (wire, through) payload now selects the new lifetime: the remaining ABI gap.
+  index.retire(s.owners.watch(c, wire), 4);
+  assert(block.writes.empty() && s.owners.still_runs(7, b, 4));
+  std::puts("surface ABI boundary reproduced: no command publication or wire lifetime token");
 }
 
 void lifecycle() {
@@ -306,6 +345,7 @@ int main(int argc, char** argv) {
   rejected_create(false);
   rejected_create(true);
   surface_reconnect();
+  publication_boundary();
   lifecycle();
   if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
     for (unsigned total : {1u, 8u, 64u}) {
