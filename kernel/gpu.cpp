@@ -620,6 +620,7 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool has_host() { return g_present && !g_host.empty(); }
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 

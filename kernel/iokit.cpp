@@ -3738,7 +3738,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // while main-display YCbCr composition uses Composer::shown directly and --gpu-not
         // backboardd retains CPU scaler transfers).
         const char* exe_base = strrchr(g_exe_path, '/');
-        bool has_event_port = gpu::present() && !gpu::kept_from_here() &&
+        bool has_event_port = gpu::has_host() && !gpu::kept_from_here() &&
                               strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0;
         if (!has_event_port) {
           for (uint64_t s : scalars) {

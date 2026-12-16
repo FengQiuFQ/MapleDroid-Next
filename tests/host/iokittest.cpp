@@ -84,6 +84,8 @@ uint64_t absolute_time() { ++time_reads; return 0; }
 namespace gpu {
 bool available = false, excluded = false;
 bool present() { return available; }
+bool hosted = false;
+bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
@@ -542,6 +544,9 @@ static void test_method_fallbacks() {
   strcpy(g_exe_path, "/usr/libexec/backboardd");
   expect("CPU-only backboardd", call(driver, 1, 0, transfer), 0);
   gpu::available = true;
+  expect("record-only backboardd stays on CPU", call(driver, 1, 0, transfer), 0);
+  expect("record-only still rejects shared events", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
+  gpu::hosted = true;
   expect("Metal backboardd falls back", call(driver, 1, 0, transfer), unsupported);
   gpu::excluded = true;
   expect("excluded backboardd stays on CPU", call(driver, 1, 0, transfer), 0);
@@ -551,7 +556,8 @@ static void test_method_fallbacks() {
   expect("scalar GPU event", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
   memcpy(transfer.data() + 0x1ac, &ipc::kTestEvent, 4);
   expect("last in-band GPU event", call(driver, 1, 0, transfer), unsupported);
-  expect("unsupported transfers never reached CPU scaler", scaler::transfers, 3);
+  expect("unsupported transfers never reached CPU scaler", scaler::transfers, 4);
+  gpu::hosted = false;
   gpu::available = false;
   g_exe_path[0] = 0;
 
