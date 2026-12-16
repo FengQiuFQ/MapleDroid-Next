@@ -39,6 +39,7 @@ public final class BackgroundService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private Notification notification;
     private Playback playback;
+    private int interruptedBoot = -1;
     private volatile boolean stopping;
 
     static void start(Context c) {
@@ -64,10 +65,11 @@ public final class BackgroundService extends Service {
         BackgroundService s = running;
         if (s == null || s.stopping || s.playback != null) return false;
         Playback p = s.new Playback(link);
-        if (!p.allowed() || !link.hold(() -> s.main.post(p::stop))) return false;
+        if (!p.allowed() || !link.hold(() -> s.main.post(p::begin), () -> s.main.post(p::stop))) return false;
         s.playback = p;
         try {
-            if (p.begin()) return true;
+            p.listen();
+            return true;
         } catch (RuntimeException e) {
             Log.w("iDroid", "cannot continue screen-off audio", e);
         }
@@ -79,13 +81,23 @@ public final class BackgroundService extends Service {
         BackgroundService s = running;
         Playback p = s != null ? s.playback : null;
         if (p != null) {
-            if (!s.stopping && p.link.takeBack(AudioLink.socketPath(c))) {
+            if (p.audio.getMode() != AudioManager.MODE_NORMAL) {
+                p.interrupt();
+            } else if (!s.stopping && p.link.takeBack(AudioLink.socketPath(c))) {
                 p.detach();
                 return p.link;
+            } else {
+                p.stop();
             }
-            p.stop();
         }
-        return new AudioLink();
+        AudioLink link = new AudioLink();
+        if (s != null) {
+            AudioManager audio = s.getSystemService(AudioManager.class);
+            if (s.interruptedBoot == Kernel.generation() || audio.getMode() != AudioManager.MODE_NORMAL)
+                link.skipInterruptedBurst(audio);
+            s.interruptedBoot = -1;
+        }
+        return link;
     }
 
     // One receiver/listener per handoff. A late callback must not stop the
@@ -93,6 +105,8 @@ public final class BackgroundService extends Service {
     private final class Playback extends BroadcastReceiver {
         final AudioLink link;
         final PowerManager power = getSystemService(PowerManager.class);
+        final AudioManager audio = getSystemService(AudioManager.class);
+        final int boot = Kernel.generation();
         AudioFocusRequest focus;
         boolean registered;
 
@@ -102,18 +116,7 @@ public final class BackgroundService extends Service {
             return power != null && !power.isInteractive() && !power.isPowerSaveMode() && !power.isDeviceIdleMode();
         }
 
-        boolean begin() {
-            foreground(true);
-            AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                    .setWillPauseWhenDucked(true)
-                    .setOnAudioFocusChangeListener(change -> {
-                        if (change < 0) stop();
-                    }, main).build();
-            if (getSystemService(AudioManager.class).requestAudioFocus(request)
-                    != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false;
-            focus = request;
+        void listen() {
             IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
             filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
             filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
@@ -121,14 +124,52 @@ public final class BackgroundService extends Service {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(this, filter, RECEIVER_NOT_EXPORTED);
             else registerReceiver(this, filter);
             registered = true;
-            return !stopping && allowed();
+        }
+
+        void begin() {
+            if (playback != this || !link.awaitingFocus()) return;
+            try {
+                // The screen may already be waking. Let onStart take the
+                // pending link back within the reader's bounded wait.
+                if (power.isInteractive()) return;
+                if (stopping || !allowed()) stop();
+                else if (audio.getMode() != AudioManager.MODE_NORMAL || !requestFocus()) interrupt();
+                else if (stopping || !allowed() || !link.confirm()) stop();
+            } catch (RuntimeException e) {
+                Log.w("iDroid", "cannot continue screen-off audio", e);
+                stop();
+            }
+        }
+
+        boolean requestFocus() {
+            foreground(true);
+            AudioFocusRequest request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setWillPauseWhenDucked(true)
+                    .setOnAudioFocusChangeListener(change -> {
+                        if (change < 0) interrupt();
+                    }, main).build();
+            if (audio.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false;
+            focus = request;
+            return true;
         }
 
         @Override public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
-            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(action)
-                    || Intent.ACTION_USER_PRESENT.equals(action)
-                    || power.isPowerSaveMode() || power.isDeviceIdleMode()) stop();
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(action)) interrupt();
+            else if (power.isPowerSaveMode() || power.isDeviceIdleMode()) stop();
+            else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                // Unlock can beat onStart. Allow the panel to take back this
+                // exact handoff, but don't leave it playing behind another app.
+                main.postDelayed(this::stop, AudioLink.HANDOFF_MS);
+            }
+        }
+
+        void interrupt() {
+            if (playback != this) return;
+            interruptedBoot = boot;
+            stop();
         }
 
         void stop() {
@@ -140,7 +181,7 @@ public final class BackgroundService extends Service {
         void detach() {
             playback = null;
             if (registered) unregisterReceiver(this);
-            if (focus != null) getSystemService(AudioManager.class).abandonAudioFocusRequest(focus);
+            if (focus != null) audio.abandonAudioFocusRequest(focus);
             if (!stopping) {
                 try {
                     foreground(false);
@@ -177,7 +218,7 @@ public final class BackgroundService extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();
-        foreground(playback != null);
+        foreground(playback != null && playback.focus != null);
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }

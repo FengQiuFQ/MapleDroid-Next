@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
@@ -39,6 +40,8 @@ final class AudioLink {
     private static final int MAX_LAG_MS = 120;
     /** Upper bound on reported audio-to-haptic sync delay. */
     private static final int MAX_SYNC_MS = 250;
+    /** Maximum wait for the panel/service handoff, never on the UI thread. */
+    static final int HANDOFF_MS = 250;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
 
@@ -49,43 +52,82 @@ final class AudioLink {
     private Thread thread;
     private volatile int latencyMs;
     private int boot;
-    private long firstSound, lastSound;
-    private Runnable onEnd;
+    private AudioTrack active;
+    private long lastSound;
+    private Runnable onData, onEnd;
+    private AudioManager interrupted;
 
-    // The speaker is mixed PCM, with no track metadata. Do not extend a short
-    // alert or a stream of zeroes into a screen-off playback session.
-    private static final int CONTINUOUS_MS = 1000;
+    // Reopening the panel after an interruption must not restart the mix that
+    // lost focus. Discard it through the next idle boundary, including on calls.
+    synchronized void skipInterruptedBurst(AudioManager audio) {
+        interrupted = audio;
+    }
 
-    synchronized boolean hold(Runnable ended) {
-        if (!running || boot != Kernel.generation() || lastSound - firstSound < CONTINUOUS_MS
-                || android.os.SystemClock.elapsedRealtime() - lastSound > MAX_SYNC_MS) return false;
+    synchronized boolean hold(Runnable data, Runnable ended) {
+        if (!running || boot != Kernel.generation() || active == null
+                || active.getPlayState() != AudioTrack.PLAYSTATE_PLAYING
+                || android.os.SystemClock.elapsedRealtime() - lastSound >= IDLE_MS) return false;
+        onData = data;
         onEnd = ended;
         return true;
     }
 
+    synchronized boolean awaitingFocus() {
+        return running && onData != null && boot == Kernel.generation();
+    }
+
+    synchronized boolean confirm() {
+        if (!running || boot != Kernel.generation() || onEnd == null) return false;
+        onData = null;
+        notifyAll();
+        return true;
+    }
+
     synchronized boolean takeBack(File current) {
-        if (!running || onEnd == null || boot != Kernel.generation() || !current.equals(path)) return false;
+        if (!current.equals(path) || !confirm()) return false;
         onEnd = null;
         return true;
     }
 
-    private synchronized boolean accept(byte[] pcm, int length) {
-        long now = android.os.SystemClock.elapsedRealtime();
-        if (firstSound != 0 && now - lastSound >= CONTINUOUS_MS) endBurst();
-        if (!running) return false;
-        for (int i = 0; i < length; i++) {
-            if (pcm[i] == 0) continue;
-            if (firstSound == 0) firstSound = now;
-            lastSound = now;
-            break;
+    private static boolean audible(byte[] pcm, int length) {
+        for (int i = 0; i < length; i++) if (pcm[i] != 0) return true;
+        return false;
+    }
+
+    // A tail already queued before onStop is not a reason to take focus.
+    // Require further sound in this same burst. Only the reader waits for
+    // the main thread, before writing the first new audible frames.
+    private synchronized boolean accept(AudioTrack track, boolean sound) throws InterruptedException {
+        if (onEnd != null && (boot != Kernel.generation() || active != track
+                || track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING)) return false;
+        if (onData == null) return running;
+        long remaining = HANDOFF_MS - (android.os.SystemClock.elapsedRealtime() - lastSound);
+        if (remaining <= 0) return false;
+        if (!sound) return running;
+        long deadline = System.nanoTime() + remaining * 1_000_000L;
+        Runnable requested = null;
+        while (running && onData != null) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                endBurst();
+                return false;
+            }
+            // The same link can return to the panel and be handed off again
+            // before the reader gets to run after notifyAll().
+            if (requested != onData) {
+                requested = onData;
+                requested.run();
+            }
+            wait(1 + left / 1_000_000L);
         }
-        return true;
+        return running;
     }
 
     // A hidden speaker may finish its current burst, never reconnect or
     // start the next one. The callback only posts to the service's main thread.
     private synchronized void endBurst() {
-        firstSound = lastSound = 0;
+        active = null;
+        onData = null;
         if (onEnd != null) {
             running = false;
             onEnd.run();
@@ -120,6 +162,7 @@ final class AudioLink {
         Thread t;
         synchronized (this) {
             running = false;
+            onData = null;
             onEnd = null;
             s = socket;
             t = thread;
@@ -183,6 +226,8 @@ final class AudioLink {
                 boolean trackActive = false;
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
+                boolean discard = interrupted != null;
+                if (discard) s.setSoTimeout(IDLE_MS);
                 while (running) {
                     if (trackActive && carry == 0) {
                         int avail = in.available();
@@ -210,10 +255,18 @@ final class AudioLink {
                     } catch (SocketTimeoutException e) {
                         n = 0;
                     }
+                    if (discard) {
+                        if (n < 0) break;
+                        if (n > 0) continue;
+                        discard = false;
+                        s.setSoTimeout(0);
+                        continue;
+                    }
                     // A clean speaker close can follow the final PCM write immediately.
                     // Drain on EOF too, before release discards the queued frames.
                     if (n <= 0) {
                         if (trackActive && running) {
+                            synchronized (this) { active = null; }  // already draining
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -270,7 +323,17 @@ final class AudioLink {
                         carry = rem;
                         continue;
                     }
-                    if (!accept(buf, usable)) break;
+                    if (!trackActive && interrupted != null) {
+                        if (interrupted.getMode() != AudioManager.MODE_NORMAL) {
+                            discard = true;
+                            carry = 0;
+                            s.setSoTimeout(IDLE_MS);
+                            continue;
+                        }
+                        interrupted = null;
+                    }
+                    boolean sound = audible(buf, usable);
+                    if (!accept(track, sound)) break;
                     if (!trackActive) {
                         lastHead = track.getPlaybackHeadPosition();
                         written = 0;
@@ -329,9 +392,17 @@ final class AudioLink {
                             latencyMs = clampSyncMs(halLatencyMs + queuedMs);
                         }
                     }
+                    if (sound) {
+                        synchronized (this) {
+                            active = track;
+                            lastSound = android.os.SystemClock.elapsedRealtime();
+                        }
+                    }
                     if (rem > 0) System.arraycopy(buf, usable, buf, 0, rem);
                     carry = rem;
                 }
+            } catch (InterruptedException e) {
+                return;
             } catch (IOException | RuntimeException e) {
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {

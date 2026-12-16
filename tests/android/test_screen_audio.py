@@ -53,7 +53,9 @@ class Looper { static Looper getMainLooper() { return null; } }
 class Handler {
     Handler(Looper l) {}
     static BlockingQueue<Runnable> queue = new LinkedBlockingQueue<>();
+    static BlockingQueue<Runnable> delayed = new LinkedBlockingQueue<>();
     void post(Runnable r) { queue.add(r); }
+    void postDelayed(Runnable r,long ms) { if(ms<=0 || ms>500)throw new AssertionError(); delayed.add(r); }
 }
 class Log { static void d(String t,String m,Throwable e) {} static void w(String t,String m,Throwable e) {} }
 class Build { static class VERSION { static int SDK_INT=37; } }
@@ -79,9 +81,12 @@ class AudioFocusRequest {
 }
 class AudioManager {
     static final int AUDIOFOCUS_GAIN=1, AUDIOFOCUS_REQUEST_GRANTED=1;
+    static final int MODE_NORMAL=0, MODE_IN_CALL=2;
+    int mode, requests;
+    int getMode(){return mode;}
     static final String ACTION_AUDIO_BECOMING_NOISY="noisy";
     AudioFocusRequest held; boolean deny;
-    int requestAudioFocus(AudioFocusRequest r) { if (deny) return 0; held=r; return 1; }
+    int requestAudioFocus(AudioFocusRequest r) { requests++; if (deny) return 0; held=r; return 1; }
     void abandonAudioFocusRequest(AudioFocusRequest r) { if (held != r) throw new AssertionError(); held=null; }
 }
 class AudioAttributes {
@@ -101,13 +106,18 @@ class AudioFormat {
 class AudioTimestamp { long framePosition,nanoTime; }
 class AudioTrack {
     static final int MODE_STREAM=1, PERFORMANCE_MODE_LOW_LATENCY=1, SUCCESS=0;
-    int frames;
+    static final int PLAYSTATE_PLAYING=3;
+    static AudioTrack current;
+    int frames, state, lastSample;
+    boolean stall;
+    AudioTrack(){current=this;}
+    int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
     int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){}
-    int getPlaybackHeadPosition(){return frames;} int setPlaybackRate(int r){return SUCCESS;}
+    int getPlaybackHeadPosition(){return stall?0:frames;} int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
-    int write(byte[] b,int o,int n){frames+=n/4; return n;}
-    void play(){} void stop(){} void release(){}
+    int write(byte[] b,int o,int n){frames+=n/4;lastSample=b[o];return n;}
+    void play(){state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){}
     static class Builder {
         Builder setAudioAttributes(AudioAttributes a){return this;} Builder setAudioFormat(AudioFormat f){return this;}
         Builder setBufferSizeInBytes(int n){return this;} Builder setTransferMode(int m){return this;}
@@ -172,34 +182,97 @@ class Test {
         socket.write(1,count);
         return socket;
     }
+    static Runnable event()throws Exception {
+        Runnable r=Handler.queue.poll(3,TimeUnit.SECONDS);check(r!=null);return r;
+    }
+    static void confirm(HostSocket socket)throws Exception {
+        check(!socket.closed && s.type==1 && s.audio.held==null && s.receiver!=null);
+        int before=AudioTrack.current.frames;
+        socket.chunks.add(2);
+        Runnable request=event();
+        check(AudioTrack.current.frames==before);
+        request.run();
+        socket.waitForRead();
+        check(!socket.closed && s.type==3 && s.audio.held!=null && AudioTrack.current.frames>before);
+    }
     static void stopped(HostSocket socket) {
         check(socket.closed && s.audio.held==null && s.receiver==null);
     }
     static void tests()throws Exception{
         HostSocket off=music(120); a.hide();stopped(off); // no running service
         s.startTest();
-        for(int i=0;i<9;i++){
+        for(int i=0;i<7;i++){
             s.power.interactive=i==0; s.power.saver=i==1; s.power.idle=i==2;
             a.finish=i==3; a.changing=i==4; a.mac=i==5; a.watch=i==6;
-            s.audio.deny=i==7; s.deny=i==8;
             HostSocket f=music(120); a.hide();stopped(f);
         }
-        s.deny=false;
-        HostSocket shortSound=music(40); a.hide();stopped(shortSound);
+        a.watch=false;
+        for(int i=0;i<2;i++){
+            s.audio.deny=i==0; s.deny=i==1;
+            HostSocket f=music(120);a.hide();f.chunks.add(1);event().run();stopped(f);
+            Kernel.boot++;
+        }
+        s.deny=false;s.audio.deny=false;
+        int requests=s.audio.requests;
+        HostSocket shortSound=music(40); a.hide();shortSound.chunks.add(-2);event().run();stopped(shortSound);
         HostSocket zeros=music(0);zeros.write(0,140);a.hide();stopped(zeros);
         HostSocket paused=music(120);paused.write(-2,1);a.hide();stopped(paused);
+        HostSocket recent=music(120);SystemClock.now+=60;a.hide();stopped(recent);
+        HostSocket halted=music(120);AudioTrack.current.stop();a.hide();stopped(halted);
+        HostSocket drain=music(120);AudioTrack.current.stall=true;drain.write(-2,1);a.hide();stopped(drain);
+        HostSocket tail=music(120);a.hide();tail.write(0,24);tail.chunks.add(0);event().run();stopped(tail);
+        HostSocket expired=music(1);a.hide();expired.chunks.add(1);
+        Runnable stalled=event(), timeout=event();
+        stalled.run();timeout.run();stopped(expired);
+        HostSocket waking=music(1);AudioLink pending=a.sound;a.hide();waking.chunks.add(1);
+        Runnable request=event();
+        s.power.interactive=true;
+        s.receiver.onReceive(s,new Intent("unlock"));request.run();
+        a.enter();waking.waitForRead();Handler.delayed.remove().run();
+        check(!waking.closed && a.sound==pending);a.hide();stopped(waking);
+        s.power.interactive=false;
+        check(s.audio.requests==requests);
+        HostSocket immediate=music(1);a.hide();confirm(immediate);
+        AudioTrack playing=AudioTrack.current;
+        immediate.write(0,3000);check(playing.lastSample==0);immediate.write(2,10);
+        check(playing==AudioTrack.current && playing.lastSample==2 && s.audio.requests==requests+1);
+        immediate.chunks.add(-2);event().run();stopped(immediate);
+        HostSocket stoppedTrack=music(1);a.hide();confirm(stoppedTrack);AudioTrack.current.stop();
+        stoppedTrack.chunks.add(0);event().run();stopped(stoppedTrack);
+        HostSocket call=music(10);a.hide();confirm(call);
+        AudioFocusRequest lost=s.audio.held;
+        s.audio.mode=AudioManager.MODE_IN_CALL;
+        lost.listener.accept(-2);stopped(call);lost.listener.accept(1);
+        HostSocket back=music(10);check(a.sound.outputLatencyMs()==0 && AudioTrack.current.frames==0);
+        back.write(-2,1);back.write(1,10);check(AudioTrack.current.frames==0);
+        s.audio.mode=AudioManager.MODE_NORMAL;back.write(1,10);check(AudioTrack.current.frames==0);
+        back.write(-2,1);back.write(1,1);check(a.sound.outputLatencyMs()>0);
+        a.hide();confirm(back);lost.listener.accept(-1);check(!back.closed);
+        s.audio.held.listener.accept(-1);stopped(back);
+        HostSocket after=music(10);check(AudioTrack.current.frames==0);a.hide();stopped(after);
+        HostSocket fast=music(1);AudioLink originalFast=a.sound;a.hide();
+        fast.chunks.add(1);Runnable late=event();
+        synchronized(originalFast){
+            a.enter();check(a.sound==originalFast);a.hide();
+        }
+        late.run();check(s.audio.held==null);event().run();fast.waitForRead();check(s.audio.held!=null);
+        s.power.interactive=true;
+        s.receiver.onReceive(s,new Intent("unlock"));
+        a.enter();check(a.sound==originalFast && s.audio.held==null);
+        s.power.interactive=false;a.hide();confirm(fast);Handler.delayed.remove().run();check(!fast.closed);
+        fast.chunks.add(-1);event().run();stopped(fast);
         for(int i=0;i<13;i++){
             HostSocket socket=music(120);
             AudioLink original=a.sound;
             int connections=HostSocket.connections;
             a.hide();
-            check(!socket.closed && s.type==3 && s.audio.held!=null);
+            confirm(socket);
             socket.write(2,130);
             AudioFocusRequest old=s.audio.held;
             a.enter();check(a.sound==original && s.audio.held==null && s.type==1);
             a.sound.start(AudioLink.socketPath(a));
             socket.write(2,2);check(HostSocket.connections==connections);
-            a.hide();old.listener.accept(-1);check(!socket.closed); // stale loss after second handoff
+            a.hide();confirm(socket);old.listener.accept(-1);check(!socket.closed); // stale loss after second handoff
             s.onTaskRemoved(new Intent(Context.class));check(!socket.closed);
             switch(i){
             case 0:case 1:case 2:s.audio.held.listener.accept(-1-i);break;
@@ -208,17 +281,19 @@ class Test {
             case 5:s.onTaskRemoved(new Intent(MainActivity.class));break;
             case 6:Kernel.boot++;a.enter();check(a.sound!=original);a.hide();break;
             case 7:case 8:case 9:
-                if(i==9) socket.write(0,99);
-                socket.chunks.add(i==7?-2:i==8?-1:0);
-                Runnable end=Handler.queue.poll(3,TimeUnit.SECONDS);check(end!=null);end.run();
+                if(i==9) Kernel.boot++;
+                socket.chunks.add(i==7?-2:i==8?-1:1);
+                event().run();
                 break;
             case 10:s.power.idle=true;s.receiver.onReceive(s,new Intent("idle"));s.power.idle=false;break;
-            case 11:s.receiver.onReceive(s,new Intent("unlock"));break;
+            case 11:s.receiver.onReceive(s,new Intent("unlock"));Handler.delayed.remove().run();break;
             case 12:BackgroundService.stop();break;
             }
             stopped(socket);check(HostSocket.connections==connections);
+            Kernel.boot++;
         }
-        System.out.println("ScreenOffAudio passed: one socket, handoff, silence, focus, power, exit, stale callbacks");
+        check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
+        System.out.println("ScreenOffAudio passed: 10ms start, 30s silent PCM, drain, calls, unlock races, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {
