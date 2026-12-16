@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Bilibili playback adapter
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [Maple-iDroid-Next]
+    paths:
+      - .github/workflows/bili-sample.yml
+      - guest/video/bili-sample.c
+      - scripts/build-bili-sample.sh
+      - tests/host/bili-sample-test.*
+      - app/src/dev/idroid/panel/BiliSample.java
+      - tests/android/BiliSampleTest.java
+
+permissions:
+  contents: read
+
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check renderer and Picture in Picture behavior
+        run: bash tests/host/bili-sample-test.sh
+      - name: Build the standalone arm64 guest library
+        run: |
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$bin/clang" LLD="$bin/ld.lld" bash scripts/build-bili-sample.sh
+          file build/guest-video/idroid-bili-next.dylib | grep -i 'Mach-O.*arm64'
+      - name: Test playback profiles and rollback
+        run: |
+          mkdir -p build/host
+          javac --release 8 -Xlint:all -Xlint:-options -Werror -d build/host \
+            app/src/dev/idroid/panel/BiliSample.java tests/android/BiliSampleTest.java
+          java -cp build/host dev.idroid.panel.BiliSampleTest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bili-sample-arm64
+          if-no-files-found: error
+          path: |
+            build/guest-video/idroid-bili-next.dylib
+            build/guest-video/sample.profile
+            build/guest-video/sample-software.profile
