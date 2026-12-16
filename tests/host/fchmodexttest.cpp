@@ -133,8 +133,15 @@ int main() {
         "taking over another user's file is EPERM");
   check(fchmod_extended(fd, 0xffffffffu, 4321, -1) == EPERM,
         "changing another user's file's group is EPERM");
+  check(fchmod_extended(fd, 0xffffffffu, 0xffffffffu, 0644) == EPERM,
+        "a descriptor alone does not allow changing another owner's mode");
   check(guest_state(fd, &mode, &uid, &gid) && uid == 601 && gid == 602 && mode == 0600,
         "a refused change leaves the owner, the group and the mode as they were");
+  check(fchmod_extended(other_fd, 0xffffffffu, 0xffffffffu, 02600) == EPERM,
+        "an owner cannot set setgid for an unrelated group");
+  check(fchmod_extended(other_fd, 0xffffffffu, 0xffffffffu, 0640) == 0 &&
+            guest_state(other_fd, &mode, &uid, &gid) && mode == 0640 && uid == 4321 && gid == 502,
+        "the owner may change the mode without changing the group");
   check(fchmod_extended(other_fd, 0xffffffffu, 4321, -1) == 0, "an owner may set its own group");
   check(guest_state(other_fd, &mode, &uid, &gid) && uid == 4321 && gid == 4321,
         "the guest sees the second file under uid 4321 with gid 4321");

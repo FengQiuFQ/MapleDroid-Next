@@ -1087,6 +1087,13 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
   if (gid != 0xffffffffu && gid != st.st_gid && cr.euid != 0 &&
       (st.st_uid != cr.euid || gid != cr.egid))
     return d::EPERM_;
+  // Check the original owner before changing either attribute. The host
+  // descriptor belongs to the Android app even for another guest's file.
+  if (mode != -1 && cr.euid != 0) {
+    if (st.st_uid != cr.euid) return d::EPERM_;
+    if ((mode & S_ISGID) && (gid == 0xffffffffu ? st.st_gid : gid) != cr.egid)
+      return d::EPERM_;
+  }
   int r = 0;
   if (uid != 0xffffffffu || gid != 0xffffffffu)
     r = d::set_owner(nullptr, fd, uid == 0xffffffffu ? st.st_uid : uid,
