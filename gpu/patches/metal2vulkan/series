@@ -58,3 +58,4 @@ Runtime-checkpoint-a-small-warm-pipeline-burst-at-id.patch
 runtime-reuse-the-render-pass-lookup-key-on-restart.patch
 runtime-size-pass-colour-storage-to-the-attached-slo.patch
 Runtime-keep-framebuffer-fetch-bookkeeping-off-the-h.patch
+Runtime-build-record-and-translation-names-in-one-al.patch
