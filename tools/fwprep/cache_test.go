@@ -898,6 +898,66 @@ func TestRefreshSoftPacga(t *testing.T) {
 	}
 }
 
+// A failed preparation must not start a new in-place cache update. The
+// current, reconciled phone dictionary is covered by the degraded-job tests.
+func TestJobDefersCacheUntilRetry(t *testing.T) {
+	for _, name := range []string{"staging", "watch-source"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			dyld := filepath.Join(root, "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			for _, path := range []string{cache, dyld} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(dyld, make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			jobs := map[string]any{"LaunchDaemons": map[string]any{"native": map[string]any{"Label": "com.apple.chronod"}}}
+			if err := writePlist(cache, jobs); err != nil {
+				t.Fatal(err)
+			}
+			blocker := filepath.Join(root, "private/var/staged_system_apps")
+			version := phoneCachePatchVersion
+			if name == "watch-source" {
+				version = watchCachePatchVersion
+				blocker = cache + ".orig"
+				sv := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+				if err := os.MkdirAll(filepath.Dir(sv), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := writePlist(sv, map[string]any{"ProductName": "Watch OS"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.MkdirAll(filepath.Dir(blocker), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(blocker, []byte("broken"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run := func() error { return jobCmd([]string{"-root", root}) }
+			if err := run(); err == nil || !strings.Contains(err.Error(), filepath.Base(blocker)) {
+				t.Fatalf("lost preparation error: %v", err)
+			}
+			if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+				t.Error("cache refreshed despite failed preparation")
+			}
+			if err := os.Remove(blocker); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(stamp); err != nil || string(b) != version {
+				t.Fatalf("cache did not refresh on retry: %q, %v", b, err)
+			}
+		})
+	}
+}
+
 // A current dyld stamp skips refreshCachePatches. A boot after a job error
 // must still discard stale CPU overlays independently of the launchd backup.
 func TestJobCPUOverlayAfterLaunchdError(t *testing.T) {

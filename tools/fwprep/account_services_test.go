@@ -140,7 +140,7 @@ func TestAccountAndMediaIndependentOverrides(t *testing.T) {
 // Android stages the installer before job and can boot even if job fails.
 // A failed native rebuild must not stall independent pre-boot work.
 func TestAccountAndMediaDegradedRefresh(t *testing.T) {
-	for _, name := range []string{"empty", "own-only", "cache-error"} {
+	for _, name := range []string{"empty", "own-only", "missing-empty", "missing-own", "cache-error"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			xpc := filepath.Join(root, "System/Library/xpc")
@@ -161,7 +161,7 @@ func TestAccountAndMediaDegradedRefresh(t *testing.T) {
 				t.Fatal(err)
 			}
 			jobs := map[string]any{}
-			if name == "own-only" {
+			if name == "own-only" || name == "missing-own" {
 				jobs[installerJobKey] = map[string]any{"Label": "dev.idroid.installd"}
 			}
 			if err := writePlist(cache, map[string]any{"LaunchDaemons": jobs, "keep": true}); err != nil {
@@ -175,16 +175,24 @@ func TestAccountAndMediaDegradedRefresh(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(cache+".orig", original, 0o644); err != nil {
+			missing := strings.HasPrefix(name, "missing-")
+			wantError := "launchd.plist.orig"
+			if missing {
+				wantError = "launchd.plist has no usable LaunchDaemons"
+			} else if err := os.WriteFile(cache+".orig", original, 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(stamp, []byte(launchdPruneVersion), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			stamped, err := os.Stat(stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for range 2 {
 				err := jobCmd([]string{"-root", root})
-				if err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
-					t.Errorf("lost original error: %v", err)
+				if err == nil || !strings.Contains(err.Error(), wantError) {
+					t.Errorf("lost source error: %v", err)
 				}
 				doc := readDict(t, cache)
 				got := doc["LaunchDaemons"].(map[string]any)
@@ -198,8 +206,15 @@ func TestAccountAndMediaDegradedRefresh(t *testing.T) {
 				} else if b, err := os.ReadFile(patches); err != nil || string(b) != phoneCachePatchVersion {
 					t.Errorf("shared-cache refresh skipped: %v", err)
 				}
-				if b, err := os.ReadFile(cache + ".orig"); err != nil || !bytes.Equal(b, original) {
+				b, err := os.ReadFile(cache + ".orig")
+				if missing && !os.IsNotExist(err) {
+					t.Fatal("saved a degraded table as the original")
+				}
+				if !missing && (err != nil || !bytes.Equal(b, original)) {
 					t.Fatal("replaced damaged original")
+				}
+				if now, err := os.Stat(stamp); err != nil || !os.SameFile(stamped, now) || !stamped.ModTime().Equal(now.ModTime()) {
+					t.Fatal("rewrote launchd stamp")
 				}
 				if b, err := os.ReadFile(stamp); err != nil || string(b) != launchdPruneVersion {
 					t.Fatal("changed launchd stamp")

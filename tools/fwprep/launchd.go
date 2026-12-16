@@ -482,6 +482,12 @@ func previouslyPruned(root string) []string {
 	return restored
 }
 
+// The current phone dictionary was reconciled, but it is not a firmware
+// source. Report the original failure even if pre-boot maintenance finishes.
+type ownJobsOnlyError struct{ error }
+
+func (e ownJobsOnlyError) Unwrap() error { return e.error }
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -499,40 +505,48 @@ func pruneLaunchdCache(root string) error {
 		return nil
 	}
 	source := cachePath
-	ownOnly := false
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
-			jobs, binary := binaryLaunchdJobs(cachePath)
-			if binary && (hasNativeJobs(jobs) || isWatch(root)) {
-				return nil
-			}
-			ownOnly = jobs != nil
-			for key := range jobs {
-				if !strings.HasPrefix(key, ownJobPrefix) {
-					ownOnly = false // malformed native entry; leave it alone
-					break
-				}
-			}
-		}
 		source = origPath
 	} else if !os.IsNotExist(origErr) {
 		return origErr
 	}
 
+	// The stamp identifies a reused root even if its backup is missing.
+	// In that case inspect the live dictionary when reading the source below.
+	stamp, stampErr := os.ReadFile(stampPath)
+	current := stampErr == nil && string(stamp) == launchdPruneVersion
+	var liveJobs map[string]any
+	if current && source == origPath {
+		jobs, binary := binaryLaunchdJobs(cachePath)
+		if binary && (hasNativeJobs(jobs) || isWatch(root)) {
+			return nil
+		}
+		liveJobs = jobs
+	}
+
 	// A current binary dictionary can still carry the installer even when
 	// the native jobs cannot be restored. Never promote it or stamp a retry.
 	sourceError := func(err error) error {
-		if ownOnly {
-			return errors.Join(err, ensureOwnJobs(root))
+		if liveJobs == nil {
+			return err
 		}
-		return err
+		for key := range liveJobs {
+			if !strings.HasPrefix(key, ownJobPrefix) {
+				return err // malformed native entry; leave it alone
+			}
+		}
+		if jobErr := ensureOwnJobs(root); jobErr != nil {
+			return errors.Join(err, jobErr)
+		}
+		return ownJobsOnlyError{err}
 	}
 	raw, err := os.ReadFile(source)
 	if err != nil {
 		return sourceError(fmt.Errorf("read %s: %w", filepath.Base(source), err))
 	}
 	var doc map[string]any
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+	format, err := plist.Unmarshal(raw, &doc)
+	if err != nil {
 		return sourceError(fmt.Errorf("unmarshal %s: %w", filepath.Base(source), err))
 	}
 	// Check the table ensureOwnJobs needs before saving a first backup or
@@ -540,6 +554,9 @@ func pruneLaunchdCache(root string) error {
 	watch := isWatch(root)
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
 	if !watch && (!ok || !hasNativeJobs(lds)) {
+		if current && source == cachePath && format == plist.BinaryFormat {
+			liveJobs = lds
+		}
 		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
 	}
 	if source == cachePath {
@@ -815,26 +832,31 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// The host can interrupt cache work on its boot deadline. If staging failed,
-	// publish the available guest daemons before starting that work.
-	if stageErr != nil && jobErr == nil {
-		jobErr = ensureOwnJobs(*root)
+	// Do not start in-place cache writes after a failed preparation. A
+	// current, reconciled phone table already reached maintenance before
+	// we started reporting its missing native jobs.
+	if stageErr != nil {
+		if jobErr == nil {
+			jobErr = ensureOwnJobs(*root)
+		}
+		return errors.Join(stageErr, jobErr)
 	}
-	// Android can boot after a failed job. Shared-cache maintenance depends
-	// on neither a successful launchd rebuild nor app staging.
+	if _, reconciled := jobErr.(ownJobsOnlyError); jobErr != nil && !reconciled {
+		return jobErr
+	}
 	cacheErr := refreshCachePatches(*root)
 	if cacheErr == nil {
 		cacheErr = refreshSoftPacga(*root, pacgaByCore)
 	}
-	if stageErr != nil || jobErr != nil || cacheErr != nil {
-		if stageErr == nil && jobErr == nil {
+	if jobErr != nil || cacheErr != nil {
+		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
 		}
 		// A current cache stamp does not validate the separate CPU overlay.
 		if cacheErr == nil {
 			cacheErr = saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir))
 		}
-		return errors.Join(stageErr, jobErr, cacheErr)
+		return errors.Join(jobErr, cacheErr)
 	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
