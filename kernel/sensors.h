@@ -49,7 +49,7 @@ void report_location(const Report& r);
 // before the first.
 bool location(Fix* out, uint32_t* generation, int64_t* age_ms);
 
-// A wake without a new fix (including a guest signal) returns false.
+// Timeout or interruption of this reader without a new fix returns false.
 // The guest retries after returning through its signal delivery path.
 bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t* generation,
                    int64_t* age_ms, ThreadHost* th = nullptr);

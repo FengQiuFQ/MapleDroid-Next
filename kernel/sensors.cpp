@@ -75,12 +75,18 @@ bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t*
   if (timeout_ms != 0) {
     auto* word = &g_shared->fix_wake;
     if (th) __atomic_store_n(&th->location_wait, word, __ATOMIC_RELEASE);
-    // Snapshot before checking either predicate. A report or a signal
-    // between the checks and FUTEX_WAIT invalidates this exact snapshot.
-    const uint32_t seq = word->load(std::memory_order_acquire);
-    const uint32_t cur = g_shared->fix_generation.load(std::memory_order_acquire);
-    if ((cur == 0 || cur == seen_generation) && !(th && guest_signal_has_pending(th)))
-      shm::wait(word, seq, timeout_ms < 0 ? -1 : static_cast<int64_t>(timeout_ms) * 1000000LL);
+    const int64_t deadline = timeout_ms < 0 ? -1 : boottime_ns() + int64_t{timeout_ms} * 1000000;
+    for (;;) {
+      // A signal for another reader changes the shared sequence too. Recheck
+      // our own predicates after each wake without extending a finite timeout.
+      const uint32_t seq = word->load(std::memory_order_acquire);
+      const uint32_t cur = g_shared->fix_generation.load(std::memory_order_acquire);
+      if ((cur != 0 && cur != seen_generation) || (th && guest_signal_has_pending(th))) break;
+      const int64_t left = deadline < 0 ? -1 : deadline - boottime_ns();
+      if (deadline >= 0 && left <= 0) break;
+      bool interrupted = false;
+      if (!shm::wait(word, seq, left, &interrupted) || interrupted) break;
+    }
     if (th) __atomic_store_n(&th->location_wait, nullptr, __ATOMIC_RELEASE);
   }
   shm::Hold hold(g_shared->lock);

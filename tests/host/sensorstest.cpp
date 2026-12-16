@@ -17,7 +17,8 @@
 
 namespace idroid {
 // Force a caught signal just after the pending check, before FUTEX_WAIT.
-static bool inject;
+static bool inject, other_signal;
+static int rechecks;
 bool guest_signal_has_pending(ThreadHost* th) {
   const bool pending = th->pending_sigs != 0;
   if (inject) {
@@ -25,6 +26,12 @@ bool guest_signal_has_pending(ThreadHost* th) {
     th->pending_sigs = 1;
     if (th->location_wait) shm::wake_all(th->location_wait);
   }
+  if (other_signal) {
+    other_signal = false;
+    // A different reader received the signal. Only its pending bit changed.
+    shm::wake_all(th->location_wait);
+  }
+  ++rechecks;
   return pending;
 }
 
@@ -140,6 +147,22 @@ int main() {
         "a signal already pending prevents the wait");
   check(sensors::location(&wf, &wgen, &wage) && wgen == 4,
         "signal wake did not publish a new location");
+
+  th.pending_sigs = 0;
+  other_signal = true;
+  rechecks = 0;
+  std::thread next([] {
+    usleep(50000);
+    sensors::report_location(report(42, boottime_ns()));
+  });
+  check(sensors::wait_location(4, 1500, &wf, &wgen, &wage, &th) && wgen == 5 &&
+            !th.location_wait && rechecks >= 2,
+        "another reader's signal does not end the wait before a fix");
+  next.join();
+  other_signal = true;
+  rechecks = 0;
+  check(!sensors::wait_location(5, 30, &wf, &wgen, &wage, &th) && rechecks >= 2 &&
+            !th.location_wait, "another reader's signal preserves the timeout");
 
   if (failures) {
     printf("%d failed\n", failures);
