@@ -13,27 +13,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ad8bf9ac1774752a4ef374af2722c1156abcf284
+          ref: c3f2518f67cf82abf63f5bbfdabe0b8bf7a7fd86
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 99309b2238968c2b05dccb63bd7fbdd17baaf914
+          ref: 6c515c586f317d143bc7cd114dff98147c0300de
           fetch-depth: 12
           path: candidate
           persist-credentials: false
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "ad8bf9ac1774752a4ef374af2722c1156abcf284"
-          test "$(git -C candidate rev-parse HEAD)" = "99309b2238968c2b05dccb63bd7fbdd17baaf914"
+          test "$(git rev-parse HEAD)" = "c3f2518f67cf82abf63f5bbfdabe0b8bf7a7fd86"
+          test "$(git -C candidate rev-parse HEAD)" = "6c515c586f317d143bc7cd114dff98147c0300de"
           git -C candidate diff --binary f6f85b012da50fe153153b22fb2911b95af2eb2e HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
           git apply --3way --index "$RUNNER_TEMP/mode.patch"
           git diff --cached --check
           git diff --cached --stat
           git write-tree
-          echo 'Next ad8bf9ac1774752a4ef374af2722c1156abcf284 + topic 99309b2238968c2b05dccb63bd7fbdd17baaf914'
+          echo 'Next c3f2518f67cf82abf63f5bbfdabe0b8bf7a7fd86 + topic 6c515c586f317d143bc7cd114dff98147c0300de'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -60,3 +60,74 @@ jobs:
           python3 -B scripts/check-translations.py
           python3 -B tests/android/test_window_brightness.py
           python3 -B tests/android/test_panel_input.py
+      - name: Replay the old and corrected probe handoff across page recreation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          p="app/src/dev/idroid/panel/SetupActivity.java"
+          before=subprocess.check_output(["git","-C","candidate","show","99309b2238968c2b05dccb63bd7fbdd17baaf914:"+p]).decode()
+          def area(src,start,end):
+              i=src.index(start)
+              return src[i:src.index(end,i)]
+          for s,old in [(before,True),(Path(p).read_text(),False)]:
+              src="""import java.util.*;
+              class SetupActivity {
+                enum Step { GPU, FIRMWARE, DEVICE, BACKGROUND }
+                static boolean probing;
+                Step step=Step.GPU;
+                int ticks, renders, spinner;
+                boolean shownCleaning,shownStaging,destroyed;
+                Object shownPhantom;
+                static class Setup { static Object phantom(Object a){return null;} }
+                static class DownloadService {static boolean cleaning(){return false;} static boolean running(){return false;}}
+                boolean hasStaging(){return false;}
+                String firmwareShape=""; String firmwareShape(){return firmwareShape;}
+                void updateProgress(){}
+                static class Main { void postDelayed(Runnable r,int n){} }
+                Main main=new Main();
+                Object progress;
+                static class Body { void removeAllViews(){} }
+                Body body=new Body();
+                static Object gpu,gpuFor;
+                static class Device {static Object current(Object ignored){return "phone";}}
+                boolean isDestroyed(){return destroyed;}
+                boolean isFinishing(){return false;}
+                static Object p="GPU OK", asked="phone";
+                FIELD
+                TICK
+                RESET
+                  ++renders;
+                  SPINNER
+                     ++spinner;
+                  }
+                }
+                void publish(){
+                  PUBLISH
+                }
+                public static void main(String[] args){
+                  SetupActivity previous=new SetupActivity();
+                  probing=true;
+                  previous.render();
+                  previous.destroyed=true;
+                  SetupActivity current=new SetupActivity();
+                  current.render();
+                  current.tick.run();
+                  assert current.renders==1 && current.spinner==1;
+                  previous.publish();
+                  for(int n=0;n<4;n++)current.tick.run();
+                  assert !probing && gpu==p && current.spinner==1;
+                  System.out.println("legacy="+args[0]+" newPageRenders="+current.renders+" destroyedPageRenders="+previous.renders);
+                  if(Boolean.parseBoolean(args[0])) assert current.renders==1 && previous.renders==2;
+                  else assert current.renders==2 && previous.renders==1;
+                }
+              }"""
+              src=src.replace("FIELD",area(s,"private static boolean probing;","// The firmware step").split(';',1)[1])
+              src=src.replace("TICK",area(s,"private final Runnable tick","private void go("))
+              src=src.replace("RESET",area(s,"private void render()","// 解包"))
+              src=src.replace("SPINNER",area(s,"if (gpu == null || gpuFor != Device.current(this)) {","ProgressBar spinner"))
+              src=src.replace("PUBLISH",area(s,"gpu = p;","});"))
+              Path('/tmp/SetupActivity.java').write_text(src)
+              subprocess.run(['java','-ea','/tmp/SetupActivity.java',str(old)],check=True)
+          PY
