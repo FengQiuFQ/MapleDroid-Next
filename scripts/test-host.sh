@@ -18,6 +18,7 @@ PREBUILT_TESTS="
   credtest
   gpuperftest
   iokittest
+  keventdeletetest
   keventservicetest
   locktest
   pathtest
@@ -60,6 +61,7 @@ HOST_TESTS="
   peerwatchtest
   keventidletest
   signalkevtest
+  keventdeletetest
   keventservicetest
   vulkanadapttest
   gpuperftest
@@ -184,6 +186,7 @@ if [ -x "$CXX" ]; then
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test keventdeletetest tests/host/keventdeletetest.cpp
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
@@ -363,6 +366,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shmtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/keventdeletetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventdeletetest.cpp -o build/host/keventdeletetest
 fi
 # Interleave two event collectors deterministically during a Mach lookup.
 if [ "$TARGET" = local ] && [ ! -x build/host/keventservicetest ]; then
