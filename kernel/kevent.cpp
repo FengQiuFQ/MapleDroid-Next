@@ -837,7 +837,6 @@ void* proc_main(void*) {
 
 // A kevent_id registration can arrive before start_threads().
 bool start_proc_watcher() {
-  g_proc_requested = true;
   if (g_proc_started) return true;
   g_proc_started = create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr) == 0;
   return g_proc_started;
@@ -853,7 +852,8 @@ void start_threads() {
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   // Pid 1 also checks memory pressure. Leaf processes need no parked watcher.
-  if (g_proc_requested || (proc::events_word() && proc::self_pid() <= 1)) start_proc_watcher();
+  if (proc::events_word() && proc::self_pid() <= 1) g_proc_requested = true;
+  if (g_proc_requested) start_proc_watcher();
 }
 
 void kick_timers() {
@@ -2155,8 +2155,8 @@ void wake_timers() { kick_timers(); }
 void watch_processes() {
   if (proc::self_pid() <= 1) return;
   KevHold h;
+  g_proc_requested = true;
   if (g_threads_started) start_proc_watcher();
-  else g_proc_requested = true;
 }
 
 bool watch_network(int fd) {
@@ -2279,6 +2279,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   int kq;
   int out = 0;
+  bool watch_failed = false;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2306,12 +2307,17 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
+      } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+        // apply detached the watch. With no event slot, report the failure
+        // after releasing this call's active reference.
+        watch_failed = true;
+        break;
       } else if (err) {
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
-    done_now = closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
+    done_now = watch_failed || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
       --g_kqs[kq].active_refs;
       try_reclaim_closed_kq(kq);
@@ -2319,6 +2325,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   if (done_now) {
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
+    if (watch_failed) return trap::Sys::fail(d::EAGAIN_);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
 

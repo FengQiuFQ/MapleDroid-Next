@@ -287,6 +287,13 @@ int main() {
   check(!missing.err && missing.v0 == 1 && event.data == darwin::ESRCH_ && helpers == 2,
         "an invalid target does not start a watcher");
   watch.ident = 101;
+  watch.flags = 1;  // EV_ADD with no receipt or output buffer.
+  uint64_t no_out[8] = {kq, reinterpret_cast<uint64_t>(&watch), 1};
+  fail_next_start = true;
+  auto silent = kevent::kevent(ctx, 369, no_out);
+  check(silent.err == darwin::EAGAIN_ && helpers == 2,
+        "a failed process watch without an output slot returns EAGAIN");
+  watch.flags = 0x41;
   fail_next_start = true;
   auto failed = kevent::kevent(ctx, 369, proc_args);
   check(!failed.err && failed.v0 == 1 && event.flags == 0x4000 && event.data == darwin::EAGAIN_,
