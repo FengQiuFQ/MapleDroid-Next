@@ -406,17 +406,13 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
-  // Copy everything that may live in the old image first.
+void exec_image(const char* path_in, const char* const* argv, const char* const* envp) {
+  // Only the path may still point into the old guest image. Both guest
+  // callers already snapshot argv and envp with copy_strings before exec.
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
-  int argc = 0, nenv = 0;
-  while (argv_in && argv_in[argc]) ++argc;
-  while (envp_in && envp_in[nenv]) ++nenv;
-  char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
-  for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
-  for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  int argc = 0;
+  while (argv && argv[argc]) ++argc;
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
