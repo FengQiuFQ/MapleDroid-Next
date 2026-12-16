@@ -4,4 +4,6 @@
     <string name="panel_brightness_follow">跟随系统亮度</string>
     <string name="panel_ambient">环境光自动亮度</string>
     <string name="panel_ambient_detail">仅按环境光调整运行窗口。没有光线读数时使用上方亮度设置。</string>
+    <string name="panel_guest">使用客体系统亮度</string>
+    <string name="panel_guest_detail">关闭环境光自动亮度后，用 iPhone 控制中心调节前台窗口亮度，画中画时暂停。</string>
 </resources>
