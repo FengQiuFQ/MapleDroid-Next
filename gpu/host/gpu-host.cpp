@@ -1432,12 +1432,15 @@ class Host {
     if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
   }
 
-  // Zeroes detached pages off blocks_lock_, then returns the range to free_ and wakes waiters.
-  void reclaim_block(uint64_t offset, uint64_t bytes) {
-    {
-      std::lock_guard<std::mutex> hold(blocks_lock_);
-      ++reclaiming_;
-    }
+  // Register before publishing a surface removal: a waiter that sees it gone
+  // must be able to wait for its pages. Enter with surface_lock_ released.
+  void begin_reclaim() {
+    std::lock_guard<std::mutex> hold(blocks_lock_);
+    ++reclaiming_;
+  }
+
+  // Zero detached pages off both locks, then publish the range and wake waiters.
+  void finish_reclaim(uint64_t offset, uint64_t bytes) {
     zero_block(offset, bytes);
     {
       std::lock_guard<std::mutex> hold(blocks_lock_);
@@ -1736,7 +1739,8 @@ class Host {
               c.context, (unsigned long long)in[0], status_of(reply));
           return kIOReturnSuccess;
         }
-        reclaim_block(in[0], bytes);
+        begin_reclaim();
+        finish_reclaim(in[0], bytes);
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodQueueCreate: {
@@ -2936,6 +2940,7 @@ class Host {
     const int32_t r = post(bytes, RGFX_EVT_COMPLETE, &reply, nullptr, gone);
     const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
+      if (r == kIOReturnSuccess) begin_reclaim();
       hold.lock();
       if (r == kIOReturnSuccess && ++surfaces_refused_ <= 8)
         say("surface %u: the device refused its pages (status %u): it is copied", surface, status);
@@ -2944,7 +2949,7 @@ class Host {
       surface_changed_.notify_all();
       hold.unlock();
       // An unanswered grant can still be in use by the device.
-      if (r == kIOReturnSuccess) reclaim_block(offset, kSurfaceTaken);
+      if (r == kIOReturnSuccess) finish_reclaim(offset, kSurfaceTaken);
       return r == kIOReturnSuccess ? kIOReturnUnsupported : r;
     }
     hold.lock();
@@ -3023,13 +3028,14 @@ class Host {
     });
     const uint32_t status = status_of(reply);
     if (status == RGFX_STATUS_OK) {
+      begin_reclaim();
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
         surface_writes_.forget(surfaces_.at(surface).writes);
         surfaces_.erase(surface);
       }
       surface_changed_.notify_all();
-      reclaim_block(offset, kSurfaceTaken);
+      finish_reclaim(offset, kSurfaceTaken);
       return true;
     }
     {
