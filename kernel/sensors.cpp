@@ -9,6 +9,7 @@
 
 #include "log.h"
 #include "shm.h"
+#include "signals.h"
 
 namespace idroid::sensors {
 namespace {
@@ -16,6 +17,7 @@ namespace {
 struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> fix_generation{0};
+  std::atomic<uint32_t> fix_wake{0};
   Fix fix{};
   int64_t fix_at_ns = 0;  // CLOCK_BOOTTIME, when Android made the fix
 };
@@ -50,7 +52,7 @@ void report_location(const Report& r) {
     g_shared->fix_at_ns = at;
     g_shared->fix_generation.fetch_add(1, std::memory_order_release);
   }
-  shm::futex_wake_all(&g_shared->fix_generation);
+  shm::wake_all(&g_shared->fix_wake);
   // Never log coordinates; only note when the first fix arrives.
   if (first) logf("ikernel: location: first fix (accuracy %.0f m)", f.horizontal_accuracy);
 }
@@ -68,19 +70,18 @@ bool location(Fix* out, uint32_t* generation, int64_t* age_ms) {
 }
 
 bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t* generation,
-                   int64_t* age_ms) {
+                   int64_t* age_ms, ThreadHost* th) {
   if (!g_shared) return false;
-  uint32_t cur = g_shared->fix_generation.load(std::memory_order_acquire);
-  if (cur == 0 || cur == seen_generation) {
-    if (timeout_ms < 0) {
-      bool interrupted = false;
-      while ((cur == 0 || cur == seen_generation) && !interrupted) {
-        shm::wait(&g_shared->fix_generation, cur, -1, &interrupted);
-        cur = g_shared->fix_generation.load(std::memory_order_acquire);
-      }
-    } else if (timeout_ms > 0) {
-      shm::wait(&g_shared->fix_generation, cur, static_cast<int64_t>(timeout_ms) * 1000000LL);
-    }
+  if (timeout_ms != 0) {
+    auto* word = &g_shared->fix_wake;
+    if (th) __atomic_store_n(&th->location_wait, word, __ATOMIC_RELEASE);
+    // Snapshot before checking either predicate. A report or a signal
+    // between the checks and FUTEX_WAIT invalidates this exact snapshot.
+    const uint32_t seq = word->load(std::memory_order_acquire);
+    const uint32_t cur = g_shared->fix_generation.load(std::memory_order_acquire);
+    if ((cur == 0 || cur == seen_generation) && !(th && guest_signal_has_pending(th)))
+      shm::wait(word, seq, timeout_ms < 0 ? -1 : static_cast<int64_t>(timeout_ms) * 1000000LL);
+    if (th) __atomic_store_n(&th->location_wait, nullptr, __ATOMIC_RELEASE);
   }
   shm::Hold hold(g_shared->lock);
   const uint32_t g = g_shared->fix_generation.load(std::memory_order_relaxed);

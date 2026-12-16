@@ -13,8 +13,21 @@
 
 #include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/signals.h"
 
 namespace idroid {
+// Force a caught signal just after the pending check, before FUTEX_WAIT.
+static bool inject;
+bool guest_signal_has_pending(ThreadHost* th) {
+  const bool pending = th->pending_sigs != 0;
+  if (inject) {
+    inject = false;
+    th->pending_sigs = 1;
+    if (th->location_wait) shm::wake_all(th->location_wait);
+  }
+  return pending;
+}
+
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -114,6 +127,19 @@ int main() {
         "wait_location sees a fix published before waiting");
   check(!sensors::wait_location(4, 0, &wf, &wgen, &wage),
         "wait_location does not replay a consumed generation");
+
+  ThreadHost th{};
+  inject = true;
+  const int64_t start = boottime_ns();
+  check(!sensors::wait_location(4, 1500, &wf, &wgen, &wage, &th) && !inject &&
+            th.pending_sigs && !th.location_wait && boottime_ns() - start < 500000000,
+        "signal between pending check and sleep invalidates the wait");
+  const int64_t retry = boottime_ns();
+  check(!sensors::wait_location(4, 1500, &wf, &wgen, &wage, &th) && !th.location_wait &&
+            boottime_ns() - retry < 500000000,
+        "a signal already pending prevents the wait");
+  check(sensors::location(&wf, &wgen, &wage) && wgen == 4,
+        "signal wake did not publish a new location");
 
   if (failures) {
     printf("%d failed\n", failures);
