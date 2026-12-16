@@ -42,7 +42,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private PacketRegistration registration;
 
     // Only the phone home publishes the registration bit. A paused or retired
-    // writer may have no more callbacks after a failed withdrawal.
+    // writer may have no more callbacks after a failed withdrawal. A failed
+    // recovery can use the same timer, but must recheck the active line.
     private static NetworkLink pendingWithdrawal;
     private static final Handler handler = new Handler(Looper.getMainLooper());
     private static final Runnable RETRY = NetworkLink::retryWithdrawal;
@@ -63,7 +64,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         if (link == null) return;
         pendingWithdrawal = null;
         if (link.cellRoute != null) {
-            link.publishRegistration();  // Re-evaluate, never replay an old sample.
+            link.refreshRegistration();  // The active line may have changed since the failed write.
         } else if (!link.file.delete() && link.file.exists()) {
             // A failed full update invalidated the route, not just its bit.
             link.deferWithdrawal();
@@ -127,7 +128,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 return;
             } catch (IOException e) {
                 if (tmp.delete() && withdrawing && attempt == 0) continue;
-                if (withdrawing) deferWithdrawal();
+                deferWithdrawal();
                 Log.w("iDroid", "Cannot refresh packet registration", e);
                 return;
             }
@@ -352,7 +353,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    private static boolean privateDnsActive(LinkProperties properties) {
+    static boolean privateDnsActive(LinkProperties properties) {
         return Build.VERSION.SDK_INT >= 28
                 && (properties.getPrivateDnsServerName() != null || properties.isPrivateDnsActive());
     }

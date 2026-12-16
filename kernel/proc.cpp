@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <string_view>
 
@@ -142,12 +143,13 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
-  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
-                                   // so forks and other processes read pid 1's live value)
+  std::atomic<MemoryPressure> pressure;  // shared across guest processes
   std::atomic<int> proc_hi;  // one past the highest slot ever reserved, raised under lock
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
+static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
+static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
 Table* g;
 int g_self = 0;  // slot (== task) of this process
 
@@ -386,7 +388,7 @@ void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->proc_hi = 1;
   g->next_pid = pid + 1;
-  g->mem_level = 80;  // until the first pressure look, as this level always answered
+  g->pressure.store({80, false});  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
   shared_slot("loopback", kLoopbackPorts * sizeof(shm::Lock));
@@ -565,7 +567,9 @@ void on_exit(int status) {
 // (widget and poster .appex processes, which launchd starts again when asked) below 12%,
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
-int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+MemoryPressure memory_pressure() {
+  return g ? g->pressure.load() : MemoryPressure{80, false};
+}
 
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
@@ -654,9 +658,13 @@ void shed_under_pressure() {
   // exactly while events churn.
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
-  if (!last_ns.compare_exchange_strong(last, now)) return;
+  // Only guest pid 1 uses this scratch space. A slow pass can outlive
+  // its time slot. Do not let a second poller race the snapshot or cooldowns.
+  static std::mutex scan;
+  std::unique_lock guard(scan, std::try_to_lock);
+  if (!guard || !last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0;
+  long total_kb = 0, avail_kb = -1;
   if (FILE* f = fopen("/proc/meminfo", "r")) {
     char line[128];
     while (fgets(line, sizeof line, f)) {
@@ -665,13 +673,10 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  if (total_kb <= 0) return;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  g->mem_level = static_cast<int32_t>(pct);
-  if (pct >= 12) return;
-  const bool severe = pct < 6;
+  const auto pressure = memory_pressure().sample(total_kb, avail_kb);
+  g->pressure.store(pressure);
+  if (pressure.incomplete || pressure.level >= 12) return;
+  const bool severe = pressure.level < 6;
 
   struct Victim {
     int32_t pid;
@@ -679,7 +684,7 @@ void shed_under_pressure() {
     int tier;
     char path[256];
   };
-  static thread_local Victim victims[kMaxProcs];
+  static Victim victims[kMaxProcs];
   int n = 0;
   {
     shm::Hold h(g->lock);
@@ -746,7 +751,7 @@ void shed_under_pressure() {
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+           victims[i].pid, victims[i].path, victims[i].host, pressure.level, avail_kb, total_kb);
     }
   }
 }
