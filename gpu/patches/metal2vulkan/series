@@ -62,3 +62,4 @@ Runtime-build-record-and-translation-names-in-one-al.patch
 Cache-stream-digest-leaves-without-allocating-an-art.patch
 Runtime-read-record-sized-cache-hits-without-a-heap-.patch
 Runtime-skip-generation-zero-on-first-cache-misses.patch
+Runtime-avoid-heap-scratch-for-default-render-pipeli.patch
