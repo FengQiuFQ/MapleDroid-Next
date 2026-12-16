@@ -85,7 +85,7 @@ namespace gpu {
 bool available = false, excluded = false;
 bool present() { return available; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
-bool kept_from_here() { return false; }
+bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>&, const std::string&, uint64_t room,
@@ -208,13 +208,19 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace scaler {
-int32_t method(uint32_t, const std::string&) { return 0; }
+static int transfers;
+int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
 namespace ipc {
+constexpr uint32_t kTestEvent = 0x1234;
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
+  if (name == kTestEvent) {
+    if (data) *data = gpu::kEventPortTag | 1;
+    return mig::Kobj::kIoConnect;
+  }
   if (name >= 0x4000) {
     if (data) *data = name - 0x4000;
     return mig::Kobj::kIoObject;
@@ -504,6 +510,57 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   return out.ports[0] - 0x4000;
 }
 
+static uint64_t service_node(const char* name) {
+  std::string path;
+  putCStr(path, (std::string("IOService:/") + name).c_str());
+  return ask_port(2809, mig::Kobj::kIoMain, 0, path);
+}
+
+static void test_method_fallbacks() {
+  constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  auto open = [](const char* name) {
+    return ask_port(2862, mig::Kobj::kIoObject, service_node(name), std::string(4, 0));
+  };
+  const auto driver = open("AppleM2ScalerCSCDriver");
+  const auto store = open("AppleKeyStore");
+  expect("open scaler and key store", driver != ~0ull && store != ~0ull, 1);
+  if (driver == ~0ull || store == ~0ull) return;
+  auto call = [](uint32_t conn, uint32_t selector, uint64_t scalar, const std::string& bytes,
+                 std::string* reply = nullptr) {
+    std::string req;
+    put32(req, selector);
+    put32(req, 1);
+    put64(req, scalar);
+    put32(req, static_cast<uint32_t>(bytes.size()));
+    putBytes(req, bytes.data(), bytes.size());
+    req.append(16, 0);  // out-of-line input
+    put32(req, reply ? 32 : 0);
+    req.append(20, 0);  // scalar and out-of-line outputs
+    return ask(2865, conn, req, reply, mig::Kobj::kIoConnect);
+  };
+  std::string transfer(0x1b0, 0);
+  strcpy(g_exe_path, "/usr/libexec/backboardd");
+  expect("CPU-only backboardd", call(driver, 1, 0, transfer), 0);
+  gpu::available = true;
+  expect("Metal backboardd falls back", call(driver, 1, 0, transfer), unsupported);
+  gpu::excluded = true;
+  expect("excluded backboardd stays on CPU", call(driver, 1, 0, transfer), 0);
+  gpu::excluded = false;
+  strcpy(g_exe_path, "/usr/libexec/backboardd-helper");
+  expect("only exact basename matches", call(driver, 1, 0x4001, transfer), 0);
+  expect("scalar GPU event", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
+  memcpy(transfer.data() + 0x1ac, &ipc::kTestEvent, 4);
+  expect("last in-band GPU event", call(driver, 1, 0, transfer), unsupported);
+  expect("unsupported transfers never reached CPU scaler", scaler::transfers, 3);
+  gpu::available = false;
+  g_exe_path[0] = 0;
+
+  std::string reply;
+  expect("unsupported reference key", call(store, 43, 0, {}, &reply), unsupported);
+  expect("no reference key reply bytes", reply.empty(), 1);
+  expect("existing device state method", call(store, 17, 0, {}, &reply), 0);
+}
+
 // The bundle advertises room for a full reply even when returning few or no bytes.
 static void gpu_replies() {
   std::string match, type;
@@ -602,7 +659,7 @@ int main() {
   }
   char dir[path::kMax], file[path::kMax];
   snprintf(dir, sizeof dir, "%s/System/Library/Caches/idroid", root);
-  std::string mk = std::string("mkdir -p ") + dir;
+  std::string mk = std::string("mkdir -p ") + dir + " " + root + "/private/var";
   if (system(mk.c_str()) != 0) {
     fprintf(stderr, "mkdir -p failed\n");
     return 2;
@@ -676,6 +733,10 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  auto serviceNode = [](const char* name, int id, Val props) {
+    return Val::dictOf({{"name", Val(name)}, {"class", Val(name)}, {"id", Val(id)}, {"planes", Val(1)},
+                        {"chain", Val::arrOf({Val(name), Val("IOService")})}, {"props", std::move(props)}});
+  };
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -685,7 +746,12 @@ int main() {
       {"props", Val::dictOf({})},
       // Force the first service and its queried properties past a full read chunk.
       {"padding", Val::data(std::string(65536, 'p'))},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, accelerator, powerSource, platform, dtRoot})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4),
+                              fb, camera, accelerator, powerSource, platform, dtRoot,
+                              serviceNode("AppleM2ScalerCSCDriver", 10, Val::dictOf({})),
+                              serviceNode("AppleKeyStore", 11, Val::dictOf({})),
+                              serviceNode("IOMedia", 12, Val::dictOf({{"Size", Val(1)}})),
+                              serviceNode("AppleAPFSVolume", 13, Val::dictOf({{"Size", Val(2)}}))})},
   });
   shm::init();
   iokit::init();
@@ -781,6 +847,7 @@ int main() {
 
   test_touch_startup();
   gpu_replies();
+  test_method_fallbacks();
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).
@@ -843,11 +910,11 @@ int main() {
           ipc::kobject_of(fb_opened.ports[0], &fb_conn) != mig::Kobj::kNone) ? 0 : 1,
          0);
 
-  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
-    std::string inband(0x2d0, '\0');
-    memcpy(&inband[0x98], ids, 20);
-    memcpy(&inband[0x11c], dst, 16);
-    memcpy(&inband[0x14c], &mask, 4);
+  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, bool newer = false) {
+    std::string inband(newer ? 0x830 : 0x2d0, '\0');
+    memcpy(&inband[newer ? 0xd8 : 0x98], ids, 20);
+    memcpy(&inband[newer ? 0x15c : 0x11c], dst, 16);
+    memcpy(&inband[newer ? 0x18c : 0x14c], &mask, 4);
     std::string req;
     put32(req, 5);  // SwapEnd
     put32(req, 0);  // 0 input scalars
@@ -900,6 +967,13 @@ int main() {
   expect("SwapEnd cursor hide", sendSwap(h_ids, zero_dst, 2), 0);
   expect("cursor hide did not re-present desktop", g_changed_calls, 2);
   expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
+  expect("27.3 cursor-only with desktop ID", sendSwap(move_ids, c_dst2, 2, true), 0);
+  expect("27.3 cursor did not present desktop", g_changed_calls, 2);
+  expect("27.3 cursor visible", g_cursor_rec.visible, 1);
+  expect("27.3 cursor x", g_cursor_rec.x, 120);
+  expect("27.3 desktop and cursor", sendSwap(both_ids, c_dst1, 3, true), 0);
+  expect("27.3 desktop presented", g_changed_calls, 3);
+  expect("27.3 cursor moved with desktop", g_cursor_rec.x, 100);
   g_test_mac = false;
 
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).
@@ -932,6 +1006,10 @@ int main() {
   expect("match IOPlatformExpertDevice", ask(2873, 0, matchPed, nullptr, mig::Kobj::kIoMain, &ports), 0);
   uint32_t pedNode = (!ports.empty() && ports[0] >= 0x4000) ? (ports[0] - 0x4000) : 0;
   expect("IOPlatformExpertDevice found", pedNode != 0 ? 1 : 0, 1);
+  expect("IOService:/ resolves to platform expert", service_node("") == pedNode, 1);
+  const auto media = propBytes(service_node("IOMedia"), "Size");
+  expect("APFS volume and media report the same size",
+         media.size() == 8 && media == propBytes(service_node("AppleAPFSVolume"), "Size"), 1);
 
   expect("IOPlatformExpertDevice class", ask(2800, pedNode, "", &payload), 0);
   checkStr("IOPlatformExpertDevice class name", cstrFrom(payload), "IOPlatformExpertDevice");
