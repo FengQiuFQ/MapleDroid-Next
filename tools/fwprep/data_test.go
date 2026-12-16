@@ -546,14 +546,11 @@ func TestLegacyStoreIndependentJobRetry(t *testing.T) {
 		}
 	}
 	run := func() error { return jobCmd([]string{"-root", root}) }
-	if err := run(); !errors.Is(err, errLaunchIndex) {
-		t.Fatalf("lost index failure: %v", err)
+	if err := run(); !errors.Is(err, errLaunchIndex) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected both index and missing subcache errors: %v", err)
 	}
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Errorf("index failure left previous boot's directory: %v", err)
-	}
-	if _, err := os.Stat(current); err != nil {
-		t.Errorf("current directory lost: %v", err)
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("ran success cleanup after overlay failure: %v", err)
 	}
 	services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
 	if services[wifiServiceID] == nil {
@@ -562,9 +559,19 @@ func TestLegacyStoreIndependentJobRetry(t *testing.T) {
 	if _, err := os.Stat(overlay); !os.IsNotExist(err) {
 		t.Errorf("index failure left stale overlay: %v", err)
 	}
-	// Remove the incomplete synthetic cache before testing a clean retry.
+	// Isolate the index failure from the overlay failure above. Only the
+	// former permits the usual preboot cleanup to run.
 	if err := os.Remove(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
 		t.Fatal(err)
+	}
+	if err := run(); !errors.Is(err, errLaunchIndex) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected only the blocked index: %v", err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("index failure left previous boot's directory: %v", err)
+	}
+	if _, err := os.Stat(current); err != nil {
+		t.Errorf("current directory lost: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
 		t.Fatal("retry source lost", err)
