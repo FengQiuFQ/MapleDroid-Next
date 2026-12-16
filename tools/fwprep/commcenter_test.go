@@ -11,6 +11,53 @@ import (
 	"testing"
 )
 
+// Inspect the guest job's actual phone installation before the isolated
+// bootstrap test. Count declarations regardless of label or plist filename.
+func TestInstalledCommCenterOwners(t *testing.T) {
+	root := os.Getenv("IDROID_TEST_INSTALLED_ROOT")
+	if root == "" {
+		t.Skip("requires the prepared phone firmware")
+	}
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	flags := readDict(t, filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"))
+	const cc = "com.apple.CommCenter"
+	const ctService = "com.apple.commcenter.coretelephony.xpc"
+	const ccService = "com.apple.commcenter.xpc"
+	for _, suffix := range []string{".orig", ""} {
+		jobs := readDict(t, cache+suffix)["LaunchDaemons"].(map[string]any)
+		var ct, legacy, both, wifi int
+		for _, raw := range jobs {
+			job, _ := raw.(map[string]any)
+			services, _ := job["MachServices"].(map[string]any)
+			_, hasCT := services[ctService]
+			_, hasCC := services[ccService]
+			if hasCT {
+				ct++
+			}
+			if hasCC {
+				legacy++
+			}
+			if hasCT && hasCC && job["Label"] == cc {
+				both++
+			}
+			if job["Label"] == "com.apple.wifid" {
+				wifi++
+			}
+		}
+		want := 0
+		if suffix == ".orig" {
+			want = 2 // Mutually exclusive device-tree variants in the pinned phone image.
+		}
+		t.Logf("launchd.plist%s CT=%d CC=%d shared-label=%d wifid=%d", suffix, ct, legacy, both, wifi)
+		if ct != want || legacy != want || both != want || wifi == 0 {
+			t.Errorf("unexpected phone service declarations in launchd.plist%s", suffix)
+		}
+	}
+	if flags[cc] != true {
+		t.Error("missing CommCenter Data override")
+	}
+}
+
 // 24B156 has two paths with the same label and overlapping MachServices. This
 // exercises fwprep's cache and overrides only, not launchd or a running modem.
 func TestJobCommCenterRollback(t *testing.T) {
