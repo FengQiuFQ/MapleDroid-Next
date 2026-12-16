@@ -2331,10 +2331,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_sysctl: return sysctl(c, a);
     case B_sysctlbyname: return sysctlbyname(c, a);
     case B_bsdthread_register: {
+      uint64_t offset = a[5];  // legacy registration
+      if (a[3] && a[4] >= 16) {
+        if (!vm::range_in_guest(a[3], 16) || !copy_in(&offset, a[3] + 8, sizeof offset))
+          return Sys::fail(d::EFAULT_);
+      }
       threads::g_reg.thread_start = a[0];
       threads::g_reg.wqthread = a[1];
       threads::g_reg.pthread_size = a[2];
-      threads::g_reg.dispatch_queue_offset = a[5];
+      set_dispatchqueue_offset(offset);
       if (a[3] && a[4] >= 56) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);

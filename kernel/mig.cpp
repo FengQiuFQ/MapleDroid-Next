@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 
 #include "identity.h"
@@ -468,6 +470,10 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 2:  // TASK_EVENTS_INFO (osfmk/mach/task_info.h: 8 integer_t = 32 bytes)
       return cap < 8 ? cap : 8;
+    case 7:   // TASK_KERNELMEMORY_INFO (osfmk/mach/task_info.h: 4 uint64_t = 8 words)
+      return cap < 8 ? 0 : 8;
+    case 16:  // TASK_AFFINITY_TAG_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
+      return cap < 4 ? 0 : 4;
     case 3: {  // TASK_THREAD_TIMES_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
       rusage ru{};
       if (pid <= 0 || pid == proc::self_pid()) getrusage(RUSAGE_SELF, &ru);
@@ -512,6 +518,18 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, raw, n * 4);
       return n;
     }
+    case 13: {  // TASK_SECURITY_TOKEN (2 words)
+      if (cap < 2) return 0;
+      proc::Cred cr{};
+      if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
+      out[0] = static_cast<int32_t>(cr.euid);
+      out[1] = static_cast<int32_t>(cr.egid);
+      return 2;
+    }
+    case 14:  // TASK_SCHED_INFO (obsolete in XNU osfmk/kern/task.c -> KERN_INVALID_ARGUMENT)
+      return 0;
+    case 19:  // TASK_EXTMOD_INFO (16-byte uuid + vm_extmod_statistics_data_t 6 * int64_t = 16 words)
+      return cap < 16 ? 0 : 16;
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       proc::Cred cr{};
@@ -583,6 +601,11 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       uint32_t n = cap < 93 ? cap : 93;
       memcpy(out, raw, n * 4);
       return n;
+    }
+    case 28: {  // TASK_FLAGS_INFO (1 word)
+      if (cap < 1) return 0;
+      out[0] = 0x3;  // TF_LP64 | TF_64B_DATA
+      return 1;
     }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
@@ -807,6 +830,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         }
         pid = static_cast<int32_t>(rq.kobj_data >> 32);
       }
+      if (flavor == 24) {  // TASK_TRACE_MEMORY_INFO (obsolete in XNU -> KERN_NOT_SUPPORTED)
+        n = r.simple(KERN_NOT_SUPPORTED);
+        return 0;
+      }
       uint32_t got = task_info(pid, flavor, buf, cnt);
       if (!got) {  // the task is gone
         n = r.simple(KERN_INVALID_ARGUMENT);
@@ -975,6 +1002,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_task_resume:
       n = r.simple(proc::task_suspend_resume(static_cast<int>(rq.kobj_data), rq.id == gen::MIG_task_suspend));
       return 0;
+    case gen::MIG_mach_make_memory_entry:
     case gen::MIG__mach_make_memory_entry:
     case gen::MIG_mach_make_memory_entry_64: {
       // [parent port] size, offset, permission -> object_handle, size
@@ -1103,10 +1131,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, out, sizeof out);
       return 0;
     }
+    case gen::MIG_vm_inherit:
+    case gen::MIG_vm_behavior_set:
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_vm_map:
+    case gen::MIG_vm_map_64:
     case gen::MIG_mach_vm_map: {
       // [object port] address, size, mask, flags, offset, copy, cur, max, inheritance
       uint64_t addr = arg<uint64_t>(rq, 0);
@@ -1148,6 +1180,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }
+    case gen::MIG_vm_remap:
     case gen::MIG_mach_vm_remap: {
       // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
       // -> target_address, cur_protection, max_protection
@@ -1300,6 +1333,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_vm_copy:
     case gen::MIG_mach_vm_copy: {
       // (source_address, size, dest_address), in the caller's own address space
       uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
@@ -1344,6 +1378,49 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t name = arg<uint32_t>(rq, 0), disp = arg<uint32_t>(rq, 4);
       if (static_cast<int>(rq.kobj_data) != ipc::current_task()) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
       n = r.ports(&name, &disp, 1);
+      return 0;
+    }
+    case gen::MIG_mach_vm_read_overwrite:
+    case gen::MIG_vm_read_overwrite: {
+      // (address, size, data) -> outsize: safely copy from target_task into caller's buffer.
+      if (kind != Kobj::kTask || rq.data_size < 24) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t addr = arg<uint64_t>(rq, 0);
+      uint64_t size = arg<uint64_t>(rq, 8);
+      uint64_t dst = arg<uint64_t>(rq, 16);
+      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      if (hp <= 0 || (size && (!vm::range_in_guest(addr, size) || !vm::range_in_guest(dst, size)))) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+      if (size == 0) {
+        uint64_t outsize = 0;
+        n = r.simple(KERN_SUCCESS, &outsize, sizeof outsize);
+        return 0;
+      }
+      if (size > (64u << 20)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // Stage the entire source read before touching `dst`, so a short read across an
+      // unmapped page leaves `dst` unmodified and overlapping same-task ranges do not alias.
+      // A large request must not keep a full scratch buffer on every worker.
+      std::unique_ptr<uint8_t[]> stage(new (std::nothrow) uint8_t[size]);
+      if (!stage) {
+        n = r.simple(6);  // KERN_RESOURCE_SHORTAGE
+        return 0;
+      }
+      struct iovec l{stage.get(), static_cast<size_t>(size)};
+      struct iovec rm{reinterpret_cast<void*>(addr), static_cast<size_t>(size)};
+      ssize_t got = process_vm_readv(hp, &l, 1, &rm, 1, 0);
+      if (got < 0 || static_cast<uint64_t>(got) != size || !trap::copy_out(dst, stage.get(), static_cast<size_t>(size))) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+      uint64_t outsize = size;
+      n = r.simple(KERN_SUCCESS, &outsize, sizeof outsize);
       return 0;
     }
     case gen::MIG_mach_vm_read: {
@@ -1470,7 +1547,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
     case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
+    case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
+    case gen::MIG_thread_wire:
+    case gen::MIG_thread_depress_abort_from_user:
     case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;
