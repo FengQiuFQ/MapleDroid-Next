@@ -20,10 +20,10 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  2 files changed, 13 insertions(+), 4 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 1f5c762529ab329dd2b71c79a44ab325cd7e388c..0053348587c647352fccf5614f48079ace560cdf 100644
+index ff25047239e98a3f27a1e5f423202bd6b555d5a0..4392733bd028d360b19ae5631937a53849a13a07 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -4148,6 +4148,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -4395,6 +4395,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          {
              return;
          }
@@ -36,7 +36,7 @@ index 1f5c762529ab329dd2b71c79a44ab325cd7e388c..0053348587c647352fccf5614f48079a
          // A message of a context whose no-copy buffer is being made on the surface worker, which
          // it may name, is carried out after it.
          self.wait_for_pages_buffers(poster, message);
-@@ -4166,10 +4172,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -4413,10 +4419,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  self.lookup_library(poster, message);
                  return;
              }
@@ -48,10 +48,10 @@ index 1f5c762529ab329dd2b71c79a44ab325cd7e388c..0053348587c647352fccf5614f48079a
                  self.argument_layout(poster, message);
                  return;
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
-index 3073613d94e643f77f0b3eaaf1e1ffecbab79288..0c9bc326c6d3d8da3fae0945420691aeaa05d18b 100644
+index 5881f76549d2726cf162835b3bed74b55366f4c4..d390ba76755199ace6c01389f0c2edd9ff994e6f 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs
 +++ b/crates/reims-vgpu/src/graphics/tests.rs
-@@ -4119,7 +4119,14 @@ fn a_heap_texture_size_query_is_answered_on_ring_0() {
+@@ -4264,7 +4264,14 @@ fn a_heap_texture_size_query_is_answered_on_ring_0() {
              ..RgfxTextureDescriptor::default()
          },
      };

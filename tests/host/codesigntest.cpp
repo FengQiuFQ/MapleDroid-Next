@@ -12,6 +12,15 @@
 #include <cstring>
 #include <vector>
 
+// Capture the destination of the final read without retaining the buffer itself.
+namespace idroid::trap::codesign_parse {
+static uintptr_t last_read;
+static ssize_t pread(int fd, void* dst, size_t size, off_t offset) {
+  last_read = reinterpret_cast<uintptr_t>(dst);
+  return ::pread(fd, dst, size, offset);
+}
+}  // namespace idroid::trap::codesign_parse
+
 #include "../../kernel/codesign_parse.h"
 
 namespace cp = idroid::trap::codesign_parse;
@@ -274,6 +283,29 @@ int main() {
               sig_dup.der_len == 11 && memcmp(sig_dup.der + 8, "D22", 3) == 0,
           "duplicate slots replace cleanly without leak");
     cp::free_parsed_sig(&sig_dup);
+  }
+
+  // 6. Replace an existing cache entry, with and without alignment padding.
+  {
+    // Four-character identifiers give an 81-byte SuperBlob, aligned up to 96.
+    struct Case { const char* ident; uint32_t tail; bool reuse; };
+    const Case cases[] = {{"full", 0, true}, {"pad1", 15, true}, {"wide", 31, false}, {"odd1", 1, false}};
+    cp::ParsedSig sig{};
+    for (const auto& c : cases) {
+      auto cd = build_codedir(0x20400, 2, c.ident, true, nullptr, false);
+      auto sb = build_superblob({{0, cd}});
+      auto data = sb;
+      data.resize(sb.size() + c.tail, 'Z');
+      int fd = make_memfd(build_thin_macho(data));
+      check(fd >= 0 && cp::parse_macho_signature(fd, &sig), "replacement signature parses");
+      if (fd >= 0) close(fd);
+      check(sig.superblob && sig.superblob_len == sb.size() &&
+                memcmp(sig.superblob, sb.data(), sb.size()) == 0,
+            "cached bytes stop at the declared length");
+      check((reinterpret_cast<uintptr_t>(sig.superblob) == cp::last_read) == c.reuse,
+            "only exact and alignment-padded signatures reuse the read buffer");
+    }
+    cp::free_parsed_sig(&sig);
   }
 
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");

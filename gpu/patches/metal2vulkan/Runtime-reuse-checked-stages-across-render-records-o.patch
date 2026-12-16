@@ -23,12 +23,12 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  crates/metal2vulkan-runtime/src/cache.rs      | 14 ++++--
  crates/metal2vulkan-runtime/src/counters.rs   |  7 +--
  crates/metal2vulkan-runtime/src/pipeline.rs   | 28 +++++++++--
- crates/metal2vulkan-runtime/src/render.rs     | 14 +++---
+ crates/metal2vulkan-runtime/src/render.rs     | 12 ++---
  .../metal2vulkan-runtime/src/tests/render.rs  | 46 +++++++++++++++++++
- 5 files changed, 92 insertions(+), 17 deletions(-)
+ 5 files changed, 91 insertions(+), 16 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index d3130e397a774b27cb86fa6377a731ca6dece330..4792ae24570a95253bcbaceabde063c8dc8789b4 100644
+index 530ddeb2a84492cac60302dd45bd1e0b8ea23bf5..143a10aa1ef76282b567fcad3efc9a65040aa21c 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -76,14 +76,17 @@
@@ -74,7 +74,7 @@ index d3130e397a774b27cb86fa6377a731ca6dece330..4792ae24570a95253bcbaceabde063c8
  use std::borrow::Cow;
  use std::collections::VecDeque;
  use std::fs::{self, File};
-@@ -1080,6 +1085,8 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
+@@ -1083,6 +1088,8 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
  /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
  /// is made through, with its blob.
  pub(crate) struct Caches {
@@ -83,7 +83,7 @@ index d3130e397a774b27cb86fa6377a731ca6dece330..4792ae24570a95253bcbaceabde063c8
      store: Option<Arc<Store>>,
      /// The cache directory, where there is one.
      dir: Option<PathBuf>,
-@@ -1411,6 +1418,7 @@ impl Caches {
+@@ -1414,6 +1421,7 @@ impl Caches {
      /// removal thread counts in `counters`' thread gauge.
      pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
          Caches {
@@ -92,10 +92,10 @@ index d3130e397a774b27cb86fa6377a731ca6dece330..4792ae24570a95253bcbaceabde063c8
                  .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
              dir: dir.map(Path::to_owned),
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index edd683be72390c5f01cdd9f9617e25b23c141ba3..a50d0e927e419a3f6dbb1bf4d0b6906855dc6f70 100644
+index 705b21d7afca783495083a96a1adca466523f4ad..4b941d073c9d58590899f32d0471680bf800d797 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
-@@ -3589,7 +3589,8 @@ pub struct Metrics {
+@@ -4032,7 +4032,8 @@ pub struct Metrics {
      /// of its functions that the cache directory did not hold. A state of a content the device
      /// holds lowers nothing.
      pub translations: u64,
@@ -105,7 +105,7 @@ index edd683be72390c5f01cdd9f9617e25b23c141ba3..a50d0e927e419a3f6dbb1bf4d0b69068
      pub translations_loaded: u64,
      /// The nanoseconds of [`host_time`](crate::host_time) the runtime's calls into the translator
      /// took, in total, those refused among them: the translation's side of a pipeline's make.
-@@ -3608,8 +3609,8 @@ pub struct Metrics {
+@@ -4067,8 +4068,8 @@ pub struct Metrics {
      ///
      /// [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir
      pub render_records_read: u64,
@@ -117,10 +117,10 @@ index edd683be72390c5f01cdd9f9617e25b23c141ba3..a50d0e927e419a3f6dbb1bf4d0b69068
      /// again.
      pub render_records_stale: u64,
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 1de053a74c2e74776f6c90949328fbda6d8e351f..80f91ec9525ccdbb28a2cbaf2db31e883b825a78 100644
+index 13239a96132576cfa54564882b834f1997646b78..8245fda0fcf394f0aa6e4afb3a02dfb93d5c79d0 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1762,10 +1762,30 @@ fn made(
+@@ -1777,10 +1777,30 @@ fn made(
  /// The lowering of `FunctionCompileKey` digest `key` a device kept in the cache directory, where
  /// its bytes decode for that key; not counted.
  pub(crate) fn loaded(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
@@ -156,23 +156,21 @@ index 1de053a74c2e74776f6c90949328fbda6d8e351f..80f91ec9525ccdbb28a2cbaf2db31e88
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index a9ebf028063f7cd6d8f6d1cbc8e7889ba414273d..1d4c557648589f63f4bccadcb17d215c8d4c4534 100644
+index b3ec82e7fdc92b3275b0e6d11b1dc6667ba9c049..86d6f27e08ce2653bbc4a4bfb1b1c731c94a379e 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -100,9 +100,9 @@ use crate::hazard::Access;
- use crate::kernel_map::{Aliases, Chroma, KernelKey};
+@@ -112,8 +112,8 @@ use crate::hazard::Access;
+ use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
  use crate::pass::Pass;
  use crate::pipeline::{
--    access, loaded, lower, made_through_cache, number_samplers, of_the_device,
--    reads_input_attachments, reads_second_planes, slot_usage, texture_access, translating,
--    FieldValue, Numbered,
-+    access, lower, made_through_cache, number_samplers, of_the_device, reads_input_attachments,
-+    reads_second_planes, recorded_stage, slot_usage, texture_access, translating, FieldValue,
-+    Numbered,
+-    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
+-    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
++    access, created_through_cache, lower, made_through_cache, number_samplers, of_the_device,
++    reads_input_attachments, reads_second_planes, recorded_stage, slot_usage, texture_access,
+     translating, FieldValue, Numbered,
  };
  use crate::reaper::{Free, Job};
- use crate::ring::CHUNK;
-@@ -2176,14 +2176,14 @@ fn lowered_content(
+@@ -2340,14 +2340,14 @@ fn lowered_content(
  
  /// `descriptor` with each `Function` stage the lowering its content's record names, where the
  /// cache directory holds the record of `content`, the descriptor's key, and every lowering it
@@ -190,7 +188,7 @@ index a9ebf028063f7cd6d8f6d1cbc8e7889ba414273d..1d4c557648589f63f4bccadcb17d215c
  /// ([`Metrics::render_records_stale`](crate::Metrics::render_records_stale)).
  fn recorded(
      core: &Core,
-@@ -2195,7 +2195,7 @@ fn recorded(
+@@ -2359,7 +2359,7 @@ fn recorded(
      Lowerings,
  )> {
      let lowerings = core.caches.record(content)?;
@@ -200,10 +198,10 @@ index a9ebf028063f7cd6d8f6d1cbc8e7889ba414273d..1d4c557648589f63f4bccadcb17d215c
      let bare = read(lowerings.bare);
      if [&vertex, &fragment, &bare]
 diff --git a/crates/metal2vulkan-runtime/src/tests/render.rs b/crates/metal2vulkan-runtime/src/tests/render.rs
-index d93f2471f98e039bc946c40612f413446f9ddfb3..0ce8cc845a4103343e55f8f92e2e74bebbf01692 100644
+index 786919e5f16a812f10b435204d4fca4433d95ee2..4f04265e8668e6d9664919fa7b01cb9ac76f1f1f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render.rs
-@@ -472,6 +472,52 @@ mod on_device {
+@@ -477,6 +477,52 @@ mod on_device {
          within("the teardown", || counters.gauges() == Gauges::default());
      }
  
