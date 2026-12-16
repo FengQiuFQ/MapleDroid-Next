@@ -183,8 +183,13 @@ class Test {
     static final BackgroundService s=new BackgroundService();
     static void check(boolean ok){if(!ok)throw new AssertionError();}
     static HostSocket music(int count)throws Exception{
+        return music(count,false);
+    }
+    static HostSocket music(int count,boolean newBoot)throws Exception{
         HostSocket socket=HostSocket.current=new HostSocket();
-        a.enter();a.sound.start(AudioLink.socketPath(a));socket.waitForRead();
+        a.enter();
+        if(newBoot)Kernel.boot++; // Kernel.boot runs after onStart takes the speaker
+        a.sound.start(AudioLink.socketPath(a));socket.waitForRead();
         socket.write(1,count);
         return socket;
     }
@@ -253,6 +258,23 @@ class Test {
         immediate.chunks.add(-2);event().run();stopped(immediate);
         HostSocket stoppedTrack=music(1);a.hide();confirm(stoppedTrack);AudioTrack.current.stop();
         stoppedTrack.chunks.add(0);event().run();stopped(stoppedTrack);
+        HostSocket early=music(1);a.hide();confirm(early);s.audio.held.listener.accept(-2);stopped(early);
+        s.audio.mode=AudioManager.MODE_IN_CALL;
+        HostSocket idle=music(1);idle.write(-2,1);check(AudioTrack.current.frames==0);
+        s.audio.mode=AudioManager.MODE_NORMAL;
+        s.power.interactive=true;a.hide();stopped(idle);s.power.interactive=false;
+        HostSocket fresh=music(1);check(AudioTrack.current.frames>0);
+        a.hide();confirm(fresh);s.audio.held.listener.accept(-2);stopped(fresh);
+        HostSocket restarted=music(1,true);check(AudioTrack.current.frames>0);
+        a.hide();confirm(restarted);s.audio.held.listener.accept(-2);stopped(restarted);
+        s.audio.mode=AudioManager.MODE_IN_CALL;
+        HostSocket busy=music(1,true);check(AudioTrack.current.frames==0);
+        busy.write(-2,1);busy.write(1,1);check(AudioTrack.current.frames==0);
+        s.audio.mode=AudioManager.MODE_NORMAL;
+        s.power.interactive=true;a.hide();stopped(busy);s.power.interactive=false;
+        HostSocket interrupted=music(1);check(AudioTrack.current.frames==0);
+        interrupted.write(-2,1);interrupted.write(1,1);check(AudioTrack.current.frames>0);
+        s.power.interactive=true;a.hide();stopped(interrupted);s.power.interactive=false;
         HostSocket call=music(10);a.hide();confirm(call);
         AudioFocusRequest lost=s.audio.held;
         s.audio.mode=AudioManager.MODE_IN_CALL;
@@ -319,7 +341,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, calls, lock/unlock, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {

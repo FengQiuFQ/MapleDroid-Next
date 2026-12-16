@@ -60,12 +60,11 @@ final class AudioLink {
     // One token per replacement reader. An old reader reaching idle late
     // must never clear the next reader's interruption.
     static final class Interruption {
-        final int boot;
+        volatile int pendingBoot;
         final AudioManager audio;
-        volatile boolean pending = true;
 
         Interruption(int boot, AudioManager audio) {
-            this.boot = boot;
+            this.pendingBoot = boot;
             this.audio = audio;
         }
     }
@@ -240,7 +239,9 @@ final class AudioLink {
                 boolean trackActive = false;
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
-                boolean discard = interrupted != null;
+                // start() observes the generation after Kernel.boot(), which
+                // may differ from the one observed when the panel opened.
+                boolean discard = interrupted != null && interrupted.pendingBoot == boot;
                 if (discard) s.setSoTimeout(IDLE_MS);
                 while (running) {
                     if (trackActive && carry == 0) {
@@ -269,6 +270,15 @@ final class AudioLink {
                     } catch (SocketTimeoutException e) {
                         n = 0;
                     }
+                    if (n > 0 && !discard && interrupted != null) {
+                        if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
+                            interrupted = null;
+                        } else {
+                            interrupted.pendingBoot = boot;
+                            discard = true;
+                            s.setSoTimeout(IDLE_MS);
+                        }
+                    }
                     if (discard) {
                         if (n < 0) break;
                         // A socket timeout can split a frame. Keep counting
@@ -276,10 +286,9 @@ final class AudioLink {
                         carry = (carry + n) % frame;
                         if (n > 0 || carry != 0) continue;
                         discard = false;
-                        if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
-                            interrupted.pending = false;
-                            interrupted = null;
-                        }
+                        // The old burst ended even if the call is still active.
+                        // Check the mode again when the next bytes arrive.
+                        interrupted.pendingBoot = -1;
                         s.setSoTimeout(0);
                         continue;
                     }
@@ -343,16 +352,6 @@ final class AudioLink {
                     if (usable == 0) {
                         carry = rem;
                         continue;
-                    }
-                    if (!trackActive && interrupted != null) {
-                        if (interrupted.audio.getMode() != AudioManager.MODE_NORMAL) {
-                            discard = true;
-                            carry = rem;
-                            s.setSoTimeout(IDLE_MS);
-                            continue;
-                        }
-                        interrupted.pending = false;
-                        interrupted = null;
                     }
                     boolean sound = audible(buf, usable);
                     if (!accept(track, sound)) break;

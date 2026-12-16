@@ -94,9 +94,9 @@ public final class BackgroundService extends Service {
         if (s != null) {
             AudioManager audio = s.getSystemService(AudioManager.class);
             int boot = Kernel.generation();
-            if ((s.interrupted != null && s.interrupted.boot == boot && s.interrupted.pending)
-                    || audio.getMode() != AudioManager.MODE_NORMAL) {
-                s.interrupted = new AudioLink.Interruption(boot, audio);
+            boolean pending = s.interrupted != null && s.interrupted.pendingBoot == boot;
+            if (pending || audio.getMode() != AudioManager.MODE_NORMAL) {
+                s.interrupted = new AudioLink.Interruption(pending ? boot : -1, audio);
                 link.skipInterruptedBurst(s.interrupted);
             } else {
                 s.interrupted = null;
