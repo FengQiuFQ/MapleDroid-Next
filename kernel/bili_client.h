@@ -11,34 +11,48 @@
 #include <string_view>
 #include <vector>
 
+#include "../guest/installer/adhoc_sign.h"
 #include "bili_snapshot.h"
 #include "codesign_parse.h"
 #include "fileport.h"
 #include "loader.h"
 
 namespace idroid::panel {
+// Use the installer's bounded plist reader. A nested key or a comment
+// does not describe the application. Skip ambiguous duplicate declarations.
+inline bool bili_identity(const uint8_t* xml, size_t size) {
+  constexpr auto key = "application-identifier";
+  std::string_view text(reinterpret_cast<const char*>(xml), size);
+  const size_t pos = text.find("<key>application-identifier</key>");
+  if (pos == text.npos || text.find("<key>application-identifier</key>", pos + 1) != text.npos)
+    return false;
+  AdhocPlistVal* dict = nullptr;
+  if (!adhoc_plist_parse_xml(xml, size, &dict)) return false;
+  const auto* value = adhoc_plist_dict_find(dict, key);
+  bool allowed = value && value->kind == ADHOC_PLIST_STRING &&
+                 (!strcmp(value->u.s, "746845GC96.tv.danmaku.bilianime") ||
+                  !strcmp(value->u.s, "IDROIDAPPS.tv.danmaku.bilianime"));
+  adhoc_plist_free(dict);
+  return allowed;
+}
+
 // A reinstall can replace the bundle between hold_image and map_executable.
-// Use only the held descriptor, never a path lookup or the previous process.
+// Reject both replacement and an observed in-place change during identity reads.
 inline bool bili_image(int fd, const loader::Image& exe) {
-  struct stat st;
-  if (fd < 0 || fstat(fd, &st) || st.st_dev != exe.host_dev || st.st_ino != exe.ino) return false;
+  auto unchanged = [&]() {
+    struct stat st;
+    return fd >= 0 && !fstat(fd, &st) && st.st_dev == exe.host_dev && st.st_ino == exe.ino &&
+           st.st_size == exe.size && st.st_ctim.tv_sec == exe.ctime_sec && st.st_ctim.tv_nsec == exe.ctime_nsec;
+  };
+  if (!exe.has_entitlements_hash || !unchanged()) return false;
   namespace cp = trap::codesign_parse;
   cp::ParsedSig sig{};
   bool allowed = false;
-  // The generic signature reader can prefer a different slice in a fat binary.
   if (cp::parse_macho_signature_at(fd, &sig, exe.slice_offset, exe.slice_size) && sig.ents_len > 8) {
-    std::string_view xml(reinterpret_cast<const char*>(sig.ents + 8), sig.ents_len - 8);
-    constexpr std::string_view key = "<key>application-identifier</key>";
-    const size_t pos = xml.find(key);
-    if (pos != xml.npos) {
-      xml.remove_prefix(pos + key.size());
-      const size_t start = xml.find_first_not_of(" \t\r\n");
-      if (start != xml.npos) xml.remove_prefix(start);
-      // Published identifier and the local IPA signer's identifier, respectively.
-      allowed = xml.find(key) == xml.npos &&
-                (xml.starts_with("<string>746845GC96.tv.danmaku.bilianime</string>") ||
-                 xml.starts_with("<string>IDROIDAPPS.tv.danmaku.bilianime</string>"));
-    }
+    uint8_t digest[32];
+    cp::sha256(sig.ents, sig.ents_len, digest);
+    allowed = !memcmp(exe.entitlements_hash, digest, sizeof digest) &&
+              bili_identity(sig.ents + 8, sig.ents_len - 8) && unchanged();
   }
   cp::free_parsed_sig(&sig);
   return allowed;
@@ -87,29 +101,18 @@ inline bool bili_snapshot(const char* root, std::string_view digest) {
 inline const char* const* bili_profile(const char* profile, const char* root, const char* path,
                                        const char* const* env, bool phone, int fd,
                                        const loader::Image& exe, std::vector<const char*>& out) {
-  constexpr std::string_view library = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-bili-next.dylib";
-  const bool inherited = bili_fd >= 0;
   reset_bili_snapshot();
-  if (!profile || !phone) return env;
-  if (!inherited && !std::string_view(path).ends_with(".app/bili-universal")) return env;
-  bool conflict = false;
+  if (!profile || !phone || !std::string_view(path).ends_with(".app/bili-universal")) return env;
   for (auto p = env; p && *p; ++p) {
     std::string_view item(*p);
-    if (inherited && (item == library || item == "IDROID_BILI_VIDEO=sample" ||
-                      item == "IDROID_BILI_VIDEO=sample-software")) continue;
-    if (item.starts_with("IDROID_BILI_VIDEO=") || item.starts_with("DYLD_INSERT_LIBRARIES="))
-      conflict = true;
-    out.push_back(*p);
+    if (item.starts_with("IDROID_BILI_VIDEO=") || item.starts_with("DYLD_INSERT_LIBRARIES=")) return env;
   }
   std::string_view spec(profile);
-  if (!conflict && std::string_view(path).ends_with(".app/bili-universal") &&
-      (spec.starts_with("sample ") || spec.starts_with("sample-software ")) &&
-      bili_image(fd, exe) && bili_snapshot(root, spec.substr(spec.find(' ') + 1))) {
-    out.push_back(spec.starts_with("sample ") ? "IDROID_BILI_VIDEO=sample" : "IDROID_BILI_VIDEO=sample-software");
-    out.push_back(library.data());
-  } else if (!inherited) {
-    return env;
-  }
+  if ((!spec.starts_with("sample ") && !spec.starts_with("sample-software ")) ||
+      !bili_image(fd, exe) || !bili_snapshot(root, spec.substr(spec.find(' ') + 1))) return env;
+  for (auto p = env; p && *p; ++p) out.push_back(*p);
+  out.push_back(spec.starts_with("sample ") ? "IDROID_BILI_VIDEO=sample" : "IDROID_BILI_VIDEO=sample-software");
+  out.push_back(kBiliLibrary);
   out.push_back(nullptr);
   return out.data();
 }

@@ -340,8 +340,12 @@ char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra
   size_t n = 0;
   while (v && v[n]) ++n;
   char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
-  for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
-  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
+  size_t used = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (extra && panel::bili_inherited(v[i])) continue;  // only envp, never argv
+    r[used++] = strdup(reinterpret_cast<const char*>(v[i]));
+  }
+  for (int i = 0; i < nextra; ++i) r[used++] = strdup(extra[i]);
   return r;
 }
 
@@ -460,7 +464,8 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
-  if (int e = loader::map_executable(path_buf, &exe)) {
+  const bool video = g_bili_profile && identity::phone() && std::string_view(path_buf).ends_with(".app/bili-universal");
+  if (int e = loader::map_executable(path_buf, &exe, video)) {
     logf("ikernel: cannot load %s: errno %d", path_buf, e);
     on_exit(127 << 8);
     _exit(127);

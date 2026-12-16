@@ -221,6 +221,14 @@ inline bool parse_macho_signature_at(int fd, ParsedSig* s, uint64_t base, uint64
   return ok;
 }
 
+inline bool entitlements_hash(int fd, uint64_t base, uint64_t size, uint8_t digest[32]) {
+  ParsedSig sig{};
+  bool ok = parse_macho_signature_at(fd, &sig, base, size) && sig.ents_len > 8;
+  if (ok) sha256(sig.ents, sig.ents_len, digest);
+  free_parsed_sig(&sig);
+  return ok;
+}
+
 inline bool parse_macho_signature(int fd, ParsedSig* s) {
   return parse_macho_signature_at(fd, s, 0, UINT64_MAX, true);
 }

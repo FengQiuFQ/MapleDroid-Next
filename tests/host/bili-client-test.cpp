@@ -20,6 +20,7 @@ constexpr auto custom = "DYLD_INSERT_LIBRARIES=custom";
 // XNU osfmk/kern/cs_blobs.h (SuperBlob, CodeDirectory and XML entitlements).
 void slice(int fd, const char* id, uint32_t subtype = 0) {
   std::string xml = id ? std::string("<key>application-identifier</key>\n<string>") + id + "</string>" : "";
+  xml = "<plist><dict>" + xml + "</dict></plist>";
   uint32_t size = 28 + 24 + 8 + xml.size();
   auto be = [](uint32_t n) { return __builtin_bswap32(n); };
   uint32_t data[] = {
@@ -44,7 +45,12 @@ idroid::loader::Image mapped(int fd) {
   idroid::loader::Image exe;
   exe.ino = st.st_ino;
   exe.host_dev = st.st_dev;
+  exe.size = st.st_size;
+  exe.ctime_sec = st.st_ctim.tv_sec;
+  exe.ctime_nsec = st.st_ctim.tv_nsec;
   exe.slice_size = st.st_size;
+  exe.has_entitlements_hash = idroid::trap::codesign_parse::entitlements_hash(fd, 0, exe.slice_size,
+                                                                             exe.entitlements_hash);
   return exe;
 }
 
@@ -70,6 +76,16 @@ void check(int held, const idroid::loader::Image& exe, bool allowed, const char*
 }  // namespace
 
 int main() {
+  const std::string entry = std::string("<key>application-identifier</key><string>") + official + "</string>";
+  auto identity = [](const std::string& body) {
+    const std::string xml = "<plist><dict>" + body + "</dict></plist>";
+    return panel::bili_identity(reinterpret_cast<const uint8_t*>(xml.data()), xml.size());
+  };
+  assert(identity(entry));
+  assert(!identity("<!--" + entry + "-->"));
+  assert(!identity("<key>nested</key><dict>" + entry + "</dict>"));
+  assert(!identity(entry + entry));
+  assert(!identity("<key>application-identifier</key><true/>"));
   char home[] = "/tmp/bili-panel-XXXXXX";
   assert(mkdtemp(home));
   root = std::string(home) + "/root";
@@ -109,6 +125,8 @@ int main() {
   assert(ftruncate(fat, 12288) == 0);
   auto first = mapped(fat);
   first.slice_offset = first.slice_size = 4096;
+  first.has_entitlements_hash = idroid::trap::codesign_parse::entitlements_hash(fat, 4096, 4096,
+                                                                               first.entitlements_hash);
   check(fat, first, true);
   auto second = first;
   second.slice_offset = 8192;
@@ -130,7 +148,20 @@ int main() {
   check(fd, mapped(current), false);
   check(current, mapped(current), false);
   check(current, exe, false);
-  check(fd, exe, true);  // mapped before rename
+  // A replacement can also change the held file's ctime. Use the new
+  // metadata here to isolate the separate same-inode test below.
+  exe = mapped(fd);
+  check(fd, exe, true);
+  assert(pwrite(fd, "a", 1, 8) == 1);
+  auto before = exe;
+  exe = mapped(fd);
+  // A coarse timestamp filesystem can place both writes in the same tick.
+  if (before.ctime_sec == exe.ctime_sec && before.ctime_nsec == exe.ctime_nsec) --before.ctime_sec;
+  check(fd, before, false);
+  auto wrong_identity = exe;
+  wrong_identity.entitlements_hash[0] ^= 1;  // same size, inode and coarse change time
+  check(fd, wrong_identity, false);
+  check(fd, exe, true);
   close(current);
   close(replacement);
   assert(unlink(path) == 0);
@@ -157,15 +188,27 @@ int main() {
   assert(symlink("/unrelated", (root + "/usr").c_str()) == 0);
   char resolved[idroid::path::kMax];
   assert(idroid::path::resolve(panel::kBiliPath, true, resolved) == 0);
-  assert(!strcmp(resolved, panel::bili_host));
+  assert(panel::bili_snapshot_path(resolved));
   int reader = open(resolved, O_RDONLY);
   char bytes[3];
   assert(reader >= 0 && panel::bili_snapshot_file(reader) && !panel::bili_snapshot_file(staged));
   assert(read(reader, bytes, 3) == 3 && !memcmp(bytes, "abc", 3));
   close(reader);
-  result = panel::bili_profile(sample, root.c_str(), "/bin/other", result, true, fd, exe, next);
-  assert(result[0] == clean[0] && !result[1] && panel::bili_fd < 0);
+  char old_mode[] = "IDROID_BILI_VIDEO=sample";
+  char old_lib[] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-bili-next.dylib";
+  panel::bili_mode_addr = reinterpret_cast<uint64_t>(old_mode);
+  panel::bili_library_addr = reinterpret_cast<uint64_t>(old_lib);
+  assert(panel::bili_inherited(reinterpret_cast<uint64_t>(old_mode)));
+  assert(panel::bili_inherited(reinterpret_cast<uint64_t>(old_lib)));
+  assert(!panel::bili_inherited(reinterpret_cast<uint64_t>(mode)));
+  assert(!panel::bili_inherited(reinterpret_cast<uint64_t>(library)));
+  old_mode[0] = 'X';
+  assert(!panel::bili_inherited(reinterpret_cast<uint64_t>(old_mode)));
+  const char* caller[] = {mode, nullptr};
+  result = panel::bili_profile(sample, root.c_str(), "/bin/other", caller, true, fd, exe, next);
+  assert(result == caller && panel::bili_fd < 0);
   assert(idroid::path::resolve(panel::kBiliPath, true, resolved) == 0);
+  assert(!panel::bili_snapshot_path(resolved));
   assert(std::string(resolved) == root + "/unrelated/libexec/idroid-bili-next.dylib");
   assert(unlink((root + "/usr").c_str()) == 0);
   check(fd, exe, false);  // staged copy changed since boot

@@ -51,7 +51,9 @@ mismatch or unavailable seal leaves the original player settings intact.
 
 After mapping the executable, the kernel requires its host device, inode
 and selected slice to match the held image used to read the declared
-`application-identifier`. A same-path update between opens, duplicate
+top-level `application-identifier`. It checks file size and change time before
+and after reading the signature, and compares the entitlement bytes against
+the digest captured before mapping. A detected change, duplicate
 settings or a competing loader suppresses the override. It accepts
 `746845GC96.tv.danmaku.bilianime` (the [published association](https://app-site-association.cdn-apple.com/a/v1/b23.tv))
 and `IDROIDAPPS.tv.danmaku.bilianime` (Next's local IPA signer). A different
