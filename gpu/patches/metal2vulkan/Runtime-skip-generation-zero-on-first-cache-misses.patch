@@ -13,7 +13,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  2 files changed, 20 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index d3130e397a774b27cb86fa6377a731ca6dece330..6095a4894efcf1af1c748695616fbe602aa19606 100644
+index 80827f2a371babb783f0519a8bc9733cebfcc33f..530ddeb2a84492cac60302dd45bd1e0b8ea23bf5 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -528,6 +528,9 @@ impl Store {
