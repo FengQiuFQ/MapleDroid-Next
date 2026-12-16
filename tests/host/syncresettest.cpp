@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 #include "../../kernel/bsd.cpp"
 #include "../../kernel/loader.cpp"
@@ -105,7 +106,7 @@ int main() {
   g_rw_lock = 1;
   // Inherit a full table, a repeated address and a lock held by a vanished thread.
   for (int i = 0; i < 512; ++i) ulock_waiter_enter(addr + 4 * i);
-  ulock_waiter_enter(addr);
+  uint64_t old = ulock_waiter_enter(addr);
   ulock_waiters_lock();
   pid_t child = fork();
   if (child < 0) std::abort();
@@ -134,8 +135,8 @@ int main() {
     protect_pages(&g_ulock_waiters, slots, PROT_READ | PROT_WRITE);
     dprintf(STDOUT_FILENO, "unfair lock reset: %zu read-only slot pages\n", pages);
     if (g_ulock_waiters_lock.load()) std::abort();
-    ulock_waiter_enter(addr);
-    if (ulock_waiter_leave(addr) != 0) std::abort();
+    uint64_t current = ulock_waiter_enter(addr);
+    if (ulock_waiter_leave(addr, current) != 0) std::abort();
     check_reset();
     assert(aio_resets == 2 && fork_resets == 2);
     if (psynch_mutexdrop(addr).err || mutex_slot(addr)->grants != 1) std::abort();
@@ -145,14 +146,24 @@ int main() {
   if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) std::abort();
   if (!g_ulock_waiters_lock.load()) std::abort();
   ulock_waiters_unlock();
-  if (ulock_waiter_leave(addr) != 1) std::abort();
+  if (ulock_waiter_leave(addr, old) != 1) std::abort();
   assert(g_nknown == 16 && !strcmp(known_path(1, 0), "/inherited/path"));
   assert(idroid::g_retired_lock == 1 && idroid::g_live[idroid::kMaxLive - 1] == &peer);
   assert(g_rw_lock == 1 && g_rw_queues[0].first[1] == &waiter && g_mutex_grants[0].grants == 5);
   if (mutex_slot(addr)->grants != 1 || psynch_mutexwait(addr).err || mutex_slot(addr)->grants) std::abort();
-  reset_sync(false);
+  // Use a distinct held value to observe the first exchange by exec.
+  // A forced unlock would change it directly to zero.
+  g_ulock_waiters_lock.store(2);
+  std::thread exec([] { reset_sync(false); });
+  while (g_ulock_waiters_lock.load() == 2) std::this_thread::yield();
+  if (g_ulock_waiters_lock.load() != 1) std::abort();
+  ulock_waiters_unlock();
+  exec.join();
+  uint64_t current = ulock_waiter_enter(addr);
   ulock_waiter_enter(addr);
-  if (ulock_waiter_leave(addr) != 0) std::abort();
+  if (ulock_waiter_leave(addr, old) != 0 || ulock_waiter_leave(addr, current) != 1 ||
+      ulock_waiter_leave(addr, current) != 0) std::abort();
+  puts("unfair lock exec: held lock respected, old waiter ignored");
   check_reset();
   assert(aio_resets == 2 && fork_resets == 1);
   puts("psynch and live threads: clean pages untouched, child reset, parent intact, psynch exec cleared");
