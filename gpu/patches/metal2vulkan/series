@@ -55,3 +55,4 @@ Link-patch-shared-shader-words-from-resolved-relocat.patch
 Runtime-reject-GPU-calibration-that-predates-command.patch
 Runtime-share-identical-pooled-image-views.patch
 Runtime-checkpoint-a-small-warm-pipeline-burst-at-id.patch
+runtime-reuse-the-render-pass-lookup-key-on-restart.patch
