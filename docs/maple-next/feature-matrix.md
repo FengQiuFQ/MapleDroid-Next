@@ -122,6 +122,23 @@ bind an Android subscription. No CommCenter publisher, Apple entitlement
 change or native UI result is claimed. Run test_network_link.py, sensorstest
 and TestCellularJob. Actual XPC admission and CT delivery still need a guest.
 
+The [publication contract](../../guest/cellular/publication.h) runs in
+[sensorstest](../../tests/host/sensorstest.cpp), not in a deployed daemon.
+It defines Next-side ordering, not an Apple protocol. A live observation
+without independent proof of the same native context stays unmapped. A
+request is not a receipt. Loss, expiry or a changed owner requires confirmed
+withdrawal before rebinding, even when a late reply matches the old request.
+The backend that verifies this association and confirms writes is missing.
+
+On the same phone guest, leave Wi-Fi intact. First check both [bootstrap
+lookups](README.md#cellular-service-boundary) and follow a real same-RAT
+switch, loss and recovery without Root. A send right alone is not a reply.
+Only if access is limited and separately authorized on an already rooted
+host, compare the prepared guest's service owner counts, disabled flags,
+baseband node presence and process liveness read-only. Record counts and
+booleans only. Host visibility neither supplies a guest provider nor proves
+line ownership. Verify the status bar, Control Center and Settings separately.
+
 The separate [test reader](../../guest/cellular/packet_service.h) samples Android's
 [PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())
 once per open, not the default IP route. Only the entitled `/usr/local/bin/psreader`

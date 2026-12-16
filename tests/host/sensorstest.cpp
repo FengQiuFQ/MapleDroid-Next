@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <ctime>
 
-#include "../../guest/cellular/subscription.h"
+#include "../../guest/cellular/publication.h"
 #include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 
@@ -58,9 +58,97 @@ static sensors::Report report(double latitude, int64_t at) {
   return r;
 }
 
+// Only protocol ordering, never a CT service, identity or radio. Owner
+// epochs and acknowledgements below are local contract test inputs.
+static void test_publication(IDroidCellularLine line) {
+  IDroidSubscription sub{};
+  sub.opened = 1;
+  IDroidCellularLine events[2]{};
+  IDroidCTPublication state{};
+  uint64_t session = 1, now = 2;
+  auto sample = [&] {
+    return idroid_receive_line(&sub, &line, sizeof line, now, now, events);
+  };
+  auto step = [&](const IDroidCTOwner* proof, uint64_t ack = 0) {
+    return idroid_ct_step(&state, &sub, session, now, proof, ack);
+  };
+  IDroidCTOwner owner{session, 1, line.generation};
+  check(sample() == 1 && step(nullptr) == IDROID_CT_UNMAPPED && !state.ticket,
+        "a live Next lease alone issues no CT request");
+  check(step(&owner) == IDROID_CT_BIND && step(&owner) == IDROID_CT_WAIT,
+        "binding is not a receipt");
+  auto bind = state.ticket;
+  ++now;
+  check(sample() == 0 && step(&owner, bind) == IDROID_CT_ACKED,
+        "renewal does not invalidate a matching receipt");
+  ++now;
+  line.technology = IDROID_RAT_NR;
+  check(sample() == 1 && step(&owner) == IDROID_CT_UPDATE && step(&owner, bind) == IDROID_CT_WAIT,
+        "a technology update needs its own receipt");
+  auto update = state.ticket;
+  ++now;
+  ++line.generation;
+  check(sample() == 2 && !events[0].generation && step(&owner, update) == IDROID_CT_WITHDRAW,
+        "same-RAT replacement fences a late update");
+  IDroidCTOwner next{session, 2, line.generation};
+  auto fence = state.ticket;
+  check(step(&next, update) == IDROID_CT_WAIT && state.ticket == fence &&
+            step(&owner, fence) == IDROID_CT_UNMAPPED,
+        "old receipts cannot lift the fence and old proof cannot bind the replacement");
+  check(step(&next) == IDROID_CT_BIND, "verified replacement after withdrawal");
+  auto pending = state.ticket;
+  check(idroid_ct_step(&state, nullptr, session, now, nullptr, 0) == IDROID_CT_WITHDRAW,
+        "transport loss fences even an unacknowledged bind");
+  fence = state.ticket;
+  ++session;
+  sub = {};
+  sub.opened = ++now;
+  check(sample() == 1 && step(&next, pending) == IDROID_CT_WAIT && step(&next, fence) == IDROID_CT_UNMAPPED,
+        "same generation on reconnect needs new session proof");
+  next.session = session;
+  check(step(&next) == IDROID_CT_BIND && step(nullptr) == IDROID_CT_WITHDRAW,
+        "revoked ownership is not a positive or negative radio report");
+  fence = state.ticket;
+  now += 3000000000ULL;
+  check(step(&next, fence) == IDROID_CT_IDLE, "do not bind a queued replacement after its deadline");
+
+  sub = {};
+  sub.opened = ++now;
+  next.session = ++session;
+  check(sample() == 1 && step(&next) == IDROID_CT_BIND, "fresh proof starts a new session");
+  bind = state.ticket;
+  now += 3000000000ULL;
+  check(step(&next, bind) == IDROID_CT_WITHDRAW && step(&next, state.ticket) == IDROID_CT_IDLE,
+        "deadline wins over a simultaneous bind receipt");
+
+  sub = {};
+  sub.opened = ++now;
+  next.session = ++session;
+  check(sample() == 1 && step(&next) == IDROID_CT_BIND && step(&next, state.ticket) == IDROID_CT_ACKED,
+        "confirmed owner before a native context change");
+  ++next.epoch;
+  check(step(&next) == IDROID_CT_WITHDRAW && step(&next) == IDROID_CT_WAIT &&
+            step(&next, state.ticket) == IDROID_CT_BIND,
+        "changing only the native context still requires a withdrawal receipt");
+  ++now;
+  line.registration = IDROID_PS_UNREGISTERED;
+  line.technology = IDROID_RAT_UNKNOWN;
+  check(sample() == 1 && step(&next) == IDROID_CT_WITHDRAW && step(&next, state.ticket) == IDROID_CT_IDLE,
+        "an explicit negative report retires the binding");
+  ++now;
+  line.registration = IDROID_PS_REGISTERED;
+  check(sample() == 1 && step(&next) == IDROID_CT_BIND && state.requested.technology == IDROID_RAT_UNKNOWN,
+        "recovery does not inherit a previous radio technology");
+  ++now;
+  line = {};
+  check(sample() == 1 && step(&next) == IDROID_CT_WITHDRAW && step(&next, state.ticket) == IDROID_CT_IDLE,
+        "a zero sample withdraws without reporting a radio state");
+}
+
 static void test_subscription() {
   IDroidSubscription sub{};
   IDroidCellularLine events[2]{}, line{7, IDROID_PS_REGISTERED, IDROID_RAT_LTE};
+  test_publication(line);
   auto receive = [&](uint64_t sent, uint64_t now) {
     return idroid_receive_line(&sub, &line, sizeof line, sent, now, events);
   };
