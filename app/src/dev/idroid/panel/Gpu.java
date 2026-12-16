@@ -535,9 +535,8 @@ final class Gpu {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
-        // Our framebuffer presents a single Metal surface. Keep video in that
-        // surface instead of detaching it to a separate hardware overlay.
-        if (Device.current(c).ios()) Collections.addAll(o, "--system-env", "CA_DISABLE_DETACHED=1");
+        // Let QuartzCore submit video separately. IOMobileFramebuffer combines
+        // YCbCr and UI layers into one panel picture before scanout.
         Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
