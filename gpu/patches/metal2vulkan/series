@@ -42,6 +42,9 @@ Allow-unordered-in-place-shader-blends-on-RGB10A8_2P.patch
 A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
 Refresh-the-runtime-fingerprint-API-and-shader-table.patch
+Lower-threadgroup-global-addresses-on-phi-edges.patch
+Runtime-align-narrowed-renderArea-to-at-least-64x32.patch
+Runtime-import-host-memory-non-coherently-on-PanVK-t.patch
 Reuse-dominating-pixel-center-interpolations.patch
 Only-a-pipeline-that-reads-an-input-attachment-takes.patch
 runtime-skip-range-storage-for-exclusive-texture-blo.patch
@@ -62,4 +65,8 @@ Runtime-skip-generation-zero-on-first-cache-misses.patch
 Runtime-avoid-heap-scratch-for-default-render-pipeli.patch
 Runtime-measure-the-oldest-idle-allocation-without-s.patch
 Runtime-keep-image-creation-rollback-handles-inline.patch
+Runtime-keep-own-inputs-on-bare-fetch-refusal.patch
+Runtime-skip-the-idle-long-scan-below-the-class-boun.patch
+Cache-order-struct-digest-fields-at-compile-time.patch
+Runtime-skip-partial-units-for-whole-block-requests.patch
 Runtime-share-the-render-pass-format-key-between-pip.patch

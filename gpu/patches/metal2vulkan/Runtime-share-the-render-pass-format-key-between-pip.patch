@@ -16,10 +16,10 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  2 files changed, 4 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 1274fe4713adac124e74644c3a9a97d0576959b4..b59ae4ac10bc1c5443627b6b7b087a3f5c845929 100644
+index 12d3644e15b78cda357f45f7fbb50a9d000b70c3..b3ec82e7fdc92b3275b0e6d11b1dc6667ba9c049 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2667,8 +2667,9 @@ impl RenderCompiled {
+@@ -2701,8 +2701,9 @@ impl RenderCompiled {
                  return Ok((None, None));
              }
              let passes = &core.render_passes;

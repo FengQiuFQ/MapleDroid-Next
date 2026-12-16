@@ -1056,7 +1056,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_vm_deferred_reclamation_buffer_flush: {
-      // (target_task, num_entries_to_reclaim, out bytes_reclaimed)
+      // (target_task, num_entries_to_reclaim, out bytes_reclaimed, out timestamp)
       if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
         n = r.simple(16 /*KERN_INVALID_TASK*/);
         return 0;
@@ -1065,13 +1065,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint64_t bytes = 0;
-      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &bytes);
-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      uint64_t out[2] = {};
+      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &out[0], &out[1]);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
       return 0;
     }
     case gen::MIG_mach_vm_deferred_reclamation_buffer_resize: {
-      // (target_task, new_len, out bytes_reclaimed)
+      // (target_task, new_len, out bytes_reclaimed, out timestamp)
       if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
         n = r.simple(16 /*KERN_INVALID_TASK*/);
         return 0;
@@ -1080,9 +1080,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint64_t bytes = 0;
-      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &bytes);
-      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      uint64_t out[2] = {};
+      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &out[0], &out[1]);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
       return 0;
     }
     case gen::MIG_mach_vm_deferred_reclamation_buffer_query: {
@@ -1310,6 +1310,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int kr = memobj::vm_copy(src, size, dst);
       n = r.simple(kr);
+      return 0;
+    }
+    case gen::MIG_mach_port_destroy: {
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 4) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      n = r.simple(ipc::port_destroy(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0), rq.kobj_pid));
       return 0;
     }
     case gen::MIG_mach_port_get_refs: {

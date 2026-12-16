@@ -176,8 +176,8 @@ system's frames when it is opened after the boot and has no firmware of its own
 none of this: the tests and the measurements below take the app's (`IDROID_TARGET=app`).
 
 What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation's
-precompiled pipelines, compressed images and compute blurs (it blurs with render passes),
-the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
+render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
 
 ## Tests
 
@@ -271,6 +271,19 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
+For a root-free run with the app's own GPU host, open the first Home Screen page
+in portrait. Run `gpu/perf/app-drag.sh` to drag toward the next page or
+`gpu/perf/app-drag.sh widgets` to drag toward Today View. Return to the first
+page before each run. The script checks focus before each swipe and drags six
+times each way. It skips the first display interval, which can include idle time,
+then reports frames delivered to the app divided by elapsed sample time.
+Where SurfaceFlinger reports presentation timestamps, the script also prints
+the rate and median and 95th-percentile frame gaps from the end of the run (up
+to 127 gaps). These are the frames Android presented on the panel layer.
+The compositor's render passes per posted command buffer, GPU time per
+completed buffer, and mean swap wait and copy times come from separate log
+intervals that can overlap the start and end of the run.
+
 Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
 (`the display: N frames to the app`), and `adb shell input swipe` drags
 ([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
@@ -285,6 +298,17 @@ command buffer completes, so it takes about a second of every second at any fram
 `--no-frame-hint` runs the host with no performance hint session
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
 long: compare the two on a phone whose governor holds its CPUs slow.
+
+`--early-frame-hint` is an opt-in comparison with the normal session. After more than
+250 ms without a report it tries the same CPU/GPU workload notification before a
+validated combined swap's pending display event wait, after event import, instead
+of after the window draw. Standalone waits, rejected imports and already-ready events
+do not trigger it. It does not start a session or
+change the event waits. A recent successful notification suppresses only the duplicate
+on that session. `--no-frame-hint` takes precedence. Check the host log for
+`advance notification unavailable` or `advance at` (monotonic ns, result, call cost,
+time to the next report). A zero result means the call succeeded, not that the GPU
+sped up. Compare actual motion and check that the call itself does not stall the swap.
 
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
@@ -484,8 +508,9 @@ watch event semaphores or the device cannot export a fence for that submission.
   an Adreno shader compiler crash, and shaders that read the attachment they draw into;
   RenderBox has not yet been re-tested with the in-place read fixes above).
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
-  threadgroup memory and barriers). Its blurs are switched to render passes for that; the
-  backdrop's capture and the variable blur still run as kernels.
+  threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
+  downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
+  pass took 9 to 16 ms); the backdrop's capture still runs as a kernel.
   `tests/guest/metalblur.m` times one of the kernels by itself.
 - On Adreno 840, linear sampling of `YCBCR8_444_2P` at 3840 × 2160 can exceed the
   runtime test's tolerance of 1.5/2048 at a texel centre. At (31, 0), a standalone Vulkan

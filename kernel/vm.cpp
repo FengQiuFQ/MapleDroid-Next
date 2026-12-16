@@ -63,27 +63,6 @@ bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   return lo < n && g_ro_ranges[lo].lo < end;
 }
 
-bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
-  if (hi_addr <= lo_addr) return false;
-  uint64_t p = (lo_addr - kGuestLo) / kPage;
-  uint64_t end = (hi_addr - kGuestLo) / kPage;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
-  }
-  if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
-    ++w;
-  }
-  for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
-  if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
-  }
-  return false;
-}
-
 struct Guard {
   Guard() {
     while (g_lock.test_and_set(std::memory_order_acquire)) {
@@ -167,6 +146,22 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
+// The allocator has proved [p, p+n) free under Guard. Only the boundary
+// words may have other occupants. Every page in this span is new.
+void claim_free_range(uint64_t p, uint64_t n) {
+  uint64_t w = p >> 6;
+  const uint64_t bit = p & 63;
+  if (n <= 64 - bit) {
+    g_bits[w] |= (~0ull >> (64 - n)) << bit;
+  } else {
+    const uint64_t end = p + n, w_end = end >> 6;
+    if (bit) g_bits[w++] |= ~0ull << bit;
+    if (w < w_end) memset(g_bits + w, 0xff, (w_end - w) * sizeof(*g_bits));
+    if (end & 63) g_bits[w_end] |= (1ull << (end & 63)) - 1;
+  }
+  g_used_pages.fetch_add(n, std::memory_order_relaxed);
+}
+
 // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 // keeping the nesting range's bitmap pages untouched and shared across forks.
 void clear_outside_nesting(uint64_t lo, uint64_t hi) {
@@ -205,6 +200,7 @@ void reset() {
   ipc::set_reclaim_buffer(0, 0);
   g_reclaim = {};
   memobj::reset_local();
+  Guard bitmap;
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
@@ -212,7 +208,6 @@ void reset() {
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
   memobj::bump_maps_gen();
 }
 
@@ -221,27 +216,26 @@ void reset_keeping(const Range* kept, int nkept) {
   ipc::set_reclaim_buffer(0, 0);
   g_reclaim = {};
   memobj::reset_local();
+  // An in-place exec can still have sibling writers. Keep the first-hit
+  // observation valid through the remap, bitmap updates and cursor reset.
+  Guard bitmap;
+  auto reset_gap = [](uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    const uint64_t first = first_used_in_range((lo - kGuestLo) / kPage, (hi - lo) / kPage);
+    if (first == UINT64_MAX) return;
+    // Replace the entire gap as before. The bitmap scan already proved the prefix clear.
+    mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    clear_outside_nesting(kGuestLo + first * kPage, hi);
+  };
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
-    if (kept[i].lo > cur) {
-      if (any_used(cur, kept[i].lo)) {
-        mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-      }
-      clear_outside_nesting(cur, kept[i].lo);
-    }
+    reset_gap(cur, kept[i].lo);
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < g_guest_hi) {
-    if (any_used(cur, g_guest_hi)) {
-      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-    }
-    clear_outside_nesting(cur, g_guest_hi);
-  }
+  reset_gap(cur, g_guest_hi);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
@@ -320,7 +314,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
       }
       uint64_t hit = first_used_in_range(p, n);
       if (hit == UINT64_MAX) {
-        set_range(p, n, true);
+        claim_free_range(p, n);
         return kGuestLo + p * kPage;
       }
       uint64_t next_p = hit + 1;
@@ -739,17 +733,22 @@ bool all_used(uint64_t addr, uint64_t len) {
   return true;
 }
 
-// Shared ring layout from XNU osfmk/mach/vm_reclaim_private.h (LP64):
-//   offset 80: atomic uint64_t head
-//   offset 88: atomic uint64_t busy
-//   offset 96: atomic uint64_t tail
-//   offset 112: entries[] (16 bytes each: address, size, behavior, pad[3])
+// Shared ring layout in iOS / macOS 27.2.1 libsystem_kernel (LP64):
+//   offset  16 (0x10): uint32_t len, uint32_t max_len
+//   offset  56 (0x38): atomic uint64_t last_sample_time
+//   offset  64 (0x40): atomic uint64_t kernel_accounting_ts
+//   offset  72 (0x48): atomic uint64_t bytes_reclaimable
+//   offset  80 (0x50): atomic uint64_t min_bytes
+//   offset  88 (0x58): atomic uint64_t head
+//   offset  96 (0x60): atomic uint64_t busy
+//   offset 104 (0x68): atomic uint64_t tail
+//   offset 128 (0x80): entries[] (16 bytes each: address, size, behavior, pad[3])
 constexpr uint64_t kReclaimMaxBufferSize = 128ull << 20;
-constexpr uint64_t kReclaimHeaderSize = 112;
+constexpr uint64_t kReclaimHeaderSize = 128;
 constexpr uint64_t kReclaimEntrySize = 16;
-constexpr uint64_t kReclaimHeadOff = 80;
-constexpr uint64_t kReclaimBusyOff = 88;
-constexpr uint64_t kReclaimTailOff = 96;
+constexpr uint64_t kReclaimHeadOff = 88;
+constexpr uint64_t kReclaimBusyOff = 96;
+constexpr uint64_t kReclaimTailOff = 104;
 constexpr uint8_t kReclaimActionFree = 1;
 constexpr uint8_t kReclaimActionDeallocate = 2;
 constexpr int kReclaimResourceShortage = static_cast<int>((0x8u << 26) | (1u << 14) | 6u);
@@ -835,7 +834,7 @@ int reclaim_flush_locked(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
 }  // namespace
 
 int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
-                     uint64_t* sampling_period_out) {
+                     uint64_t* timestamp_out) {
   if (!len || !max_len || max_len < len) return 4;  // KERN_INVALID_ARGUMENT
   constexpr uint64_t kMaxCap = (kReclaimMaxBufferSize - kReclaimHeaderSize) / kReclaimEntrySize;
   if (max_len > kMaxCap) return 3;  // KERN_NO_SPACE
@@ -849,17 +848,22 @@ int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
   g_reclaim = {addr, bytes, len, max_len};
   ipc::set_reclaim_buffer(addr, bytes);  // publish before fork or exec can observe the ring
   *addr_out = addr;
-  *sampling_period_out = 10ull * commpage::kFrequency;
+  *timestamp_out = commpage::absolute_time();
   return 0;
 }
 
-int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
+int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out,
+                  uint64_t* timestamp_out) {
   ReclaimGuard g;
-  return reclaim_flush_locked(max_entries, bytes_reclaimed_out);
+  int kr = reclaim_flush_locked(max_entries, bytes_reclaimed_out);
+  if (!kr && timestamp_out) *timestamp_out = commpage::absolute_time();
+  return kr;
 }
 
-int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out) {
+int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out,
+                   uint64_t* timestamp_out) {
   *bytes_reclaimed_out = 0;
+  if (timestamp_out) *timestamp_out = 0;
   if (!new_len) return 4;  // KERN_INVALID_ARGUMENT
   ReclaimGuard g;
   if (!g_reclaim.addr) return 16;  // KERN_INVALID_TASK
@@ -869,17 +873,29 @@ int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out) {
   int kr = reclaim_flush_locked(UINT32_MAX, bytes_reclaimed_out);
   if (kr) return kr;
   g_reclaim.len = new_len;
+  if (timestamp_out) *timestamp_out = commpage::absolute_time();
   return 0;
 }
 
 // Accounting updates currently report 0 reclaimed bytes; actual reclamation is driven
 // synchronously by explicit flush and resize calls.
-int reclaim_update_accounting(uint64_t* bytes_reclaimed_out) {
+int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out) {
   ReclaimGuard g;
   if (!g_reclaim.addr) return 56;  // KERN_NOT_FOUND
   *bytes_reclaimed_out = 0;
+  if (timestamp_out) *timestamp_out = commpage::absolute_time();
   return 0;
 }
+
+void before_fork() {
+  while (g_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+  }
+}
+
+void after_fork() { g_lock.clear(std::memory_order_release); }
 
 void reset_reclaim_lock_after_fork() { g_reclaim_lock.clear(); }
 

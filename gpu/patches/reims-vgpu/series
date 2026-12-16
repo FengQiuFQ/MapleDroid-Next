@@ -32,6 +32,7 @@ The-counts-periodic-write-adds-a-line-of-what-render.patch
 reims-vgpu-c-answer-HEAP_TEXTURE_SIZE_AND_ALIGN-dire.patch
 copied-skip-merge_back-on-read-only-shader-buffers-a.patch
 Declaring-an-escaped-import-alone-takes-no-cache-mai.patch
+Android-run-command-buffer-decoders-at-render-priori.patch
 graphics-answer-texture-sizing-without-waiting-for-u.patch
 bundle-reuse-the-completion-reader-snapshot-across-w.patch
 graphics-keep-the-owned-first-library-chunk-as-the-a.patch
