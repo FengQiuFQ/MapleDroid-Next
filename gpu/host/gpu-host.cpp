@@ -908,14 +908,53 @@ class Host {
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
     pthread_setname_np(pthread_self(), "gpu-service");
-    {
-      int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
-      perf_.boost_tid(tid, -8, true);
-      perf_.apply_placement();
-    }
+    perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "gpu-service");
+    perf_.apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
-    std::vector<uint8_t> bytes;
+    // Keep the snapshot storage across interrupts. Only the service thread owns
+    // this batch. No ring byte is read after the consumer advances.
+    std::array<std::vector<uint8_t>, 64> replies;
+    size_t count = 0;
+    auto flush_control = [&]() {
+      if (!count) return;
+      bool deferred = false, answered = false;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        for (size_t i = 0; i < count; ++i) {
+          auto& bytes = replies[i];
+          RgfxMsgHeader h;
+          memcpy(&h, bytes.data(), sizeof h);
+          auto it = waiters_.find(h.seqno);
+          if (it != waiters_.end()) {
+            Waiter& w = it->second;
+            if (w.seed && h.type == RGFX_EVT_PIPELINE_REFLECTION) {
+              if (shared_pipelines_)
+                shared_pipelines_->seed(bytes.data(), static_cast<uint32_t>(bytes.size()), w.seed_order++);
+            } else if (w.type == h.type) {
+              w.reply.swap(bytes);
+              w.done = true;
+              w.changed.notify_one();
+              answered = true;
+            }
+            continue;
+          }
+          bool refused = false;
+          uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
+          if (deferred_answers_.answer(h, bytes.data() + sizeof h, static_cast<uint32_t>(bytes.size() - sizeof h),
+                                       &refused, refused_key)) {
+            if (shared_pipelines_)
+              shared_pipelines_->answered(bytes.data(), static_cast<uint32_t>(bytes.size()),
+                                          refused ? refused_key : nullptr);
+            deferred = true;
+          }
+        }
+      }
+      // Block release also watches other replies for display progress.
+      if (answered) replies_changed_.notify_all();
+      if (deferred) deferred_changed_.notify_all();
+      count = 0;
+    };
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
@@ -925,6 +964,7 @@ class Host {
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
+          auto& bytes = replies[count];
           volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
           RgfxMsgHeader h = {};
           memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
@@ -937,44 +977,21 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           if (h.type == kPresentCopied) {
-            std::lock_guard<std::mutex> hold(present_lock_);
-            auto pending = copies_.find(h.seqno);
-            if (pending != copies_.end()) {
-              pending->second.state = CopyState::kDrawn;
-              pending->second.changed.notify_one();
+            {
+              std::lock_guard<std::mutex> hold(present_lock_);
+              auto pending = copies_.find(h.seqno);
+              if (pending != copies_.end()) {
+                pending->second.state = CopyState::kDrawn;
+                pending->second.changed.notify_one();
+              }
             }
+            flush_control();
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
-          std::lock_guard<std::mutex> hold(lock_);
-          auto it = waiters_.find(h.seqno);
-          if (it != waiters_.end()) {
-            if (it->second.seed && h.type == RGFX_EVT_PIPELINE_REFLECTION) {
-              if (shared_pipelines_)
-                shared_pipelines_->seed(bytes.data(), static_cast<uint32_t>(bytes.size()),
-                                        it->second.seed_order++);
-              continue;
-            }
-            if (it->second.type == h.type) {
-              it->second.reply.swap(bytes);
-              it->second.done = true;
-              it->second.changed.notify_one();
-              replies_changed_.notify_all();  // releases also check display progress
-            }
-            continue;
-          }
-          bool refused = false;
-          uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
-          if (bytes.size() >= sizeof(RgfxMsgHeader) &&
-              deferred_answers_.answer(h, bytes.data() + sizeof(RgfxMsgHeader),
-                                       static_cast<uint32_t>(bytes.size() - sizeof(RgfxMsgHeader)),
-                                       &refused, refused_key)) {
-            if (shared_pipelines_)
-              shared_pipelines_->answered(bytes.data(), static_cast<uint32_t>(bytes.size()),
-                                          refused ? refused_key : nullptr);
-            deferred_changed_.notify_all();
-          }
+          if (++count == replies.size()) flush_control();
         }
+        flush_control();
         arm_control();
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
@@ -3341,8 +3358,10 @@ class Host {
   // source it read. A late notice belongs to that present even if the surface ID is reused.
   //
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
-  // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
-  // took from there to the window's picture to the frame hint (frame_hint.hpp).
+  // `period_ns` the panel's refresh period: a present reports to the frame hint (frame_hint.hpp)
+  // how long its frame took from there to the window's picture when it drew, or how long the
+  // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
+  // swap-to-picture statistics).
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
@@ -3372,11 +3391,13 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
-    if (drawn && since_ns && period_ns && g_frame_hint) {
+    if (since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+      if (now > since_ns)
+        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
+                           drawn);
       // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*) that appear
       // after QueueCreate or within apply_placement()'s 500 ms cooldown.
       static std::atomic<uint64_t> last_placement_ns{0};
