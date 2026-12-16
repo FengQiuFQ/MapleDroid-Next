@@ -202,6 +202,7 @@ func TestPruneKeepsOwnJobs(t *testing.T) {
 
 func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	root := t.TempDir()
+	writeJobProduct(t, root, "iPhone OS")
 	xpc := filepath.Join(root, "System/Library/xpc")
 	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
 	for _, d := range []string{xpc, db} {
@@ -2393,5 +2394,119 @@ func TestPhoneOnlyDemandJobs(t *testing.T) {
 				t.Errorf("expected only an on-demand job for %s: %v", label, jobs)
 			}
 		}
+	}
+}
+
+func writeJobProduct(t *testing.T, root, product string) {
+	t.Helper()
+	dir := filepath.Join(root, "System/Library/CoreServices")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(dir, "SystemVersion.plist"), map[string]any{"ProductName": product}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDemandJobMigrationRetry(t *testing.T) {
+	for _, kind := range []string{"missing-original", "missing-live", "broken-live", "unknown-watch", "user-deny"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			xpc := filepath.Join(root, "System/Library/xpc")
+			live := filepath.Join(xpc, "launchd.plist")
+			stamp := filepath.Join(xpc, ".launchd.pruned")
+			flags := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
+			for _, dir := range []string{xpc, filepath.Dir(flags)} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			watch := kind == "unknown-watch"
+			if !watch {
+				writeJobProduct(t, root, "iPhone OS")
+			}
+			source := map[string]any{"native": map[string]any{"Label": "com.apple.chronod"}}
+			previous := map[string]any{"native": source["native"]}
+			disabled := map[string]any{"test.keep": true}
+			for _, label := range phoneDemandLabels {
+				source[label] = map[string]any{"Label": label, "RunAtLoad": true}
+				disabled[label] = true
+				if kind == "user-deny" {
+					previous[label] = source[label]
+				}
+			}
+			save := func(path string, jobs map[string]any) {
+				t.Helper()
+				if err := writePlist(path, map[string]any{"LaunchDaemons": jobs}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind != "missing-original" {
+				save(live+".orig", source)
+			}
+			if kind == "broken-live" {
+				if err := os.WriteFile(live, []byte("bplist00"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else if kind != "missing-live" {
+				save(live, previous)
+			}
+			if err := writePlist(flags, disabled); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stamp, []byte("p1-2-v20\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run := func() error { return jobCmd([]string{"-root", root}) }
+			if kind != "user-deny" {
+				before, err := os.ReadFile(live)
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				for i := 0; i < 2; i++ {
+					if err := run(); err == nil {
+						t.Fatal("ambiguous migration succeeded")
+					}
+					if b, err := os.ReadFile(stamp); err != nil || string(b) != "p1-2-v20\n" {
+						t.Fatalf("advanced stamp: %q, %v", b, err)
+					}
+					if b, err := os.ReadFile(live); !bytes.Equal(b, before) || (kind == "missing-live") != os.IsNotExist(err) {
+						t.Fatalf("replaced previous cache: %v", err)
+					}
+					if kind == "missing-original" {
+						if _, err := os.Stat(live + ".orig"); !os.IsNotExist(err) {
+							t.Fatal("promoted a pruned table")
+						}
+					}
+					got := readDict(t, flags)
+					for label := range disabled {
+						if got[label] != true {
+							t.Fatalf("lost override for %s", label)
+						}
+					}
+				}
+				switch kind {
+				case "missing-original":
+					save(live+".orig", source)
+				case "unknown-watch":
+					writeJobProduct(t, root, "Watch OS")
+				default:
+					save(live, previous)
+				}
+			}
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			jobs := readDict(t, live)["LaunchDaemons"].(map[string]any)
+			got := readDict(t, flags)
+			if got["test.keep"] != true {
+				t.Fatal("lost independent override")
+			}
+			for _, label := range phoneDemandLabels {
+				if (jobs[label] == nil) != watch || (got[label] == true) != (watch || kind == "user-deny") {
+					t.Fatalf("%s: job %v, disabled %v", label, jobs[label], got[label])
+				}
+			}
+		})
 	}
 }
