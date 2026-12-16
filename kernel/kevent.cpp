@@ -2125,10 +2125,11 @@ void reset_after_fork(bool forked) {
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
     if (g_knotes[i].used) {
-      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
-      // Only a fork child has no outstanding users. Keep its inherited pages
-      // shared until attach_knote initializes each slot in the new table.
-      if (!forked) g_knotes[i] = {};
+      // A nested fork can snapshot a slot between free_knote and attach_knote.
+      // Never leave a closed descriptor there: its number may be reused.
+      const int edge = g_knotes[i].edge_fd;
+      if (edge >= 0) close(edge);
+      if (!forked || edge >= 0) g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
   }

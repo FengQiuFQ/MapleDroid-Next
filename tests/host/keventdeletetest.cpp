@@ -64,8 +64,8 @@ bool peek(uint32_t name, uint32_t*, uint32_t* member) {
 }  // namespace ipc
 
 namespace kevent {
-// Protect the complete host pages inside an active table. Reset in a fork
-// child must close inherited edge fds without writing the parent's knotes.
+// Exclude the first slot, which owns an edge fd. Other knote pages should
+// stay shared until the child actually uses them.
 bool fork_knote_pages() {
   constexpr int count = 1024, slot = count / 2;
   const int edge = eventfd(0, EFD_CLOEXEC);
@@ -81,7 +81,7 @@ bool fork_knote_pages() {
   const uint64_t cookie = (++g_mach_generation << 16) | (slot + 1);
   g_mach_cookie[slot].store(cookie);
   const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-  const auto lo = (reinterpret_cast<uintptr_t>(g_knotes) + page - 1) / page * page;
+  const auto lo = (reinterpret_cast<uintptr_t>(g_knotes + 1) + page - 1) / page * page;
   const auto hi = reinterpret_cast<uintptr_t>(g_knotes + count) / page * page;
   if (lo >= hi) std::abort();
   pid_t child = fork();
@@ -91,6 +91,11 @@ bool fork_knote_pages() {
     reset_after_fork();
     if (g_knote_end || fcntl(edge, F_GETFD) != -1 || errno != EBADF) _exit(2);
     port_ready(cookie);  // A late callback must ignore the inherited slot.
+    // Reuse the closed number, then snapshot a reservation before attachment.
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd < 0 || (fd != edge && dup2(fd, edge) != edge) || free_knote() != 0) _exit(9);
+    reset_after_fork();
+    if (fcntl(edge, F_GETFD) < 0) _exit(10);
     if (mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE)) _exit(3);
     const int fresh = workq_kq();
     if (fresh < 0 || g_kqs[fresh].knote_head) _exit(4);
@@ -115,7 +120,7 @@ bool fork_knote_pages() {
             g_knote_end == count && g_knotes[slot].used;
   reset_after_fork(false);
   ok = ok && !g_knotes[slot].used && fcntl(edge, F_GETFD) == -1 && errno == EBADF;
-  printf("fork reset: %zu read-only knote pages, status %d: %s\n",
+  printf("fork reset: %zu read-only knote pages, fd reuse, status %d: %s\n",
          static_cast<size_t>((hi - lo) / page), status, ok ? "ok" : "FAIL");
   return ok;
 }
