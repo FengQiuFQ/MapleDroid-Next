@@ -60,11 +60,21 @@ static void check_dyld_scan() {
     if (expected[i] == kSvcInsn && is_safe_svc_next(expected[i + 1])) old.push_back(addr + i * 4);
   rewrite_text<true>(addr, len, &sites);
   assert(!old.empty() && sites == old && !memcmp(w, expected.data(), len));
+  // Keep only complete pairs, including when the last return is truncated.
+  // The original 2-page fixture can exceed the one-page trampoline budget.
+  uint32_t pair[] = {kSvcInsn, 0xd65f03c0u};
+  const auto pair_addr = reinterpret_cast<uint64_t>(pair);
+  for (size_t n = 0; n <= sizeof pair; ++n) {
+    std::vector<uint64_t> small;
+    rewrite_text<true>(pair_addr, n, &small);
+    if (n < sizeof pair) assert(small.empty());
+    else assert(small.size() == 1 && small[0] == pair_addr);
+  }
   // No section metadata can suppress a substitution on either path.
   memcpy(w, words, sizeof words);
   rewrite_tpidrro(addr, sizeof words);
   assert(!memcmp(w, expected.data(), sizeof words));
-  printf("dyld scan: %zu file bytes, %zu sites match two passes, guard ok\n", len, sites.size());
+  printf("dyld scan: %zu file bytes, %zu sites match two passes, guard and short pairs ok\n", len, sites.size());
   munmap(w, len + page);
 }
 
