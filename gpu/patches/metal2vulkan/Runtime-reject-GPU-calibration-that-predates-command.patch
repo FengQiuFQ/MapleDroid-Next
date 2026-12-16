@@ -8,6 +8,7 @@ On a V2505A the first timestamp written after calibration maps to more than 17 s
 
 With a whole calibration period of slack, correct an impossible reading against the latest end in the same round. Preserve the duration from raw ticks, the normal retry cadence and all submission and notification ordering.
 
+Upstream-Status: Pending
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/command.rs    | 12 ++++--
