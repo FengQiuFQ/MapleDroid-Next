@@ -983,6 +983,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->ino = st.st_ino;
   out->host_dev = st.st_dev;
   out->slice_offset = base;
+  out->slice_size = limit;
   return 0;
 }
 

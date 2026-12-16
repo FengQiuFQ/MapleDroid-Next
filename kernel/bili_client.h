@@ -19,7 +19,7 @@ inline bool bili_image(int fd, const loader::Image& exe) {
   cp::ParsedSig sig{};
   bool allowed = false;
   // The generic signature reader can prefer a different slice in a fat binary.
-  if (cp::parse_macho_signature(fd, &sig) && sig.slice_offset == exe.slice_offset && sig.ents_len > 8) {
+  if (cp::parse_macho_signature_at(fd, &sig, exe.slice_offset, exe.slice_size) && sig.ents_len > 8) {
     std::string_view xml(reinterpret_cast<const char*>(sig.ents + 8), sig.ents_len - 8);
     constexpr std::string_view key = "<key>application-identifier</key>";
     const size_t pos = xml.find(key);

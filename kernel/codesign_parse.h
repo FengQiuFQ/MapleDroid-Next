@@ -121,13 +121,13 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
   *dst_len = len;
 }
 
-// Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
-inline bool parse_macho_signature(int fd, ParsedSig* s) {
+// A mapped image supplies its exact slice. Other callers keep the arm64e preference.
+inline bool parse_macho_signature_at(int fd, ParsedSig* s, uint64_t base, uint64_t size,
+                                     bool select_arch = false) {
   uint8_t h[32];
-  uint64_t base = 0;
   bool ok = false;
-  if (pread(fd, h, 32, 0) != 32) return false;
-  if (be32(h) == 0xCAFEBABE) {  // fat: pick arm64
+  if (size < sizeof h || pread(fd, h, sizeof h, static_cast<off_t>(base)) != sizeof h) return false;
+  if (select_arch && be32(h) == 0xCAFEBABE) {  // fat: pick arm64
     uint32_t n = be32(h + 4);
     bool found_arch = false;
     for (uint32_t i = 0; i < n && i < 8; ++i) {
@@ -145,7 +145,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
 
   s->slice_offset = base;
   uint32_t ncmds = le32(h + 16), sz = le32(h + 20);
-  if (sz == 0 || sz > kMaxSigBytes) return false;
+  if (sz == 0 || sz > kMaxSigBytes || sz > size - 32) return false;
   uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
   if (!cmds) return false;
   if (pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
@@ -154,7 +154,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
       if (csz < 8 || csz > sz - off) break;
       if (cmd == 0x1d && csz >= 16) {  // LC_CODE_SIGNATURE
         uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
-        if (datasize >= 12 && datasize <= kMaxSigBytes) {
+        if (datasize >= 12 && datasize <= kMaxSigBytes && uint64_t(dataoff) + datasize <= size) {
           uint8_t* buffer = static_cast<uint8_t*>(malloc(datasize));
           if (buffer &&
               pread(fd, buffer, datasize, static_cast<off_t>(base + dataoff)) ==
@@ -219,6 +219,10 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
   }
   free(cmds);
   return ok;
+}
+
+inline bool parse_macho_signature(int fd, ParsedSig* s) {
+  return parse_macho_signature_at(fd, s, 0, UINT64_MAX, true);
 }
 
 }  // namespace idroid::trap::codesign_parse
