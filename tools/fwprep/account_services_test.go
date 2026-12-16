@@ -297,12 +297,24 @@ func TestAccountAndMediaExistingBackup(t *testing.T) {
 			}
 			run := func() error { return jobCmd([]string{"-root", root}) }
 			if tc.repairBackup {
-				before, backup := read(cache), read(orig)
-				if err := run(); err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
-					t.Errorf("expected a backup error, got %v", err)
+				wantLive, backup := read(cache), read(orig)
+				if tc.name == "stamped-malformed-job" {
+					// Expect exactly the input plus the installer, not a rebuilt table.
+					want := readDict(t, cache)
+					want["LaunchDaemons"].(map[string]any)[installerJobKey] = installerJob()
+					var err error
+					wantLive, err = plist.Marshal(want, plist.BinaryFormat)
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
-				if !bytes.Equal(read(cache), before) || !bytes.Equal(read(orig), backup) || string(read(stamp)) != tc.stamp {
-					t.Error("bad backup changed live cache, original or stamp")
+				for range 2 {
+					if err := run(); err == nil || !strings.Contains(err.Error(), "launchd.plist.orig") {
+						t.Errorf("expected a backup error, got %v", err)
+					}
+					if !bytes.Equal(read(cache), wantLive) || !bytes.Equal(read(orig), backup) || string(read(stamp)) != tc.stamp {
+						t.Error("unexpected change to live cache, original or stamp")
+					}
 				}
 				if d := readDict(t, flags); d[account] != true || d["test.keep"] != true || d[media] != nil {
 					t.Error("bad backup changed independent overrides")

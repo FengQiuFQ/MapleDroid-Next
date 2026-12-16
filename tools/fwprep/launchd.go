@@ -515,25 +515,20 @@ func pruneLaunchdCache(root string) error {
 	// In that case inspect the live dictionary when reading the source below.
 	stamp, stampErr := os.ReadFile(stampPath)
 	current := stampErr == nil && string(stamp) == launchdPruneVersion
-	var liveJobs map[string]any
+	canReconcile := false
 	if current && source == origPath {
 		jobs, binary := binaryLaunchdJobs(cachePath)
 		if binary && (hasNativeJobs(jobs) || isWatch(root)) {
 			return nil
 		}
-		liveJobs = jobs
+		canReconcile = jobs != nil
 	}
 
-	// A current binary dictionary can still carry the installer even when
-	// the native jobs cannot be restored. Never promote it or stamp a retry.
+	// A current binary dictionary can carry our jobs even if a native
+	// value is malformed. Leave that value intact; never promote or stamp it.
 	sourceError := func(err error) error {
-		if liveJobs == nil {
+		if !canReconcile {
 			return err
-		}
-		for key := range liveJobs {
-			if !strings.HasPrefix(key, ownJobPrefix) {
-				return err // malformed native entry; leave it alone
-			}
 		}
 		if jobErr := ensureOwnJobs(root); jobErr != nil {
 			return errors.Join(err, jobErr)
@@ -555,7 +550,7 @@ func pruneLaunchdCache(root string) error {
 	lds, ok := doc["LaunchDaemons"].(map[string]any)
 	if !watch && (!ok || !hasNativeJobs(lds)) {
 		if current && source == cachePath && format == plist.BinaryFormat {
-			liveJobs = lds
+			canReconcile = lds != nil
 		}
 		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
 	}
