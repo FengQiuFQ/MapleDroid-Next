@@ -6,6 +6,7 @@
 #include <linux/futex.h>
 #include <linux/magic.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <string>
 #include <string_view>
@@ -613,10 +614,21 @@ bool pipe_nosigpipe(int fd) {
   return flags >= 0 && (flags & O_NOATIME) && anonymous_pipe(fd);
 }
 
+// A signal interrupting a blocking write can also produce a short count.
+// If a reader is still present, SIGPIPE did not come from this write.
+bool pipe_reader_gone(int fd) {
+  pollfd p{fd, 0, 0};
+  int r;
+  do {
+    r = poll(&p, 1, 0);
+  } while (r < 0 && errno == EINTR);
+  return r > 0 && (p.revents & POLLERR);
+}
+
 // A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
 // consume only a newly pending signal before restoring the thread's mask.
 template <typename Write, typename ShortWrite>
-ssize_t pipe_write(bool suppress, Write op, ShortWrite short_write) {
+ssize_t pipe_write(int fd, bool suppress, Write op, ShortWrite short_write) {
   if (!suppress) return op();
   sigset_t set, old, pending;
   sigemptyset(&set);
@@ -634,7 +646,7 @@ ssize_t pipe_write(bool suppress, Write op, ShortWrite short_write) {
   // A full write cannot generate SIGPIPE: leave any external signal pending.
   if (!had && ((result < 0 && saved == EPIPE) ||
                (result > 0 && !sigpending(&pending) && sigismember(&pending, SIGPIPE) &&
-                short_write(static_cast<size_t>(result))))) {
+                short_write(static_cast<size_t>(result)) && pipe_reader_gone(fd)))) {
     timespec zero{};
     while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
   }
@@ -1557,7 +1569,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = pipe_write(pipe_nosigpipe(fd), [&] { return write(fd, buf, len); },
+      long r = pipe_write(fd, pipe_nosigpipe(fd), [&] { return write(fd, buf, len); },
                           [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
@@ -1646,7 +1658,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         return false;
       };
-      return transfer(fd, true, host(pipe_write(suppress, [&] { return writev(fd, v, count); }, short_write)));
+      return transfer(fd, true, host(pipe_write(fd, suppress, [&] { return writev(fd, v, count); }, short_write)));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
