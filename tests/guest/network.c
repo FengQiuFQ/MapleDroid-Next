@@ -110,6 +110,10 @@ static int routing_socket(void) {
   int fd = kqueue();
   if (fd < 0 || close(fd) || dup2(orig, fd) != fd) { close(orig); return 1; }
   close(orig);
+  type = -1;
+  type_len = sizeof type;
+  bad |= getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) != 0 ||
+         type_len != sizeof type || type != SOCK_RAW;
   uint8_t query[92] = {92, 0, 5, 4};
   if (write(fd, query, 1) != -1 || errno != EINVAL) { close(fd); return 1; }
   pid_t child = fork();
