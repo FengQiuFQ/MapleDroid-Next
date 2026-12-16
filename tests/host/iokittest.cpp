@@ -648,6 +648,8 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
+      // Force the first service and its queried properties past a full read chunk.
+      {"padding", Val::data(std::string(65536, 'p'))},
       {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, accelerator, powerSource, platform, dtRoot})},
   });
   shm::init();
