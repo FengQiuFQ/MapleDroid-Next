@@ -88,6 +88,9 @@ final class HapticLink implements Closeable {
     private void serve() {
         try {
             while (!closed) {
+                // An already idle listener and a ready backend establish a clean
+                // boundary. Otherwise play must drain records queued during probe.
+                boolean ready = sink.ready() && idle(listener.getFileDescriptor());
                 LocalSocket accepted = listener.accept();
                 try (LocalSocket peer = accepted) {
                     synchronized (this) {
@@ -99,7 +102,7 @@ final class HapticLink implements Closeable {
                     // play() drains and discards records until the Home Screen guard opens, then
                     // starts detection fresh on that same connection.
                     if (peer.getPeerCredentials().getUid() == android.os.Process.myUid())
-                        play(peer.getFileDescriptor());
+                        play(peer.getFileDescriptor(), ready);
                 } catch (ErrnoException | IOException e) {  // this connection's: the next may do
                     Log.w(TAG, "haptic link", e);
                 } finally {
@@ -114,11 +117,22 @@ final class HapticLink implements Closeable {
         }
     }
 
+    private static boolean idle(FileDescriptor fd) {
+        StructPollfd poll = new StructPollfd();
+        poll.fd = fd;
+        poll.events = (short) OsConstants.POLLIN;
+        try {
+            return Os.poll(new StructPollfd[] {poll}, 0) == 0;
+        } catch (ErrnoException e) {
+            return false;
+        }
+    }
+
     /** One connection's haptics, until it ends. Records arriving before the Home Screen
      *  guard opens are read and discarded as they come (never queued for playback), and
      *  detection starts fresh from the first record after the guard; a 30 s deadline stops
      *  a boot that never reaches the guard from pinning this thread on the connection. */
-    private void play(FileDescriptor fd) throws ErrnoException {
+    private void play(FileDescriptor fd, boolean ready) throws ErrnoException {
         HapticDetector detector = null;
         long deadline = System.currentTimeMillis() + 30_000;
         byte[] record = new byte[1 << 14];  // an IO cycle is 256 samples, 4096 at most
@@ -130,8 +144,11 @@ final class HapticLink implements Closeable {
                 if (detector == null) {
                     // Only a missing Home Screen times out. While the host is still
                     // probing, keep draining this connection without queuing playback.
+                    // Do not reclassify the record that woke a pre-ready poll.
+                    // Start at the first empty receive queue after discovery.
+                    if (!ready && sink.ready()) ready = idle(fd);
                     if (HomeReady.isSince(app, STARTED_MS)) {
-                        if (sink.ready()) detector = new HapticDetector(RATE, sink);
+                        if (ready) detector = new HapticDetector(RATE, sink);
                     } else if (System.currentTimeMillis() > deadline) return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
@@ -144,7 +161,7 @@ final class HapticLink implements Closeable {
                 // A record read while the guard was still closed may already postdate
                 // readiness (the poll above spanned it): start detection on it instead
                 // of discarding the first post-guard record.
-                if (detector == null && sink.ready() && HomeReady.isSince(app, STARTED_MS))
+                if (detector == null && ready && HomeReady.isSince(app, STARTED_MS))
                     detector = new HapticDetector(RATE, sink);
                 if (detector != null) detector.feed(record, n);
             }

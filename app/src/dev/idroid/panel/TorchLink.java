@@ -63,15 +63,11 @@ final class TorchLink {
         return new File(Kernel.home(c), "torch.sock");
     }
 
-    static synchronized void request(Context c) {
-        if (instance == null) instance = new TorchLink(c.getApplicationContext());
-    }
-
-    // Called only by boot workers, outside Kernel's lifecycle monitor. Opening
-    // Settings alone must not create a link or start camera enumeration.
-    static void startIfRequested() {
-        TorchLink t = instance;
-        if (t != null) t.begin();
+    static void start(Context c) {
+        synchronized (TorchLink.class) {
+            if (instance == null) instance = new TorchLink(c.getApplicationContext());
+        }
+        instance.begin();
     }
 
     /** Turns the LED off if iDroid turned it on (e.g. on Kernel.shutdown()). */
@@ -90,10 +86,11 @@ final class TorchLink {
     }
 
     private synchronized void begin() {
-        if (initialized) return;
+        if (initialized || Kernel.isShuttingDown()) return;
         // Serialize concurrent boots without holding the class lock over Binder.
         cm = app.getSystemService(CameraManager.class);
         probeHardware();
+        if (Kernel.isShuttingDown()) return;
         synchronized (lock) {
             state.configureHardware(cameraId != null, maxStrength);
         }
@@ -145,7 +142,7 @@ final class TorchLink {
             }
         }
         initialized = true;
-        new Thread(this::run, "torch-link").start();
+        if (!Kernel.isShuttingDown()) new Thread(this::run, "torch-link").start();
     }
 
     private void probeHardware() {
@@ -238,6 +235,9 @@ final class TorchLink {
             op = REQUEST_OFF;
         }
         synchronized (hwLock) {
+            // An in-flight ON finishes before turnOff takes hwLock. An ON
+            // arriving after terminal cleanup must never reactivate the LED.
+            if (Kernel.isShuttingDown()) return;
             synchronized (lock) {
                 if (socket != s) return;
             }

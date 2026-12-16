@@ -1355,8 +1355,6 @@ public final class SettingsActivity extends Activity {
                     new Thread(() -> {
                         String failure = null;
                         try {
-                            // Finish any panel request before taking the running guest offline.
-                            TorchLink.startIfRequested();
                             if (Kernel.safeBoot(app) != Kernel.State.RUNNING)
                                 failure = getString(R.string.safe_failed);
                         } catch (java.io.IOException | RuntimeException e) {
