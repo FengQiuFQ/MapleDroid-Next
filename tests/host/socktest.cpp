@@ -384,7 +384,10 @@ static void necp_monitor() {
     // COPY_UPDATED_RESULT, wildcard. The first TLV holds the path flags.
     memset(gmem + kPeer, 0, 16);
     auto result = call(B_necp_client_action, {uint64_t(fd), 16, G(kPeer), 16, G(2048), 256});
-    if (result.err || result.v0 < 9 || gmem[2048] != 7 || !!(gmem[2053] & 0x20) != up) return false;
+    if (result.err || result.v0 < 9 || gmem[2048] != 7) return false;
+    uint32_t flags = 0;
+    memcpy(&flags, gmem + 2053, 4);
+    if (!!(flags & 0x20) != up || !!(flags & 0x100000) != up) return false;
     if (generation) {
       // The final TLV is INTERFACE {generation, index} when satisfied.
       if (result.v0 < 13 || gmem[2048 + result.v0 - 13] != 8) return false;
