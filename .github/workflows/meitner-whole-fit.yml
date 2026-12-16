@@ -114,9 +114,12 @@ jobs:
                       assert_eq!(hit.allocation,old_block.allocation);
                       pool.lock().find(class,hit.memory).unwrap().spilled = true;
                       pool.give_back(hit);
-                      assert!(go(&||{}).is_err());
-                      assert_eq!(reset(),n);
-                      println!("bytes={len} prior={prior} miss1000={misses} returned={retry} hit={hit_checks} retired={n}");
+            assert!(go(&||assert_eq!(reset(),n)).is_err());
+            // Unit replenishment can race without advancing wakes. A long
+            // allocation requires a wake, and there wasn't one in this gap.
+            let retired_retry = reset();
+            assert_eq!(retired_retry, if len == ALLOCATION_LEN {n} else {0});
+            println!("bytes={len} prior={prior} miss1000={misses} returned={retry} hit={hit_checks} retired={n}+{retired_retry}");
                       for block in live { pool.give_back(block); }
                   }
               }
