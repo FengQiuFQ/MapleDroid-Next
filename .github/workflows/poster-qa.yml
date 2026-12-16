@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: StandBy poster QA
+
+on:
+  pull_request:
+    paths: ['tools/fwprep/posters*.go', 'tools/fwprep/launchd.go', '.github/workflows/poster-qa.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+      - name: Isolated recovery and race regression
+        working-directory: tools/fwprep
+        run: |
+          files='posters.go posters_test.go posters_safety_test.go'
+          mkdir -p ../../build/poster-qa
+          test -z "$(gofmt -l $files posters_job_test.go)"
+          go vet $files
+          go test -race -count=1 -v $files | tee ../../build/poster-qa/recovery.log
+      - name: Quarantine-disabled negative control
+        working-directory: tools/fwprep
+        run: |
+          scratch=$(mktemp -d)
+          cp posters{,_test,_safety_test}.go "$scratch/"
+          python3 - "$scratch/posters.go" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          s = s.replace('func quarantineBrokenPosters(root string) error {',
+                        'func quarantineBrokenPosters(root string) error { return nil }\nfunc unusedQuarantine(root string) error {', 1)
+          p.write_text(s)
+          PY
+          if go test -count=1 -run '^TestQuarantineBrokenPosters$' "$scratch"/*.go > "$scratch/control.log" 2>&1; then
+            cat "$scratch/control.log"
+            echo 'negative control unexpectedly passed'
+            exit 1
+          fi
+          cat "$scratch/control.log"
+          grep -q 'broken configuration still in the store' "$scratch/control.log"
+          cp "$scratch/control.log" ../../build/poster-qa/negative-control.log
+      - name: Android arm64 fwprep component
+        run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+          export ANDROID_NDK="$NDK"
+          scripts/build-fwprep.sh android
+          git rev-parse HEAD > build/poster-qa/head.txt
+          sha256sum build/android/fwprep > build/poster-qa/sha256.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: poster-recovery-qa
+          path: |
+            build/poster-qa/
+            build/android/fwprep
+          if-no-files-found: error
