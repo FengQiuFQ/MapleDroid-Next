@@ -1167,17 +1167,17 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
+  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD) ||
+      (c.filter == EVFILT_MACHPORT && (c.flags & EV_ADD) && k.enabled)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
         (k.kev.filter == EVFILT_SOCK && !k.active && sock_can_arm(k)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
-      uint32_t sz;
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       uint32_t port = static_cast<uint32_t>(k.kev.ident);
       temp_unlock();
-      bool ready = ipc::peek(port, &sz);
+      bool ready = ipc::rearm_ready_hook(port, cookie, g_mach_cookie[i]);
       g_lock.lock();
       if (!g_knotes[i].used || g_knotes[i].dying ||
           g_mach_cookie[i].load(std::memory_order_relaxed) != cookie ||

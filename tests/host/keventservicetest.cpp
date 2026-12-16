@@ -362,6 +362,9 @@ bool peek(uint32_t, uint32_t*, uint32_t*) {
   }
   return message;
 }
+bool rearm_ready_hook(uint32_t name, uint64_t, const std::atomic<uint64_t>&) {
+  return peek(name, nullptr, nullptr);
+}
 uint64_t receive_into(uint32_t name, uint64_t, uint64_t buf, uint32_t cap,
                       uint32_t* got, uint32_t* member, bool* more) {
   if (!fake_receive || cap < 24) std::abort();

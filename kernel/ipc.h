@@ -183,6 +183,8 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie,
                     const std::atomic<uint64_t>* live = nullptr);
 void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name, uint64_t cookie);
+// An existing knote can regain its receive right under the same name.
+bool rearm_ready_hook(uint32_t name, uint64_t cookie, const std::atomic<uint64_t>& live);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

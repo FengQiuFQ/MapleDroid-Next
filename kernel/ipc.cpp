@@ -3056,6 +3056,25 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 
 void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }
 
+bool rearm_ready_hook(uint32_t name, uint64_t cookie, const std::atomic<uint64_t>& live) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || (!e->recv && !e->pset) || live.load(std::memory_order_relaxed) != cookie)
+    return false;
+  Port& p = g->ports[e->port];
+  if (e->pset) {
+    uint32_t next = 0;
+    return next_ready_member(p, next) != 0;
+  }
+  // MOVE_RECEIVE removed our hook. Do not replace a newer registration.
+  if (p.hook_task < 0) {
+    p.hook_task = g_task;
+    p.hook_cookie = cookie;
+    p.hook_posted = false;
+  }
+  return p.head != nullptr;
+}
+
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>* live) {
   bool ready = false;
   {
@@ -3063,7 +3082,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::a
     // EV_DELETE can run while the installer has dropped the kevent lock.
     if (live && live->load(std::memory_order_relaxed) != cookie) return;
     Entry* e = entry(name);
-    if (!e || e->port == kDead) return;
+    if (!e || (!e->recv && !e->pset)) return;
     g_hook.store(hook, std::memory_order_release);
     Port& p = g->ports[e->port];
     p.hook_task = g_task;

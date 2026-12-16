@@ -44,6 +44,7 @@ void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie, const std::atomi
   ready(cookie);
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
+bool rearm_ready_hook(uint32_t, uint64_t, const std::atomic<uint64_t>&) { return false; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
   std::abort();
 }

@@ -934,6 +934,30 @@ int main() {
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
     ipc::clear_ready_hook(pset, current);
+    // Preserve the send name across MOVE_RECEIVE, then re-enable the existing
+    // direct watch while empty. Only a later arrival can deliver the callback.
+    uint32_t port = ipc::port_allocate(1), inbox = ipc::port_allocate(1);
+    check(!ipc::port_insert_right(port, port, 20), "keep send name for returning receive right");
+    constexpr uint64_t returned = 0x200000001ULL;
+    live.store(returned);
+    ipc::set_ready_hook(port, hook, returned, &live);
+    uint32_t move[] = {0x80000014, 40, inbox, 0, 0, 44, 1, port, 0, 16u << 16};
+    check(!ipc::kernel_send(inbox, 20, reinterpret_cast<uint8_t*>(move), sizeof move) &&
+              !ipc::port_is_receive(port), "move watched receive right out of the name");
+    uint32_t transferred[16]{};
+    check(!ipc::receive_into(inbox, 2, reinterpret_cast<uint64_t>(transferred),
+                             sizeof transferred, &osz) && transferred[7] == port &&
+              ipc::port_is_receive(port), "return receive right to retained name");
+    check(!ipc::rearm_ready_hook(port, stale, live) && !ipc::rearm_ready_hook(port, returned, live),
+          "rearm returned right while empty");
+    uint32_t request[] = {20, 24, port, 0, 0, 45};
+    check(!ipc::kernel_send(port, 20, reinterpret_cast<uint8_t*>(request), sizeof request),
+          "send after rearming returned receive right");
+    for (int w = 0; w < 100 && last_cookie.load() != returned; ++w) usleep(2000);
+    check(last_cookie.load() == returned, "returned right signals current registration");
+    ipc::clear_ready_hook(port, returned);
+    check(!ipc::port_destroy(ipc::current_task(), port) &&
+              !ipc::port_destroy(ipc::current_task(), inbox), "release returned right and inbox");
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend
