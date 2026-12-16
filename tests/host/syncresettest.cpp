@@ -161,9 +161,10 @@ int main() {
   exec.join();
   uint64_t current = ulock_waiter_enter(addr);
   ulock_waiter_enter(addr);
-  if (ulock_waiter_leave(addr, old) != 0 || ulock_waiter_leave(addr, current) != 1 ||
-      ulock_waiter_leave(addr, current) != 0) std::abort();
-  puts("unfair lock exec: held lock respected, old waiter ignored");
+  if (ulock_waiter_leave(addr, old) != 2 || ulock_waiter_leave(addr, current) != 1 ||
+      ulock_waiter_leave(addr, old) != 1 || ulock_waiter_leave(addr, current) != 0 ||
+      ulock_waiter_leave(addr, old) != 0) std::abort();
+  puts("unfair lock exec: held lock respected, stale waiter preserves wake and count");
   check_reset();
   assert(aio_resets == 2 && fork_resets == 1);
   puts("psynch and live threads: clean pages untouched, child reset, parent intact, psynch exec cleared");

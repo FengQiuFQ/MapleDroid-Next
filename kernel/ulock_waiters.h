@@ -22,9 +22,11 @@ class UlockWaiters {
     if (used_ < kCapacity) slots_[used_++] = {addr, 1};
   }
 
-  int leave(uint64_t addr) {
+  int leave(uint64_t addr, bool counted = true) {
     for (int i = 0; i < used_; ++i) {
       if (slots_[i].addr != addr) continue;
+      // A pre-exec waiter still needs to pass the wake to current sleepers.
+      if (!counted) return slots_[i].n;
       int left = --slots_[i].n;
       if (!left) slots_[i] = slots_[--used_];
       return left;

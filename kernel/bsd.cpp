@@ -1302,7 +1302,7 @@ uint64_t ulock_waiter_enter(uint64_t addr) {
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr, uint64_t generation) {
   ulock_waiters_lock();
-  int left = generation == g_ulock_generation ? g_ulock_waiters.leave(addr) : 0;
+  int left = g_ulock_waiters.leave(addr, generation == g_ulock_generation);
   ulock_waiters_unlock();
   return left;
 }
