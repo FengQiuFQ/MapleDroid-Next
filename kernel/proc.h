@@ -17,8 +17,10 @@ namespace idroid::proc {
 void init_first(int32_t pid);
 int32_t self_pid();
 
-// A kernel object shared by every process, created in the first one (names are fixed in
-// proc.cpp: "personas").
+// Private UDP clients may keep any existing 16-bit port when converted.
+inline constexpr size_t kLoopbackPorts = 1u << 16;
+
+// A kernel object shared by every process, created in the first one (names in proc.cpp).
 void* shared_slot(const char* name, size_t size);
 
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
@@ -26,9 +28,9 @@ void* shared_slot(const char* name, size_t size);
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
 
-// Replaces this process's guest image with `path` and enters it (dyld). The strings are
-// copied before the old image goes. Used by the first process, posix_spawn's child and
-// execve.
+// Replaces the guest image and enters dyld. The path is copied before reset.
+// argv, envp and their strings must be host storage (main's arguments or
+// copy_strings snapshots), valid until build_stack copies them into the new image.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
