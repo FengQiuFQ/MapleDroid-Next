@@ -53,7 +53,7 @@ final class PacketRegistration {
 
     @SuppressWarnings("deprecation")  // Android 13 only has isRegistered().
     private static boolean registered(ServiceState state) {
-        if (state == null) return false;
+        if (state == null || state.getState() == ServiceState.STATE_POWER_OFF) return false;
         NetworkRegistrationInfo ps = null;
         for (NetworkRegistrationInfo info : state.getNetworkRegistrationInfoList()) {
             if ((info.getDomain() & NetworkRegistrationInfo.DOMAIN_PS) == 0 ||

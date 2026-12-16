@@ -16,8 +16,17 @@ patch sequence after every sync. Keep local signing files and raw device data pr
 
 Claim a specific hot path, branch and test on the [Next board](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4#issuecomment-7703090995).
 Work in a separate checkout. When the source establishes redundant work, remove
-it and test the affected behavior without waiting for device access. Build,
-run a targeted regression, sign off the commit and open a focused Next draft.
+it without waiting for device access. Sign off the commit and open a focused
+Next draft. Run builds and targeted regressions on GitHub Actions. Reuse checks
+for the same revision and avoid repeating them locally. Keep local work to
+source edits, analysis of existing data and device verification.
+
+For a device candidate, dispatch APK on the candidate branch with `next_qa`
+enabled. Match the run SHA and artifact checksum. This builds the isolated
+`dev.maple.framelab` package with version code 350 and a temporary key.
+Keep Daily signing files private. Preserve the installed package and data
+until the package ID, version and signing certificate match the intended
+upgrade. The normal APK and release paths retain their original identity.
 Record the before/after evidence or a concrete blocker. Continue with the next
 hot path; route cross-branch review to one owner rather than every developer.
 

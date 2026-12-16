@@ -18,15 +18,15 @@ Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
  .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
- .../src/tests/make_parts.rs                   | 42 +++++++++++++
- crates/metal2vulkan-runtime/src/texture.rs    | 61 ++++++++++++++++---
- 3 files changed, 97 insertions(+), 7 deletions(-)
+ .../src/tests/make_parts.rs                   | 42 +++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 72 ++++++++++++++++---
+ 3 files changed, 106 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 1d0fe154ca19e35d38962703ce8e19575b5378d8..5a3bf7f2bd094b786ff81c632371ba2186303ffb 100644
+index f0f488a5ffe32fe167cf8e04d1379535927002e6..752424fb0120cbead5d3d4e7a22f2b7018531c1e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -650,6 +650,7 @@ labels! {
+@@ -680,6 +680,7 @@ labels! {
      LostWritesPerSample = "lost_writes_per_sample",
      MakePartsSurface = "make_parts_surface",
      MakePartsTexture = "make_parts_texture",
@@ -35,7 +35,7 @@ index 1d0fe154ca19e35d38962703ce8e19575b5378d8..5a3bf7f2bd094b786ff81c632371ba21
      MakerSleepsQuiet = "maker_sleeps_quiet",
      MakerStopInWindow = "maker_stop_in_window",
 diff --git a/crates/metal2vulkan-runtime/src/tests/make_parts.rs b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
-index 7d4154d1381fcd95b37e44c6ff4ef0a3c28ae540..28799f508a6c40069fd18021d742342c1f019928 100644
+index bccad5c732343dcdaa9c0f5401328d16bd34b980..593f368e831e572f8cbe77f0b1282ee072dafd2a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/make_parts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
 @@ -73,6 +73,48 @@ mod on_device {
@@ -88,10 +88,10 @@ index 7d4154d1381fcd95b37e44c6ff4ef0a3c28ae540..28799f508a6c40069fd18021d742342c
      fn every_device_times_an_exported_surfaces_make_by_part() {
          each_device(Label::MakePartsSurface, |name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683ab34c63d 100644
+index 57232732d91734fb41c5ab9e12c2eecd57e27f47..b9068cbffa73a8ae97d96f8ab9417ca899b5bedb 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -659,7 +659,7 @@ pub(crate) struct Image {
+@@ -693,7 +693,7 @@ pub(crate) struct Image {
      sampled: Option<vk::ImageView>,
      /// The view of the storage-texture array's element, where shaders write it and the device
      /// stores its format through a storage image without a format.
@@ -100,7 +100,23 @@ index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683
      /// The layout the image is in outside a copy, which its elements name.
      home: vk::ImageLayout,
      /// A draw may read an attachment of its own pass through a texture over the image (a colour
-@@ -1379,6 +1379,13 @@ impl Image {
+@@ -1095,6 +1095,15 @@ impl Zeroing {
+ }
+ 
+ impl Image {
++    /// The handle for storage descriptors. A shared view stays owned by the sampled slot.
++    fn storage_view(&self) -> Option<vk::ImageView> {
++        match self.storage {
++            Some(StorageView::Sampled) => self.sampled,
++            Some(StorageView::Own(view)) => Some(view),
++            None => None,
++        }
++    }
++
+     /// The resources that alias its memory, where it is an exported surface's plane in place
+     /// (`crate::handed::Aliases`).
+     pub(crate) fn aliases(&self) -> Option<&Arc<Aliases>> {
+@@ -1417,6 +1426,13 @@ impl Image {
      }
  }
  
@@ -113,8 +129,8 @@ index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683
 +
  impl Drop for Image {
      fn drop(&mut self) {
-         let released = (self.released.get_mut())
-@@ -1391,7 +1398,13 @@ impl Drop for Image {
+         if self.copied_over {
+@@ -1432,7 +1448,13 @@ impl Drop for Image {
                  bytes: self.bytes,
              },
              false => Free::Texture {
@@ -129,7 +145,7 @@ index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683
                  image: self.image,
                  backing: self.backing,
              },
-@@ -2088,7 +2101,7 @@ impl Device {
+@@ -2135,7 +2157,7 @@ impl Device {
              backing: Backing::Drawable,
              bytes: 0,
              sampled,
@@ -138,19 +154,16 @@ index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683
              home,
              attachment_reads: false,
              shadowing: None,
-@@ -2606,6 +2619,11 @@ impl Device {
-             Some(index) => {
-                 let element = sampled.filter(|_| plan.read).map(|view| (view, home));
-                 let looped = sampled.filter(|_| image.looped());
-+                let storage = match storage {
-+                    Some(StorageView::Sampled) => sampled,
-+                    Some(StorageView::Own(view)) => Some(view),
-+                    None => None,
-+                };
-                 // SAFETY: the texture's views are live; its image, and a chroma plane's or its
-                 // second plane's, are in their home layouts whenever work uses them, the upload
-                 // of the next commit going first; a chroma plane is given only where the set
-@@ -4680,7 +4698,7 @@ type Objects = (
+@@ -2667,7 +2689,7 @@ impl Device {
+         // element of its index, and the texture stores nothing a shader writes
+         // (`TextureInner::stores`).
+         let converted = (answered.as_ref()).is_some_and(|a| a.planes.converted.is_some());
+-        let element_storage = storage.filter(|_| !converted);
++        let element_storage = image.storage_view().filter(|_| !converted);
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+         // image as `image` drops.
+         let index = match index {
+@@ -4918,7 +4940,7 @@ type Objects = (
      Backing,
      u64,
      Option<vk::ImageView>,
@@ -159,7 +172,7 @@ index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683
  );
  
  /// Why [`make`] made no image.
-@@ -5330,9 +5348,38 @@ impl Made {
+@@ -6028,9 +6050,38 @@ impl Made {
              device.bind_image_memory(image, memory, offset)
          });
          bound.map_err(Error::vulkan("vkBindImageMemory"))?;
@@ -200,7 +213,19 @@ index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..892231dde5e9a7276052b857f3835683
          Ok((image, backing, requirements.size, sampled, storage))
      }
  
-@@ -9735,7 +9782,7 @@ impl Device {
+@@ -7011,7 +7062,10 @@ impl Texture {
+         }
+         // A converted texture's planes are made for shader writes (`Buffer::new_ycbcr_texture`),
+         // so each image has its storage view.
+-        let views = [inner.imaged().storage, planes.plane.inner.imaged().storage];
++        let views = [
++            inner.imaged().storage_view(),
++            planes.plane.inner.imaged().storage_view(),
++        ];
+         let [Some(luma), Some(chroma)] = views else {
+             return Err(gap());
+         };
+@@ -10618,7 +10672,7 @@ impl Device {
              backing: made.backing,
              bytes: made.bytes,
              sampled,
