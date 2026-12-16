@@ -275,7 +275,8 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
-  libc lookup can be the first request.
+  libc lookup can be the first request. If the private UDP listener fails to start,
+  the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
   in configd's store. Its entitlement allows writes to those two keys. With a gateway,
   configd can select the primary service. On a direct route, the daemon publishes a
@@ -287,7 +288,9 @@ the app's network access:
 - A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
   bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
   the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing
-  outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends or connects to such a
+  outside an iPhone reaches its `127.0.0.1`. POSIX shared memory uses separate `shm-` names.
+  Private binds and stale-name cleanup serialize per port across processes, not across
+  unrelated ports. A UDP socket that sends or connects to such a
   port becomes one too, even before the port has a server (a datagram for a port with no
   server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
   addresses and ports stay the host's. Such a socket cannot reach the network outside, and

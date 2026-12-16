@@ -30,8 +30,8 @@ final class GuestFiles {
     static void install(Context c, File root, boolean enableCamera) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
-            copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            copy(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             daemonJobs(c, root);
             timeZone(root, device);
             registry(c, root);
@@ -45,8 +45,8 @@ final class GuestFiles {
             return;
         }
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
-        copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);
@@ -56,7 +56,7 @@ final class GuestFiles {
 
     private static void camera(Context c, File root) {
         File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copy(c, "assets/camera/", staging) == 0) return;
+        if (copyCached(c, "assets/camera/", staging) == 0) return;
         try {
             // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
             org.json.JSONObject lenses = CameraLink.capabilities(c);
@@ -226,9 +226,31 @@ final class GuestFiles {
      * Returns how many files the package has there (0 also when it cannot be read).
      */
     static int copy(Context c, String prefix, File to) {
+        return copy(c, prefix, to, false);
+    }
+
+    // Only stable destinations, never one-off helper staging directories.
+    private static int copyCached(Context c, String prefix, File to) {
+        return copy(c, prefix, to, true);
+    }
+
+    // Android owns sourceDir. Bind a stamp to this installation, not just a version
+    // or mtime that an upgrade or rollback can repeat. Otherwise use the ZIP.
+    static String apkId(File apk) {
+        if (android.os.Build.VERSION.SDK_INT < 27) return null;
         try {
-            return BundleAssets.install(
-                    c.getFilesDir(), new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
+            android.system.StructStat s = android.system.Os.stat(apk.getPath());
+            return s.st_dev + ":" + s.st_ino + ":" + s.st_ctim.tv_sec + ":" + s.st_ctim.tv_nsec;
+        } catch (android.system.ErrnoException e) {
+            return null;
+        }
+    }
+
+    private static int copy(Context c, String prefix, File to, boolean cached) {
+        try {
+            File apk = new File(c.getApplicationInfo().sourceDir);
+            return BundleAssets.install(c.getFilesDir(), apk, prefix, to, true, GuestFiles::chmod,
+                    cached ? apkId(apk) : null);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;

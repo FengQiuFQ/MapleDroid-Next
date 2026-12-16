@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Source-only QA does not wait for Xcode or rebuild Rust, firmware or an APK.
+# The existing APK workflow remains the source of runnable device candidates.
+name: GPU Host source QA
+
+on:
+  pull_request:
+    paths: ['gpu/host/**', 'gpu/perf/**', 'tests/host/framehinttest.cpp',
+            'tests/host/surfaceflowtest.cpp', '.github/workflows/gpu-host-qa.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-host-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v7
+      - name: Numeric diagnostics regression
+        run: |
+          mkdir -p build/gpu-host-qa
+          for test in framehinttest surfaceflowtest queuewaiterstest surfacewritestest queueownerstest; do
+            [ -f "tests/host/$test.cpp" ] || continue
+            c++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror \
+              "tests/host/$test.cpp" -ldl -o "build/gpu-host-qa/$test"
+            "build/gpu-host-qa/$test" | tee "build/gpu-host-qa/$test.log"
+          done
+          python3 -m unittest discover -s gpu/perf 2>&1 | tee build/gpu-host-qa/perf.log
+      - name: Pinned GPU headers
+        run: scripts/gpu-sources.sh reims-vgpu
+      - name: GPU Host Android object (not a runnable binary)
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          export ANDROID_NDK="$NDK"
+          . gpu/env.sh
+          "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" \
+            -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp \
+            -o build/gpu-host-qa/gpu-host.o
+          git rev-parse HEAD > build/gpu-host-qa/head.txt
+          sha256sum build/gpu-host-qa/gpu-host.o > build/gpu-host-qa/sha256.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gpu-host-source-qa
+          path: build/gpu-host-qa/
+          if-no-files-found: error

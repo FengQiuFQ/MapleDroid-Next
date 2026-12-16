@@ -41,6 +41,22 @@ static void test_read_deadline() {
   complete[2] = 8;
   assert(waiting.wait_for_read(lock, 7, closed, pending, [] { return true; }) == Read::Closed);
   assert(lock.owns_lock() && waiting.completed(2, 9) == 0);
+
+  // Completing the first queue must not authorize the second queue's old image.
+  complete[1] = 72;
+  complete[2] = 8;
+  auto first_queue_finishes = [&] {
+    assert(!lock.owns_lock());
+    complete[1] = 73;  // only this test thread accesses these synthetic counters
+    return false;
+  };
+  assert(waiting.wait_for_read(lock, 7, closed, pending, first_queue_finishes) == Read::Timeout);
+  assert(lock.owns_lock() && complete[1] == 73 && complete[2] == 8);
+  // Retry after the remaining writer completes; no stale waiter or peer probe.
+  complete[2] = 9;
+  probes = 0;
+  assert(waiting.wait_for_read(lock, 7, closed, pending, peer_gone) == Read::Ready);
+  assert(!probes && waiting.completed(2, 9) == 0);
 }
 
 int main() {

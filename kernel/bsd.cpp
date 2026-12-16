@@ -224,6 +224,10 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
       close(fd);
       return Sys::fail(d::err(err));
     }
+    int rcvbuf = 4 * 1024 * 1024;
+    int sndbuf = 512 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     uint8_t admitted;
     if (recv(fd, &admitted, 1, 0) != 1 || !avc::admitted(admitted, decoder)) {
       close(fd);
@@ -1005,6 +1009,7 @@ struct RwQueue {
   uint32_t prepost_count = 0, prepost_lseq = 0, prepost_sseq = kRwsS;
   int64_t used_at = 0;  // seconds
 
+  bool operator==(const RwQueue&) const = default;
   bool in_use() const { return count[0] || count[1] || prepost_count; }
   void clear() {
     next_seq = kRwsS, overlap_guard = false;
@@ -1246,11 +1251,17 @@ void reset_sync(bool forked) {
   if (forked) memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
+  // Only the fork child is single-threaded. Leave pristine slots alone there:
+  // even a store of the same value copies the parent's page. Check the whole
+  // slot, since a fork can catch another thread partway through an update.
   for (auto& g : g_mutex_grants) {
+    if (forked && !g.addr.load(std::memory_order_relaxed) && !g.grants.load(std::memory_order_relaxed))
+      continue;
     g.addr.store(0);
     g.grants.store(0);
   }
-  for (auto& q : g_rw_queues) q = RwQueue{};
+  for (auto& q : g_rw_queues)
+    if (!forked || q != RwQueue{}) q = RwQueue{};
   g_rw_lock.store(0);
 }
 
@@ -1703,16 +1714,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+      const uint64_t mode = n == B_access ? a[1] : a[2];
+      struct stat st;
+      bool have_st = false;
+      int e;
+      if (n == B_access) {
+        if (!a[0]) return Sys::fail(d::EFAULT_);
+        e = mode == F_OK ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
+                         : path::resolve(gstr(a[0]), true, hp);
+      } else {
+        e = at_path(static_cast<int64_t>(a[0]), a[1], true, hp,
+                    mode == F_OK ? &st : nullptr, mode == F_OK ? &have_st : nullptr);
+      }
       if (e) return Sys::fail(e);
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
-      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+      int amode = static_cast<int>(mode) & 7;
       if (!strcmp(hp, torch::kDevice)) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
+      // Resolution alone can succeed for a missing path. Only a final stat proves existence.
+      if (mode == F_OK && have_st) return Sys::ok();
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       int r = access_guest(hp, amode, use_eff);

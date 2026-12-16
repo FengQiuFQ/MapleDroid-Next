@@ -840,9 +840,10 @@ void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   g_retired_lock.store(0);
-  // The threads of the parent but this one are not here.
+  // Drop the parent's other threads. Rewriting empty slots would copy
+  // otherwise shared pages of the live table after fork.
   for (auto& slot : g_live)
-    if (slot.load() != g_tls_th) slot.store(nullptr);
+    if (auto* th = slot.load(); th && th != g_tls_th) slot.store(nullptr);
 }
 
 ThreadHost* thread_prepare() {
@@ -883,6 +884,7 @@ ThreadHost* thread_prepare() {
   th->altstack_flags = kDarwinSsDisable;
   th->can_restart = 0;
   th->thread_port_key = 0;
+  th->location_wait = nullptr;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1247,8 +1249,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     if (si) g_pending_siginfo[dsig] = *si;
     g_pending_sender_pid[dsig] = sender_pid;
     uint32_t bit = 1u << (dsig - 1);
-    if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
-    else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
+    if (th) {
+      __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
+      if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
+        // A caught signal may arrive just before FUTEX_WAIT. Change the
+        // expected value as well as waking an already sleeping thread.
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
+      }
+    } else {
+      __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
+    }
     return;
   }
   // A write into memory that is being made shareable: it waited, and goes again.

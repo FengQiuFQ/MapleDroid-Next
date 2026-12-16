@@ -3,6 +3,8 @@
 // needs the private operations, not a test hook in the production kernel.
 #include <cstdio>
 #include <cstdlib>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <thread>
 
 #include "../../kernel/kevent.cpp"
@@ -11,11 +13,26 @@ namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { std::abort(); }
+namespace shm {
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { std::abort(); }
+}
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
+namespace trap {
+bool necp_has_route_watch() { std::abort(); }
+void necp_route_event() { std::abort(); }
+void necp_route_tick() { std::abort(); }
+}
 namespace proc {
+std::atomic<uint32_t>* events_word() { std::abort(); }
+bool poll_children() { std::abort(); }
 int32_t self_pid() { return 100; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+bool event_state(int32_t, uint32_t* execs, uint32_t* forks, bool*, int32_t*) {
+  // No valid counter result when the target has been reaped.
+  *execs = *forks = 0;
+  return false;
+}
 }  // namespace proc
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
@@ -47,6 +64,88 @@ bool peek(uint32_t name, uint32_t*, uint32_t* member) {
 }  // namespace ipc
 
 namespace kevent {
+// Exclude the first slot, which owns an edge fd. Other knote pages should
+// stay shared until the child actually uses them.
+bool fork_knote_pages() {
+  constexpr int count = 1024, slot = count / 2;
+  const int edge = eventfd(0, EFD_CLOEXEC);
+  const int q = workq_kq();
+  if (edge < 0 || q < 0) std::abort();
+  for (int i = 0; i < count; ++i) {
+    if (free_knote() != i) std::abort();
+    attach_knote(i, q);
+    g_knotes[i].kev.filter = EVFILT_USER;
+  }
+  g_knotes[0].edge_fd = edge;
+  g_knotes[slot].kev.filter = EVFILT_MACHPORT;
+  const uint64_t cookie = (++g_mach_generation << 16) | (slot + 1);
+  g_mach_cookie[slot].store(cookie);
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const auto lo = (reinterpret_cast<uintptr_t>(g_knotes + 1) + page - 1) / page * page;
+  const auto hi = reinterpret_cast<uintptr_t>(g_knotes + count) / page * page;
+  if (lo >= hi) std::abort();
+  pid_t child = fork();
+  if (child < 0) std::abort();
+  if (!child) {
+    if (mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ)) _exit(1);
+    reset_after_fork();
+    if (g_knote_end || fcntl(edge, F_GETFD) != -1 || errno != EBADF) _exit(2);
+    port_ready(cookie);  // A late callback must ignore the inherited slot.
+    // Reuse the closed number, then snapshot a reservation before attachment.
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd < 0 || (fd != edge && dup2(fd, edge) != edge) || free_knote() != 0) _exit(9);
+    reset_after_fork();
+    if (fcntl(edge, F_GETFD) < 0) _exit(10);
+    if (mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE)) _exit(3);
+    const int fresh = workq_kq();
+    if (fresh < 0 || g_kqs[fresh].knote_head) _exit(4);
+    for (int i = 0; i <= slot; ++i) {
+      if (free_knote() != i) _exit(5);
+      attach_knote(i, fresh);
+      const Knote& k = g_knotes[i];
+      if (k.edge_fd != -1 || k.timer_pos != -1 || k.active || k.kev.filter) _exit(6);
+    }
+    auto& reused = g_knotes[slot];
+    reused.kev.filter = EVFILT_MACHPORT;
+    const uint64_t next = (++g_mach_generation << 16) | (slot + 1);
+    g_mach_cookie[slot].store(next);
+    port_ready(cookie);
+    if (reused.active) _exit(7);
+    port_ready(next);
+    _exit(reused.active ? 0 : 8);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) std::abort();
+  bool ok = WIFEXITED(status) && !WEXITSTATUS(status) && fcntl(edge, F_GETFD) >= 0 &&
+            g_knote_end == count && g_knotes[slot].used;
+  reset_after_fork(false);
+  ok = ok && !g_knotes[slot].used && fcntl(edge, F_GETFD) == -1 && errno == EBADF;
+  printf("fork reset: %zu read-only knote pages, fd reuse, status %d: %s\n",
+         static_cast<size_t>((hi - lo) / page), status, ok ? "ok" : "FAIL");
+  return ok;
+}
+
+bool reaped_process() {
+  KevHold hold;
+  int q = workq_kq(), i = free_knote();
+  if (q < 0 || i < 0) std::abort();
+  Knote& k = g_knotes[i];
+  attach_knote(i, q);
+  k.kev.filter = EVFILT_PROC;
+  k.kev.fflags = NOTE_EXIT | NOTE_EXITSTATUS | NOTE_EXEC | NOTE_FORK;
+  k.enabled = true;
+  k.p_execs = 2;
+  k.p_forks = 3;
+  k.p_status = 7 << 8;
+  proc_check(i);
+  Kev ev{};
+  bool ok = k.p_execs == 2 && k.p_forks == 3;
+  int n = collect(q, &ev, 1, nullptr, 0, false);
+  ok = ok && n == 1 && ev.fflags == NOTE_EXIT && ev.data == (7 << 8) && !k.used;
+  printf("reaped watch reports only exit: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 // A retired close may outlive exec. Stop EV_ADD at the descriptor barrier,
 // reset the table, and check both an empty slot and a new queue in that slot.
 bool exec_watch(bool reuse) {
@@ -139,7 +238,8 @@ bool busy_delete(bool reuse, bool specific) {
 
 int main() {
   alarm(10);
-  bool ok = true;
+  bool ok = idroid::kevent::fork_knote_pages();
+  ok &= idroid::kevent::reaped_process();
   for (bool reuse : {false, true})
     for (bool specific : {false, true}) ok &= idroid::kevent::busy_delete(reuse, specific);
   for (bool reuse : {false, true}) ok &= idroid::kevent::exec_watch(reuse);

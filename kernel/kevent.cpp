@@ -133,7 +133,8 @@ uint64_t g_mach_generation;  // under g_lock
 std::atomic<uint64_t> g_mach_cookie[kMaxKnotes];  // also checked under the IPC lock
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
-// table is megabytes; a process has tens to hundreds of knotes.
+// table is megabytes; a process has tens to hundreds of knotes. Beyond this
+// limit even a set used bit may be inherited from the parent.
 int g_knote_end;
 int g_free_knote_hint;
 Kq g_kqs[kMaxKqs];
@@ -291,6 +292,7 @@ std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
+bool g_timer_live = false;  // Unlike the epoll fd, the timer survives in-place exec.
 bool g_threads_started = false;
 bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
@@ -396,7 +398,7 @@ void signal_kq(int kq) {
 
 void port_ready_locked(uint64_t cookie) {
   int i = static_cast<int>(cookie & 0xffff) - 1;
-  if (i < 0 || i >= kMaxKnotes) return;
+  if (i < 0 || i >= g_knote_end) return;
   Knote& k = g_knotes[i];
   if (!k.used || k.dying || k.kev.filter != EVFILT_MACHPORT ||
       g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) return;
@@ -576,6 +578,7 @@ void* epoll_main(void*) {
       uint32_t events = evs[i].events;
       if (evs[i].data.u64 >> 63) {
         int j = fd & 0xffff;
+        if (j >= g_knote_end) continue;
         Knote& k = g_knotes[j];
         if (k.edge_token != evs[i].data.u64) continue;
         if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
@@ -617,7 +620,7 @@ void* epoll_main(void*) {
 // A free knote slot, or -1. The caller attaches it via attach_knote().
 int free_knote() {
   for (int j = g_free_knote_hint; j < kMaxKnotes; ++j)
-    if (!g_knotes[j].used) {
+    if (j >= g_knote_end || !g_knotes[j].used) {
       if (j >= g_knote_end) g_knote_end = j + 1;
       g_free_knote_hint = j + 1;
       return j;
@@ -632,6 +635,7 @@ int free_knote() {
 
 void attach_knote(int i, int kq) {
   Knote& k = g_knotes[i];
+  k = {};
   k.used = true;
   k.kq = kq;
   uint16_t head = g_kqs[kq].knote_head;
@@ -701,9 +705,15 @@ bool wl_watchdog_locked() {
   return any_active;
 }
 
+// Under g_lock. A child can be published before the first kqueue.
+bool g_proc_requested = false;
+bool g_proc_started = false;
+bool start_proc_watcher();
+
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
+  uint64_t proc_retry_at = 0;
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
@@ -713,6 +723,13 @@ void* timer_main(void*) {
       KevHold h;
       uint64_t now = commpage::absolute_time();
       const uint64_t sec = ns_to_abs(1000000000ull);
+      // A child or a watch retained by a full worker batch needs a watcher
+      // even without another syscall. No periodic wake in an idle leaf.
+      if (g_proc_requested && !g_proc_started) {
+        if (!proc_retry_at) proc_retry_at = now + ns_to_abs(50000000ull);
+        if (now >= proc_retry_at && !start_proc_watcher()) proc_retry_at = now + sec;
+        if (!g_proc_started) next = proc_retry_at;
+      }
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
@@ -798,12 +815,13 @@ void proc_check(int i) {
   bool exited;
   int32_t status;
   uint32_t notes = 0;
-  if (!proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status)) {
+  if (proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status)) {
+    if (execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = execs; }
+    if (forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = forks; }
+  } else {
     exited = true;  // reaped meanwhile
     status = k.p_status;
   }
-  if (execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = execs; }
-  if (forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = forks; }
   if (exited && !(k.p_pending & NOTE_EXIT) && !(k.kev.flags & EV_EOF)) { notes |= NOTE_EXIT; k.p_status = status; }
   notes &= (k.kev.fflags | NOTE_EXIT);  // exit is always reported
   if (!notes) return;
@@ -812,21 +830,11 @@ void proc_check(int i) {
 }
 
 pthread_t g_proc_thread;
-// Process-private and sticky: a fork inherits the parent's value but gets a different
-// guest pid. Exec keeps the pid and may still have children to look after.
-std::atomic<int32_t> g_proc_watch_pid{0};
 
 void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
   if (!w) return nullptr;
-  // Until the first child or EVFILT_PROC there is nothing to scan on another
-  // process's exec, fork or exit. Pid 1 also checks memory pressure.
-  const int32_t pid = proc::self_pid();
-  if (pid > 1) {
-    int32_t seen;
-    while ((seen = g_proc_watch_pid.load(std::memory_order_acquire)) != pid)
-      futex_call(&g_proc_watch_pid, FUTEX_WAIT_PRIVATE, seen);
-  }
+  // Check current state before sleeping, including events during thread startup.
   while (true) {
     uint32_t seq = w->load();
     // Children that were killed: looked for whenever something happens to a process and,
@@ -842,13 +850,26 @@ void* proc_main(void*) {
   return nullptr;
 }
 
+// A kevent_id registration can arrive before start_threads().
+bool start_proc_watcher() {
+  if (g_proc_started) return true;
+  g_proc_started = create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr) == 0;
+  return g_proc_started;
+}
+
 void start_threads() {
-  if (g_threads_started) return;
+  if (!g_timer_live)
+    g_timer_live = create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr) == 0;
+  if (g_threads_started) {
+    if (g_proc_requested && !g_proc_started) start_proc_watcher();
+    return;
+  }
   g_threads_started = true;
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
-  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+  // Pid 1 also checks memory pressure. Leaf processes need no parked watcher.
+  if (proc::events_word() && proc::self_pid() <= 1) g_proc_requested = true;
+  if (g_proc_requested && !start_proc_watcher()) kick_timers();
 }
 
 void kick_timers() {
@@ -956,7 +977,7 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 }
 
 // Applies one change; returns 0 or a Darwin errno.
-int apply(int kq, const Kev& c) {
+int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
   if (kq == g_workq_kq) ++g_workq_revision;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
@@ -1012,7 +1033,6 @@ int apply(int kq, const Kev& c) {
     i = free_knote();
     if (i < 0) return d::ENOMEM_;
     Knote& k = g_knotes[i];
-    k = {};
     attach_knote(i, kq);
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
@@ -1069,7 +1089,17 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         k.p_status = status;
-        watch_processes();
+        if (!start_proc_watcher()) {
+          if (!retain_proc_on_failure) {
+            detach_knote(i);
+            return d::EAGAIN_;
+          }
+          // No room to report another error to this worker. Keep the
+          // original counters so a later start observes intervening events.
+          g_proc_requested = true;
+          if (!g_threads_started) start_threads();
+          else kick_timers();
+        }
         if (exited) {
           k.p_pending = NOTE_EXIT;
           activate(i);
@@ -1647,7 +1677,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
     }
     g_knotes[i].kev = c;
@@ -1674,7 +1703,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
       g_knotes[i].kev = c;
     }
@@ -1689,7 +1717,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
       g_knotes[i].kev = c;
     }
@@ -1734,7 +1761,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch);
+    int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch, nerr == 16);
     if (epoch != g_queue_epoch) {
       *data_left = data_size;
       return 0;
@@ -2067,6 +2094,9 @@ int fd_closed(int fd, bool replacing) {
 
 void reset_after_fork(bool forked) {
   if (forked) {
+    // In-place exec keeps the children and live host helpers.
+    g_timer_live = false;
+    g_proc_requested = g_proc_started = false;
     new (&g_fd_change) Lock();
     new (&g_lock) Lock();
     g_fd_inflight = nullptr;  // The parent's other threads did not survive.
@@ -2095,8 +2125,11 @@ void reset_after_fork(bool forked) {
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
     if (g_knotes[i].used) {
-      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
-      g_knotes[i] = {};
+      // A nested fork can snapshot a slot between free_knote and attach_knote.
+      // Never leave a closed descriptor there: its number may be reused.
+      const int edge = g_knotes[i].edge_fd;
+      if (edge >= 0) close(edge);
+      if (!forked || edge >= 0) g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
   }
@@ -2143,9 +2176,10 @@ void reset_after_fork(bool forked) {
 void wake_timers() { kick_timers(); }
 
 void watch_processes() {
-  const int32_t pid = proc::self_pid();
-  if (pid > 1 && g_proc_watch_pid.exchange(pid, std::memory_order_release) != pid)
-    futex_call(&g_proc_watch_pid, FUTEX_WAKE_PRIVATE, INT_MAX);
+  if (proc::self_pid() <= 1) return;
+  KevHold h;
+  g_proc_requested = true;
+  if ((g_threads_started || g_timer_live) && !start_proc_watcher()) kick_timers();
 }
 
 bool watch_network(int fd) {
@@ -2255,6 +2289,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
           store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
           ++out;
+        } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+          return trap::Sys::fail(err);
         } else if (!first_err) {
           first_err = err;
         }
@@ -2268,6 +2304,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   int kq;
   int out = 0;
+  bool watch_failed = false;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2295,12 +2332,17 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
+      } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+        // apply detached the watch. With no event slot, report the failure
+        // after releasing this call's active reference.
+        watch_failed = true;
+        break;
       } else if (err) {
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
-    done_now = closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
+    done_now = watch_failed || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
       --g_kqs[kq].active_refs;
       try_reclaim_closed_kq(kq);
@@ -2308,6 +2350,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   if (done_now) {
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
+    if (watch_failed) return trap::Sys::fail(d::EAGAIN_);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
 
@@ -2416,20 +2459,27 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   KevHold h;
   const auto epoch = g_queue_epoch;
   int kq = workq_kq();
+  Kev evs[16];
+  int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = apply(kq, ch);
+    int err = apply(kq, ch, nerr == 16);
     if (epoch != g_queue_epoch) {
       if (pending) *pending = false;
       *data_left = data_size;
       return 0;
     }
-    if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
+    if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC && nerr < 16) {
+      ch.flags |= EV_ERROR;
+      ch.data = err;
+      evs[nerr++] = ch;
+    } else if (err) {
+      ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
+    }
   }
   uint64_t top = data_buf + data_size;
-  Kev evs[16];
   bool drained;
-  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0, &drained);
+  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true, manager ? 1 : 0, &drained);
   if (pending) *pending = !drained && workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)
@@ -2445,7 +2495,7 @@ void workq_apply(uint64_t changes, int nchanges) {
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = apply(kq, ch);
+    int err = apply(kq, ch, /*retain_proc_on_failure=*/true);
     if (epoch != g_queue_epoch) return;
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }
