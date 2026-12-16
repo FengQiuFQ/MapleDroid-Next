@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 13:40:52 +0000
+Subject: [PATCH] Runtime: skip the idle long scan below the class bound
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Share::idle includes every idle long allocation of this class. Under the pool lock its sum can rule out an excess even before inspecting individual allocations. Keep the existing long-only sum and selection above the bound.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9166a9f686252e90207f68e706ee45ca3c7d8834..cc5463a5dab96dbbb5f0bceecbc13a94854b1f61 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2832,6 +2832,10 @@ impl State {
+     /// Where the idle long allocations of `class`, each longer than [`ALLOCATION_LEN`], hold more
+     /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
+     fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
++        // Idle long allocations are a subset of the class's idle bytes.
++        if self.shares[class.index()].idle <= IDLE_LONG_BYTES {
++            return None;
++        }
+         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
+             allocation.live == 0 && !allocation.retiring && !allocation.unit()
+         });
