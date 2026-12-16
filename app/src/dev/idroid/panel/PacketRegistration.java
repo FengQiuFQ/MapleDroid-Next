@@ -14,6 +14,7 @@ import android.telephony.TelephonyManager;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.Executor;
 
 /** Android 13+ phone. Only Android 14+ reports raw registration apart from the route.
  * The active data subscription is a local binding only, never part of the route record. */
@@ -77,7 +78,7 @@ final class PacketRegistration {
             if (bound == null || bound.getSubscriptionId() != id) return;
             watch = new Watch(id, bound);
             watch.manager.registerTelephonyCallback(TelephonyManager.INCLUDE_LOCATION_DATA_NONE,
-                    app.getMainExecutor(), watch);
+                    Runnable::run, watch);
         } catch (RuntimeException unavailable) {
             close();
         }
@@ -108,15 +109,22 @@ final class PacketRegistration {
     private final class Watch extends TelephonyCallback implements TelephonyCallback.ServiceStateListener {
         final int id;
         final TelephonyManager manager;
+        final Executor main = app.getMainExecutor();
 
         Watch(int id, TelephonyManager manager) {
             this.id = id;
             this.manager = manager;
         }
 
-        @SuppressWarnings("deprecation")  // API 33: route hint only.
         @Override public void onServiceStateChanged(ServiceState state) {
+            // Timestamp before the main queue. Keep state reads and binding
+            // checks on the main thread, with a timestamp per callback.
             long receivedAt = SystemClock.elapsedRealtime();
+            main.execute(() -> handleServiceState(state, receivedAt));
+        }
+
+        @SuppressWarnings("deprecation")  // API 33: route hint only.
+        private void handleServiceState(ServiceState state, long receivedAt) {
             synchronized (NetworkLink.class) {
                 if (watch != this) return;
                 int sample = 0, rat = 0;

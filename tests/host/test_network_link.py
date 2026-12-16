@@ -16,7 +16,13 @@ STUBS = {
         public ContentResolver getContentResolver() { return new ContentResolver(); }
         public java.io.File files;
         public java.io.File getFilesDir() { return files; }
-        public java.util.concurrent.Executor getMainExecutor() { return Runnable::run; }
+        public java.util.ArrayDeque<Runnable> pending;
+        public java.util.concurrent.Executor getMainExecutor() {
+            return task -> {
+                if (pending == null) task.run();
+                else pending.add(task);
+            };
+        }
         public android.net.wifi.WifiManager wifi = new android.net.wifi.WifiManager();
         public <T> T getSystemService(Class<T> type) {
             if (type == android.telephony.TelephonyManager.class)
@@ -57,6 +63,11 @@ STUBS = {
     "android.telephony.TelephonyManager": """
         public static final int INCLUDE_LOCATION_DATA_NONE = 0;
         public static TelephonyCallback.ServiceStateListener listener;
+        private static java.util.concurrent.Executor executor;
+        public static void dispatch(ServiceState state) {
+            TelephonyCallback.ServiceStateListener target = listener;
+            executor.execute(() -> target.onServiceStateChanged(state));
+        }
         public static boolean denied;
         public static boolean detached;
         public static final int NETWORK_TYPE_LTE = 13, NETWORK_TYPE_NR = 20;
@@ -77,6 +88,7 @@ STUBS = {
                     listener != null) throw new AssertionError("wrong binding or leaked listener");
             if (denied) throw new SecurityException();
             listener = (TelephonyCallback.ServiceStateListener) cb;
+            executor = ex;
         }
         public void unregisterTelephonyCallback(TelephonyCallback cb) {
             if (listener == cb) listener = null;
@@ -874,9 +886,33 @@ public class Replay {
                 retired.onServiceStateChanged(registered);
                 if (withdrawal != BatteryLink.last) throw new AssertionError("replayed old callback");
             }
+            // Include time waiting on the main looper. An old queued event
+            // must neither publish nor retire a replacement listener.
+            context.pending = new java.util.ArrayDeque<>();
+            for (int queued : new int[] {5000, 2500}) {
+                byte[] withdrawal = BatteryLink.last;
+                retired = listener;
+                TelephonyManager.dispatch(registered);
+                android.os.SystemClock.now += queued;
+                TelephonyManager.dispatch(registered);
+                TelephonyManager.bindingDelayMs = 5000 - queued;
+                context.pending.remove().run();
+                if (withdrawal != BatteryLink.last) throw new AssertionError("published queued callback");
+                Handler.checkLine();
+                if (listener == null || listener == retired) throw new AssertionError("queued rebind");
+                TelephonyCallback.ServiceStateListener replacement = listener;
+                context.pending.remove().run();
+                if (replacement != listener || withdrawal != BatteryLink.last)
+                    throw new AssertionError("old queue affected replacement");
+            }
+            TelephonyManager.dispatch(registered);
+            android.os.SystemClock.now += 4999;
+            context.pending.remove().run();
+            context.pending = null;
+            owner = line(2, 1);
             TelephonyManager.bindingDelayMs = 4999;
             listener.onServiceStateChanged(registered);
-            line(2, 1);
+            if (owner != line(2, 1)) throw new AssertionError("retired fresh callback");
             if (!Files.isSameFile(snapshot, v4)) throw new AssertionError("rewrote Wi-Fi");
             retired = listener;
             NetworkLink.panel(null);
