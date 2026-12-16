@@ -1997,6 +1997,18 @@ int registered_set(int t, int which, uint32_t name) {
   return 0;
 }
 
+// Count live objects, not just names: a send right may be in transit.
+bool audit_session_has_port(int32_t asid) {
+  IpcHold h;
+  for (uint32_t i = 1; i < g->port_hi; ++i) {
+    const Port& p = g->ports[i];
+    if (p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kAuditSession &&
+        static_cast<int32_t>(p.kobj_data) == asid)
+      return true;
+  }
+  return false;
+}
+
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
   uint32_t id = alloc_port(Kind::kKobj);

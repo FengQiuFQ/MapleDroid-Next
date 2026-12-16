@@ -2,9 +2,38 @@
 #include <assert.h>
 #include <bsm/audit.h>
 #include <errno.h>
+#include <mach/mach.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+// Private libbsm interfaces from bsm/audit.h.
+extern mach_port_name_t audit_session_self(void);
+extern au_asid_t audit_session_join(mach_port_name_t);
+
+static void retained(const auditinfo_addr_t* want) {
+  auditinfo_addr_t got = {.ai_asid = want->ai_asid};
+  assert(auditon(A_GETSINFO_ADDR, &got, sizeof got) == 0);
+  assert(got.ai_asid == want->ai_asid && got.ai_auid == want->ai_auid);
+  assert(got.ai_mask.am_success == want->ai_mask.am_success);
+  assert(got.ai_mask.am_failure == want->ai_mask.am_failure);
+  assert(memcmp(&got.ai_termid, &want->ai_termid, sizeof got.ai_termid) == 0);
+  assert(got.ai_flags == want->ai_flags);
+}
+
+static void churn(auditinfo_addr_t* current) {
+  // More assignments than the shared table has slots. Intermediate sessions
+  // have neither a process member nor a session port retaining them.
+  for (int i = 0; i < 256; ++i) {
+    auditinfo_addr_t next = *current;
+    next.ai_asid = AU_DEFAUDITSID;
+    assert(setaudit_addr(&next, sizeof next) == 0);
+    assert(next.ai_asid != current->ai_asid && next.ai_asid != AU_DEFAUDITSID);
+    assert(getaudit_addr(current, sizeof *current) == 0 && current->ai_asid == next.ai_asid);
+  }
+}
 
 int main(void) {
   auditinfo_addr_t initial, current;
@@ -49,5 +78,56 @@ int main(void) {
   auditinfo_addr_t after;
   assert(getaudit_addr(&after, sizeof after) == 0 && after.ai_asid == current.ai_asid);
   assert(munmap(ro, page) == 0);
+  int ready[2];
+  assert(pipe(ready) == 0);
+  auditinfo_addr_t member = current;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    close(ready[1]);
+    char c;
+    assert(read(ready[0], &c, 1) == 1);
+    auditinfo_addr_t got;
+    assert(getaudit_addr(&got, sizeof got) == 0 && got.ai_asid == member.ai_asid);
+    retained(&member);
+    _exit(0);
+  }
+  close(ready[0]);
+  churn(&current);
+  retained(&initial);
+  retained(&member);  // The blocked child is its only process member.
+  assert(write(ready[1], "x", 1) == 1);
+  close(ready[1]);
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  auditinfo_addr_t pinned = current;
+  mach_port_t pin = audit_session_self();
+  assert(MACH_PORT_VALID(pin));
+  churn(&current);
+  retained(&pinned);
+  assert(audit_session_join(pin) == pinned.ai_asid);
+  assert(mach_port_deallocate(mach_task_self(), pin) == KERN_SUCCESS);
+
+  // Move the only session right into a message, leaving no task-space name.
+  pin = audit_session_self();
+  mach_port_t bridge;
+  assert(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &bridge) == KERN_SUCCESS);
+  mach_msg_header_t msg = {
+      .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MOVE_SEND),
+      .msgh_size = sizeof msg, .msgh_remote_port = bridge, .msgh_local_port = pin};
+  assert(mach_msg(&msg, MACH_SEND_MSG, sizeof msg, 0, MACH_PORT_NULL,
+                  MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+  churn(&current);
+  retained(&pinned);
+  struct { mach_msg_header_t header; mach_msg_max_trailer_t trailer; } reply;
+  assert(mach_msg(&reply.header, MACH_RCV_MSG, 0, sizeof reply, bridge,
+                  MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+  pin = reply.header.msgh_remote_port;
+  assert(MACH_PORT_VALID(pin) && audit_session_join(pin) == pinned.ai_asid);
+  assert(mach_port_deallocate(mach_task_self(), pin) == KERN_SUCCESS);
+  assert(mach_port_destroy(mach_task_self(), bridge) == KERN_SUCCESS);
+  churn(&current);  // Last-right release must leave allocation usable.
+  retained(&initial);
   puts("done");
 }

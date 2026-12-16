@@ -299,7 +299,10 @@ int main() {
       uint64_t data = 0;
       check(name != 0 && ipc::kobject_of(name, &data) == kind && data == 123,
             "handle kobject created with expected kind and data");
+      check(ipc::audit_session_has_port(123) == (kind == mig::Kobj::kAuditSession),
+            "only a live session port pins its audit session");
       check(ipc::port_deallocate(name) == 0, "handle kobject first deallocate succeeds");
+      check(!ipc::audit_session_has_port(123), "last session right releases its pin");
       check(ipc::kobject_of(name) == mig::Kobj::kNone, "handle kobject invalid after deallocate");
       check(ipc::port_deallocate(name) != 0, "handle kobject name removed from namespace");
       check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
@@ -359,6 +362,67 @@ int main() {
     check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
               inuse_after == inuse_before,
           "teardown leaves caller namespace intact");
+  }
+
+  // A session's only send right can outlive every task-space name while queued.
+  // Reclaiming the audit table must count that object until receive/deallocate or
+  // destruction of the queue releases it.
+  {
+    const int orig = ipc::current_task();
+    uint32_t bridge = ipc::port_allocate(1);
+    auto move_session = [&](uint32_t name) {
+      uint8_t msg[24] = {};
+      uint32_t bits = 20 /*MAKE_SEND*/ | (17u /*MOVE_SEND*/ << 8);
+      uint32_t size = sizeof msg;
+      memcpy(msg, &bits, 4);
+      memcpy(msg + 4, &size, 4);
+      memcpy(msg + 8, &bridge, 4);
+      memcpy(msg + 12, &name, 4);
+      trap::Ctx ctx{};
+      ipc::MsgArgs args{};
+      args.options = 1;
+      args.bits = bits;
+      args.send_size = size;
+      args.remote = bridge;
+      args.local = name;
+      args.buf = reinterpret_cast<uint64_t>(msg);
+      return ipc::mach_msg(ctx, args) == ipc::MACH_MSG_SUCCESS;
+    };
+
+    uint32_t pin = ipc::kobject_port(mig::Kobj::kAuditSession, 789);
+    check(ipc::port_mod_refs(pin, 0 /*SEND*/, 1) == 0 && ipc::port_deallocate(pin) == 0 &&
+              ipc::audit_session_has_port(789),
+          "another send uref still pins the audit session");
+    check(move_session(pin) && ipc::kobject_of(pin) == mig::Kobj::kNone &&
+              ipc::audit_session_has_port(789),
+          "the only session right pins its session while queued without a name");
+    uint8_t received[64] = {};
+    uint32_t size = 0, name = 0;
+    check(ipc::receive_into(bridge, 2, reinterpret_cast<uint64_t>(received), sizeof received, &size) == 0,
+          "receive the queued session right");
+    memcpy(&name, received + 8, 4);
+    uint64_t asid = 0;
+    check(ipc::kobject_of(name, &asid) == mig::Kobj::kAuditSession && asid == 789 &&
+              ipc::audit_session_has_port(789),
+          "a received session right still pins the same session");
+    check(ipc::port_deallocate(name) == 0 && !ipc::audit_session_has_port(789),
+          "last received session right releases the pin");
+
+    pin = ipc::kobject_port(mig::Kobj::kAuditSession, 790);
+    check(move_session(pin) && ipc::audit_session_has_port(790), "queue a second session right");
+    check(ipc::port_destroy(orig, bridge) == 0 && !ipc::audit_session_has_port(790),
+          "destroying an undelivered message releases its session pin");
+
+    int peer = ipc::task_create_for_spawn(302, orig);
+    check(peer >= 0, "create task holding an audit session right");
+    if (peer >= 0) {
+      ipc::become_task(peer);
+      ipc::kobject_port(mig::Kobj::kAuditSession, 791);
+      ipc::become_task(orig);
+      check(ipc::audit_session_has_port(791), "another task's right pins its session");
+      ipc::task_destroy(peer, 302);
+      check(!ipc::audit_session_has_port(791), "task teardown releases its session pin");
+    }
   }
 
   // ipc::port_destroy (MIG 3205 mach_port_destroy): destroys all rights for a name.

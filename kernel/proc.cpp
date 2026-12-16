@@ -1084,10 +1084,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
       else if (type == 2) {                                             // PSPA_AU_SESSION
         uint64_t asid = 0;
-        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
-          shm::Hold h(g->lock);
+        shm::Hold h(g->lock);
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid)
           g->procs[pslot].asid = static_cast<int32_t>(asid);
-        }
       } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
@@ -1427,19 +1426,28 @@ uint32_t persona_of_pid(int32_t pid) {
 }
 
 int32_t asid() {
-  int32_t v = self().asid;
+  int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);
   return v ? v : 100000;
 }
 
 void set_asid(int32_t id) {
   shm::Hold h(g->lock);
-  self().asid = id ? id : 100000;
+  __atomic_store_n(&self().asid, id ? id : 100000, __ATOMIC_RELAXED);
 }
 
 int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+bool audit_session_in_use(int32_t asid) {
+  // Same process -> IPC order as spawn. A port handed to a child must
+  // never disappear between the port lookup and publication in the child.
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && p.asid == asid) return true;
+  return ipc::audit_session_has_port(asid);
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
