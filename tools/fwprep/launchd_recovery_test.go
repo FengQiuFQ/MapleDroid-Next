@@ -257,7 +257,7 @@ func checkIndependentMaintenance(t *testing.T, kind string) {
 }
 
 // Data can still be writable when registering the staged installer fails.
-// Only preferences may be repaired, not overlays or in-place cache state.
+// A missing subcache is not evidence of a target-code mismatch.
 func TestJobPreferencesAfterRegistrationWriteFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permissions")
@@ -334,6 +334,80 @@ func TestJobPreferencesAfterRegistrationWriteFailure(t *testing.T) {
 		names, _ := system["System"].(map[string]any)
 		if iface["DeviceName"] != "en0" || names["ComputerName"] != "Fixture" {
 			t.Error("independent preferences not repaired")
+		}
+	}
+}
+
+// A pending refresh used to validate these targets before registration.
+// A failed write must not publish either overlay or advance the cache stamp.
+func TestJobPendingOverlayAfterRegistrationWriteFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permissions")
+	}
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	live := filepath.Join(xpc, "launchd.plist")
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	for _, d := range []string{xpc, dir, filepath.Dir(stamp)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installer := installerJob()
+	installer["Label"] = "outdated"
+	if err := writePlist(live, map[string]any{"LaunchDaemons": map[string]any{installerJobKey: installer}}); err != nil {
+		t.Fatal(err)
+	}
+	write(live+".orig", []byte("bplist00"))
+	write(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdPruneVersion))
+	if err := os.Chmod(xpc, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(xpc, 0o755)
+
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(main, append(make([]byte, 0x58), id...))
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	sum := sha256.Sum256(b[0x1040:0x1044])
+	old := codePatches
+	defer func() { codePatches = old }()
+	codePatches = []codePatch{{cpuSubcache: ".17", addr: 0x10040, sum: hex.EncodeToString(sum[:]), words: []uint32{0x11110000}}}
+	b[0x1040]++
+	write(main+".17", b)
+	overlay := filepath.Join(dir, cpuFile)
+	write(overlay, []byte("uuid "+phoneCacheUUID+"\n10040 11110000\nend\n"))
+	for _, version := range []string{phoneCachePatchVersion, "old"} {
+		write(stamp, []byte(version))
+		pending := version != phoneCachePatchVersion
+		for range 2 {
+			err := jobCmd([]string{"-root", root})
+			if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "unmarshal launchd.plist.orig") ||
+				!strings.Contains(err.Error(), "write launchd.plist:") || strings.Contains(err.Error(), "unexpected CPU patch target") != pending {
+				t.Errorf("pending=%v: unexpected errors: %v", pending, err)
+			}
+			if _, err := os.Stat(overlay); (pending && !os.IsNotExist(err)) || (!pending && err != nil) {
+				t.Errorf("pending=%v: unexpected overlay state: %v", pending, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, cpuAppsFile)); !os.IsNotExist(err) {
+				t.Fatal("published app overlay after registration failed")
+			}
+			for path, want := range map[string][]byte{stamp: []byte(version), main + ".17": b} {
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("unexpected cache update: %s: %v", path, err)
+				}
+			}
 		}
 	}
 }

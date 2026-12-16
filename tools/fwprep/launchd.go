@@ -486,8 +486,8 @@ func previouslyPruned(root string) []string {
 // when the live jobs must be left alone. "data" still reports the failure.
 type launchdSourceError struct {
 	error
-	stagingDir      string // set only after reconciling a current dictionary
-	preferencesOnly bool   // registration failed after reading the current table
+	stagingDir         string // set only after reconciling a current dictionary
+	registrationFailed bool   // failed to write our jobs to the current table
 }
 
 func (e launchdSourceError) Unwrap() error { return e.error }
@@ -533,7 +533,7 @@ func pruneLaunchdCache(root string) error {
 			if jobErr := ensureOwnJobs(root); jobErr != nil {
 				joined := errors.Join(err, jobErr)
 				if _, failedWrite := jobErr.(ownJobWriteError); failedWrite && source == origPath {
-					return launchdSourceError{error: joined, preferencesOnly: true}
+					return launchdSourceError{error: joined, registrationFailed: true}
 				}
 				return joined
 			}
@@ -891,8 +891,13 @@ func jobCmd(args []string) error {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
 	}
-	if source.preferencesOnly {
-		return jobErr // Data is independent; a failed registration still blocks the overlay.
+	if source.registrationFailed {
+		// A pending refresh used to check CPU targets before registration.
+		// Keep that check, not the in-place patches or overlay publication.
+		if dir, _, _ := pendingCachePatches(*root); dir != "" {
+			return errors.Join(jobErr, updateCPUOverlay(dir, false))
+		}
+		return jobErr
 	}
 	if jobErr != nil || cacheErr != nil {
 		if jobErr == nil {
