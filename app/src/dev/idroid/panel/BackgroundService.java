@@ -178,8 +178,8 @@ public final class BackgroundService extends Service {
         void interrupt() {
             AudioLink.Interruption loss = new AudioLink.Interruption(new AudioLink.Burst(boot, false), audio);
             if (playback == this) {
-                interrupted = loss;
-                stop();
+                if (link.stop()) interrupted = loss;
+                release();
             } else if (link.finishReturn(focus, loss)) {
                 interrupted = loss;
             }
@@ -188,6 +188,10 @@ public final class BackgroundService extends Service {
         void stop() {
             if (playback != this) return;
             link.stop();
+            release();
+        }
+
+        void release() {
             if (focus != null) releaseFocus();
             detach();
         }

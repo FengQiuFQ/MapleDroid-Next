@@ -335,7 +335,7 @@ class Test {
         s.power.interactive=true;a.hide();stopped(interrupted);s.power.interactive=false;
         // Pause the old reader at a frame-aligned timeout until its
         // replacement has inherited the very same interrupted burst.
-        for(int i=0;i<2;i++){
+        for(int i=0;i<3;i++){
             HostSocket song=music(1);a.hide();confirm(song);
             s.audio.held.listener.accept(-2);stopped(song);
             HostSocket previous=music(1);check(AudioTrack.current.frames==0);
@@ -345,18 +345,20 @@ class Test {
                 check(previous.idleObserved.tryAcquire(3,TimeUnit.SECONDS));
                 s.power.interactive=true;a.hide();stopped(previous);s.power.interactive=false;
                 replacement=music(1);check(AudioTrack.current.frames==0);
-                if(i==1){
-                    replacement.write(-2,1);
+                if(i!=0){
+                    // The old idle can arrive after a new call, including
+                    // when the successor hasn't seen an idle of its own.
+                    if(i==1)replacement.write(-2,1);
                     s.audio.mode=AudioManager.MODE_IN_CALL;
                     replacement.write(3,1);check(AudioTrack.current.frames==0);
-                    s.audio.mode=AudioManager.MODE_NORMAL;
                 }
             } finally {
                 previous.publishIdle.release();
             }
             previous.idleReader.join(3000);check(!previous.idleReader.isAlive());
+            s.audio.mode=AudioManager.MODE_NORMAL;
             replacement.write(4,1);
-            if(i==1){
+            if(i!=0){
                 check(AudioTrack.current.frames==0);
                 replacement.write(-2,1);replacement.write(4,1);
             }
@@ -365,6 +367,30 @@ class Test {
             replacement.write(5,1);check(AudioTrack.current.lastSample==5);
             s.power.interactive=true;a.hide();stopped(replacement);s.power.interactive=false;
         }
+        // A returned track can have queued frames even though it no longer
+        // qualifies for a new handoff. Exercise both orders around reclaim.
+        for(int i=0;i<2;i++){
+            HostSocket draining=music(1);a.hide();confirm(draining);
+            AudioFocusRequest loss=s.audio.held;
+            AudioTrack.current.stall=true;
+            if(i==0)draining.write(-2,1);
+            Handler.queue.add(()->loss.listener.accept(-2));
+            a.enter();
+            if(i==1)draining.write(-2,1);
+            check(AudioTrack.current.frames>0 && AudioTrack.current.state==3);
+            event().run();event().run();
+            draining.write(3,1);
+            check(AudioTrack.current.frames==0 && AudioTrack.current.state==2);
+            AudioTrack.current.stall=false;
+            draining.write(-2,1);draining.write(4,1);
+            check(AudioTrack.current.lastSample==4 && AudioTrack.current.state==3);
+            s.power.interactive=true;a.hide();stopped(draining);s.power.interactive=false;
+        }
+        // Cleanup is posted, but has not reached the main thread yet.
+        HostSocket ended=music(1);a.hide();confirm(ended);
+        AudioFocusRequest lateLoss=s.audio.held;
+        ended.chunks.add(-2);Runnable cleanup=event();
+        lateLoss.listener.accept(-2);cleanup.run();stopped(ended);
         HostSocket returning=music(1);a.hide();confirm(returning);
         AudioFocusRequest revoked=s.audio.held;
         Handler.queue.add(()->revoked.listener.accept(-2));
@@ -445,7 +471,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss, pause/resume, queued focus loss, boot reconnect, lock/unlock, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {
@@ -460,9 +486,9 @@ class Test {
 def main():
     activity = (PANEL / "MainActivity.java").read_text(encoding="utf-8")
     begin = activity.index("final AudioLink startSound")
-    start = activity[begin:activity.index("syncMacDisplay();", begin)]
+    start = activity[begin:activity.index("sound = startSound;", begin) + len("sound = startSound;")]
     end = activity.index("if (sound != null)")
-    stop = activity[end:activity.index("link.stop();", end)]
+    stop = activity[end:activity.index("}", activity.index("sound = null;", end)) + 1]
     audio = (PANEL / "AudioLink.java").read_text(encoding="utf-8")
     audio = audio[audio.index("final class AudioLink"):].replace("android.os.", "").replace("android.content.", "")
     service = (PANEL / "BackgroundService.java").read_text(encoding="utf-8")

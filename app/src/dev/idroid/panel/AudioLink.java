@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
@@ -67,6 +68,8 @@ final class AudioLink {
     static final class Burst {
         final int boot;
         final CountDownLatch checked;
+        final AtomicInteger readers = new AtomicInteger();
+        Burst previous;
         volatile boolean complete;
 
         Burst(int boot, boolean checking) {
@@ -91,7 +94,9 @@ final class AudioLink {
 
         Burst forBoot(int boot) {
             Burst burst = pending;
-            return burst != null && !burst.complete && burst.boot == boot ? burst : null;
+            // A normal mode result clears only its own provisional check.
+            while (burst != null && burst.complete) burst = burst.previous;
+            return burst != null && burst.boot == boot ? burst : null;
         }
     }
 
@@ -134,7 +139,9 @@ final class AudioLink {
     synchronized boolean finishReturn(AudioFocusRequest focus, Interruption loss) {
         if (returning != focus || focus == null) return false;
         returning = null;
-        if (loss == null || !running || active == null || boot != Kernel.generation()) return false;
+        // The track can still be playing its tail after it stops qualifying
+        // for another handoff. endBurst() retires the request at actual stop.
+        if (loss == null || !running || boot != Kernel.generation()) return false;
         returnLoss = loss;
         active = null;
         return true;
@@ -212,11 +219,16 @@ final class AudioLink {
         thread.start();
     }
 
-    void stop() {
+    // Report whether this stop interrupted a live service burst. A queued
+    // loss can arrive between endBurst() and the main-thread cleanup.
+    boolean stop() {
         HostSocket s;
         Thread t;
+        boolean live;
         synchronized (this) {
+            live = running && onEnd != null && boot == Kernel.generation();
             running = false;
+            returning = null;
             onData = null;
             onEnd = null;
             s = socket;
@@ -227,6 +239,7 @@ final class AudioLink {
             try { s.close(); } catch (IOException ignored) { }
         }
         if (t != null) t.interrupt();
+        return live;
     }
 
     private void run() {
@@ -234,6 +247,7 @@ final class AudioLink {
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {
             AudioTrack track = null;
+            Burst observing = null;
             // A reclaimed foreground reader can reconnect after Kernel.boot
             // replaced the guest. Never relabel its existing socket.
             int connectingBoot = Kernel.generation();
@@ -292,6 +306,11 @@ final class AudioLink {
                 boolean firstChunk = true;
                 if (discard != null) s.setSoTimeout(IDLE_MS);
                 while (running) {
+                    if (observing != discard) {
+                        if (observing != null) observing.readers.decrementAndGet();
+                        observing = discard;
+                        if (observing != null) observing.readers.incrementAndGet();
+                    }
                     if (trackActive && carry == 0) {
                         int avail = in.available();
                         int head = track.getPlaybackHeadPosition();
@@ -327,18 +346,19 @@ final class AudioLink {
                         if (trackActive) {
                             track.pause();
                             track.flush();
+                            drainDeadline = 0;
                             trackActive = false;
+                            s.setSoTimeout(IDLE_MS);
                             latencyMs = 0;
                         }
                     }
-                    if (n > 0 && discard != null && carry == 0) {
-                        // Hold the first chunk briefly for an inherited mode
-                        // query. If it runs longer, recheck on subsequent reads.
-                        if (firstChunk) discard.checked.await(IDLE_MS, TimeUnit.MILLISECONDS);
-                        firstChunk = false;
-                        if (discard.complete) discard = null;
-                    }
-                    if (n > 0 && discard == null && interrupted != null) {
+                    // During reader overlap an old idle or mode result can
+                    // still arrive. Check for a distinct call on this input
+                    // before waiting. A settled discard needs no Binder poll.
+                    if (n > 0 && interrupted != null && (discard == null
+                            || discard.readers.get() > 1 || discard.checked.getCount() != 0
+                            || discard.complete)) {
+                        Burst previous = discard;
                         // Publish the new burst before getMode() can block. A
                         // replacement after stop() must inherit it even if the
                         // call ends while this reader is still in Binder.
@@ -348,14 +368,24 @@ final class AudioLink {
                             interrupted.pending = discard;
                         }
                         if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
+                            discard.previous = previous;
                             discard.finish();
-                            interrupted.pending = null;
-                            interrupted = null;
-                            discard = null;
+                            if (firstChunk && previous != null)
+                                previous.checked.await(IDLE_MS, TimeUnit.MILLISECONDS);
+                            if (carry == 0) {
+                                discard = interrupted.forBoot(boot);
+                                interrupted.pending = discard;
+                                if (discard == null) interrupted = null;
+                            } else {
+                                // Complete the discarded partial frame before
+                                // consulting the result on aligned input.
+                                discard = previous;
+                            }
                         } else {
                             discard.checked.countDown();
                             s.setSoTimeout(IDLE_MS);
                         }
+                        firstChunk = false;
                     }
                     if (discard != null) {
                         if (n < 0) break;
@@ -375,7 +405,7 @@ final class AudioLink {
                     // Drain on EOF too, before release discards the queued frames.
                     if (n <= 0) {
                         if (trackActive && running) {
-                            synchronized (this) { active = null; returning = null; }  // already draining
+                            synchronized (this) { active = null; }  // already draining
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -507,6 +537,7 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {
+                if (observing != null) observing.readers.decrementAndGet();
                 endBurst();
                 latencyMs = 0;
                 synchronized (this) {
