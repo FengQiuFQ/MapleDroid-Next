@@ -1068,7 +1068,16 @@ void load() {
   std::vector<uint8_t> buf;
   uint8_t tmp[65536];
   ssize_t r;
-  while ((r = read(fd, tmp, sizeof tmp)) > 0) buf.insert(buf.end(), tmp, tmp + r);
+  while ((r = read(fd, tmp, sizeof tmp)) > 0) {
+    // Avoid repeatedly copying a multi-chunk registry. Bound the size hint,
+    // not the input: short reads and changes to the file still follow read().
+    if (buf.empty() && r == sizeof tmp) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > r && st.st_size <= (4 << 20))
+        buf.reserve(st.st_size);
+    }
+    buf.insert(buf.end(), tmp, tmp + r);
+  }
   close(fd);
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse_registry(&root)) fatal("IOKit registry: bad file");
