@@ -47,3 +47,14 @@ A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
 Reuse-dominating-pixel-center-interpolations.patch
 Only-a-pipeline-that-reads-an-input-attachment-takes.patch
+runtime-skip-range-storage-for-exclusive-texture-blo.patch
+Runtime-reuse-the-vertex-lowering-for-a-bare-fragmen.patch
+runtime-keep-earlier-image-releases-ahead-of-later-w.patch
+Runtime-classify-texture-attachment-aliases-in-one-w.patch
+Link-patch-shared-shader-words-from-resolved-relocat.patch
+Runtime-reject-GPU-calibration-that-predates-command.patch
+Runtime-share-identical-pooled-image-views.patch
+Runtime-checkpoint-a-small-warm-pipeline-burst-at-id.patch
+runtime-reuse-the-render-pass-lookup-key-on-restart.patch
+runtime-size-pass-colour-storage-to-the-attached-slo.patch
+Runtime-keep-framebuffer-fetch-bookkeeping-off-the-h.patch

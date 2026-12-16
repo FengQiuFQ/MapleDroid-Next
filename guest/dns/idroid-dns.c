@@ -31,9 +31,22 @@ static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
 static void publish_service(void);
 
-int main(void) {
+enum { kRecheckSeconds = 10 };
+
+static void start_udp(void* unused) {
+  (void)unused;
   // en0's service names this daemon's server, so only once the server is there.
-  if (serve_queries()) publish_service();
+  if (serve_queries()) {
+    publish_service();
+    return;
+  }
+  // XPC keeps us alive after a transient bind failure. Retry the UDP side alone.
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, kRecheckSeconds * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), NULL, start_udp);
+}
+
+int main(void) {
+  start_udp(NULL);
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -245,7 +258,6 @@ extern int sc_error(void) __asm__("_SCError");
 extern const char* sc_error_string(int) __asm__("_SCErrorString");
 
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
-enum { kRecheckSeconds = 10 };
 
 enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
 struct RouteMessage {
