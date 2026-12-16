@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../../gpu/host/frame_hint.hpp"
+#include "../../kernel/gpu_link.h"
 
 static int failures;
 
@@ -33,6 +34,8 @@ struct Fake {
   int64_t rate = 16666666;                            // the preferred update rate (-1: no HAL)
   size_t refuse_above = static_cast<size_t>(-1);      // sessions over more threads are refused
   int creates = 0, sets = 0, closes = 0, scans = 0;
+  int64_t target_cost_ns = 0;
+  int notify_result = 0;
   std::vector<int64_t> targets, reports;
   struct WorkloadIncrease {
     bool cpu;
@@ -68,7 +71,11 @@ void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   g->made.emplace_back(tids, tids + size);
   return size > g->refuse_above ? nullptr : static_cast<void*>(g);
 }
-int seam_update_target(void*, int64_t target) { g->targets.push_back(target); return 0; }
+int seam_update_target(void*, int64_t target) {
+  g->targets.push_back(target);
+  g->now += g->target_cost_ns;
+  return 0;
+}
 int seam_report(void*, int64_t actual) { g->reports.push_back(actual); return 0; }
 void seam_close(void*) { ++g->closes; }
 int seam_set_threads(void*, const pid_t* tids, size_t size) {
@@ -79,7 +86,7 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
 int seam_max_threads(void*) { return g->cap; }
 int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
-  return 0;
+  return g->notify_result;
 }
 int64_t seam_preferred_rate(void*) { return g->rate; }
 
@@ -419,9 +426,122 @@ void test_workload_increase_on_idle_resume() {
   FrameHint legacy_hint(seam_say, seams, &legacy);
   legacy_hint.report(4000000, 8000000);
   legacy.now += 250000001;
+  legacy_hint.before_wait([] { return true; });
+  legacy_hint.before_wait([] { return true; });
   legacy_hint.report(3000000, 8000000);
+  check(logged("advance notification unavailable") == 1, "an unavailable early hint is noted once");
   check(legacy.reports == std::vector<int64_t>({4000000, 12000000}),
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
+}
+
+void test_early_resume() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  auto seams = test_seams();
+  seams.set_threads = nullptr;  // force a session replacement when the roster changes
+  FrameHint hint(seam_say, seams, &fake);
+  int checks = 0;
+  const auto visible = [&] { ++checks; return true; };
+  hint.before_wait(visible);
+  check(!fake.scans && !fake.creates, "a wait never starts a session");
+  hint.report(4000000, 8000000);
+  fake.now = 250000000;
+  hint.before_wait(visible);
+  check(!checks && fake.workload_increases.empty(), "no display probe through the idle threshold");
+  ++fake.now;
+  hint.before_wait([] { return false; });
+  check(fake.workload_increases.empty(), "no early hint for a hidden or busy output");
+  hint.before_wait(visible);
+  hint.before_wait(visible);
+  check(checks == 1 && fake.workload_increases.size() == 1 && fake.workload_increases[0].cpu &&
+            fake.workload_increases[0].gpu && fake.reports.size() == 1,
+        "multiple swap events send one advance hint and no synthetic report");
+  fake.now += 17000000;
+  hint.report(17000000, 8000000);
+  check(logged("advance at 250000001 ns result 0") == 1, "an accepted hint can be paired with a swap");
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 17000000,
+        "the drawn frame still reports its time without a second notification");
+
+  fake.now += 250000001;
+  fake.notify_result = -1;
+  hint.before_wait(visible);
+  hint.before_wait(visible);
+  check(fake.workload_increases.size() == 2, "no repeated early attempts on refusal");
+  hint.report(3000000, 8000000);
+  check(fake.workload_increases.size() == 3 && fake.reports.back() == 12000000,
+        "refusal leaves the original resume fallback intact");
+
+  fake.notify_result = 0;
+  fake.now += 250000001;
+  hint.before_wait(visible);
+  fake.now += 250000001;  // no picture from that wait
+  hint.before_wait(visible);
+  check(fake.workload_increases.size() == 5, "an abandoned swap cannot suppress a later burst");
+  fake.now += 250000001;
+  hint.report(4000000, 8000000);
+  check(fake.workload_increases.size() == 6, "stale advance hint does not suppress an ordinary resume");
+  fake.now = 2100000000;
+  fake.threads.push_back(103);
+  hint.before_wait(visible);
+  check(fake.scans == 1 && fake.workload_increases.size() == 7, "no thread scan on a wait");
+  hint.report(5000000, 8000000);
+  check(fake.closes == 1 && fake.creates == 2 && fake.workload_increases.size() == 8,
+        "a replacement session gets its own notification even if its address was reused");
+}
+
+// Only a validated combined swap opts into the shared display_wait entry's hint.
+// A failed wait has not presented or released anything; a timeout report is not a draw.
+void test_early_swap_retry_and_timeout() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.now = 1000000000;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(4000000, 8000000);
+  fake.now += 250000001;
+  int presents = 0, signals = 0;
+  const auto wait = [&](bool ready) {
+    hint.before_wait([] { return true; });
+    return ready;
+  };
+  const auto present = [&](uint64_t* copied) {
+    ++presents;
+    check(fake.workload_increases.size() == 1 && fake.reports.size() == 1,
+          "combined swap's wait hints before the present and its work report");
+    fake.now += 50000000;
+    hint.report(50000000, 8000000, false);
+    *copied = 0;
+    return true;
+  };
+  const auto signal = [&] { ++signals; return true; };
+  using namespace idroid::gpulink;
+  check(run_swap([&] { return wait(false); }, present, signal) == SwapResult::WaitFailed &&
+            !presents && !signals && fake.reports.size() == 1,
+        "a failed hinted wait neither presents nor releases nor invents a work report");
+  check(run_swap([&] { return wait(true); }, present, signal) == SwapResult::Held &&
+            presents == 1 && !signals && fake.reports.back() == 50000000,
+        "retry retains one notification and still reports the present timeout");
+  fake.now += 950000000;
+  hint.report(4000000, 8000000);
+  check(logged("1 presents timed out") == 1 && logged("longest 4.0") == 1 &&
+            logged("longest 50.0") == 0,
+        "early hint preserves the upstream distinction between draws and timeouts");
+}
+
+void test_early_expiry_during_maintenance() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(4000000, 8000000);
+  fake.now = 2100000000;
+  hint.before_wait([] { return true; });
+  fake.now += 240000000;
+  fake.target_cost_ns = 20000000;
+  hint.report(4000000, 10000000);  // changed target: accepted early hint expires in maintenance
+  check(fake.workload_increases.size() == 2,
+        "an early notification expiring during maintenance keeps the ordinary resume notification");
 }
 
 // Exercise the real /proc name reader. An ordinary host thread precedes the
@@ -494,6 +614,9 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
+  test_early_resume();
+  test_early_swap_retry_and_timeout();
+  test_early_expiry_during_maintenance();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
   if (failures) {

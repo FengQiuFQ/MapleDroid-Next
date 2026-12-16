@@ -299,6 +299,17 @@ command buffer completes, so it takes about a second of every second at any fram
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
 long: compare the two on a phone whose governor holds its CPUs slow.
 
+`--early-frame-hint` is an opt-in comparison with the normal session. After more than
+250 ms without a report it tries the same CPU/GPU workload notification before a
+validated combined swap's pending display event wait, after event import, instead
+of after the window draw. Standalone waits, rejected imports and already-ready events
+do not trigger it. It does not start a session or
+change the event waits. A recent successful notification suppresses only the duplicate
+on that session. `--no-frame-hint` takes precedence. Check the host log for
+`advance notification unavailable` or `advance at` (monotonic ns, result, call cost,
+time to the next report). A zero result means the call succeeded, not that the GPU
+sped up. Compare actual motion and check that the call itself does not stall the swap.
+
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
 times, GPU start and duration, then render encoders (`R`) and compute dispatches (`C`).

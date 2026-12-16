@@ -42,7 +42,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private PacketRegistration registration;
 
     // Only the phone home publishes the registration bit. A paused or retired
-    // writer may have no more callbacks after a failed withdrawal.
+    // writer may have no more callbacks after a failed withdrawal. A failed
+    // recovery can use the same timer, but must recheck the active line.
     private static NetworkLink pendingWithdrawal;
     private static final Handler handler = new Handler(Looper.getMainLooper());
     private static final Runnable RETRY = NetworkLink::retryWithdrawal;
@@ -173,7 +174,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 return;
             } catch (IOException e) {
                 if (tmp.delete() && withdrawing && attempt == 0) continue;
-                if (withdrawing) deferWithdrawal();
+                deferWithdrawal();
                 Log.w("iDroid", "Cannot refresh packet registration", e);
                 return;
             }
