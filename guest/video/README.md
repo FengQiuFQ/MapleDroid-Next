@@ -9,11 +9,13 @@ player update can change their behavior even if their signatures still match.
 
 ## Select one profile
 
-The **Bilibili playback adapter** GitHub Actions workflow builds a separate
-`bili-sample-arm64` artifact. The library and profiles are absent from the
-regular APK. Use the Next panel containing this change and the library and
-profile from the same run. The original installer for builds 686 and 721
-uses a different library and startup configuration.
+The **Bilibili playback adapter** GitHub Actions workflow produces a separate
+`bili-sample-arm64-<commit>` artifact. A manual **APK** run on
+`Maple-iDroid-Next` requests it for that APK's exact source commit. Check
+`SOURCE_SHA` against the APK run's full head SHA and verify the archive
+digest and `SHA256SUMS` before staging. PR builds use a test merge commit.
+The regular APK omits both the library and profiles. The original installer
+for builds 686 and 721 uses a different library and startup configuration.
 
 With the phone guest stopped, stage `idroid-bili-next.dylib` in the panel's
 private `files/root/usr/libexec/` directory. Place one profile in
@@ -39,8 +41,10 @@ override, the original adapter or its staging directory suppress this
 comparison. Safe boot skips it too. An existing independent loader remains
 under its owner's control.
 
-Before passing the two settings to a guest process, the kernel checks for
-the app executable and its exact `application-identifier`. It accepts
+After mapping the executable, the kernel requires its host device, inode
+and selected slice to match the held image used to read the declared
+`application-identifier`. A same-path update between opens, duplicate
+settings or a competing loader suppresses the override. It accepts
 `746845GC96.tv.danmaku.bilianime` (the [published association](https://app-site-association.cdn-apple.com/a/v1/b23.tv))
 and `IDROIDAPPS.tv.danmaku.bilianime` (Next's local IPA signer). A different
 signing prefix, a missing entitlement or an extension skips the comparison.
@@ -53,10 +57,6 @@ stopped. Changing the profile leaves the currently running process alone.
 
 ## Device acceptance
 
-Keep the same app build, clip, stream quality and decoder flags. Compare
-off, sample and off again. Record decoded frame changes separately from
-visible motion inline, in full screen and after a Picture in Picture round
-trip. Check pause, seek, audio sync and the first second after returning.
-Layer recreation may briefly flash black. Verify camera preview, recording
-and Photos playback separately. The upstream author's V2505A results cover
-the original adapter on 686 and 721. Next still needs its own device run.
+Use the [single-install acceptance sheet](ACCEPTANCE.md). The upstream
+author's V2505A results cover the original adapter on 686 and 721.
+Next still needs its own device run.

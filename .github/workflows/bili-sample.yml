@@ -3,17 +3,27 @@ name: Bilibili playback adapter
 
 on:
   workflow_dispatch:
+  # Pair each manually requested Next APK with the exact same revision,
+  # even if another PR lands before the adapter runner starts.
+  workflow_run:
+    workflows: [APK]
+    types: [requested]
+    branches: [Maple-iDroid-Next]
   pull_request:
     branches: [Maple-iDroid-Next]
     paths:
       - .github/workflows/bili-sample.yml
       - guest/video/bili-sample.c
       - kernel/bili_client.h
+      - kernel/loader.cpp
+      - kernel/loader.h
+      - kernel/codesign_parse.h
       - kernel/proc.cpp
       - tests/host/bili-client-test.cpp
       - scripts/build-bili-sample.sh
       - tests/host/bili-sample-test.*
       - app/src/dev/idroid/panel/BiliSample.java
+      - app/src/dev/idroid/panel/Kernel.java
       - tests/android/BiliSampleTest.java
 
 permissions:
@@ -21,12 +31,28 @@ permissions:
 
 jobs:
   adapter:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      - name: Identify the exact candidate
+        env:
+          APK_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "Source commit $SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$APK_RUN" ]]; then
+            echo "APK run $APK_RUN" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Check guest app identity before loading
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror tests/host/bili-client-test.cpp -o "$RUNNER_TEMP/bili-client"
@@ -44,11 +70,25 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -Werror -d build/host \
             app/src/dev/idroid/panel/BiliSample.java tests/android/BiliSampleTest.java
           java -cp build/host dev.idroid.panel.BiliSampleTest
+      - name: Verify profiles and publish checksums
+        working-directory: build/guest-video
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
+          digest=$(sha256sum idroid-bili-next.dylib | cut -d' ' -f1)
+          for mode in sample sample-software; do
+            printf '%s %s\n' "$mode" "$digest" | cmp - "$mode.profile"
+          done
+          sha256sum SOURCE_SHA idroid-bili-next.dylib sample.profile sample-software.profile | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
-          name: bili-sample-arm64
+          name: bili-sample-arm64-${{ env.SOURCE_SHA }}
           if-no-files-found: error
           path: |
             build/guest-video/idroid-bili-next.dylib
             build/guest-video/sample.profile
             build/guest-video/sample-software.profile
+            build/guest-video/SOURCE_SHA
+            build/guest-video/SHA256SUMS
