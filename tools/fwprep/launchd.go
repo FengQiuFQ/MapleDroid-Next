@@ -858,7 +858,7 @@ func ownJobs(root string, lds map[string]any) bool {
 	return changed
 }
 
-func jobCmd(args []string) error {
+func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
@@ -895,6 +895,9 @@ func jobCmd(args []string) error {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// The app still boots after unrelated job/cache failures. This independent iOS
+	// repair must run on those returns too, without interrupting the other jobs.
+	defer func() { result = errors.Join(result, quarantineBrokenPosters(*root)) }()
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written. A current stamp alone

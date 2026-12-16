@@ -56,6 +56,7 @@
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
+#include "ulock_waiters.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
 
@@ -1245,24 +1246,26 @@ Sys psynch_rw_unlock(const uint64_t* a) {
   return Sys::ok(bits);
 }
 
-// Waiters per unfair-lock address in this process. XNU returns how many waiters remain
-// after this one leaves: libplatform keeps the lock's "waiters" bit from it (its unlock
-// then wakes the next one), and pthread_dependency_wait_np accepts only 0.
-struct UlockWaiters {
-  uint64_t addr;
-  int32_t n;
-};
-constexpr int kUlockSlots = 512;
-UlockWaiters g_ulock_waiters[kUlockSlots];
+UlockWaiters g_ulock_waiters;
 std::atomic<int> g_ulock_waiters_lock{0};
+uint64_t g_ulock_generation = 0;
+
+void ulock_waiters_lock() {
+  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
+}
+void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
 
 }  // namespace
 
 void reset_sync(bool forked) {
   bsd_aio::reset();
   if (forked) memobj::reset_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  // Only the fork child can discard a vanished owner's lock. An old-image
+  // waiter returning from futex after exec must not consume a new waiter.
+  if (!forked) ulock_waiters_lock();
+  g_ulock_waiters.clear();
+  ++g_ulock_generation;
+  ulock_waiters_unlock();
   // Only the fork child is single-threaded. Leave pristine slots alone there:
   // even a store of the same value copies the parent's page. Check the whole
   // slot, since a fork can catch another thread partway through an update.
@@ -1300,35 +1303,18 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
-
-void ulock_waiter_enter(uint64_t addr) {
+uint64_t ulock_waiter_enter(uint64_t addr) {
   ulock_waiters_lock();
-  int free_slot = -1;
-  for (int i = 0; i < kUlockSlots; ++i) {
-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
-      ++g_ulock_waiters[i].n;
-      ulock_waiters_unlock();
-      return;
-    }
-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
-  }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
+  g_ulock_waiters.enter(addr);
+  uint64_t generation = g_ulock_generation;
   ulock_waiters_unlock();
+  return generation;
 }
 
 // Leaves and returns the waiters that remain.
-int ulock_waiter_leave(uint64_t addr) {
+int ulock_waiter_leave(uint64_t addr, uint64_t generation) {
   ulock_waiters_lock();
-  int left = 0;
-  for (auto& w : g_ulock_waiters)
-    if (w.n > 0 && w.addr == addr) {
-      left = --w.n;
-      break;
-    }
+  int left = g_ulock_waiters.leave(addr, generation == g_ulock_generation);
   ulock_waiters_unlock();
   return left;
 }
@@ -1351,11 +1337,11 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   // Unfair locks report the waiters that remain (process-private ones are counted here;
   // a shared one across processes reports one, which costs at most a needless wake).
   bool unfair = type == 2 || type == 4;
-  if (type == 2) ulock_waiter_enter(addr);
+  uint64_t generation = type == 2 ? ulock_waiter_enter(addr) : 0;
   long r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
                    static_cast<uint32_t>(value), tp, 0, 0);
   int err = r < 0 ? errno : 0;
-  uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr)) : 1;
+  uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr, generation)) : 1;
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
   if (err == EINTR) return ulock_result(op, d::EINTR_);
   if (err && err != EAGAIN) return ulock_result(op, d::err(err));
