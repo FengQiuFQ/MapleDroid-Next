@@ -3,10 +3,13 @@
 
 #include <fcntl.h>
 #include <linux/memfd.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -55,6 +58,26 @@ inline bool bili_image(int fd, const loader::Image& exe) {
   return allowed;
 }
 
+// A sibling can lower RLIMIT_FSIZE after the preflight. Block SIGXFSZ only
+// on this writer and leave any signal already pending for the caller alone.
+inline bool bili_write_snapshot(int fd, const std::vector<uint8_t>& bytes) {
+  sigset_t block, saved, pending;
+  sigemptyset(&block);
+  sigaddset(&block, SIGXFSZ);
+  if (pthread_sigmask(SIG_BLOCK, &block, &saved) != 0) return false;
+  bool ok = false;
+  if (sigpending(&pending) == 0 && sigismember(&pending, SIGXFSZ) == 0) {
+    ssize_t n = pwrite(fd, bytes.data(), bytes.size(), 0);
+    ok = n == static_cast<ssize_t>(bytes.size());
+    if (n < 0 && errno == EFBIG) {
+      // An ignored signal may never be queued. Never wait for it.
+      const timespec poll{};
+      while (sigtimedwait(&block, nullptr, &poll) < 0 && errno == EINTR) {}
+    }
+  }
+  return pthread_sigmask(SIG_SETMASK, &saved, nullptr) == 0 && ok;
+}
+
 // Read outside the guest root. Hash the private copy that will be sealed,
 // never the pathname that the panel checked on an earlier boot step.
 inline bool bili_snapshot(const char* root, std::string_view digest) {
@@ -83,8 +106,7 @@ inline bool bili_snapshot(const char* root, std::string_view digest) {
   fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-bili", MFD_CLOEXEC | MFD_ALLOW_SEALING));
   if (fd < 0) return false;
   constexpr int seals = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE;
-  if (pwrite(fd, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()) &&
-      fcntl(fd, F_ADD_SEALS, seals) == 0)
+  if (bili_write_snapshot(fd, bytes) && fcntl(fd, F_ADD_SEALS, seals) == 0)
     bili_fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   close(fd);
   if (bili_fd < 0) return false;

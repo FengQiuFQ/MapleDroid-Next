@@ -43,7 +43,7 @@ state and actual refresh. Do not change resolution, effects or decoder flags.
 | Inline | Observe moving test pattern for 10 s. Check motion independently of controls, clock and audio. |
 | Full screen | Enter and observe for 10 s. Check aspect, color and sustained motion. |
 | Inline return | Exit full screen. Time to moving picture. Observe the first second and another 10 s for a later freeze. |
-| PiP and return | Check motion in PiP and after restoring the player. Check again across the 950 ms deferred renderer check. |
+| PiP and return | Check motion in PiP and after restoring the player. Repeat with a rapid second transition within 950 ms and with the app inactive across that interval. Check for a stale layer switch or a missed refresh on return. |
 | Playback | Pause, resume, seek in the test clip. Check motion, sync cue and stability after each change. |
 | Camera and Photos | Use a test card in a controlled scene. Check preview, short test recording and playback of that test asset only. Do not export media or open personal items. |
 

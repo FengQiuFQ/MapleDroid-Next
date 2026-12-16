@@ -47,7 +47,10 @@ The kernel checks a fresh copy against the selected SHA-256 on each
 eligible launch. The player sees a sealed memory file under the library's
 install name for the lifetime of that image. Editing or replacing the
 staging file cannot change those bytes. A missing file, symlink, hash
-mismatch or unavailable seal leaves the original player settings intact.
+mismatch, insufficient file size limit or unavailable seal leaves the
+original player settings intact. The install-name redirect ends on exec.
+An already opened descriptor can still refer to the read-only copy of
+the public adapter. It gives no access to the host staging file.
 
 After mapping the executable, the kernel requires its host device, inode
 and selected slice to match the held image used to read the declared

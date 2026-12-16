@@ -73,6 +73,37 @@ void check(int held, const idroid::loader::Image& exe, bool allowed, const char*
   }
   panel::reset_bili_snapshot();
 }
+
+void check_file_limit(int fd, const idroid::loader::Image& exe) {
+  struct rlimit saved;
+  assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+  // Force the write-time failure deterministically, as if the limit changed
+  // immediately after the size preflight. Use a fresh, empty memfd.
+  const std::vector<uint8_t> bytes{'a', 'b', 'c'};
+  assert(saved.rlim_cur >= bytes.size());
+  int copy = static_cast<int>(syscall(SYS_memfd_create, "bili-limit", MFD_CLOEXEC));
+  assert(copy >= 0);
+  sigset_t set, original, current;
+  sigemptyset(&set);
+  sigaddset(&set, SIGXFSZ);
+  assert(pthread_sigmask(SIG_UNBLOCK, &set, &original) == 0);
+  auto small = saved;
+  small.rlim_cur = 0;
+  assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+  check(fd, exe, false);
+  assert(!panel::bili_write_snapshot(copy, bytes));
+  assert(pthread_sigmask(SIG_BLOCK, &set, &current) == 0 && !sigismember(&current, SIGXFSZ));
+  assert(sigpending(&current) == 0 && !sigismember(&current, SIGXFSZ));
+  assert(raise(SIGXFSZ) == 0);
+  assert(!panel::bili_write_snapshot(copy, bytes));
+  assert(sigpending(&current) == 0 && sigismember(&current, SIGXFSZ) == 1);
+  const timespec poll{};
+  assert(sigtimedwait(&set, nullptr, &poll) == SIGXFSZ);
+  assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+  assert(panel::bili_write_snapshot(copy, bytes));
+  assert(pthread_sigmask(SIG_SETMASK, &original, &current) == 0 && sigismember(&current, SIGXFSZ) == 1);
+  close(copy);
+}
 }  // namespace
 
 int main() {
@@ -101,13 +132,7 @@ int main() {
   auto exe = mapped(fd);
   check(fd, exe, true);
   check(fd, exe, true, program, true, soft);
-  struct rlimit saved;
-  assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
-  auto small = saved;
-  small.rlim_cur = 0;
-  assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
-  check(fd, exe, false);
-  assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+  check_file_limit(fd, exe);
   // With the same blob bytes, a non-entitlement slot must not qualify.
   uint32_t slot = __builtin_bswap32(4u);
   assert(pwrite(fd, &slot, sizeof slot, 48 + 20) == sizeof slot);
