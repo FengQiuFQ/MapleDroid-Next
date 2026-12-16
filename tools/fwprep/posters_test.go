@@ -44,7 +44,7 @@ func TestQuarantineBrokenPosters(t *testing.T) {
 	if _, err := os.Stat(broken); !os.IsNotExist(err) {
 		t.Errorf("broken configuration still in the store: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, brokenPostersDir, "BROKEN", posterRoleFile)); err != nil {
+	if _, err := os.Stat(filepath.Join(root, brokenPostersDir, "BROKEN", "configuration", posterRoleFile)); err != nil {
 		t.Errorf("broken configuration not kept aside: %v", err)
 	}
 	for _, dir := range kept {
@@ -85,7 +85,7 @@ func TestQuarantineKeepsEarlierBackupsAndGoesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"SAME", "SAME.2", "SAME.3"} {
-		if _, err := os.Stat(filepath.Join(root, brokenPostersDir, name, posterRoleFile)); err != nil {
+		if _, err := os.Stat(filepath.Join(root, brokenPostersDir, name, "configuration", posterRoleFile)); err != nil {
 			t.Errorf("backup %s missing: %v", name, err)
 		}
 	}

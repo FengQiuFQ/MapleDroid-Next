@@ -32,8 +32,13 @@ const (
 )
 
 func quarantineBrokenPosters(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
 	// Globbed inside the root, so that nothing in its own path is read as a pattern.
-	found, err := fs.Glob(os.DirFS(root), "private/var/mobile/Library/Application Support/"+
+	found, err := fs.Glob(r.FS(), "private/var/mobile/Library/Application Support/"+
 		"PRBPosterExtensionDataStore/*/Extensions/"+clockPosterID+"/configurations/*")
 	if err != nil {
 		return err
@@ -42,24 +47,44 @@ func quarantineBrokenPosters(root string) error {
 	// store, where PosterBoard would meet them at every boot: go on, and report all failures.
 	var failed []error
 	for _, rel := range found {
-		dir := filepath.Join(root, filepath.FromSlash(rel))
-		role, err := os.ReadFile(filepath.Join(dir, posterRoleFile))
+		dir := filepath.FromSlash(rel)
+		// An alias into another store is not an identified broken Clock configuration.
+		regularPath := true
+		for p := dir; p != "."; p = filepath.Dir(p) {
+			if info, err := r.Lstat(p); err != nil || !info.IsDir() {
+				regularPath = false
+				break
+			}
+		}
+		if !regularPath {
+			continue
+		}
+		if info, err := r.Lstat(filepath.Join(dir, posterRoleFile)); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		role, err := r.ReadFile(filepath.Join(dir, posterRoleFile))
 		if err != nil || strings.TrimSpace(string(role)) != ambientPosterRole {
 			continue
 		}
 		// Only a configuration that is there to be loaded: one with its versions.
-		if info, err := os.Stat(filepath.Join(dir, "versions")); err != nil || !info.IsDir() {
+		if info, err := r.Lstat(filepath.Join(dir, "versions")); err != nil || !info.IsDir() {
 			continue
 		}
-		id, err := os.ReadFile(filepath.Join(dir, posterDescIDFile))
-		if err == nil && len(id) > 0 {
-			continue
+		id, err := r.Lstat(filepath.Join(dir, posterDescIDFile))
+		if err == nil {
+			if !id.Mode().IsRegular() {
+				failed = append(failed, fmt.Errorf("%s: descriptor identifier is not a regular file", rel))
+				continue
+			}
+			if id.Size() > 0 {
+				continue
+			}
 		}
 		if err != nil && !os.IsNotExist(err) {
 			failed = append(failed, err)
 			continue
 		}
-		if err := moveAsideBrokenPoster(root, dir); err != nil {
+		if err := moveAsideBrokenPoster(r, dir); err != nil {
 			failed = append(failed, err)
 			continue
 		}
@@ -68,19 +93,42 @@ func quarantineBrokenPosters(root string) error {
 	return errors.Join(failed...)
 }
 
-// moveAsideBrokenPoster keeps the configuration under its UUID in brokenPostersDir, or under
-// UUID.2, UUID.3, ... when that name is taken (the same UUID in another store, or a
-// configuration restored and quarantined again): an earlier copy is never replaced.
-func moveAsideBrokenPoster(root, dir string) error {
-	base := filepath.Join(root, brokenPostersDir, filepath.Base(dir))
+// Reserve a backup container exclusively. Its origin.path and untouched configuration/
+// make recovery unambiguous even when two stores use the same UUID. Never replace a backup.
+func moveAsideBrokenPoster(root *os.Root, dir string) error {
+	if err := root.MkdirAll(brokenPostersDir, 0o700); err != nil {
+		return err
+	}
+	base := filepath.Join(brokenPostersDir, filepath.Base(dir))
 	dst := base
 	for n := 2; ; n++ {
-		if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		if err := root.Mkdir(dst, 0o700); err == nil {
 			break
-		} else if err != nil {
+		} else if !os.IsExist(err) {
 			return err
 		}
 		dst = fmt.Sprintf("%s.%d", base, n)
 	}
-	return moveReplace(dir, dst)
+	origin := filepath.Join(dst, "origin.path")
+	moved := false
+	defer func() {
+		if !moved {
+			// These are only our metadata and an empty reservation, never user contents.
+			root.Remove(origin)
+			root.Remove(dst)
+		}
+	}()
+	f, err := root.OpenFile(origin, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.WriteString(filepath.ToSlash(dir) + "\n")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	if err := root.Rename(dir, filepath.Join(dst, "configuration")); err != nil {
+		return err
+	}
+	moved = true
+	return nil
 }
