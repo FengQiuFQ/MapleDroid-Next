@@ -241,16 +241,6 @@ void set_comm(Proc& p, const char* full_path) {
   snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
 }
 
-// An exec of a running process (not a spawned child's first image): NOTE_EXEC.
-void note_exec() {
-  {
-    shm::Hold h(g->lock);
-    self().dyld = {};  // Never report the old image after NOTE_EXEC.
-    self().execs++;
-  }
-  shm::wake_all(&g->events);
-}
-
 Proc* by_pid(int32_t pid) {
   for (auto& p : allocated_procs())
     if (p.used && p.pid == pid) return &p;
@@ -431,7 +421,8 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-void exec_image(const char* path_in, const char* const* argv, const char* const* envp) {
+void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
+                bool replacing) {
   // Only the path may still point into the old guest image. Both guest
   // callers already snapshot argv and envp with copy_strings before exec.
   char path_buf[1024];
@@ -440,8 +431,19 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   while (argv && argv[argc]) ++argc;
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
-  set_comm(self(), path_buf);
+  {
+    // Publish the name and generation together. A pressure scan must never
+    // select the previous path with the replacement's NOTE_EXEC count.
+    shm::Hold h(g->lock);
+    Proc& p = self();
+    snprintf(p.path, sizeof p.path, "%s", path_buf);
+    set_comm(p, path_buf);
+    if (replacing) {
+      p.dyld = {};
+      ++p.execs;
+    }
+  }
+  if (replacing) shm::wake_all(&g->events);
   hold_image(path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
@@ -567,6 +569,13 @@ void on_exit(int status) {
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+int32_t record_memory_level(long total_kb, long avail_kb) {
+  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return -1;
+  const int32_t pct = static_cast<int32_t>(avail_kb * 100 / total_kb);
+  g->mem_level = pct;
+  return pct;
+}
 
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
@@ -706,12 +715,8 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return;
-  const long pct = avail_kb * 100 / total_kb;
-  if (pct >= 35) {
-    g->mem_level = static_cast<int32_t>(pct);
-    return;
-  }
+  const int32_t pct = record_memory_level(total_kb, avail_kb);
+  if (pct < 0 || pct >= 35) return;
 
   // ZRAM can leave MemAvailable high while many restartable extensions accumulate.
   // Count and select from the same snapshot, with no second pass under the table lock.
@@ -719,8 +724,8 @@ void shed_under_pressure() {
   const bool severe = pct < 6;
 
   struct Victim {
-    int32_t pid;
-    int32_t host;
+    Proc* slot;  // Fixed arena address, but its occupant may change.
+    PressureTarget target;
     int tier;
     char path[256];
   };
@@ -748,15 +753,14 @@ void shed_under_pressure() {
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
       else
         continue;
-      victims[n].pid = p.pid;
-      victims[n].host = p.host_pid;
+      victims[n].slot = &p;
+      victims[n].target = {p.pid, p.host_pid, p.start_abstime, p.execs};
       victims[n].tier = tier;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
   }
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, n);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
   if (!shed_tier0) return;
 
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
@@ -791,14 +795,24 @@ void shed_under_pressure() {
           free_slot = j;
       }
       if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      const PressureTarget& target = victims[i].target;
+      {
+        // Serialize the last identity check and signal with exec and slot reuse.
+        // Never charge an obsolete snapshot to this path's cooldown or budget.
+        shm::Hold h(g->lock);
+        const Proc& p = *victims[i].slot;
+        if (!p.used || p.exited || !target.matches(p.pid, p.host_pid, p.start_abstime, p.execs))
+          continue;
+        if (!low_mem && !is_early_shed_appex(p.path)) continue;
+        if (::kill(p.host_pid, SIGKILL) != 0) continue;
+      }
       ++killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+           target.pid, victims[i].path, target.host, g->mem_level.load(), avail_kb, total_kb);
     }
   }
 }
@@ -1235,9 +1249,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
-  if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp);
+  exec_image(gpath, argv, envp, setexec);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1337,9 +1350,8 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync(/*forked=*/false);
-  note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(path_copy, argv, envp);
+  exec_image(path_copy, argv, envp, /*replacing=*/true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose

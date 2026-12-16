@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 
 #include <sys/mman.h>
 
@@ -359,6 +360,25 @@ int main() {
       proc::should_shed_tier0(16000000, 1920000, 0, 0, 16) ||
       !proc::should_shed_tier0(16000000, 1919999, 0, 0, 0)) {
     printf("should_shed_tier0(incomplete counters / 12%% boundary): FAILED\n");
+    failures++;
+  }
+  // An early batch (including one entirely on cooldown) must not lower
+  // the guest's reported percentage or turn a normal level into a warning.
+  for (int pct : {25, 29, 34}) {
+    if (proc::record_memory_level(10000, pct * 100) != pct ||
+        !proc::should_shed_tier0(10000, pct * 100, 8000, 5000, 17) ||
+        proc::memorystatus_level() != pct || proc::record_memory_level(10000, -1) != -1 ||
+        proc::memorystatus_level() != pct) {
+      printf("early pressure changed the guest level at %d: FAILED\n", pct);
+      failures++;
+    }
+  }
+  // Same host pid after exec, or the same arena slot reused after exit.
+  const proc::PressureTarget target{23, 456, 1000, 7};
+  if (!target.matches(23, 456, 1000, 7) || target.matches(23, 456, 1000, 8) ||
+      target.matches(23, 456, 1001, 7) || target.matches(24, 456, 1000, 7) ||
+      target.matches(23, 457, 1000, 7)) {
+    printf("stale pressure target: FAILED\n");
     failures++;
   }
   // Paired swap-threshold boundary test (independent of the >32 count trigger):

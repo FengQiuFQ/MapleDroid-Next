@@ -31,7 +31,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // Replaces the guest image and enters dyld. The path is copied before reset.
 // argv, envp and their strings must be host storage (main's arguments or
 // copy_strings snapshots), valid until build_stack copies them into the new image.
-[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp,
+                             bool replacing = false);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
@@ -82,6 +83,19 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
+// Publish a valid sample independently of extension counts, swap usage or cooldowns.
+int32_t record_memory_level(long total_kb, long avail_kb);
+
+// A process may change its image while pid 1 checks the cooldown outside the table lock.
+struct PressureTarget {
+  int32_t pid, host;
+  uint64_t start;
+  uint32_t execs;
+
+  bool matches(int32_t guest_pid, int32_t host_pid, uint64_t started, uint32_t generation) const {
+    return pid == guest_pid && host == host_pid && start == started && execs == generation;
+  }
+};
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
