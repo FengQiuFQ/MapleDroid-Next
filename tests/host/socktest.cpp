@@ -425,7 +425,8 @@ static void necp_monitor() {
         store_rows.empty());
   check("NECP initial results drained", consume(first, false) && readable(first) &&
         consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
-  check("Store sees delivered offline paths", store_rows == "store-net 1 1 0\nstore-net 1 1 0\nstore-net 1 1 0\n");
+  check("Store sees delivered offline paths",
+        store_rows == "store-net 1 1 0 1\nstore-net 1 1 0 2\nstore-net 1 1 0 3\n");
   store_rows.clear();
   check("NECP offline en0 has no routed or DNS flags", details(first, 0, 0));
   check("NECP idle monitors wake on reconnect", publish_route(true) && readable(first) && readable(second));
@@ -433,7 +434,7 @@ static void necp_monitor() {
   check("NECP all clients get the new route", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   check("Store sees satisfied and global internet together",
-        store_rows == "store-net 1 1 3\nstore-net 1 1 3\nstore-net 1 1 3\n");
+        store_rows == "store-net 1 1 3 4\nstore-net 1 1 3 5\nstore-net 1 1 3 6\n");
   g_log_mask = 0;
   strcpy(g_exe_path, original.c_str());
   store_rows.clear();
@@ -601,16 +602,41 @@ static void pending_error() {
   g_log_mask = static_cast<uint32_t>(Log::kStoreNet);
   check("SO_ERROR zero length consumes", once(G(kData), 0));
   check("SO_ERROR short translated prefix", once(G(kData), 1) && once(G(kData), 2) && once(G(kData), 3));
-  const std::string short_row = "store-net 2 2 36\nstore-net 2 3 -2\nstore-net 2 3 0\n";
-  check("Music ignores incomplete errors", store_rows == short_row + short_row + short_row + short_row);
+  auto rows = [](int attempt, int code) {
+    return "store-net 2 2 36 " + std::to_string(attempt) + "\nstore-net 2 3 " +
+           std::to_string(code) + " " + std::to_string(2 * attempt - 1) + "\nstore-net 2 3 0 " +
+           std::to_string(2 * attempt) + "\n";
+  };
+  check("Music ignores incomplete errors", store_rows == rows(1, -2) + rows(2, -2) + rows(3, -2) + rows(4, -2));
   store_rows.clear();
   check("SO_ERROR full and oversized", once(G(kData), 4) && once(G(kData), 8));
-  const std::string full_row = "store-net 2 2 36\nstore-net 2 3 61\nstore-net 2 3 0\n";
-  check("Music sees each delivered refusal once", store_rows == full_row + full_row);
+  check("Music sees each delivered refusal once", store_rows == rows(5, 61) + rows(6, 61));
   store_rows.clear();
   check("SO_ERROR null value consumes", once(0, 4));
   check("SO_ERROR copyout fault consumes", once(1, 8, darwin::EFAULT_));
-  check("Music ignores undelivered errors", store_rows == short_row + short_row);
+  check("Music ignores undelivered errors", store_rows == rows(7, -2) + rows(8, -2));
+  store_rows.clear();
+  auto read_option = [&] {
+    *P<uint32_t>(kLen) = sizeof(int);
+    return !call(B_getsockopt, {uint64_t(server), 0xffff, 0x1007, G(kData), G(kLen)}).err;
+  };
+  std::string expected;
+  for (int i = 17; i <= 128; ++i) expected += "store-net 2 3 0 " + std::to_string(i) + "\n";
+  expected += "store-net 2 3 -3 129\nstore-net 2 2 36 9\n";
+  bool ok = true;
+  for (int i = 17; i <= 130; ++i) ok = read_option() && ok;
+  check("Music caps stages independently", ok && once(G(kData), 4) && store_rows == expected);
+  store_rows.clear();
+  for (auto how : {trap::NecpReset::Fork, trap::NecpReset::Spawn}) {
+    pid_t child = fork();
+    if (!child) {
+      trap::necp_reset(how);
+      _exit(read_option() && store_rows == "store-net 2 3 0 1\n" ? 0 : 1);
+    }
+    int status = 0;
+    check("Store child starts with fresh budget", child > 0 && waitpid(child, &status, 0) == child && status == 0);
+  }
+  check("Store parent budget stays exhausted", read_option() && store_rows.empty());
   g_log_mask = 0;
   strcpy(g_exe_path, original.c_str());
   store_rows.clear();

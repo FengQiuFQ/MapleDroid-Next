@@ -1383,16 +1383,16 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
-// No addresses, socket IDs, guest strings or payloads. Bound output even when a
-// client is retrying. The final marker invalidates attribution beyond the cap.
+// Independent limits so repeated path updates never hide a socket outcome.
+std::atomic<uint64_t> g_store_counts[4]{};
+
 void store_event(int stage, int code) {
   int role = store_net::role(g_exe_path);
   if (!role) return;
-  static std::atomic<uint64_t> count{0};
-  uint64_t i = count.fetch_add(1, std::memory_order_relaxed);
+  uint64_t i = g_store_counts[stage].fetch_add(1, std::memory_order_relaxed);
   if (i > 128) return;
   int saved = errno;
-  logf("store-net %d %d %d", role, i == 128 ? 0 : stage, i == 128 ? 0 : code);
+  logf("store-net %d %d %d %u", role, stage, i == 128 ? -3 : code, unsigned(i + 1));
   errno = saved;
 }
 
@@ -2514,6 +2514,9 @@ void necp_after_fork() { g_ctl_lock.unlock(); g_necp_lock.unlock(); }
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  // A child inherits the counters even if it inherited no NECP descriptors.
+  if (how != NecpReset::Exec)
+    for (auto& count : g_store_counts) count.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(g_ctl_lock);
     if (how == NecpReset::Exec || how == NecpReset::Fork) {

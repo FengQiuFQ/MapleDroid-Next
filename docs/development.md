@@ -110,9 +110,17 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 Check Today, Search and the Music catalog with normal settings first. For a
 separate diagnostic run use `--log store-net` alone. Keep only numeric
-`store-net APP STAGE RESULT` counts for each foreground window. APP is 1 for
-AppStore and 2 for Music. Output stops after 128 events plus a stage 0 marker
-per process. Discard truncated windows.
+`store-net APP STAGE RESULT ORDINAL` counts. APP is 1 for AppStore and 2 for
+Music. Each process starts a separate 1-based counter per stage. Each stage
+stops after 128 events plus a single -3 truncation marker at ordinal 129.
+
+Start capture before a fresh app process launches. Keep one continuous
+capture through the first tab switch and track ordinal coverage from launch.
+Use a new process for another run. Reject a stage for the rest of the run
+on reaching 128, even without the marker. Discard gaps, duplicates, process
+changes and ambiguous windows. The sink is best effort. A lost final write
+can go undetected, so silence always means unknown. Only report observed
+counts as lower bounds.
 
 | Stage | Result |
 | --- | --- |

@@ -58,6 +58,9 @@ int main() {
   expect(early, "", true);
   expect(early + "\n" + url, "2 -1002\n");
   expect(ams + "\n" + url, "1 +1002 2 -1002\n");
+  reject(ams + " UserInfo=", -2);
+  reject(ams + " UserInfo= \r\n\t", -2);
+  expect(ams + " UserInfo={}", "1 +1002\n");
   expect("Error Domain=ASDErrorDomain Code=+314 \"Failed to fetch\"", "4 +314\n");
   expect("Error Domain=NSCocoaErrorDomain Code=4099 \"Failed to fetch\"", "3 +4099\n");
   expect("Error Domain=AMSErrorDomain Code=314 UserInfo={\"Failed to fetch\"}", "");

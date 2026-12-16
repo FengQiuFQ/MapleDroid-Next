@@ -51,7 +51,8 @@ inline int group(std::string_view s, char (&row)[80], bool& cocoa) {
     if (s[i] == 'U' && s.substr(i).starts_with(user_info)) {
       info = true;
       size_t value = s.find_first_not_of(" \t\r\n", i + user_info.size());
-      if (value != s.npos && s[value] == '{') {
+      if (value == s.npos) return -2;
+      if (s[value] == '{') {
         depth = 1;
         i = value;
       }
