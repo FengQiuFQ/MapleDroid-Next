@@ -812,21 +812,14 @@ void proc_check(int i) {
 }
 
 pthread_t g_proc_thread;
-// Process-private and sticky: a fork inherits the parent's value but gets a different
-// guest pid. Exec keeps the pid and may still have children to look after.
-std::atomic<int32_t> g_proc_watch_pid{0};
+// Under g_lock. A child can be published before the first kqueue.
+bool g_proc_requested = false;
+bool g_proc_started = false;
 
 void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
   if (!w) return nullptr;
-  // Until the first child or EVFILT_PROC there is nothing to scan on another
-  // process's exec, fork or exit. Pid 1 also checks memory pressure.
-  const int32_t pid = proc::self_pid();
-  if (pid > 1) {
-    int32_t seen;
-    while ((seen = g_proc_watch_pid.load(std::memory_order_acquire)) != pid)
-      futex_call(&g_proc_watch_pid, FUTEX_WAIT_PRIVATE, seen);
-  }
+  // Check current state before sleeping, including events during thread startup.
   while (true) {
     uint32_t seq = w->load();
     // Children that were killed: looked for whenever something happens to a process and,
@@ -842,13 +835,24 @@ void* proc_main(void*) {
   return nullptr;
 }
 
+bool request_proc_watcher() {
+  g_proc_requested = true;
+  if (!g_threads_started || g_proc_started) return true;
+  g_proc_started = create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr) == 0;
+  return g_proc_started;
+}
+
 void start_threads() {
-  if (g_threads_started) return;
+  if (g_threads_started) {
+    if (g_proc_requested && !g_proc_started) request_proc_watcher();
+    return;
+  }
   g_threads_started = true;
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
-  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+  // Pid 1 also checks memory pressure. Leaf processes need no parked watcher.
+  if (g_proc_requested || (proc::events_word() && proc::self_pid() <= 1)) request_proc_watcher();
 }
 
 void kick_timers() {
@@ -1069,7 +1073,10 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         k.p_status = status;
-        watch_processes();
+        if (!request_proc_watcher()) {
+          detach_knote(i);
+          return d::EAGAIN_;
+        }
         if (exited) {
           k.p_pending = NOTE_EXIT;
           activate(i);
@@ -2067,6 +2074,8 @@ int fd_closed(int fd, bool replacing) {
 
 void reset_after_fork(bool forked) {
   if (forked) {
+    // In-place exec keeps both the children and the live host watcher.
+    g_proc_requested = g_proc_started = false;
     new (&g_fd_change) Lock();
     new (&g_lock) Lock();
     g_fd_inflight = nullptr;  // The parent's other threads did not survive.
@@ -2143,9 +2152,9 @@ void reset_after_fork(bool forked) {
 void wake_timers() { kick_timers(); }
 
 void watch_processes() {
-  const int32_t pid = proc::self_pid();
-  if (pid > 1 && g_proc_watch_pid.exchange(pid, std::memory_order_release) != pid)
-    futex_call(&g_proc_watch_pid, FUTEX_WAKE_PRIVATE, INT_MAX);
+  if (proc::self_pid() <= 1) return;
+  KevHold h;
+  request_proc_watcher();
 }
 
 bool watch_network(int fd) {

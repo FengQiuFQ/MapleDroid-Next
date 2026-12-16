@@ -6,9 +6,11 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,8 +31,16 @@ namespace idroid {
 
 ThreadHost* current_thread() { return nullptr; }
 
+static std::atomic<int> helpers{0};
+static bool fail_next_start;
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
-  return pthread_create(t, attr, main, arg);
+  if (fail_next_start) {
+    fail_next_start = false;
+    return EAGAIN;
+  }
+  int err = pthread_create(t, attr, main, arg);
+  if (!err) ++helpers;
+  return err;
 }
 
 namespace ipc {
@@ -44,7 +54,8 @@ void clear_ready_hook(uint32_t, uint64_t) {}
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
 static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
-int32_t self_pid() { return 100; }
+static int32_t pid = 100;
+int32_t self_pid() { return pid; }
 std::atomic<uint32_t>* events_word() { return &g_proc_events; }
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
   if (pid != 101) return false;
@@ -153,10 +164,28 @@ struct DarwinTimespec {
 
 int main() {
   using namespace idroid;
+  // Run cases requiring fresh process state before starting any threads.
+  for (int role : {1, 2, 3, 4}) {
+    pid_t child = fork();
+    if (!child) {
+      if (role == 1) proc::pid = 1;
+      else if (role != 4) kevent::watch_processes();  // Child published before kqueue creation.
+      if (helpers != 0) _exit(1);
+      if (role == 3) kevent::reset_after_fork();
+      if (kevent::kqueue_create().err) _exit(2);
+      if (role == 4) kevent::watch_processes();
+      _exit(helpers == (role == 3 ? 2 : 3) ? 0 : 3);
+    }
+    int status = 0;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+          role == 1 ? "pid 1 monitors pressure" : role == 2 ? "child before kqueue" :
+          role == 3 ? "fork clears demand" : "child after kqueue");
+  }
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();
   check(kq_res.err == 0 && kq_res.v0 > 0, "kqueue_create succeeds");
   const uint64_t kq = kq_res.v0;
+  check(helpers == 2, "a leaf starts only the epoll and timer threads");
 
   // Give helper threads time to settle into their initial waits.
   sleep_ms(150);
@@ -241,9 +270,18 @@ int main() {
   watch.fflags = 0x20000000;  // NOTE_EXEC
   uint64_t proc_args[8] = {kq, reinterpret_cast<uint64_t>(&watch), 1, reinterpret_cast<uint64_t>(&event), 1, 0,
                            reinterpret_cast<uint64_t>(&to), 0};
+  watch.ident = 102;  // Missing target.
+  auto missing = kevent::kevent(ctx, 369, proc_args);
+  check(!missing.err && missing.v0 == 1 && event.data == darwin::ESRCH_ && helpers == 2,
+        "an invalid target does not start a watcher");
+  watch.ident = 101;
+  fail_next_start = true;
+  auto failed = kevent::kevent(ctx, 369, proc_args);
+  check(!failed.err && failed.v0 == 1 && event.flags == 0x4000 && event.data == darwin::EAGAIN_,
+        "watcher startup failure is reported to the caller");
   auto added = kevent::kevent(ctx, 369, proc_args);
   check(!added.err && added.v0 == 1 && event.flags == 0x4000 && !event.data, "EVFILT_PROC registered");
-  // Send immediately: the watcher may still be switching from the local to the shared futex.
+  // Send immediately: the watcher may not have entered its first scan.
   ++proc::g_execs;
   shm::wake_all(&proc::g_proc_events);
   proc_args[1] = proc_args[2] = 0;
@@ -251,6 +289,8 @@ int main() {
   check(!note.err && note.v0 == 1 && event.ident == watch.ident && event.fflags == watch.fflags &&
             !(event.flags & 0x4000),
         "first EVFILT_PROC delivers NOTE_EXEC");
+  kevent::watch_processes();
+  check(helpers == 3, "a child and EVFILT_PROC use one watcher");
 
   return failures ? 1 : 0;
 }

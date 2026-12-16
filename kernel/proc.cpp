@@ -779,6 +779,17 @@ bool poll_children() {
   return running;
 }
 
+// The watcher takes the kevent lock, whose owner can be reading the process table.
+static void publish_child(int pslot, int32_t pid, pid_t host) {
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[pslot];
+    if (!p.used || p.pid != pid) return;
+    p.host_pid = host;
+  }
+  kevent::watch_processes();
+}
+
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
@@ -1012,14 +1023,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     return finish(trap::Sys::fail(d::err(e)));
   }
   if (host > 0) {
-    {
-      shm::Hold h(g->lock);
-      Proc& p = g->procs[pslot];
-      if (p.used && p.pid == pid) {
-        p.host_pid = host;
-        kevent::watch_processes();
-      }
-    }
+    publish_child(pslot, pid, host);
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
       if (pr.err) {
@@ -1202,12 +1206,7 @@ trap::Sys fork() {
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
-    shm::Hold h(g->lock);
-    Proc& p = g->procs[pslot];
-    if (p.used && p.pid == pid) {
-      p.host_pid = host;
-      kevent::watch_processes();
-    }
+    publish_child(pslot, pid, host);
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
