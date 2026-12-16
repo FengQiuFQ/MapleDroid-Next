@@ -85,6 +85,9 @@ int main() {
   assert(!identity("<!--" + entry + "-->"));
   assert(!identity("<key>nested</key><dict>" + entry + "</dict>"));
   assert(!identity(entry + entry));
+  const auto escaped = "<key>application&#45;identifier</key><string>other</string>";
+  assert(!identity(escaped + entry));
+  assert(!identity(entry + escaped));
   assert(!identity("<key>application-identifier</key><true/>"));
   char home[] = "/tmp/bili-panel-XXXXXX";
   assert(mkdtemp(home));
@@ -98,6 +101,21 @@ int main() {
   auto exe = mapped(fd);
   check(fd, exe, true);
   check(fd, exe, true, program, true, soft);
+  struct rlimit saved;
+  assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+  auto small = saved;
+  small.rlim_cur = 0;
+  assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+  check(fd, exe, false);
+  assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+  // With the same blob bytes, a non-entitlement slot must not qualify.
+  uint32_t slot = __builtin_bswap32(4u);
+  assert(pwrite(fd, &slot, sizeof slot, 48 + 20) == sizeof slot);
+  check(fd, mapped(fd), false);
+  slot = __builtin_bswap32(5u);
+  assert(pwrite(fd, &slot, sizeof slot, 48 + 20) == sizeof slot);
+  exe = mapped(fd);
+  check(fd, exe, true);
   check(fd, exe, false, program, true, "IDROID_BILI_VIDEO=unknown");
   check(fd, exe, false, program, false);
   check(fd, exe, false, "/usr/bin/bili-universal");

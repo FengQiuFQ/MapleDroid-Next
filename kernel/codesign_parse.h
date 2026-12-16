@@ -125,7 +125,7 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
 inline bool parse_macho_signature_at(int fd, ParsedSig* s, uint64_t base, uint64_t size,
                                      bool select_arch = false) {
   uint8_t h[32];
-  bool ok = false;
+  bool ok = false, seen_signature = false, seen_xml = false;
   if (size < sizeof h || pread(fd, h, sizeof h, static_cast<off_t>(base)) != sizeof h) return false;
   if (select_arch && be32(h) == 0xCAFEBABE) {  // fat: pick arm64
     uint32_t n = be32(h + 4);
@@ -152,6 +152,10 @@ inline bool parse_macho_signature_at(int fd, ParsedSig* s, uint64_t base, uint64
     for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
       uint32_t cmd = le32(cmds + off), csz = le32(cmds + off + 4);
       if (csz < 8 || csz > sz - off) break;
+      if (cmd == 0x1d && !select_arch) {
+        if (seen_signature || csz < 16) { ok = false; break; }
+        seen_signature = true;
+      }
       if (cmd == 0x1d && csz >= 16) {  // LC_CODE_SIGNATURE
         uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
         if (datasize >= 12 && datasize <= kMaxSigBytes && uint64_t(dataoff) + datasize <= size) {
@@ -176,13 +180,31 @@ inline bool parse_macho_signature_at(int fd, ParsedSig* s, uint64_t base, uint64
             }
             uint32_t count = be32(blob + 8);
             uint32_t max_count = (datasize - 12) / 8;
+            // Only the mapped-image reader requires a unique XML slot.
+            // Leave the generic signature reader's compatibility behavior alone.
+            if (!select_arch && (slen < 12 || slen > datasize || count > (slen - 12) / 8)) {
+              free(buffer);
+              free(cmds);
+              return false;
+            }
             if (count > max_count) count = max_count;
             bool best_sha256 = false;
             for (uint32_t k = 0; k < count; ++k) {
               uint32_t type = be32(blob + 12 + k * 8), boff = be32(blob + 16 + k * 8);
+              if (!select_arch && (boff < 12 + count * 8 || boff > slen || slen - boff < 8)) {
+                free(buffer);
+                free(cmds);
+                return false;
+              }
               if (boff > datasize || datasize - boff < 8) continue;
               const uint8_t* b = blob + boff;
               uint32_t magic = be32(b), blen = be32(b + 4);
+              if (!select_arch && (blen < 8 || blen > slen - boff ||
+                                   (type == 5) != (magic == 0xfade7171) || (type == 5 && seen_xml))) {
+                free(buffer);
+                free(cmds);
+                return false;
+              }
               if (blen < 8 || blen > datasize - boff) continue;
               if (magic == 0xfade0c02 && (type == 0 || (type >= 0x1000 && type < 0x1005))) {
                 uint8_t htype = blen > 37 ? b[37] : 0;
@@ -205,6 +227,7 @@ inline bool parse_macho_signature_at(int fd, ParsedSig* s, uint64_t base, uint64
                   best_sha256 = true;
                 }
               } else if (magic == 0xfade7171) {
+                seen_xml = true;
                 replace_blob(&s->ents, &s->ents_len, b, blen);
               } else if (magic == 0xfade7172) {
                 replace_blob(&s->der, &s->der_len, b, blen);

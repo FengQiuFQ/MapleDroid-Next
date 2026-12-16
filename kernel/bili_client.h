@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <linux/memfd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
@@ -22,12 +23,8 @@ namespace idroid::panel {
 // does not describe the application. Skip ambiguous duplicate declarations.
 inline bool bili_identity(const uint8_t* xml, size_t size) {
   constexpr auto key = "application-identifier";
-  std::string_view text(reinterpret_cast<const char*>(xml), size);
-  const size_t pos = text.find("<key>application-identifier</key>");
-  if (pos == text.npos || text.find("<key>application-identifier</key>", pos + 1) != text.npos)
-    return false;
   AdhocPlistVal* dict = nullptr;
-  if (!adhoc_plist_parse_xml(xml, size, &dict)) return false;
+  if (!adhoc_plist_parse_xml_checked(xml, size, &dict, true)) return false;
   const auto* value = adhoc_plist_dict_find(dict, key);
   bool allowed = value && value->kind == ADHOC_PLIST_STRING &&
                  (!strcmp(value->u.s, "746845GC96.tv.danmaku.bilianime") ||
@@ -80,6 +77,9 @@ inline bool bili_snapshot(const char* root, std::string_view digest) {
   for (size_t i = 0; i < sizeof hash; ++i)
     if (hex[hash[i] >> 4] != digest[2 * i] || hex[hash[i] & 15] != digest[2 * i + 1]) return false;
 
+  // Avoid SIGXFSZ if the launching process has lowered its file limit.
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_FSIZE, &limit) != 0 || bytes.size() > limit.rlim_cur) return false;
   fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-bili", MFD_CLOEXEC | MFD_ALLOW_SEALING));
   if (fd < 0) return false;
   constexpr int seals = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE;

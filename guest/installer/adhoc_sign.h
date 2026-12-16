@@ -501,6 +501,7 @@ static inline bool adhoc_plist_has_keychain(const struct AdhocPlistVal* dict) {
 struct AdhocXmlCursor {
   const char* p;
   size_t pos, len, nodes;
+  bool reject_duplicates;
 };
 
 static inline bool adhoc_xml_ws(char c) {
@@ -854,7 +855,8 @@ static inline struct AdhocPlistVal* adhoc_xml_parse_value(struct AdhocXmlCursor*
         adhoc_plist_free(dict);
         return NULL;
       }
-      if (!kstr) {
+      if (!kstr || (x->reject_duplicates && adhoc_plist_dict_find(dict, kstr))) {
+        free(kstr);
         adhoc_plist_free(dict);
         return NULL;
       }
@@ -871,11 +873,11 @@ static inline struct AdhocPlistVal* adhoc_xml_parse_value(struct AdhocXmlCursor*
   return NULL;
 }
 
-static inline bool adhoc_plist_parse_xml(const uint8_t* data, size_t len,
-                                         struct AdhocPlistVal** out_dict) {
+static inline bool adhoc_plist_parse_xml_checked(const uint8_t* data, size_t len,
+                                                struct AdhocPlistVal** out_dict, bool reject_duplicates) {
   *out_dict = NULL;
   if (!data || len == 0 || memchr(data, '\0', len) != NULL) return false;
-  struct AdhocXmlCursor x = {(const char*)data, 0, len, 0};
+  struct AdhocXmlCursor x = {(const char*)data, 0, len, 0, reject_duplicates};
   if (!adhoc_xml_skip_misc(&x)) return false;
   bool wrapped_plist = false;
   size_t saved = x.pos;
@@ -909,6 +911,11 @@ static inline bool adhoc_plist_parse_xml(const uint8_t* data, size_t len,
   }
   *out_dict = root;
   return true;
+}
+
+static inline bool adhoc_plist_parse_xml(const uint8_t* data, size_t len,
+                                         struct AdhocPlistVal** out_dict) {
+  return adhoc_plist_parse_xml_checked(data, len, out_dict, false);
 }
 
 static inline bool adhoc_der_read_tlv(const uint8_t* p, size_t end, size_t* pos, uint8_t* tag,
