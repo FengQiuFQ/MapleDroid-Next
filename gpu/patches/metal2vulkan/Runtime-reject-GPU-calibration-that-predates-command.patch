@@ -18,10 +18,10 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  4 files changed, 106 insertions(+), 15 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 384a5b3a4c0520d0cc949594a67f5834eb811982..b0942e863d2d2117959a3fe9a9a227dfc51bb1cd 100644
+index cfd58810a61e48c88768afafede1f6b3f0123793..219c514101d537fb4df5e6bf79d70364af82bd5f 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1262,7 +1262,8 @@ impl CommandBuffer {
+@@ -1292,7 +1292,8 @@ impl CommandBuffer {
      /// the device's last pairing of its clock with the host's, and never later than the
      /// completion the runtime observed. A device with clock calibration pairs by reading both
      /// clocks together (`vkGetCalibratedTimestampsKHR`, or the EXT's, as the device starts and
@@ -31,7 +31,7 @@ index 384a5b3a4c0520d0cc949594a67f5834eb811982..b0942e863d2d2117959a3fe9a9a227df
      /// by the completion: the latest end timestamp of the command buffers the runtime saw complete
      /// together, at the host time it saw them, taken at the first completion and again at a
      /// completion once 100 ms have passed. Where Metal reports the moment the GPU began, such a
-@@ -2677,11 +2678,14 @@ impl CbInner {
+@@ -2850,11 +2851,14 @@ impl CbInner {
  
      /// Its start and end timestamps, once its submission signalled having recorded both: none
      /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
@@ -50,10 +50,10 @@ index 384a5b3a4c0520d0cc949594a67f5834eb811982..b0942e863d2d2117959a3fe9a9a227df
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
-index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..cf4c03e12ab1f689a2142662a39eb28fc16795f7 100644
+index 26f3ec803d8e1b079556c3e39af9c2f187c89c0b..9d1a1e88e0aba0553dbc56650ca4ec628cb63044 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
 +++ b/crates/metal2vulkan-runtime/src/complete.rs
-@@ -879,7 +879,7 @@ impl Retiree {
+@@ -935,7 +935,7 @@ impl Retiree {
  
      /// A completed command buffer's two timestamps, where it recorded both: the read does not
      /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
@@ -62,7 +62,7 @@ index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..cf4c03e12ab1f689a2142662a39eb28f
          match &self.item {
              Item::Command {
                  cb,
-@@ -995,6 +995,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1051,6 +1051,7 @@ pub(crate) fn run(core: Arc<Core>) {
      // passed since the last; on one without, taken at its first completion and again at a
      // completion once the period has passed.
      let mut calibration = Calibration::read(&core);
@@ -70,7 +70,7 @@ index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..cf4c03e12ab1f689a2142662a39eb28f
      // The latest end timestamp of a command buffer retired, and the value of the last held
      // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
      let mut last_end: Option<u64> = None;
-@@ -1167,11 +1168,20 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1223,11 +1224,20 @@ pub(crate) fn run(core: Arc<Core>) {
              let read = times::host_time();
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              done.enter(format!("reading {} retirees' timestamps", retire.len()));
@@ -94,7 +94,7 @@ index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..cf4c03e12ab1f689a2142662a39eb28f
                  && calibration.is_none_or(|last| {
                      stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
                  })
-@@ -1181,6 +1191,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1237,6 +1247,7 @@ pub(crate) fn run(core: Arc<Core>) {
                          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                          done.enter("reading the GPU clock's calibration".to_owned());
                          let read = Calibration::read(&core);
@@ -102,7 +102,7 @@ index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..cf4c03e12ab1f689a2142662a39eb28f
                          calibrated = times::host_time();
                          read
                      }
-@@ -1188,6 +1199,18 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1244,6 +1255,18 @@ pub(crate) fn run(core: Arc<Core>) {
                  };
                  calibration = taken.or(calibration);
              }
@@ -119,8 +119,8 @@ index 0c7d248a7ec1c66b47b21fb58f64d8d4022df150..cf4c03e12ab1f689a2142662a39eb28f
 +                }
 +            }
              let round = Round::at(seen, read, stamped, calibrated);
+             let mut recycles = Vec::with_capacity(retire.len());
              for (retiree, stamps) in retire.into_iter().zip(stamps) {
-                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/tests/times.rs b/crates/metal2vulkan-runtime/src/tests/times.rs
 index 574ebfcc118027aae21f161939380115cd50e767..60847e5f966c4709d5394d12b9ef65b18ad004e3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/times.rs
@@ -171,7 +171,7 @@ index 574ebfcc118027aae21f161939380115cd50e767..60847e5f966c4709d5394d12b9ef65b1
  /// round's latest end timestamp at the host time the round was seen. A later round seen sooner
  /// after its end moves the pairing earlier, and a command buffer placed before the move keeps its
 diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
-index bfacfa18230022fce5616043d04afd81c024289c..65bcd035f15968cfd7ef9e2299055530684a60d0 100644
+index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..d2315670491c1ab79303b9df74509f2b4525890a 100644
 --- a/crates/metal2vulkan-runtime/src/times.rs
 +++ b/crates/metal2vulkan-runtime/src/times.rs
 @@ -15,7 +15,8 @@
