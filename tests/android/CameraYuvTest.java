@@ -102,6 +102,12 @@ public final class CameraYuvTest {
 
     public static void main(String[] args) {
         separateChroma();
+        // One full eight-byte luma group followed by every valid even tail.
+        for (int w = 8; w < 16; w += 2) {
+            CameraYuv converter = new CameraYuv(w, 6, 180);
+            check(converter, w, 6, 180, 0, 2, 1);
+            check(converter, w, 6, 180, 7, 2, -1);
+        }
         for (int rotation : new int[]{0, 90, 180, 270}) {
             for (int[] size : new int[][]{{2, 2}, {4, 4}, {18, 14}, {32, 32}, {34, 38}, {640, 480}}) {
                 int w = size[0], h = size[1];
