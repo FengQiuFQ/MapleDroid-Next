@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner whole pool fit
+on:
+  push:
+    branches: ['qa/meitner-whole-fit-6d7ab744']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6d7ab744a54d9ab88baea08ed67dd2d8a2ade6aa
+          persist-credentials: false
+      - name: Replay and verify the exact runtime tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6d7ab744a54d9ab88baea08ed67dd2d8a2ade6aa
+          IDROID_GPU_PATCH_REPOS=metal2vulkan scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse 'HEAD^{tree}')" = f2ed2b2df4ab36e7af30af288bbf9820d8ab5c3b
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = 42edf6d5b20ece8de392f387324ccd74a0e5ebf9
+          rustup toolchain install
+      - name: Exercise the unmodified candidate then instrument both actual pool lookups
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          test_runtime() { cargo test -p metal2vulkan-runtime --lib -- --exact "$@"; }
+          test_runtime \
+            memory::whole_takes_need_enough_idle_bytes_in_their_class \
+            places::whole_ranges_need_no_heap_slots \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '14 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact memory::texture_take_rechecks_before_a_foreground_make memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks > "$RUNNER_TEMP/race.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 texture return and reserve tests passed'
+          git diff --exit-code HEAD
+          file=crates/metal2vulkan-runtime/src/memory.rs
+          test "$(git rev-parse HEAD^:"$file")" = fb46b5cc99c3cba9dbce2aa176f894e9a47039e6
+          git show HEAD^:"$file" > "$RUNNER_TEMP/before.rs"
+          python3 - "$file" "$RUNNER_TEMP/before.rs" <<'PY'
+          import sys, pathlib
+          path, before = map(pathlib.Path, sys.argv[1:])
+          old = before.read_text()
+          new = path.read_text()
+          def method(s, name):
+              start = s.index('    fn '+name+'(\n')
+              return s[start:s.index('\n    }',start)+6]
+          needle = '.filter(|allocation| allocation.serves(len))'
+          assert old.count(needle)==new.count(needle)==1
+          new += '\n#[cfg(test)]\nimpl Pool {\n'+method(old,'land').replace('fn land(', 'fn prior_land(').replace('state.fit(', 'state.prior_fit(')+'\n}\n'
+          new += '#[cfg(test)]\nimpl State {\n'+method(old,'fit').replace('fn fit(', 'fn prior_fit(')+'\n}\n'
+          new = new.replace(needle,'.inspect(|_| { FIT_CHECKS.fetch_add(1, Ordering::Relaxed); })'+needle)
+          path.write_text(new)
+          PY
+          cat >> "$file" <<'RS'
+          static FIT_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+          #[test]
+          fn measured_whole_fit() {
+              const LONG: u64 = 24_248_320;
+              let class = MemoryClass::Private;
+              for len in [ALLOCATION_LEN, LONG] {
+                  for prior in [true, false] {
+                      let pool = Pool::new(None, Counters::new(), 1, 16);
+                      pool.stock_sized_for_test(class,64,len);
+                      let mut live: Vec<_> = (0..64).map(|_| pool.land_for_test(class,len).unwrap()).collect();
+                      if len == LONG { pool.stock_for_test(class,1); }
+                      pool.stock_sized_for_test(MemoryClass::Shared, 1, len);
+                      let (_, align) = pool.shape(len,u64::MAX).unwrap();
+                      let go = |between: &dyn Fn()| {
+                          let t = crate::host_time();
+                          if prior {
+                              pool.prior_land(class,len,align,Site::TextureBlock,t,between)
+                          } else {
+                              pool.land(class,len,align,Site::TextureBlock,t,between)
+                          }.unwrap()
+                      };
+                      let reset = || FIT_CHECKS.swap(0,Ordering::Relaxed);
+                      reset();
+                      for _ in 0..1000 { assert!(go(&||{}).is_err()); }
+                      let misses = reset();
+                      let n = if len == LONG {65} else {64};
+                      assert_eq!(misses, if prior {1000*n} else {0});
+                      let old_block = live.pop().unwrap();
+                      let next = go(&||pool.give_back(old_block)).ok().unwrap();
+                      let retry = reset();
+                      assert_eq!(retry, if prior {n+64} else {64});
+                      assert_eq!(next.allocation,old_block.allocation);
+                      assert_ne!(next.id,old_block.id);
+                      pool.give_back(next);
+                      let hit = go(&||panic!("missed return")).ok().unwrap();
+                      let hit_checks = reset();
+                      assert_eq!(hit_checks,64);
+                      assert_eq!(hit.allocation,old_block.allocation);
+                      pool.lock().find(class,hit.memory).unwrap().spilled = true;
+                      pool.give_back(hit);
+                      assert!(go(&||{}).is_err());
+                      assert_eq!(reset(),n);
+                      println!("bytes={len} prior={prior} miss1000={misses} returned={retry} hit={hit_checks} retired={n}");
+                      for block in live { pool.give_back(block); }
+                  }
+              }
+          }
+          RS
+          cargo test -p metal2vulkan-runtime --lib -- --exact memory::measured_whole_fit --nocapture | tee "$RUNNER_TEMP/scans.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/scans.txt"
