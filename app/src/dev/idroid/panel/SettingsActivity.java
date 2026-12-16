@@ -58,6 +58,7 @@ public final class SettingsActivity extends Activity {
     private boolean resumedOnce;
     private boolean micEnabled;
     private boolean restartingMac;
+    private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private String lastMacDisplayDesc = "";
     private TextView back, title;
     private LinearLayout body;
@@ -73,6 +74,9 @@ public final class SettingsActivity extends Activity {
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
                 if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+                // Rebuild only after the switch callback, including changes from the panel button.
+                if (padZoomShown != null && (key == null || PanelView.PAD_ZOOM.equals(key)))
+                    body.post(this::refreshPadZoomIfVisible);
             };
     private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
@@ -100,18 +104,27 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void refreshPadZoomIfVisible() {
+        if (padZoomShown != null && padZoomShown != panelPrefs.getBoolean(PanelView.PAD_ZOOM, true))
+            render();
+    }
+
     @Override protected void onStart() {
         super.onStart();
         BluetoothLink.checkPermission(this);
         diagnostics.resume();
-        if (Device.current(this) == Device.MAC) {
+        Device current = Device.current(this);
+        if (current == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
                 displayManager.registerDisplayListener(desktopDisplayListener, new Handler(Looper.getMainLooper()));
             }
+        }
+        if (current == Device.MAC || current == Device.PAD) {
             if (panelPrefs == null) panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
             panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefListener);
-            refreshMacTouchIfVisible();
+            if (current == Device.MAC) refreshMacTouchIfVisible();
+            else refreshPadZoomIfVisible();  // changes while stopped are not replayed
         }
     }
 
@@ -232,8 +245,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void render() {
+        if (isFinishing() || isDestroyed()) return;  // a preference change can outlive the page
         body.removeAllViews();
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
+        padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -391,7 +406,13 @@ public final class SettingsActivity extends Activity {
                 panelPrefs.getBoolean(WindowBrightness.AMBIENT, false),
                 (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply());
         if (current == Device.PAD) {
-            ui.switchRow(group(null), getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
+            LinearLayout input = group(null);
+            boolean on = panelPrefs.getBoolean(PanelView.PAD_ZOOM, true);
+            padZoomShown = on;
+            ui.switchRow(input, getString(R.string.settings_pad_zoom),
+                    getString(on ? R.string.settings_pad_zoom_on : R.string.settings_pad_zoom_off), on,
+                    (button, checked) -> panelPrefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply());
+            ui.switchRow(input, getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
                     panelPrefs.getBoolean(PenContact.KEY, false),
                     (button, checked) -> panelPrefs.edit().putBoolean(PenContact.KEY, checked).apply());
         }

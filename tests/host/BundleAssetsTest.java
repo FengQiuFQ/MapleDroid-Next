@@ -149,6 +149,155 @@ public final class BundleAssetsTest {
         check(Arrays.equals(data, Files.readAllBytes(bin)) && perms(bin.toFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
     }
 
+    private static void blockChecks(Path tmp) throws IOException {
+        // Empty and multi-read entries; a difference in only the last byte still needs replacement.
+        byte[] payload = new byte[65537];
+        new java.util.Random(75).nextBytes(payload);
+        File apk = tmp.resolve("blocks.apk").toFile();
+        File blocks = tmp.resolve("blocks").toFile();
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(apk))) {
+            ZipEntry empty = new ZipEntry("assets/test/empty");
+            empty.setMethod(ZipEntry.STORED);
+            empty.setSize(0);
+            empty.setCrc(0);
+            zos.putNextEntry(empty);
+            zos.closeEntry();
+            addEntry(zos, "assets/test/data", payload);
+        }
+        check(BundleAssets.install(tmp.toFile(), apk, "assets/test/", blocks, false) == 2);
+        check(Files.size(blocks.toPath().resolve("empty")) == 0);
+        Path data = blocks.toPath().resolve("data");
+        byte[] changed = Files.readAllBytes(data);
+        check(Arrays.equals(payload, changed));
+        changed[changed.length - 1] ^= 1;
+        Files.write(data, changed);
+        check(BundleAssets.install(tmp.toFile(), apk, "assets/test/", blocks, false) == 2);
+        check(Arrays.equals(payload, Files.readAllBytes(data)));
+    }
+
+    private static void stampChecks(Path tmp) throws IOException {
+        File apk = tmp.resolve("stable.apk").toFile();
+        File dir = tmp.resolve("stable").toFile();
+        File dest = tmp.resolve("graphics").toFile();
+        String prefix = "assets/graphics/";
+        byte[] text = "v1".getBytes(StandardCharsets.UTF_8);
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(apk))) {
+            addEntry(out, prefix + "Info", text);
+            addEntry(out, prefix + "MacOS/bin", MACHO_64);
+        }
+        Files.createDirectory(dir.toPath());
+        File info = new File(dest, "Info");
+        File bin = new File(dest, "MacOS/bin");
+        File stamp = BundleAssets.stampFile(dir, prefix, dest);
+        BundleAssets.ModeSetter set = BundleAssets::setPosixMode;
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set) == 2 && !stamp.exists());
+        check(BundleAssets.install(dir, apk, "assets/missing/", dest, false, set, "a") == 0);
+        check(!BundleAssets.stampFile(dir, "assets/missing/", dest).exists());
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2);
+        check(stamp.isFile());
+        byte[] original = Files.readAllBytes(apk.toPath());
+        long time = apk.lastModified();
+        Path lock = dir.toPath().resolve(".bundle-install.lock");
+        Files.delete(lock);
+        Files.createDirectory(lock);
+        // Hold the synthetic package identity fixed and make opening the ZIP fail.
+        // A hit still verifies the targets and repairs permissions without a writer lock.
+        Files.write(apk.toPath(), new byte[original.length]);
+        check(apk.setLastModified(time));
+        chmod(bin.getParentFile(), EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE));
+        chmod(bin, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2);
+        check(perms(bin.getParentFile()).contains(PosixFilePermission.OTHERS_EXECUTE));
+        check(perms(bin).contains(PosixFilePermission.OTHERS_EXECUTE));
+        check(!perms(info).contains(PosixFilePermission.OTHERS_EXECUTE));
+        try {
+            BundleAssets.install(dir, apk, prefix, dest, false, (f, m) -> {
+                if (f.equals(info)) throw new IOException("mode");
+            }, "a");
+            throw new AssertionError();
+        } catch (IOException expected) {
+            check("mode".equals(expected.getMessage()));
+        }
+        for (String id : new String[]{"b", null}) {
+            try {
+                BundleAssets.install(dir, apk, prefix, dest, false, set, id);
+                throw new AssertionError();
+            } catch (java.util.zip.ZipException expected) { /* changed or unavailable identity */ }
+        }
+        Files.write(apk.toPath(), original);
+        check(apk.setLastModified(time));
+        Files.delete(lock);
+        Path slot = Files.write(dir.toPath().resolve(".bundle-install.new"), text);
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2 && !Files.exists(slot));
+
+        // A guest can keep both size and mtime. Do not trust those for executables.
+        long modified = bin.lastModified();
+        byte[] stale = MACHO_64.clone();
+        stale[stale.length - 1] ^= 1;
+        Files.write(bin.toPath(), stale);
+        check(bin.setLastModified(modified));
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2);
+        check(Arrays.equals(MACHO_64, Files.readAllBytes(bin.toPath())));
+        byte[] valid = Files.readAllBytes(stamp.toPath());
+        Files.write(stamp.toPath(), Arrays.copyOf(valid, valid.length / 2));
+        Files.delete(info.toPath());
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2 && info.isFile());
+        check(Arrays.equals(valid, Files.readAllBytes(stamp.toPath())));
+        byte[] bad = valid.clone();
+        bad[bad.length - 2] ^= 1;
+        Files.write(stamp.toPath(), bad);
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2);
+        check(Arrays.equals(valid, Files.readAllBytes(stamp.toPath())));
+
+        // An escaping link must invalidate a hit and never yield a partial stamp.
+        Path outside = Files.write(tmp.resolve("outside"), text);
+        Files.delete(info.toPath());
+        Files.createSymbolicLink(info.toPath(), outside);
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 1 && !stamp.exists());
+        Files.delete(info.toPath());
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2 && info.isFile());
+
+        // Upgrade and rollback at the same path, size and mtime.
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(apk))) {
+            addEntry(out, prefix + "Info", "v2".getBytes(StandardCharsets.UTF_8));
+            addEntry(out, prefix + "MacOS/bin", MACHO_64);
+        }
+        check(apk.length() == original.length && apk.setLastModified(time));
+        // Fail after the first replacement. Never publish a partial upgrade;
+        // returning to the previous APK must also repair the modified first file.
+        try {
+            BundleAssets.install(dir, apk, prefix, dest, false, (f, m) -> {
+                if (f.equals(bin)) throw new IOException("interrupted");
+                set.chmod(f, m);
+            }, "b");
+            throw new AssertionError();
+        } catch (IOException expected) {
+            check("interrupted".equals(expected.getMessage()));
+        }
+        check(Arrays.equals(valid, Files.readAllBytes(stamp.toPath())));
+        check(Files.readAllBytes(info.toPath())[1] == '2');
+        byte[] upgraded = Files.readAllBytes(apk.toPath());
+        Files.write(apk.toPath(), original);
+        check(apk.setLastModified(time));
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "a") == 2);
+        check(Arrays.equals(text, Files.readAllBytes(info.toPath())));
+        Files.write(apk.toPath(), upgraded);
+        check(apk.setLastModified(time));
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "b") == 2);
+        check(Files.readAllBytes(info.toPath())[1] == '2');
+        Files.write(apk.toPath(), original);
+        check(apk.setLastModified(time));
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "c") == 2);
+        check(Arrays.equals(text, Files.readAllBytes(info.toPath())));
+        check(BundleAssets.install(dir, apk, prefix, dest, true, set, "c") == 2);
+        check(perms(info).contains(PosixFilePermission.OTHERS_EXECUTE));
+        Files.delete(stamp.toPath());
+        Files.createDirectory(stamp.toPath()); // stamp publication fails; installing must still succeed
+        check(BundleAssets.install(dir, apk, prefix, dest, false, set, "c") == 2);
+        check(!perms(info).contains(PosixFilePermission.OTHERS_EXECUTE));
+    }
+
     private static Set<PosixFilePermission> perms(File f) throws IOException {
         return Files.getPosixFilePermissions(f.toPath());
     }
@@ -233,7 +382,9 @@ public final class BundleAssetsTest {
 
             streamChecks();
             replaceChecks(tmp);
-            System.out.println("BundleAssetsTest passed: fresh, permissions, macOS, clip, traversal, short reads, atomic replacement");
+            blockChecks(tmp);
+            stampChecks(tmp);
+            System.out.println("BundleAssetsTest passed: fresh, permissions, macOS, clip, traversal, short reads, atomic replacement, stamps, rollback");
         } finally {
             deleteTree(tmp);
         }

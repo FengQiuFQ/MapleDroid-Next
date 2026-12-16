@@ -110,8 +110,12 @@ public final class AvcProtocolTest {
         int w = stream.width, h = stream.height, pitch = 2 * w + 28;
         int luma = w * h, start = 8, uv = start + pitch * h;
         ByteBuffer source = ByteBuffer.allocate(uv + (h / 2 - 1) * pitch + 2 * w).order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < luma * 3 / 2; i++)
-            source.putShort(start + (i / w) * pitch + (i % w) * 2, (short) (i << 6));
+        // Sweep every 10-bit value in Y, Cb and Cr. The low six bits must
+        // survive a limited-range copy but never affect a full-range lookup.
+        for (int i = 0; i < luma * 3 / 2; i++) {
+            int level = i < luma ? i : (i - luma) / 2;
+            source.putShort(start + (i / w) * pitch + (i % w) * 2, (short) ((level << 6) | (i & 63)));
+        }
         ByteBuffer y = source.duplicate(), u = source.duplicate(), v = source.duplicate();
         y.position(start);
         u.position(uv);
@@ -124,9 +128,10 @@ public final class AvcProtocolTest {
         for (boolean fullRange : new boolean[]{false, true}) {
             stream.toVideoRange(pixels, fullRange);
             for (int i = 0; i < pixels.length / 2; i++) {
-                int level = i & 1023;
+                int level = (i < luma ? i : (i - luma) / 2) & 1023;
                 if (fullRange) level = 64 + (int) Math.round(level * (i < luma ? 876 : 896) / 1023.0);
-                if (packed.getShort(2 * i) != (short) (level << 6)) throw new AssertionError("x420 sample " + i);
+                int expected = (level << 6) | (fullRange ? 0 : i & 63);
+                if (packed.getShort(2 * i) != (short) expected) throw new AssertionError("x420 sample " + i);
             }
         }
     }
