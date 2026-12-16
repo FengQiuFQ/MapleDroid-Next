@@ -2328,10 +2328,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           proc::Cred cr{};
           if (!proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
           if (args[2]) {
-            int32_t asid = proc::asid_of_pid(pid);
-            int32_t tok[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid),
+            auto audit = trap::audit_identity_of_pid(pid);
+            int32_t tok[8] = {audit.auid, static_cast<int32_t>(cr.euid),
                               static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                              static_cast<int32_t>(cr.rgid), pid, asid, 1};
+                              static_cast<int32_t>(cr.rgid), pid, audit.asid, 1};
             if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
           }
           if (args[3] && args[4]) {

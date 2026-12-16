@@ -304,6 +304,12 @@ int32_t audit_auid_of(int32_t asid) {
   return s ? s->auid : -1;
 }
 
+AuditIdentity audit_identity_of_pid(int32_t pid) {
+  shm::Hold change(audit_table()->changes);
+  int32_t asid = proc::asid_of_pid(pid);
+  return {asid, audit_auid_of(asid)};
+}
+
 // launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a
 // restart by it when ikernel.reboot is missing.
 constexpr int kRebootHaltStatus = 'H', kRebootRestartStatus = 'R';
@@ -423,8 +429,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (!a[1] || len < 44) { *out = Sys::fail(d::EINVAL_); return true; }
         int32_t pid = 0;
         memcpy(&pid, gp<uint8_t>(a[1]), 4);
-        int32_t id = proc::asid_of_pid(pid);
         auto* t = audit_table();
+        shm::Hold change(t->changes);
+        int32_t id = proc::asid_of_pid(pid);
         shm::Hold h(t->lock);
         auto* s = audit_find_locked(t, id);
         if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -672,7 +679,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_getauid: {
-      int32_t auid = audit_auid_of(proc::asid());
+      int32_t auid = audit_identity_of_pid(proc::self_pid()).auid;
       if (!a[0] || !copy_out(a[0], &auid, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok(0);
       return true;

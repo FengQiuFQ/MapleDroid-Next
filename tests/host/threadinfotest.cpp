@@ -158,7 +158,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
-int32_t audit_auid_of(int32_t) { return -1; }
+AuditIdentity audit_identity_of_pid(int32_t pid) { return {proc::asid_of_pid(pid), -1}; }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
 }  // namespace trap
 

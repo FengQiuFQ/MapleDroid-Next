@@ -3,6 +3,8 @@
 #include <bsm/audit.h>
 #include <errno.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -33,6 +35,42 @@ static void churn(auditinfo_addr_t* current) {
     assert(next.ai_asid != current->ai_asid && next.ai_asid != AU_DEFAUDITSID);
     assert(getaudit_addr(current, sizeof *current) == 0 && current->ai_asid == next.ai_asid);
   }
+}
+
+static int reading, stop_reading;
+
+static void* read_identity(void* unused) {
+  (void)unused;
+  do {
+    auditpinfo_addr_t info = {.ap_pid = getpid()};
+    assert(auditon(A_GETPINFO_ADDR, &info, sizeof info) == 0);
+    assert(info.ap_auid == (au_id_t)info.ap_asid);
+    au_id_t auid;
+    assert(getauid(&auid) == 0 && auid >= 200000 && auid <= 200512);
+    audit_token_t token;
+    mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+    assert(task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&token, &count) == KERN_SUCCESS);
+    assert(count == TASK_AUDIT_TOKEN_COUNT && token.val[0] == token.val[6]);
+    __atomic_store_n(&reading, 1, __ATOMIC_RELEASE);
+  } while (!__atomic_load_n(&stop_reading, __ATOMIC_ACQUIRE));
+  return NULL;
+}
+
+static void concurrent_readers(auditinfo_addr_t* current) {
+  // Encode the session's identity in its metadata so a mixed lookup is visible.
+  current->ai_asid = 200000;
+  current->ai_auid = current->ai_asid;
+  assert(setaudit_addr(current, sizeof *current) == 0);
+  pthread_t reader;
+  assert(pthread_create(&reader, NULL, read_identity, NULL) == 0);
+  while (!__atomic_load_n(&reading, __ATOMIC_ACQUIRE)) sched_yield();
+  for (int i = 1; i <= 512; ++i) {
+    current->ai_asid = 200000 + i;
+    current->ai_auid = current->ai_asid;
+    assert(setaudit_addr(current, sizeof *current) == 0);
+  }
+  __atomic_store_n(&stop_reading, 1, __ATOMIC_RELEASE);
+  assert(pthread_join(reader, NULL) == 0);
 }
 
 int main(void) {
@@ -78,9 +116,12 @@ int main(void) {
   auditinfo_addr_t after;
   assert(getaudit_addr(&after, sizeof after) == 0 && after.ai_asid == current.ai_asid);
   assert(munmap(ro, page) == 0);
+  // Make the child's session the first reclaimable slot. Otherwise earlier
+  // unreferenced slots can alternate forever without testing the child's pin.
+  assert(setaudit_addr(&first, sizeof first) == 0);
   int ready[2];
   assert(pipe(ready) == 0);
-  auditinfo_addr_t member = current;
+  auditinfo_addr_t member = first;
   pid_t child = fork();
   assert(child >= 0);
   if (child == 0) {
@@ -129,5 +170,6 @@ int main(void) {
   assert(mach_port_destroy(mach_task_self(), bridge) == KERN_SUCCESS);
   churn(&current);  // Last-right release must leave allocation usable.
   retained(&initial);
+  concurrent_readers(&current);
   puts("done");
 }
