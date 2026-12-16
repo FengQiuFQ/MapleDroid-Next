@@ -3,9 +3,21 @@
 #pragma once
 
 #include <cstdio>
+#include <cstddef>
 #include <string_view>
 
 namespace store_fetch {
+
+// Connection observations use Darwin errno values, independent of NSError.
+// Only count the pending error when the guest got the entire SO_ERROR value.
+// Reading the host option consumes it even for an empty or failed copyout.
+inline bool connection_error(int code) {
+  return (code >= 49 && code <= 54) || code == 60 || code == 61 || code == 64 || code == 65;
+}
+
+inline bool delivered_error(int code, size_t capacity, int copy_error) {
+  return !copy_error && capacity >= sizeof(int) && connection_error(code);
+}
 
 inline unsigned domain(std::string_view name) {
   if (name == "AMSErrorDomain") return 1;
@@ -21,7 +33,8 @@ inline bool allowed(int n) {
 }
 
 // One complete write, including all its iovecs. Positive = numeric row length,
-// zero = no explicit Fetch, negative = discard the window. Only promote Cocoa
+// zero = no explicit Fetch, -1 = rejected, -2 = incomplete or too large.
+// Both negative results invalidate first-error attribution. Only promote Cocoa
 // from a separate earlier write. Never order pairs within a single row.
 inline int group(std::string_view s, char (&row)[80], bool& cocoa) {
   constexpr std::string_view begin = "Error Domain=", key = " Code=", label = " \"Failed to fetch\"";
@@ -29,7 +42,8 @@ inline int group(std::string_view s, char (&row)[80], bool& cocoa) {
   constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
   constexpr std::string_view end = " \t\r\n,;)]}";
   cocoa = false;
-  if (s.size() > 4096 || s.find('\0') != s.npos) return -1;
+  if (s.size() > 4096) return -2;
+  if (s.find('\0') != s.npos) return -1;
   int used = 0;
   bool quoted = false, info = false, saw_cocoa = false;
   unsigned depth = 0;
@@ -58,17 +72,17 @@ inline int group(std::string_view s, char (&row)[80], bool& cocoa) {
     if (i && std::string_view(" \t\n\r{[(=:,").find(s[i - 1]) == s.npos) continue;
     auto tail = s.substr(i + begin.size());
     size_t len = tail.find_first_not_of(alphabet);
-    if (len == tail.npos) return -1;
+    if (len == tail.npos) return -2;
     if (!len || !tail.substr(len).starts_with(key)) continue;
     unsigned id = domain(tail.substr(0, len));
     tail.remove_prefix(len + key.size());
     bool negative = tail.starts_with('-');
     if (negative || tail.starts_with('+')) tail.remove_prefix(1);
     size_t n = tail.find_first_not_of("0123456789");
-    if (n == tail.npos) return -1;
+    if (n == tail.npos) return -2;
     auto detail = tail.substr(n);
     if (!detail.starts_with(label)) {
-      if (detail.size() >= 2 && label.starts_with(detail)) return -1;
+      if (detail.size() >= 2 && label.starts_with(detail)) return -2;
       if (id == 3 && !negative && tail.substr(0, n) == "4099" && end.find(detail.front()) != s.npos)
         saw_cocoa = true;
       continue;
@@ -79,10 +93,10 @@ inline int group(std::string_view s, char (&row)[80], bool& cocoa) {
     for (char c : tail.substr(0, n)) code = code * 10 + c - '0';
     if (!allowed(code)) return -1;
     int m = std::snprintf(row + used, sizeof row - used, "%u %+d ", id, negative ? -code : code);
-    if (m < 1 || size_t(m) >= sizeof row - used) return -1;
+    if (m < 1 || size_t(m) >= sizeof row - used) return -2;
     used += m;
   }
-  if (quoted || depth) return -1;
+  if (quoted || depth) return -2;
   if (used) row[used - 1] = '\n';
   cocoa = !used && saw_cocoa;
   return used;
