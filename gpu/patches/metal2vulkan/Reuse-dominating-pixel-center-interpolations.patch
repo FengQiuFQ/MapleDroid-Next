@@ -5,7 +5,7 @@ Subject: [PATCH] Reuse dominating pixel-center interpolations
 
 The emitter may see a fragment input several times in a single block. Some drivers do not eliminate the repeated zero-offset InterpolateAtOffset operations. Memoize the raw result by input pointer using the existing dominance checks. Keep the first read in place and convert to the requested form at each use. Other offsets, sample and centroid reads are unchanged.
 
-Increase SEMANTICS_VERSION to 2471 for the changed SPIR-V. The multisample test used to count two operations and now counts one. On the previous pin, the multisample and pull-model suites passed on Windows with LLVM 21 and SPIR-V Tools; native Metal checks require macOS.
+Increase SEMANTICS_VERSION to 2478 for the changed SPIR-V. The multisample test used to count two operations and now counts one. On the previous pin, the multisample and pull-model suites passed on Windows with LLVM 21 and SPIR-V Tools; native Metal checks require macOS.
 
 Upstream-Status: Pending
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
@@ -17,15 +17,15 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  4 files changed, 54 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 2be8a45567a5e1412612382b55e3b5dfc2c287e2..999426336732984e08777c2155c7669f9f70597c 100644
+index 68fdad10e3ddd922b8e62fe6010cdb214bedb170..9214f6035f8befc953af92bc88f5bfe8af3da26a 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2470;
-+pub const SEMANTICS_VERSION: u32 = 2471;
+-pub const SEMANTICS_VERSION: u32 = 2477;
++pub const SEMANTICS_VERSION: u32 = 2478;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

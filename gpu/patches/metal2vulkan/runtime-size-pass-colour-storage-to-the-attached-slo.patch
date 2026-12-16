@@ -28,10 +28,10 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  3 files changed, 49 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index a55e866089c1faae19e3959ccde41f8872276705..5387c84023a5ad7014656c26b89a874f99127de1 100644
+index 243b2a44dfeba35e909caa4a251bdee8e622f17a..ecd34098f4f7ee471f0371c64d0e379778200509 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1188,10 +1188,17 @@ impl Pass {
+@@ -1283,10 +1283,17 @@ impl Pass {
                  return Err(Error::Refused(Refusal::OtherDevice));
              }
          }
@@ -51,7 +51,7 @@ index a55e866089c1faae19e3959ccde41f8872276705..5387c84023a5ad7014656c26b89a874f
                  continue;
              };
              mine(texture)?;
-@@ -1319,7 +1326,6 @@ impl Pass {
+@@ -1455,7 +1462,6 @@ impl Pass {
                  LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
              };
              any_resolve |= resolve.is_some();
@@ -59,7 +59,7 @@ index a55e866089c1faae19e3959ccde41f8872276705..5387c84023a5ad7014656c26b89a874f
              let mut t = target(
                  texture,
                  attachment,
-@@ -1329,7 +1335,7 @@ impl Pass {
+@@ -1465,7 +1471,7 @@ impl Pass {
                  resolve,
              )?;
              t.ycbcr = ycbcr;
@@ -68,7 +68,7 @@ index a55e866089c1faae19e3959ccde41f8872276705..5387c84023a5ad7014656c26b89a874f
          }
          let z = &d.depth_attachment;
          let depth = match &z.texture {
-@@ -1793,17 +1799,15 @@ fn resolve(
+@@ -1987,17 +1993,15 @@ impl Formats {
  /// a second plane whose texture holds none; [`Error::Vulkan`] where a plane's view cannot be made;
  /// as [`ops`].
  fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Target>, Error> {
@@ -93,7 +93,7 @@ index a55e866089c1faae19e3959ccde41f8872276705..5387c84023a5ad7014656c26b89a874f
          let alpha = t.texture.object().alpha_plane();
          let (texture, attachment) = match alpha {
              Some(alpha) => {
-@@ -1819,7 +1823,6 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
+@@ -2013,7 +2017,6 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
                  }
              },
          };
@@ -102,23 +102,23 @@ index a55e866089c1faae19e3959ccde41f8872276705..5387c84023a5ad7014656c26b89a874f
              c.clear_color.red,
              c.clear_color.green,
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 5a3bf7f2bd094b786ff81c632371ba2186303ffb..81bad8d8f419e9be2b514f0bd44dd96a735b0518 100644
+index 752424fb0120cbead5d3d4e7a22f2b7018531c1e..b7c03a6b107741dc70f1b371c56314be314c896f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -851,6 +851,7 @@ labels! {
-     ReleaseAfterLossInFlight = "release_after_loss_in_flight",
+@@ -895,6 +895,7 @@ labels! {
      ReleaseBehindOtherWork = "release_behind_other_work",
      RenderAnsweredEarly = "render_answered_early",
+     RenderPassFormatsInline = "render_pass_formats_inline",
 +    RenderPassColourSlots = "render_pass_colour_slots",
      RenderPassObjects = "render_pass_objects",
      RenderPassRefusals = "render_pass_refusals",
-     RenderPasses = "render_passes",
+     RenderPassTwin = "render_pass_twin",
 diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
-index 03336f0e7e7fa82470cf54e54259fd46af0bf529..6e222756f7b3bf4f78070c84c962805fa9b49cbd 100644
+index 1c8c17e7ea0661e576ae587c83453c786cd78fc8..c236a397bd8d8ab12d58b0105514e0b16febce76 100644
 --- a/crates/metal2vulkan-runtime/src/tests/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
-@@ -259,6 +259,37 @@ mod on_device {
-         assert_eq!(command_buffer.error(), None, "{name}");
+@@ -334,6 +334,37 @@ mod on_device {
+         });
      }
  
 +    #[test]
