@@ -138,6 +138,11 @@ request is not a receipt. Proof must cover the current registration interval.
 Loss, expiry or a changed owner requires confirmed
 withdrawal before rebinding, even when a late reply matches the old request.
 The backend that verifies this association and confirms writes is missing.
+With the same callback times, the production encoder emits identical
+records for a reattachment and a switch to another line on the same RAT.
+The network handover test checks the full sequence including withdrawal
+and renewal. A native owner must independently establish the new association
+each time. No stable subscriber identifier crosses this interface.
 
 On the same phone guest, leave Wi-Fi intact. First check both [bootstrap
 lookups](README.md#cellular-service-boundary) and follow a real same-RAT

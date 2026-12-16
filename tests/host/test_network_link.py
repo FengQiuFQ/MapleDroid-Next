@@ -311,7 +311,38 @@ public class Replay {
         Files.write(v4.resolveSibling(step + ".bin"), raw);
         System.out.printf("%s %08x%n", step, flags);
     }
+    // Fresh JVM per case so the production lease counter and clock start alike.
+    // A new lease fences the old observation but conveys no subscriber identity.
+    static void ownership(String transition) throws Exception {
+        SubscriptionManager.active = 1;
+        PacketRegistration source = new PacketRegistration(new Context(), () -> {});
+        NetworkRegistrationInfo ps = new NetworkRegistrationInfo(2, 1, true);
+        ps.rat = TelephonyManager.NETWORK_TYPE_LTE;
+        source.refresh();
+        TelephonyManager.dispatch(new ServiceState(ps));
+        int first = line(2, 1);
+        System.out.write(BatteryLink.last);
+
+        android.os.SystemClock.now += 200;
+        if (!transition.equals("direct")) source.close();
+        if (!transition.equals("same")) SubscriptionManager.active++;
+        source.refresh();
+        line(0, 0);
+        System.out.write(BatteryLink.last);
+
+        android.os.SystemClock.now += 200;
+        if (transition.equals("rat")) ps.rat = TelephonyManager.NETWORK_TYPE_NR;
+        TelephonyManager.dispatch(new ServiceState(ps));
+        if (line(2, transition.equals("rat") ? 2 : 1) == first) throw new AssertionError("retained lease");
+        System.out.write(BatteryLink.last);
+        System.out.flush();
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 2) {
+            ownership(args[1]);
+            return;
+        }
         Path home = Paths.get(args[0]);
         Kernel.dir = home.toFile();
         v4 = home.resolve("network-v4");
@@ -941,6 +972,18 @@ def replay(folder, sdk):
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
                     PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java",
                     PANEL / "PacketRegistration.java", PANEL / "PacketLine.java"], check=True)
+    if sdk == 34:
+        def trace(transition):
+            return subprocess.check_output(["java", "-Dsdk=34", "-cp", folder, "dev.idroid.panel.Replay",
+                                            folder, transition])
+
+        same = trace("same")
+        if len(same) != 60 or same != trace("other") or same != trace("direct"):
+            raise AssertionError("same-RAT reacquisition leaked a stable line distinction")
+        changed = trace("rat")
+        if same[:-2] != changed[:-2] or same == changed:
+            raise AssertionError("radio technology control")
+        print("IDPS: 60 identical bytes on reattach and same-RAT switch, different RAT detected")
     if sdk == 33:
         # Compile against the modern SDK, then run with the actual API 33 method set.
         source = folder / "NetworkRegistrationInfo.java"
