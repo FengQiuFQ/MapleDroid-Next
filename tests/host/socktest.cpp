@@ -408,6 +408,39 @@ int main() {
     check("recvmsg_x partial batch of 2/3",
           r.err == 0 && r.v0 == 2 && rmsg[0].datalen == 5 && rmsg[1].datalen == 6 &&
           memcmp(gmem + 4608, "hello", 5) == 0 && memcmp(gmem + 4624, "world!", 6) == 0);
+
+    // Compare the guest send path with the metadata on the actual UDP packet.
+    // Darwin takes the first int's low byte, rather than rejecting its high bits
+    // or forwarding two TOS records for Linux to apply in the opposite order.
+    int one = 1;
+    check("UDP TOS receive fixture", setsockopt(u, IPPROTO_IP, IP_RECVTOS, &one, sizeof one) == 0);
+    auto tos_packet = [&](int count, int first, int second, int expected, int first_len = 16) {
+      const int control[] = {first_len, IPPROTO_IP, 3, first, 16, IPPROTO_IP, 3, second};
+      memcpy(gmem + 5104, control, sizeof control);
+      smsg[0].control = count ? G(5104) : 0;
+      smsg[0].control_len = count * 16;
+      auto sent = call(B_sendmsg, {static_cast<uint64_t>(u), G(4400), 0});
+      char payload[16];
+      alignas(cmsghdr) uint8_t metadata[64]{};
+      iovec io{payload, sizeof payload};
+      msghdr received{};
+      received.msg_iov = &io;
+      received.msg_iovlen = 1;
+      received.msg_control = metadata;
+      received.msg_controllen = sizeof metadata;
+      ssize_t n = recvmsg(u, &received, MSG_DONTWAIT);
+      if (sent.err || sent.v0 != 5 || n != 5 || memcmp(payload, "hello", 5)) return false;
+      for (cmsghdr* c = CMSG_FIRSTHDR(&received); c; c = CMSG_NXTHDR(&received, c))
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS && c->cmsg_len == CMSG_LEN(1))
+          return *CMSG_DATA(c) == expected;
+      return false;
+    };
+    check("IP_TOS takes the low byte of a positive int", tos_packet(1, 0x12a, 0, 0x2a));
+    check("IP_TOS takes the low byte of a negative int", tos_packet(1, -2147483606, 0, 0x2a));
+    check("IP_TOS uses the first record", tos_packet(2, 0x2a, 4, 0x2a));
+    check("IP_TOS ignores a short payload", tos_packet(1, 0x2a, 0, 0, 13));
+    check("IP_TOS finds an int after a short payload", tos_packet(2, 0x2a, 4, 4, 13));
+    check("IP_TOS does not persist to an unmarked packet", tos_packet(0, 0, 0, 0));
     close(u);
   }
 
