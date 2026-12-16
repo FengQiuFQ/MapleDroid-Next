@@ -4,6 +4,7 @@
 // a fix made before the one kept (providers deliver out of order) does not replace it; the
 // age is counted from when Android made the fix (CLOCK_BOOTTIME), a fix from the future
 // counting as made now.
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,7 @@
 namespace idroid {
 // Force a caught signal just after the pending check, before FUTEX_WAIT.
 static bool inject, other_signal;
-static int rechecks;
+static std::atomic<int> rechecks{0};
 bool guest_signal_has_pending(ThreadHost* th) {
   const bool pending = th->pending_sigs != 0;
   if (inject) {
@@ -152,7 +153,10 @@ int main() {
   other_signal = true;
   rechecks = 0;
   std::thread next([] {
-    usleep(50000);
+    // Force the unrelated wake before publication, even on a busy runner.
+    // Bound the handshake so a lost wake fails the test instead of hanging it.
+    const auto deadline = boottime_ns() + 2000000000LL;
+    while (rechecks.load() < 2 && boottime_ns() < deadline) usleep(1000);
     sensors::report_location(report(42, boottime_ns()));
   });
   check(sensors::wait_location(4, 1500, &wf, &wgen, &wage, &th) && wgen == 5 &&
