@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
  <cnmsgkqing@hotmail.com>
-Date: Wed, 16 Dec 2026 17:10:13 +0000
+Date: Wed, 16 Dec 2026 17:17:28 +0000
 Subject: [PATCH] Runtime: recheck texture availability before a pool make
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -11,16 +11,17 @@ Use the lock that reserves the allocation number to pick up an exact idle block 
 
 Refs #5
 
+Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
- crates/metal2vulkan-runtime/src/memory.rs | 142 +++++++++++++++++++---
- 1 file changed, 124 insertions(+), 18 deletions(-)
+ crates/metal2vulkan-runtime/src/memory.rs | 153 +++++++++++++++++++---
+ 1 file changed, 135 insertions(+), 18 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d027e694cac 100644
+index 28c4b97bf573e850e187008e1b580958d110f798..fb46b5cc99c3cba9dbce2aa176f894e9a47039e6 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -948,6 +948,75 @@ fn whole_takes_skip_partial_units() {
+@@ -948,6 +948,80 @@ fn whole_takes_skip_partial_units() {
      }
  }
  
@@ -33,6 +34,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
 +        let pool = Pool::new(None, Counters::new(), 1, 16);
 +        pool.stock_sized_for_test(class, 1, len);
 +        let old = pool.land_for_test(class, len).unwrap();
++        let previous = pool.counters.metrics().private_long_reuses;
 +        let next = pool.lock().next_allocation;
 +        let (_, align) = pool.shape(len, u64::MAX).unwrap();
 +        let take = pool
@@ -52,7 +54,10 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
 +        let metrics = pool.counters.metrics();
 +        assert_eq!(metrics.takes.count, 2);
 +        assert_eq!(metrics.take_lock_waits.count, 2);
-+        assert_eq!(metrics.private_long_reuses, u64::from(len > ALLOCATION_LEN));
++        assert_eq!(
++            metrics.private_long_reuses - previous,
++            u64::from(len > ALLOCATION_LEN)
++        );
 +        assert_eq!(pool.counters.gauges().private_placed_bytes, len);
 +        assert_eq!(pool.counters.gauges().private_idle_bytes, 0);
 +        pool.give_back(memory);
@@ -87,16 +92,17 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
 +    assert_eq!(long.err().unwrap().allocation.get(), 4);
 +    pool.stock_sized_for_test(class, 1, 24_248_320);
 +    let held = pool.land_for_test(class, 24_248_320).unwrap();
++    let previous = pool.counters.metrics().private_long_reuses;
 +    pool.lock().find(class, held.memory).unwrap().spilled = true;
 +    let retiring = take(24_248_320, &|| pool.give_back(held));
 +    assert_eq!(retiring.err().unwrap().allocation.get(), 6);
-+    assert_eq!(pool.counters.metrics().private_long_reuses, 0);
++    assert_eq!(pool.counters.metrics().private_long_reuses, previous);
 +}
 +
  /// What one allocation adds to its class's gauges ([`Pool::settle`]): its bytes where it is idle;
  /// one where it holds a block; its bytes where it is a long allocation a later take reused; where
  /// it holds a block and no texture block, its bytes, its blocks' bytes, and its bytes and one
-@@ -1492,6 +1561,14 @@ pub(crate) unsafe fn free(device: &ash::Device, memory: vk::DeviceMemory) {
+@@ -1492,6 +1566,14 @@ pub(crate) unsafe fn free(device: &ash::Device, memory: vk::DeviceMemory) {
      });
  }
  
@@ -111,7 +117,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
  /// What a block is: a range of an allocation.
  #[derive(Clone, Copy)]
  struct Carve {
-@@ -2215,11 +2292,11 @@ impl Pool {
+@@ -2215,11 +2297,11 @@ impl Pool {
      ) -> Result<Memory, Error> {
          let started = crate::host_time();
          let (len, align) = self.shape(len, max)?;
@@ -126,7 +132,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
          let mut state = self.lock();
          self.settle(&mut state, class);
          self.wake(&mut state);
-@@ -2237,7 +2314,7 @@ impl Pool {
+@@ -2237,7 +2319,7 @@ impl Pool {
  
      /// The part of [`take`](Self::take) that needs no device: a block of `len` bytes at a multiple
      /// of `align`, shaped, landed in the first free range that fits; else, where none does, the
@@ -135,7 +141,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
      ///
      /// Err: [`Error::Quiesced`] once the pool is stopped.
      fn land(
-@@ -2247,7 +2324,8 @@ impl Pool {
+@@ -2247,7 +2329,8 @@ impl Pool {
          align: u64,
          site: Site,
          started: u64,
@@ -145,7 +151,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
          let index = class.index();
          let mut state = self.lock();
          let locked = crate::host_time();
-@@ -2269,7 +2347,27 @@ impl Pool {
+@@ -2269,7 +2352,27 @@ impl Pool {
          let due = events >= self.due_events.load(Ordering::SeqCst);
          let quiet = self.quiet.swap(false, Ordering::SeqCst);
          let texture = matches!(site, Site::TextureBlock);
@@ -174,7 +180,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
              if ahead {
                  self.counters.site_take_ahead(site, len);
              }
-@@ -2296,7 +2394,12 @@ impl Pool {
+@@ -2296,7 +2399,12 @@ impl Pool {
                  false,
              )));
          }
@@ -188,7 +194,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
      }
  
      /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
-@@ -2308,7 +2411,7 @@ impl Pool {
+@@ -2308,7 +2416,7 @@ impl Pool {
              MemoryClass::Shared => Site::SharedTake,
              MemoryClass::Private => Site::PrivateTake,
          };
@@ -197,7 +203,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
              .ok()?
              .ok()
      }
-@@ -2352,7 +2455,7 @@ impl Pool {
+@@ -2352,7 +2460,7 @@ impl Pool {
          self.settle(&mut state, class);
      }
  
@@ -206,7 +212,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
      /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
      /// counted at `site`; the consumer maps the allocation first.
      fn own(
-@@ -2361,12 +2464,13 @@ impl Pool {
+@@ -2361,12 +2469,19 @@ impl Pool {
          class: MemoryClass,
          len: u64,
          align: u64,
@@ -218,12 +224,18 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
 +        let started = make.started;
          let length = len.max(ALLOCATION_LEN);
 -        let mut allocation = make_allocation(core, class, length, Some(site))?;
-+        let mut allocation =
-+            make_allocation(core, class, length, Some(site), make.allocation, make.freed_at)?;
++        let mut allocation = make_allocation(
++            core,
++            class,
++            length,
++            Some(site),
++            make.allocation,
++            make.freed_at,
++        )?;
          let made = crate::host_time();
          allocation.made = (started, made.saturating_sub(started));
          let bytes = allocation.len;
-@@ -2380,7 +2484,7 @@ impl Pool {
+@@ -2380,7 +2495,7 @@ impl Pool {
              return Err(Error::Limit(Limit::AllocationNotMapped { class, len }));
          }
          let base = allocation.free.take(len, align).unwrap_or(0);
@@ -232,7 +244,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
          allocation.live = 1;
          allocation.placed = len;
          allocation.texture = matches!(site, Site::TextureBlock);
-@@ -3037,7 +3141,11 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+@@ -3037,7 +3152,11 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
  /// limit refused it ([`Limit::HostMemory`]).
  fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
      let started = crate::host_time();
@@ -245,7 +257,7 @@ index 28c4b97bf573e850e187008e1b580958d110f798..fef1bcf4a3d324c05054fe3a0bb14d02
          Ok(allocation) => allocation,
          Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
          Err(_) => return Err(None),
-@@ -3863,12 +3971,10 @@ fn make_allocation(
+@@ -3863,12 +3982,10 @@ fn make_allocation(
      class: MemoryClass,
      len: u64,
      site: Option<Site>,
