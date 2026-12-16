@@ -92,6 +92,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | --- | --- |
 | `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
 | `--only PROG,…` | Trace only the named programs |
+| `--log store-net` | Opt in to bounded, numeric network observations for AppStore and Music. `--only` can narrow this further. See [Store network observations](#store-network-observations). |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
@@ -104,6 +105,25 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
+
+### Store network observations
+
+Check Today, Search and the Music catalog with normal settings first. For a
+separate diagnostic run use `--log store-net` alone. Keep only numeric
+`store-net APP STAGE RESULT` counts for each foreground window. APP is 1 for
+AppStore and 2 for Music. Output stops after 128 events plus a stage 0 marker
+per process. Discard truncated windows.
+
+| Stage | Result |
+| --- | --- |
+| 1 | Delivered NECP result. Bit 0 means satisfied and bit 1 means global internet. |
+| 2 | IP connect result. 0 means immediate success. 35–37 are transient Darwin errors. |
+| 3 | IP SO_ERROR. 0 means no pending error. -2 means incomplete or failed copyout. |
+
+Stages 2 and 3 retain Darwin errors 49–54, 60, 61, 64 and 65. Other errors
+map to -1. No extra socket reads are made. The observations cover app processes
+only. Background traffic and concurrent connections can overlap a page visit.
+Without a native request and matching completion, keep its error domain unknown.
 
 ## Panel link & audio link (`tools/panel.py`)
 

@@ -8,17 +8,6 @@
 
 namespace store_fetch {
 
-// Connection observations use Darwin errno values, independent of NSError.
-// Only count the pending error when the guest got the entire SO_ERROR value.
-// Reading the host option consumes it even for an empty or failed copyout.
-inline bool connection_error(int code) {
-  return (code >= 49 && code <= 54) || code == 60 || code == 61 || code == 64 || code == 65;
-}
-
-inline bool delivered_error(int code, size_t capacity, int copy_error) {
-  return !copy_error && capacity >= sizeof(int) && connection_error(code);
-}
-
 inline unsigned domain(std::string_view name) {
   if (name == "AMSErrorDomain") return 1;
   if (name == "NSURLErrorDomain") return 2;

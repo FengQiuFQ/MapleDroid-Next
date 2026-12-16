@@ -43,6 +43,7 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "store_net.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -1382,10 +1383,28 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
+// No addresses, socket IDs, guest strings or payloads. Bound output even when a
+// client is retrying. The final marker invalidates attribution beyond the cap.
+void store_event(int stage, int code) {
+  int role = store_net::role(g_exe_path);
+  if (!role) return;
+  static std::atomic<uint64_t> count{0};
+  uint64_t i = count.fetch_add(1, std::memory_order_relaxed);
+  if (i > 128) return;
+  int saved = errno;
+  logf("store-net %d %d %d", role, i == 128 ? 0 : stage, i == 128 ? 0 : code);
+  errno = saved;
+}
+
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
+  if (log_on(Log::kStoreNet) && (dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6)) {
+    int e = result.err;
+    bool pending = e == d::EINPROGRESS_ || e == d::EALREADY_ || e == d::EAGAIN_;
+    store_event(2, !e || pending || store_net::connection_error(e) ? e : -1);
+  }
   return result;
 }
 
@@ -1408,13 +1427,17 @@ Sys option_result(const uint64_t* a, const T& value) {
 // XNU getsockopt / sogetoptlock: read the length before consuming SO_ERROR,
 // even though the value copyout may be short, empty or fail. Translate the
 // full host errno before returning its requested prefix.
-Sys socket_error(int fd, const uint64_t* a) {
+Sys socket_error(int fd, int domain, const uint64_t* a) {
   socklen_t n = 0;
   if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-  return option_result(a, value ? d::err(value) : 0, n);
+  int code = value ? d::err(value) : 0;
+  Sys result = option_result(a, code, n);
+  if (log_on(Log::kStoreNet) && (domain == AF_INET || domain == AF_INET6))
+    store_event(3, store_net::option_code(code, n, result.err));
+  return result;
 }
 
 // SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
@@ -1629,7 +1652,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
       case kSoError:
-        if (get) return socket_error(fd, a);
+        if (get) return socket_error(fd, domain, a);
         opt = SO_ERROR;
         break;
       case kSoType: opt = SO_TYPE; break;
@@ -2034,7 +2057,7 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
 }
 constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
-Sys necp_action(const uint64_t* a) {
+Sys necp_action(const uint64_t* a, int& path_bits) {
   const int fd = static_cast<int>(a[0]);
   std::lock_guard<std::mutex> lock(g_necp_lock);
   auto* owner = necp_descriptor(fd);
@@ -2131,6 +2154,13 @@ Sys necp_action(const uint64_t* a) {
         return Sys::fail(d::EINVAL_);
       }
       memcpy(buf, out, n);
+      // Use the FLAGS TLV we just copied. Never re-read guest memory or log
+      // while holding the NECP lock.
+      if (log_on(Log::kStoreNet)) {
+        uint32_t flags;
+        memcpy(&flags, out + 5, sizeof flags);
+        path_bits = (flags & 0x20 ? 1 : 0) | (flags & 0x100000 ? 2 : 0);
+      }
       c->read = true;
       result = Sys::ok(n);
       break;
@@ -2789,7 +2819,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
     case B_necp_open: *out = necp_open(); return true;
-    case B_necp_client_action: *out = necp_action(a); return true;
+    case B_necp_client_action: {
+      int path_bits = -1;
+      *out = necp_action(a, path_bits);
+      if (path_bits >= 0) store_event(1, path_bits);
+      return true;
+    }
     default: return false;
   }
 }

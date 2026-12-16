@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic writes only. Build with c++ -std=c++20 tests/host/storefetchtest.cpp.
 #include "store_fetch.h"
+#include "../../kernel/store_net.h"
 
 #include <cassert>
 #include <string>
@@ -20,16 +21,27 @@ static void reject(std::string_view input, int reason = -1) {
 }
 
 int main() {
+  using namespace idroid::store_net;
+  assert(role("/Applications/AppStore.app/AppStore") == 1);
+  assert(role("/Applications/Music.app/Music") == 2);
+  const std::string bundle = "/var/containers/Bundle/Application/00000000-abcd-ABCD-0000-000000000000";
+  assert(role(bundle + "/AppStore.app/AppStore") == 1);
+  assert(role("/private" + bundle + "/Music.app/Music") == 2);
+  assert(!role("/tmp/AppStore.app/AppStore"));
+  assert(!role(bundle + "/Music.app/Helper"));
+  assert(!role(bundle + "/Other/Music.app/Music"));
+  assert(!role(bundle.substr(0, bundle.size() - 1) + "x/Music.app/Music"));
+  assert(option_code(0, 4, 0) == 0);
   for (int code : {0, 4, 35, 36, 37, 56, 4099}) {
-    assert(!store_fetch::connection_error(code));
-    assert(!store_fetch::delivered_error(code, 4, 0));
+    assert(!connection_error(code));
+    assert(option_code(code, 4, 0) == (code ? -1 : 0));
   }
   for (int code : {49, 50, 51, 52, 53, 54, 60, 61, 64, 65}) {
-    assert(store_fetch::connection_error(code));
-    for (size_t n = 0; n < 4; ++n) assert(!store_fetch::delivered_error(code, n, 0));
-    assert(!store_fetch::delivered_error(code, 4, 14));
-    assert(store_fetch::delivered_error(code, 4, 0));
-    assert(store_fetch::delivered_error(code, 8, 0));
+    assert(connection_error(code));
+    for (size_t n = 0; n < 4; ++n) assert(option_code(code, n, 0) == -2);
+    assert(option_code(code, 4, 14) == -2);
+    assert(option_code(code, 4, 0) == code);
+    assert(option_code(code, 8, 0) == code);
   }
 
   const std::string ams = "Error Domain=AMSErrorDomain Code=1002 \"Failed to fetch\"";
@@ -62,4 +74,5 @@ int main() {
   std::string many;
   for (int i = 0; i < 10; ++i) many += url + "\n";
   reject(many, -2);
+  std::puts("storefetchtest: numeric boundaries and synthetic writes: ok");
 }
