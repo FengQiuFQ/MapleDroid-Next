@@ -469,6 +469,19 @@ static void necp_monitor() {
         change(mobile, true, 0, &after) && after != before && details(first, 5, 0x1401, after));
   check("NECP PS recovery at unchanged address and index wakes all clients",
         change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
+  // The live source can disappear before NetworkLink clears network-v4.
+  // A probe miss alone must not churn clients while the publication matches.
+  route_addr = 0;
+  trap::necp_route_tick();
+  check("NECP short probe miss with matching PS stays quiet", !readable(first) && !readable(second));
+  check("NECP PS withdrawal during route grace leaves the path satisfied",
+        publish_route(false) && readable(first) && readable(second) &&
+        consume(first, true, &after) && consume(first, true) && consume(second, true) &&
+        after != before && details(first, 5, 0x1401, after));
+  check("NECP duplicate withdrawal during grace stays quiet",
+        publish_route(false) && !readable(first) && !readable(second));
+  check("NECP same-source PS recovery within grace wakes all clients",
+        change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
   check("NECP reset observation", change(mobile, true));
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
   check("NECP host index alone changes", change(0x082d, true));
