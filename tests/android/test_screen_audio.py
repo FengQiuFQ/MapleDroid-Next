@@ -82,8 +82,19 @@ class AudioFocusRequest {
 class AudioManager {
     static final int AUDIOFOCUS_GAIN=1, AUDIOFOCUS_REQUEST_GRANTED=1;
     static final int MODE_NORMAL=0, MODE_IN_CALL=2;
-    int mode, requests;
-    int getMode(){return mode;}
+    volatile int mode;
+    int requests;
+    boolean pauseModeRead;
+    final Semaphore observed = new Semaphore(0), resume = new Semaphore(0);
+    int getMode(){
+        int result=mode;
+        if(pauseModeRead){
+            pauseModeRead=false;
+            observed.release();
+            resume.acquireUninterruptibly();
+        }
+        return result;
+    }
     static final String ACTION_AUDIO_BECOMING_NOISY="noisy";
     AudioFocusRequest held; boolean deny;
     int requestAudioFocus(AudioFocusRequest r) { requests++; if (deny) return 0; held=r; return 1; }
@@ -274,7 +285,25 @@ class Test {
         s.power.interactive=true;a.hide();stopped(busy);s.power.interactive=false;
         HostSocket interrupted=music(1);check(AudioTrack.current.frames==0);
         interrupted.write(-2,1);interrupted.write(1,1);check(AudioTrack.current.frames>0);
-        s.power.interactive=true;a.hide();stopped(interrupted);s.power.interactive=false;
+        // Retire the reader after it observes a call on the first chunk
+        // following idle. Reopen after hangup but before getMode returns.
+        a.hide();confirm(interrupted);
+        s.audio.mode=AudioManager.MODE_IN_CALL;
+        s.audio.held.listener.accept(-2);stopped(interrupted);
+        HostSocket retiring=music(1);retiring.write(-2,1);
+        s.audio.pauseModeRead=true;
+        retiring.chunks.add(1);
+        HostSocket next;
+        try {
+            check(s.audio.observed.tryAcquire(3,TimeUnit.SECONDS));
+            s.power.interactive=true;a.hide();stopped(retiring);s.power.interactive=false;
+            s.audio.mode=AudioManager.MODE_NORMAL;
+            next=music(1);check(AudioTrack.current.frames==0);
+        } finally {
+            s.audio.resume.release();
+        }
+        next.write(-2,1);next.write(1,1);check(AudioTrack.current.frames>0);
+        s.power.interactive=true;a.hide();stopped(next);s.power.interactive=false;
         HostSocket call=music(10);a.hide();confirm(call);
         AudioFocusRequest lost=s.audio.held;
         s.audio.mode=AudioManager.MODE_IN_CALL;
@@ -341,7 +370,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, lock/unlock, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {

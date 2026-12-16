@@ -271,10 +271,17 @@ final class AudioLink {
                         n = 0;
                     }
                     if (n > 0 && !discard && interrupted != null) {
+                        // Publish the new burst before getMode() can block. A
+                        // replacement after stop() must inherit it even if the
+                        // call ends while this reader is still in Binder.
+                        synchronized (this) {
+                            if (!running) break;
+                            interrupted.pendingBoot = boot;
+                        }
                         if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
+                            interrupted.pendingBoot = -1;
                             interrupted = null;
                         } else {
-                            interrupted.pendingBoot = boot;
                             discard = true;
                             s.setSoTimeout(IDLE_MS);
                         }
