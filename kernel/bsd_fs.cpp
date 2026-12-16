@@ -1558,14 +1558,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (dirfd, alist, buf, size, options): one packed record per entry, each starting
       // with its u32 length; the directory offset moves past the entries returned.
       int dfd = static_cast<int>(a[0]);
-      char dir_guest[path::kMax];
-      if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
+      if ((e = fd_guest_path(dfd, gpath))) { *out = Sys::fail(e); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
         *out = Sys::ok(0);
         return true;
       }
-      char dir_host[path::kMax];
-      path::resolve(dir_guest, true, dir_host);
+      if ((e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
+      // Keep both directory prefixes for this call. Only the entry name changes.
+      size_t host = strlen(hp), guest = strcmp(gpath, "/") ? strlen(gpath) : 0;
+      hp[host++] = '/';
+      gpath[guest++] = '/';
       uint64_t used = 0, count = 0;
       uint8_t dbuf[4096];
       while (true) {
@@ -1577,22 +1579,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-          char ch[path::kMax], cg[path::kMax];
-          snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
-          snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
+          size_t bytes = strlen(de->d_name) + 1;
+          if (host + bytes > sizeof hp || guest + bytes > sizeof gpath) {
+            pos = de->d_off;  // As for a vanished entry, never look up a truncated name.
+            continue;
+          }
+          memcpy(hp + host, de->d_name, bytes);
+          memcpy(gpath + guest, de->d_name, bytes);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
-          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+          Sys r = do_getattrlist(hp, gpath, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
                                  /*listed=*/true);
+          if (r.err) { pos = de->d_off; continue; }  // gone meanwhile
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
-          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+          if (len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }
           if (adv > left) { full = true; break; }
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);

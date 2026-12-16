@@ -28,7 +28,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  5 files changed, 92 insertions(+), 17 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 84c6f498ed0f73e668aec273bda12c366dd546f2..6a4c5fc6653bd25bd327a7863de350365deff2ca 100644
+index d3130e397a774b27cb86fa6377a731ca6dece330..4792ae24570a95253bcbaceabde063c8dc8789b4 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -76,14 +76,17 @@
@@ -71,10 +71,10 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..6a4c5fc6653bd25bd327a7863de35036
  use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
  use metal2vulkan::error::PartialThreadgroupsCause;
 +use metal2vulkan::library::CompiledFunction;
+ use std::borrow::Cow;
  use std::collections::VecDeque;
  use std::fs::{self, File};
- use std::io::{self, ErrorKind, Read, Write};
-@@ -1053,6 +1058,8 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
+@@ -1080,6 +1085,8 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
  /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
  /// is made through, with its blob.
  pub(crate) struct Caches {
@@ -83,7 +83,7 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..6a4c5fc6653bd25bd327a7863de35036
      store: Option<Arc<Store>>,
      /// The cache directory, where there is one.
      dir: Option<PathBuf>,
-@@ -1384,6 +1391,7 @@ impl Caches {
+@@ -1411,6 +1418,7 @@ impl Caches {
      /// removal thread counts in `counters`' thread gauge.
      pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
          Caches {
