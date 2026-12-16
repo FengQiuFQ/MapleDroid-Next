@@ -8,6 +8,7 @@
 
 #include <atomic>
 
+#include "cred.h"
 #include "trap.h"
 
 namespace idroid::proc {
@@ -16,8 +17,10 @@ namespace idroid::proc {
 void init_first(int32_t pid);
 int32_t self_pid();
 
-// A kernel object shared by every process, created in the first one (names are fixed in
-// proc.cpp: "personas").
+// Private UDP clients may keep any existing 16-bit port when converted.
+inline constexpr size_t kLoopbackPorts = 1u << 16;
+
+// A kernel object shared by every process, created in the first one (names in proc.cpp).
 void* shared_slot(const char* name, size_t size);
 
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
@@ -90,6 +93,33 @@ int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
 // Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
 int guest_pids(int32_t (&out)[kMaxProcs]);
+// Snapshot live guest PIDs matching a proc_listpids filter (ALL/PGRP/UID/RUID/PPID).
+int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]);
+
+struct Memory {
+  uint64_t size, resident, peak, anon, file, swap, locked, csw;
+  uint64_t footprint() const { return anon + swap; }
+};
+// Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
+uint64_t guest_vsize(int host_pid);
+bool memory(int host_pid, Memory& out, bool want_vsize = false);
+struct DiskIO {
+  uint64_t read, written;
+};
+DiskIO disk_io(int host_pid);
+
+// Track the process-wide virtual working directory in the shared process table for cross-process queries.
+void set_cwd(const char* guest_cwd);
+bool cwd_of(int32_t pid, char* out, size_t cap);
+
+bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]);
+struct CoalitionEntry {
+  uint64_t id;
+  uint32_t type;
+  uint32_t tasks;
+};
+int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out);
+int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int max_out, bool* exists_any = nullptr);
 
 struct Transfers {
   std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
@@ -118,6 +148,7 @@ struct Cred {
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
@@ -146,12 +177,16 @@ uint32_t persona_of_pid(int32_t pid);
 int32_t asid();
 void set_asid(int32_t id);
 int32_t asid_of_pid(int32_t pid);
+bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
+bool update_dyld_info(uint64_t addr, uint64_t size);
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);

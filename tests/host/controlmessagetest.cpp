@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Compare control slot contents against the staging path in gpu-host at
-// 6e480a2. Run with --bench for ABBA batches, excluding ring waits and GPU time.
+// Check control reply cancellation and compare slot contents against the staging
+// path at 6e480a2. Run with --bench for ABBA batches, excluding ring waits and GPU time.
 #include "../../gpu/host/control_message.hpp"
+#include "../../gpu/host/control_wait.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -80,6 +81,97 @@ void test() {
   puts("GPU control messages: type, size, sequence, payload, source and guards match");
 }
 
+void test_control_snapshot() {
+  constexpr uint32_t pad = 1, notice = 2, answer = 3;
+  std::vector<uint8_t> bytes, output;
+  uint8_t ring[32769];
+  for (uint32_t n : {8u, 16u, 24u, 32u, 128u, 136u, 16384u, 32768u}) {
+    for (uint32_t kind : {answer, notice, pad}) {
+      auto* slot = ring + sizeof ring - n;
+      std::fill_n(slot, n, 0x96);
+      Header sent{kind, n, 0x1020304050607080ULL + n};
+      std::memcpy(slot, &sent, std::min<size_t>(n, sizeof sent));
+      const std::vector<uint8_t> before(slot, slot + n);
+      Header h{kind, n, 0};
+      check(idroid::snapshot_control_reply(h, slot, pad, notice, bytes));
+      // The producer can reuse the entire slot as soon as the consumer advances.
+      std::fill_n(slot, n, 0x77);
+      if (kind != pad && n >= sizeof h) check(h.seqno == sent.seqno);
+      if (kind == answer && n >= sizeof h) {
+        check(bytes == before);
+      } else {
+        check(bytes.empty());
+      }
+    }
+  }
+
+  // The prefix used to bound the slot is not the reply used for routing.
+  // Model a different same-size answer at copy time without racing threads.
+  {
+    Header prefix{answer, 24, 0}, sent{answer + 1, 24, 47};
+    uint8_t slot[24] = {};
+    std::memcpy(slot, &sent, sizeof sent);
+    check(idroid::snapshot_control_reply(prefix, slot, pad, notice, bytes));
+    check(bytes.size() == sizeof slot);
+    Header delivered;
+    std::memcpy(&delivered, bytes.data(), sizeof delivered);
+    check(prefix.type == delivered.type && prefix.seqno == delivered.seqno);
+    // A new length must not change the validated consumer advance.
+    for (uint32_t size : {16u, 32u}) {
+      prefix = {answer, 24, 0};
+      sent.size = size;
+      std::memcpy(slot, &sent, sizeof sent);
+      check(!idroid::snapshot_control_reply(prefix, slot, pad, notice, bytes));
+    }
+  }
+
+  // Alternate two short replies. Once both buffers exist each dispatch can
+  // recycle the client's empty output without aliasing the prior reply.
+  bytes = std::vector<uint8_t>();
+  for (uint64_t seq = 0; seq < 256; ++seq) {
+    Header sent{answer, 32, seq}, h{answer, 32, 0};
+    uint8_t slot[32] = {};
+    std::memcpy(slot, &sent, sizeof sent);
+    slot[31] = static_cast<uint8_t>(seq);
+    output.clear();
+    std::vector<uint8_t> pending;
+    pending.swap(output);
+    auto* previous = bytes.data();
+    check(idroid::snapshot_control_reply(h, slot, pad, notice, bytes));
+    if (seq >= 2) check(bytes.data() == previous);
+    pending.swap(bytes);
+    output = std::move(pending);
+    check(bytes.empty() && output.size() == 32 && output.back() == seq && h.seqno == seq);
+  }
+  puts("GPU control replies: padding, notices, slot reuse and short reply rotation OK");
+}
+
+void test_submit_close() {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::atomic<bool> closed{false};
+  bool done = false;
+  unsigned polls = 0;
+  std::unique_lock<std::mutex> hold(mutex);
+  auto gone = [&] {
+    check(!hold.owns_lock());
+    ++polls;
+    return true;
+  };
+
+  // Detach has notified after registration, before the submitter starts waiting.
+  closed = true;
+  changed.notify_one();
+  check(!idroid::wait_for_control_reply(hold, changed, done, &closed, gone));
+  check(hold.owns_lock() && polls == 0);
+
+  // An answer delivered before the submitter reacquires the lock wins over close.
+  done = true;
+  check(idroid::wait_for_control_reply(hold, changed, done, &closed, gone));
+  check(hold.owns_lock() && polls == 0);
+  puts("GPU control replies: close before wait skips polling; delivered answer wins");
+}
+
 template <typename Write>
 double bench(Write write, size_t size) {
   std::vector<uint8_t> src(size, 0x88), dst(size);
@@ -97,6 +189,8 @@ double bench(Write write, size_t size) {
 
 int main(int argc, char** argv) {
   test();
+  test_control_snapshot();
+  test_submit_close();
   if (argc != 2 || std::strcmp(argv[1], "--bench")) return 0;
   puts("size,staged_ns,direct_ns");
   for (size_t size : {24u, 48u, 128u, 512u, 4096u, 16384u}) {

@@ -28,14 +28,17 @@ int main(int argc, char **argv) {
   else return 64;
 
   if (ct_begin()) return 70;
+  // A standalone ikernel has no system bootstrap even when it shares the
+  // phone's files. Establish scope before attributing failure to liblaunch.
+  mach_port_t bp = MACH_PORT_NULL, service = MACH_PORT_NULL;
+  if (ct_bootstrap(&bp)) return 10;
   typedef kern_return_t (*Lookup)(mach_port_t, const char *, mach_port_t *);
   Lookup lookup = (Lookup)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
   if (!lookup) {
+    mach_port_deallocate(mach_task_self(), bp);
     puts("ct lookup=symbol_unavailable");
     return 12;
   }
-  mach_port_t bp = MACH_PORT_NULL, service = MACH_PORT_NULL;
-  if (ct_bootstrap(&bp)) return 10;
   printf("ct lookup=%s framework=not_called\n", name);
   kern_return_t kr = lookup(bp, name, &service);
   printf("ct lookup_return_kr=%d ipc_reply=unproven\n", kr);

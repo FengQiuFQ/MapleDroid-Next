@@ -383,12 +383,12 @@ void test_socket_and_security() {
   check(a80211_set(19, power, sizeof power).err == darwin::EACCES_ && wifi::powered(),
         "only wifid can control guest power");
   strcpy(g_exe_path, "/usr/sbin/wifid");
-#ifdef __ANDROID__
-  char dir[] = "/data/local/tmp/wifitest-XXXXXX";
-#else
-  char dir[] = "/tmp/wifitest-XXXXXX";
-#endif
-  if (!mkdtemp(dir)) { check(false, "scan directory"); return; }
+  // The Android test binary also runs on a Linux host.
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  std::string pattern = std::string(tmp) + "/wifitest-XXXXXX";
+  const char* dir = mkdtemp(pattern.data());
+  if (!dir) { check(false, "scan directory"); return; }
   path::test_root = std::string(dir) + "/root";
   check(!mkdir(path::test_root.c_str(), 0700), "scan root");
   std::string file = std::string(dir) + "/wlan-scan";

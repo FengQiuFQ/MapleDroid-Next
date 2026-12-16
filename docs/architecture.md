@@ -174,11 +174,18 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 `app/` (package `dev.idroid.panel`, plain Java + JNI, built without Gradle via
 `scripts/build-apk.sh`):
 
-- **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
+- **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`, `OrientationLockSync.java`).** Shows the
   panel full-screen under Android's hidden system bars and around camera cutouts (sized as
   large as fits when aspect ratios differ). There are no on-screen hardware buttons:
   Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
-  iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
+  iOS's ring/silent switch (silent or vibrate is silent), Android's auto-rotate lock and
+  iOS's Control Center orientation lock stay synchronized through `idroid-installd`
+  (`/dev/idroid-orientation-lock` and `AXSpringBoardServer`, updating only the app window's
+  orientation without `WRITE_SETTINGS`; iPadOS locks the way SpringBoard faces, so a
+  tablet's lock is lifted first and set once SpringBoard faces the panel's way, after iOS
+  confirmed the lift and, when it is not upright, the panel has re-sent its orientation (again
+  if it went while the lock held), and iPadOS's own lock is put back
+  so after a respring and for an app process that finds iOS running), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
   starts at an edge.
@@ -268,7 +275,8 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
-  libc lookup can be the first request.
+  libc lookup can be the first request. If the private UDP listener fails to start,
+  the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
   in configd's store. Its entitlement allows writes to those two keys. With a gateway,
   configd can select the primary service. On a direct route, the daemon publishes a
@@ -280,7 +288,9 @@ the app's network access:
 - A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
   bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
   the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing
-  outside an iPhone reaches its `127.0.0.1`. A UDP socket that sends or connects to such a
+  outside an iPhone reaches its `127.0.0.1`. POSIX shared memory uses separate `shm-` names.
+  Private binds and stale-name cleanup serialize per port across processes, not across
+  unrelated ports. A UDP socket that sends or connects to such a
   port becomes one too, even before the port has a server (a datagram for a port with no
   server is dropped); the guest sees `127.0.0.1` addresses on both ends. Other loopback
   addresses and ports stay the host's. Such a socket cannot reach the network outside, and
@@ -292,8 +302,10 @@ the app's network access:
 
 In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
 Android's validation and VPN state. Only **Run check** asks the running guest's
-`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
-send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc and
+send a single HTTPS HEAD to `https://example.com/` even if libc returns no address.
+URLSession can resolve independently. A lookup taking ten seconds or more still
+ends the check before HTTPS. The session uses no cookies,
 credentials or cache and declines redirects. The site can see the public source IP.
 The guest writes one status byte per stage to a fresh private file beside the
 root through `/dev/idroid-network-report`. The report contains no addresses.
@@ -309,12 +321,18 @@ and malformed names. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 
-- **Panel link (`kernel/hostlink.h`).** A TCP socket on `127.0.0.1:27042` served by the
-  guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
-  most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
-  touches, button events and sensor samples come in. Serves multiple clients simultaneously
-  (both the Android app and `tools/panel.py`).
-- **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
+- **Panel link (`kernel/hostlink.h`).** Served by the guest process owning the framebuffer
+  (`backboardd`). The app's system serves it on a Unix socket in the app's private
+  directory (`--panel-socket`, `files/panel.sock` for the phone), which only the app's own
+  processes can reach, and checks each client's user (`SO_PEERCRED`). A system booted from
+  the shell serves it on `127.0.0.1:27042` (`--panel-port`) for `tools/panel.py`; the app
+  passes `--panel-port 0`, as a TCP port on the loopback interface is open to every program
+  on the phone (#1521) and may be taken by another (#114). Frames (when the picture
+  changes, at most 30 FPS on the CPU path), panel power state and the motion sensors' rates
+  go out; touches, button events and sensor samples come in. Serves multiple clients
+  simultaneously.
+- **Audio link.** A second socket: `--audio-socket` (`files/audio.sock`), or TCP on the
+  port after the panel's (`127.0.0.1:27043`). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
   `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo

@@ -58,6 +58,7 @@ struct FdMeta {
 };
 
 shm::Lock g_lock;
+pid_t g_table_pid = getpid();
 Entry g_entries[kMaxEntries];
 uint64_t g_next_gen = 1;
 std::atomic<uint32_t> g_seq{0};
@@ -481,8 +482,20 @@ bool call(int num, const uint64_t* a, Sys* out, const Ops& ops) {
 }
 
 void reset() {
-  g_lock.s_.store(0, std::memory_order_relaxed);
-  memset(g_entries, 0, sizeof g_entries);
+  // Only a fork child can discard a lock held by a vanished thread.
+  // In-place exec can still have a sibling updating the table.
+  const pid_t pid = getpid();
+  if (pid != g_table_pid) {
+    g_table_pid = pid;
+    g_lock.s_.store(0, std::memory_order_relaxed);
+  }
+  shm::Hold h(g_lock);
+  // A fork can catch a partial reservation; aio_return clears only used.
+  // Check the entire slot, leaving already zero pages shared.
+  static constexpr unsigned char zero[sizeof(Entry)]{};
+  for (auto& e : g_entries) {
+    if (memcmp(&e, zero, sizeof e) != 0) memset(&e, 0, sizeof e);
+  }
   g_next_gen = 1;
   g_seq.fetch_add(1, std::memory_order_relaxed);
 }
