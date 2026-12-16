@@ -74,9 +74,9 @@ public final class SettingsActivity extends Activity {
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
                 if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
-                // The iPad's Panel zoom can change from the panel's own zoom button: keep the
-                // switch and its explanation in step while Settings is open.
-                if (PanelView.PAD_ZOOM.equals(key)) render();  // the switch follows the panel's zoom button
+                // Rebuild only after the switch callback, including changes from the panel button.
+                if (padZoomShown != null && (key == null || PanelView.PAD_ZOOM.equals(key)))
+                    body.post(this::refreshPadZoomIfVisible);
             };
     private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
@@ -104,31 +104,34 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void refreshPadZoomIfVisible() {
+        if (padZoomShown != null && padZoomShown != panelPrefs.getBoolean(PanelView.PAD_ZOOM, true))
+            render();
+    }
+
     @Override protected void onStart() {
         super.onStart();
         BluetoothLink.checkPermission(this);
         diagnostics.resume();
-        if (Device.current(this) == Device.MAC) {
+        Device current = Device.current(this);
+        if (current == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
                 displayManager.registerDisplayListener(desktopDisplayListener, new Handler(Looper.getMainLooper()));
             }
         }
-        if (panelPrefs == null) panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
-        panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefListener);
-        if (Device.current(this) == Device.MAC) refreshMacTouchIfVisible();
+        if (current == Device.MAC || current == Device.PAD) {
+            if (panelPrefs == null) panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefListener);
+            if (current == Device.MAC) refreshMacTouchIfVisible();
+            else refreshPadZoomIfVisible();  // changes while stopped are not replayed
+        }
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (resumedOnce && page == Page.MAIN && Device.current(this) == Device.PHONE
                 && micEnabled != MicLink.enabled(this)) render();
-        // The preference listener is unregistered on stop: a routing changed from the panel
-        // while this task was away is not replayed, so re-read it here.
-        if (resumedOnce && page == Page.MAIN && Device.current(this) == Device.PAD
-                && padZoomShown != null
-                && padZoomShown != getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.PAD_ZOOM, true))
-            render();
         if (resumedOnce && Device.current(this) == Device.MAC) {
             if (page == Page.MAIN) {
                 if (desktopDetail != null) desktopDetail.setText(desktopSummary());
@@ -357,17 +360,6 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (current == Device.PAD) {
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean on = prefs.getBoolean(PanelView.PAD_ZOOM, true);
-            padZoomShown = on;
-            ui.switchRow(g, getString(R.string.settings_pad_zoom),
-                    getString(on ? R.string.settings_pad_zoom_on : R.string.settings_pad_zoom_off), on,
-                    (button, checked) -> {
-                        prefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply();
-                        button.post(this::render);  // refresh the explanation (not inside the switch's own callback)
-                    });
-        }
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
@@ -414,7 +406,13 @@ public final class SettingsActivity extends Activity {
                 panelPrefs.getBoolean(WindowBrightness.AMBIENT, false),
                 (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply());
         if (current == Device.PAD) {
-            ui.switchRow(group(null), getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
+            LinearLayout input = group(null);
+            boolean on = panelPrefs.getBoolean(PanelView.PAD_ZOOM, true);
+            padZoomShown = on;
+            ui.switchRow(input, getString(R.string.settings_pad_zoom),
+                    getString(on ? R.string.settings_pad_zoom_on : R.string.settings_pad_zoom_off), on,
+                    (button, checked) -> panelPrefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply());
+            ui.switchRow(input, getString(R.string.pad_pen), getString(R.string.pad_pen_detail),
                     panelPrefs.getBoolean(PenContact.KEY, false),
                     (button, checked) -> panelPrefs.edit().putBoolean(PenContact.KEY, checked).apply());
         }
