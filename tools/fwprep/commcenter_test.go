@@ -45,12 +45,27 @@ func TestJobCommCenterRollback(t *testing.T) {
 		jobs := func(path string) map[string]any {
 			return readDict(t, path)["LaunchDaemons"].(map[string]any)
 		}
-		for _, stage := range []string{"install", "upgrade"} {
+		for _, stage := range []string{"install", "upgrade", "current-own-only"} {
 			if stage == "upgrade" {
 				// The old live cache has just one variant. Rebuild from .orig.
 				must(writePlist(filepath.Join(db, "disabled.plist"), map[string]any{cc: false}))
 				must(os.WriteFile(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), []byte("older"), 0o644))
 				must(writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{noncell: original[noncell]}}))
+			} else if stage == "current-own-only" {
+				// A current stamp can survive a cache containing only our jobs.
+				stamp, err := os.ReadFile(filepath.Join(filepath.Dir(cache), ".launchd.pruned"))
+				if err != nil || string(stamp) != launchdPruneVersion {
+					t.Fatal("missing current stamp")
+				}
+				bin := filepath.Join(root, "usr/libexec/idroid-cellular")
+				must(os.MkdirAll(filepath.Dir(bin), 0o755))
+				must(os.WriteFile(bin, nil, 0o755))
+				own := map[string]any{}
+				ownJobs(root, own)
+				if len(own) != 2 || own[installerJobKey] == nil || own[cellularJobKey] == nil {
+					t.Fatal("expected only installer and cellular jobs")
+				}
+				must(writePlist(cache, map[string]any{"LaunchDaemons": own}))
 			}
 			before := jobs(cache)
 			must(disableDaemons(db, false, previouslyPruned(root)))
@@ -60,8 +75,14 @@ func TestJobCommCenterRollback(t *testing.T) {
 			}
 			must(pruneLaunchdCache(root))
 			live := jobs(cache)
-			if !reflect.DeepEqual(jobs(cache+".orig"), firmware) || !reflect.DeepEqual(live[wifi], firmware[wifi]) {
-				t.Fatalf("%s: lost firmware declarations or the Wi-Fi job", stage)
+			if !reflect.DeepEqual(jobs(cache+".orig"), firmware) {
+				t.Fatalf("%s: lost original firmware declarations", stage)
+			}
+			if !reflect.DeepEqual(live[wifi], firmware[wifi]) {
+				t.Fatalf("%s: did not restore the native Wi-Fi job", stage)
+			}
+			if stage == "current-own-only" && !reflect.DeepEqual(live[cellularJobKey], before[cellularJobKey]) {
+				t.Fatal("recovery changed the on-demand cellular job")
 			}
 			for path, raw := range live {
 				job := raw.(map[string]any)
