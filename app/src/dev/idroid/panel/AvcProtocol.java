@@ -14,6 +14,25 @@ final class AvcProtocol {
         return 0x80 | (avc ? 1 : 0) | (hevcMain && hevcMain10P010 ? 2 : 0);
     }
 
+    enum DecodeOrder {
+        QTI("vendor.qti-ext-dec-picture-order.enable", 1),
+        EXYNOS("vendor.sec-dec-output.display-delay.value", 0);
+
+        final String key;
+        final int value;
+
+        DecodeOrder(String key, int value) {
+            this.key = key;
+            this.value = value;
+        }
+    }
+
+    static DecodeOrder decodeOrder(java.util.List<String> supported) {
+        if (supported.contains(DecodeOrder.QTI.key)) return DecodeOrder.QTI;
+        if (supported.contains(DecodeOrder.EXYNOS.key)) return DecodeOrder.EXYNOS;
+        return null;
+    }
+
     private static final int MAX_SAMPLE = 4 * 1024 * 1024;
     private static final int MAX_PENDING = 64;
     private static final byte[] VIDEO_Y = videoLevels(235);

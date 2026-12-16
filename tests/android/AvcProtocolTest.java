@@ -177,6 +177,16 @@ public final class AvcProtocolTest {
     }
 
     public static void main(String[] args) throws IOException {
+        String qti = "vendor.qti-ext-dec-picture-order.enable";
+        String exynos = "vendor.sec-dec-output.display-delay.value";
+        if (AvcProtocol.decodeOrder(Arrays.asList("other")) != null ||
+                AvcProtocol.decodeOrder(Arrays.asList(exynos)) != AvcProtocol.DecodeOrder.EXYNOS ||
+                AvcProtocol.DecodeOrder.EXYNOS.value != 0 ||
+                AvcProtocol.decodeOrder(Arrays.asList(qti)) != AvcProtocol.DecodeOrder.QTI ||
+                AvcProtocol.decodeOrder(Arrays.asList(exynos, qti)) != AvcProtocol.DecodeOrder.QTI ||
+                AvcProtocol.DecodeOrder.QTI.value != 1)
+            throw new AssertionError("advertised AVC decode order");
+
         // AVC is independent. Main alone cannot guarantee Main 10 before the SPS arrives.
         int[] masks = {0x80, 0x81, 0x80, 0x81, 0x80, 0x81, 0x82, 0x83};
         for (int i = 0; i < masks.length; i++)
