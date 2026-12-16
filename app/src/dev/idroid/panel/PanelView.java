@@ -254,11 +254,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private PanelLink link;
 
     private final BootAnimation animation = new BootAnimation();
-    private final BootLogConsole bootConsole;
-    private final Runnable liveLogTick = () -> {
-        draw();
-        keepMoving();
-    };
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
@@ -292,7 +287,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     PanelView(Context context) {
         super(context);
-        bootConsole = new BootLogConsole(context);
         Device device = Device.current(context);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
@@ -346,7 +340,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
         if (padPrefs != null) padPrefs.unregisterOnSharedPreferenceChangeListener(padZoomChanged);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
-        removeCallbacks(liveLogTick);
         super.onDetachedFromWindow();
     }
 
@@ -1147,7 +1140,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * frames do not take this away.
      */
     private void drawFailure(Canvas c) {
-        bootConsole.draw(c, screen, status, statusDetail, connected, ready, DisplayLink.frames() + linkFrames, 1f);
+        textPaint.setAlpha(230);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        textPaint.setTextSize(screen.width() * 0.045f);
+        c.drawText(status, screen.centerX(), screen.centerY() - screen.width() * 0.03f, textPaint);
+        textPaint.setTextSize(screen.width() * 0.03f);
+        float room = screen.width() * 0.92f;
+        String said = statusDetail;  // one read: a boot's word can land meanwhile
+        android.text.TextPaint line = new android.text.TextPaint(textPaint);
+        line.setTextAlign(Paint.Align.LEFT);
+        android.text.StaticLayout detail = android.text.StaticLayout.Builder
+                .obtain(said, 0, said.length(), line, (int) room)
+                .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
+                .setMaxLines(3)
+                .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                .build();
+        c.save();
+        c.translate(screen.centerX() - room / 2, screen.centerY());
+        detail.draw(c);
+        c.restore();
     }
 
     /**
@@ -1182,22 +1193,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
     private void keepMoving() {
         boolean moving;
-        boolean liveLogs;
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean up = up(now);
-            boolean hasSurface = surfaceReady || externalHolder != null;
-            moving = hasSurface && (splashStart == 0 ? !up
+            moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up
                     : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000));
-            liveLogs = hasSurface && !up && !failed;
         }
         if (moving && !ticking) {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(tick);
-        }
-        removeCallbacks(liveLogTick);
-        if (liveLogs && !moving) {
-            postDelayed(liveLogTick, 250);
         }
     }
 
@@ -1249,7 +1253,38 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The animation `t` seconds in, over the panel; under it, once its story is told, the status. */
     private void drawSplash(Canvas c, float t, float opacity) {
-        bootConsole.draw(c, screen, status, statusDetail, connected, ready, DisplayLink.frames() + linkFrames, opacity);
+        int saved = opacity < 1 ? c.saveLayerAlpha(screen, (int) (255 * opacity)) : c.save();
+        c.drawColor(Color.BLACK);
+        float scale = Math.min(screen.width(), screen.height());
+        float unit = scale * SPLASH_WIDTH / BootAnimation.WIDTH;
+        float cy = screen.centerY() - (BootAnimation.TOP + BootAnimation.BOTTOM) / 2 * unit;
+        animation.draw(c, screen.centerX(), cy, unit, t);
+        float told = Math.max(0, Math.min(1, (t - BootAnimation.INTRO + 0.6f) / 0.6f));
+        if (told > 0) {
+            float y = cy + BootAnimation.BOTTOM * unit + scale * 0.14f;
+            textPaint.setAlpha((int) (200 * told));
+            textPaint.setTextSize(scale * 0.045f);
+            c.drawText(status, screen.centerX(), y, textPaint);
+            textPaint.setTextSize(scale * 0.03f);
+            // The detail is a line of the log: a boot's failure can be longer than the panel is
+            // wide, and its start - the process and its signal - is what is looked for. Two
+            // lines, the second cut short, rather than one that loses both ends.
+            float room = screen.width() * 0.92f;
+            String said = statusDetail;  // one read: a boot's word can land meanwhile
+            android.text.TextPaint line = new android.text.TextPaint(textPaint);
+            line.setTextAlign(Paint.Align.LEFT);
+            android.text.StaticLayout detail = android.text.StaticLayout.Builder
+                    .obtain(said, 0, said.length(), line, (int) room)
+                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
+                    .setMaxLines(2)
+                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                    .build();
+            c.save();
+            c.translate(screen.centerX() - room / 2, y + scale * 0.07f - line.getTextSize());
+            detail.draw(c);
+            c.restore();
+        }
+        c.restoreToCount(saved);
     }
 
     // ---- the link (its reader thread) ----
