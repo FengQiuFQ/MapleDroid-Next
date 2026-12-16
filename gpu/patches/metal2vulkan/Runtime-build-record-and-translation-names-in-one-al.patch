@@ -15,7 +15,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  2 files changed, 28 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 0dbc1f8d2b45d99fdb6521ba44bd868d660d51f7..f6ccd5d14d377ae28e0986fc8b55035e65f73af7 100644
+index 5a94c3b9460995e23552fa5d8a60fead9c79388f..fff48547a2b7321bd31f22321abb0aa99ee0bd0c 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -856,6 +856,19 @@ pub(crate) fn hex(bytes: &[u8]) -> String {

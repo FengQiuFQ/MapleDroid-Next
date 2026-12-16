@@ -1,56 +1,57 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Xingjian <xingjian.zhang@qq.com>
 Date: Sat, 12 Dec 2026 02:44:51 -0500
-Subject: [PATCH] Test camera usage and odd extents on two-plane RGB render
+Subject: [PATCH] Test camera usage and extent checks on two-plane RGB render
  targets
 
-Upstream has the 4:2:0 rendering implementation and the tests of its
-filter and store band. Also check the camera's actual usage with the
-extra shader-write declaration, a 16 x 16 surface and a 15 x 9 one.
-Check both planes of a clear, a load and a second clear along with
-the guard bytes on Adreno 840. A request for just a shader write
-and a converted render-only request still fail.
+Exercise the camera's ShaderWrite, RenderTarget and PixelFormatView
+declarations together. Check both planes and their guard bytes after a
+clear, a load and a second clear at 16 x 16 and 14 x 10. An odd 15 x 9
+4:2:0 render target must report YCbCrTargetExtent.
+
+ShaderWrite alone is retained on the descriptor without a storage
+view. The runtime also accepts a converted render target.
 
 iDroid: tiann/iDroid#838
-Upstream-Status: Inappropriate [extra odd-size and guard-byte checks for the camera]
+Upstream-Status: Inappropriate [camera usage and guard-byte checks]
 Signed-off-by: Xingjian <xingjian.zhang@qq.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- .../src/tests/ycbcr_planes.rs                 | 173 ++++++++++++++++++
- 2 files changed, 174 insertions(+)
+ .../src/tests/ycbcr_planes.rs                 | 187 ++++++++++++++++++
+ 2 files changed, 188 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index dd3c2ffb2efdec0659cca6bbab57ffad2b4699f2..4ffe86906f8cbadc75f1249e602c51d227a4d3cc 100644
+index e4d8f7a736d998d4775e222416deed01156ba2a2..ebbbf455487a3131a024e221904d8b5b4c49a1d6 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -1020,6 +1020,7 @@ labels! {
-     YcbcrPlanesLoadStore = "ycbcr_planes_load_store",
+@@ -1102,6 +1102,7 @@ labels! {
      YcbcrPlanesMake = "ycbcr_planes_make",
+     YcbcrPlanesNearestHalves = "ycbcr_planes_nearest_halves",
      YcbcrPlanesProbe = "ycbcr_planes_probe",
 +    YcbcrPlanesRender420 = "ycbcr_planes_render_420",
      YcbcrPlanesRenderSubsampled = "ycbcr_planes_render_subsampled",
      YcbcrPlanesRenderTarget = "ycbcr_planes_render_target",
      YcbcrPlanesUnrendered = "ycbcr_planes_unrendered",
 diff --git a/crates/metal2vulkan-runtime/src/tests/ycbcr_planes.rs b/crates/metal2vulkan-runtime/src/tests/ycbcr_planes.rs
-index cf94d4fd532705d95187c2ca07adf987b950dc3e..125326571010695d026b52e155faa4d6e99815c5 100644
+index cf94d4fd532705d95187c2ca07adf987b950dc3e..133b04b0845a0da70635c1a6eb65df0bf4c43ac8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/ycbcr_planes.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/ycbcr_planes.rs
-@@ -1224,4 +1224,177 @@ mod on_device {
+@@ -1224,4 +1224,191 @@ mod on_device {
          let d = chroma.descriptor();
          (d.width, d.height)
      }
 +
 +    /// Renders into an `RGB8_420_2P` texture made with the camera capture's usage
-+    /// (`ShaderWrite | RenderTarget | PixelFormatView`, no `ShaderRead`), of an even and an odd
-+    /// size: a `Clear` -> `Store` writes every luma byte and every chroma pair of the half-size
++    /// (`ShaderWrite | RenderTarget | PixelFormatView`, no `ShaderRead`), at two even extents, each with row
++    /// padding: a `Clear` -> `Store` writes every luma byte and every chroma pair of the half-size
 +    /// plane (bytes past the planes' rows untouched), a `Load` -> `Store` leaves varied luma and
-+    /// uniform chroma as they were, and a second `Clear` overwrites the kept image of floats. A
-+    /// descriptor of shader-write usage alone and a converted `YCBCR8_444_2P` render target stay
-+    /// refused.
++    /// uniform chroma as they were, and a second `Clear` overwrites the kept image of floats. An
++    /// odd camera target is refused at creation, as on Metal. Shader-write usage alone is
++    /// accepted but grants no storage element. A converted target also keeps its usage.
 +    #[test]
 +    fn every_device_renders_into_rgb8_420_2p_and_stores_both_planes() {
-+        use crate::error::{Error, Gap, YCbCrPlanesGap};
++        use crate::error::{Error, Refusal};
 +        each_device(Label::YcbcrPlanesRender420, |name, _, device| {
 +            if !device.core().translator.profile().second_planes() {
 +                return;
@@ -68,36 +69,50 @@ index cf94d4fd532705d95187c2ca07adf987b950dc3e..125326571010695d026b52e155faa4d6
 +            let buffer = device
 +                .new_buffer(block.id, 0, len, Some(0))
 +                .unwrap_or_else(|e| panic!("{name}: buffer: {e}"));
-+            let refused = |pf, usage, cause| {
-+                let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 16, 16);
++            let camera = TextureUsage::SHADER_WRITE
++                | TextureUsage::RENDER_TARGET
++                | TextureUsage::PIXEL_FORMAT_VIEW;
++            let pf = PixelFormat::RGB84202P;
++            let mut odd = TextureDescriptor::new(TextureType::Type2D, pf, 15, 9);
++            odd.usage = camera;
++            let made = buffer.new_ycbcr_texture(&odd, Some(4096), planes, conversion);
++            assert!(
++                matches!(
++                    made,
++                    Err(Error::Refused(Refusal::YCbCrTargetExtent {
++                        pixel_format: PixelFormat::RGB84202P,
++                        width: 15,
++                        height: 9,
++                    }))
++                ),
++                "{name}: odd camera target: {:?}",
++                made.err()
++            );
++            for (format, usage) in [
++                (pf, TextureUsage::SHADER_WRITE),
++                (PixelFormat::YCBCR84442P, TextureUsage::RENDER_TARGET),
++            ] {
++                let mut d = TextureDescriptor::new(TextureType::Type2D, format, 16, 16);
 +                d.usage = usage;
-+                let made = buffer.new_ycbcr_texture(&d, Some(4096), planes, conversion);
-+                assert!(
-+                    matches!(made, Err(Error::Unsupported(Gap::YCbCrPlanes { cause: c, .. })) if c == cause),
-+                    "{name}: {pf:?} of {usage:?} must be refused with {cause:?}: {:?}",
-+                    made.err()
-+                );
-+            };
-+            refused(
-+                PixelFormat::RGB84202P,
-+                TextureUsage::SHADER_WRITE,
-+                YCbCrPlanesGap::ShaderWrite,
-+            );
-+            refused(
-+                PixelFormat::YCBCR84442P,
-+                TextureUsage::RENDER_TARGET,
-+                YCbCrPlanesGap::RenderTarget,
-+            );
-+            for (at, (w, h)) in [(4096u32, (16u32, 16u32)), (4097, (15, 9))] {
++                let texture = buffer
++                    .new_ycbcr_texture(&d, Some(4096), planes, conversion)
++                    .unwrap_or_else(|e| panic!("{name}: {format:?} of {usage:?}: {e}"));
++                assert_eq!(texture.descriptor().usage, usage);
++                if format == pf {
++                    assert!(
++                        !texture.object().has_storage_view(),
++                        "{name}: writable plane"
++                    );
++                }
++            }
++            for (at, (w, h)) in [(4096u32, (16u32, 16u32)), (4097, (14, 10))] {
 +                let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
 +                let ptr = buffer.contents().expect("shared contents").as_ptr();
 +                // SAFETY: `buffer` is Shared and `len` bytes long; no GPU work is in flight.
 +                unsafe { std::ptr::write_bytes(ptr, 0xEE, len as usize) };
 +                let mut d =
 +                    TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB84202P, w, h);
-+                d.usage = TextureUsage::SHADER_WRITE
-+                    | TextureUsage::RENDER_TARGET
-+                    | TextureUsage::PIXEL_FORMAT_VIEW;
++                d.usage = camera;
 +                let tex = buffer
 +                    .new_ycbcr_texture(&d, Some(at), planes, conversion)
 +                    .unwrap_or_else(|e| panic!("{name}: new_ycbcr_texture {w}x{h}: {e}"));
@@ -210,7 +225,7 @@ index cf94d4fd532705d95187c2ca07adf987b950dc3e..125326571010695d026b52e155faa4d6
 +                run(false, [0.2, 0.6, 0.9]);
 +                check("second clear", &|_, _| 153, 230, 51);
 +            }
-+            println!("PROBE ycbcr-rt-420 {name}: RGB8_420_2P 16x16 and 15x9 clear, load, store");
++            println!("PROBE ycbcr-rt-420 {name}: RGB8_420_2P 16x16 and 14x10 clear, load, store; 15x9 refused");
 +        });
 +    }
  }
