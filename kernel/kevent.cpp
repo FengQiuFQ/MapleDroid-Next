@@ -133,7 +133,8 @@ uint64_t g_mach_generation;  // under g_lock
 std::atomic<uint64_t> g_mach_cookie[kMaxKnotes];  // also checked under the IPC lock
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
-// table is megabytes; a process has tens to hundreds of knotes.
+// table is megabytes; a process has tens to hundreds of knotes. Beyond this
+// limit even a set used bit may be inherited from the parent.
 int g_knote_end;
 int g_free_knote_hint;
 Kq g_kqs[kMaxKqs];
@@ -397,7 +398,7 @@ void signal_kq(int kq) {
 
 void port_ready_locked(uint64_t cookie) {
   int i = static_cast<int>(cookie & 0xffff) - 1;
-  if (i < 0 || i >= kMaxKnotes) return;
+  if (i < 0 || i >= g_knote_end) return;
   Knote& k = g_knotes[i];
   if (!k.used || k.dying || k.kev.filter != EVFILT_MACHPORT ||
       g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) return;
@@ -577,6 +578,7 @@ void* epoll_main(void*) {
       uint32_t events = evs[i].events;
       if (evs[i].data.u64 >> 63) {
         int j = fd & 0xffff;
+        if (j >= g_knote_end) continue;
         Knote& k = g_knotes[j];
         if (k.edge_token != evs[i].data.u64) continue;
         if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
@@ -618,7 +620,7 @@ void* epoll_main(void*) {
 // A free knote slot, or -1. The caller attaches it via attach_knote().
 int free_knote() {
   for (int j = g_free_knote_hint; j < kMaxKnotes; ++j)
-    if (!g_knotes[j].used) {
+    if (j >= g_knote_end || !g_knotes[j].used) {
       if (j >= g_knote_end) g_knote_end = j + 1;
       g_free_knote_hint = j + 1;
       return j;
@@ -633,6 +635,7 @@ int free_knote() {
 
 void attach_knote(int i, int kq) {
   Knote& k = g_knotes[i];
+  k = {};
   k.used = true;
   k.kq = kq;
   uint16_t head = g_kqs[kq].knote_head;
@@ -1030,7 +1033,6 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     i = free_knote();
     if (i < 0) return d::ENOMEM_;
     Knote& k = g_knotes[i];
-    k = {};
     attach_knote(i, kq);
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
@@ -1675,7 +1677,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
     }
     g_knotes[i].kev = c;
@@ -1702,7 +1703,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
       g_knotes[i].kev = c;
     }
@@ -1717,7 +1717,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
       g_knotes[i].kev = c;
     }
@@ -2127,7 +2126,9 @@ void reset_after_fork(bool forked) {
   for (int i = 0; i < g_knote_end; ++i) {
     if (g_knotes[i].used) {
       if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
-      g_knotes[i] = {};
+      // Only a fork child has no outstanding users. Keep its inherited pages
+      // shared until attach_knote initializes each slot in the new table.
+      if (!forked) g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
   }
