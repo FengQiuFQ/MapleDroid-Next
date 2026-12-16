@@ -170,7 +170,7 @@ class FrameHint {
     int64_t reported_ns = actual_ns;
     if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs) {
       reported_ns = std::max(actual_ns, effective_target * 2);
-      if (seams_.notify_workload_increase && !(recent_attempt(now) && early_result_ == 0))
+      if (seams_.notify_workload_increase && !(recent_attempt(seams_.now()) && early_result_ == 0))
         seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     }
     last_report_at_ = now;

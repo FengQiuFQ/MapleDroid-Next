@@ -34,6 +34,7 @@ struct Fake {
   int64_t rate = 16666666;                            // the preferred update rate (-1: no HAL)
   size_t refuse_above = static_cast<size_t>(-1);      // sessions over more threads are refused
   int creates = 0, sets = 0, closes = 0, scans = 0;
+  int64_t target_cost_ns = 0;
   int notify_result = 0;
   std::vector<int64_t> targets, reports;
   struct WorkloadIncrease {
@@ -70,7 +71,11 @@ void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   g->made.emplace_back(tids, tids + size);
   return size > g->refuse_above ? nullptr : static_cast<void*>(g);
 }
-int seam_update_target(void*, int64_t target) { g->targets.push_back(target); return 0; }
+int seam_update_target(void*, int64_t target) {
+  g->targets.push_back(target);
+  g->now += g->target_cost_ns;
+  return 0;
+}
 int seam_report(void*, int64_t actual) { g->reports.push_back(actual); return 0; }
 void seam_close(void*) { ++g->closes; }
 int seam_set_threads(void*, const pid_t* tids, size_t size) {
@@ -485,7 +490,7 @@ void test_early_resume() {
         "a replacement session gets its own notification even if its address was reused");
 }
 
-// The combined swap and the split requests use the same display_wait entry.
+// Only a validated combined swap opts into the shared display_wait entry's hint.
 // A failed wait has not presented or released anything; a timeout report is not a draw.
 void test_early_swap_retry_and_timeout() {
   Fake fake;
@@ -522,6 +527,21 @@ void test_early_swap_retry_and_timeout() {
   check(logged("1 presents timed out") == 1 && logged("longest 4.0") == 1 &&
             logged("longest 50.0") == 0,
         "early hint preserves the upstream distinction between draws and timeouts");
+}
+
+void test_early_expiry_during_maintenance() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(4000000, 8000000);
+  fake.now = 2100000000;
+  hint.before_wait([] { return true; });
+  fake.now += 240000000;
+  fake.target_cost_ns = 20000000;
+  hint.report(4000000, 10000000);  // changed target: accepted early hint expires in maintenance
+  check(fake.workload_increases.size() == 2,
+        "an early notification expiring during maintenance keeps the ordinary resume notification");
 }
 
 // Exercise the real /proc name reader. An ordinary host thread precedes the
@@ -596,6 +616,7 @@ int main() {
   test_workload_increase_on_idle_resume();
   test_early_resume();
   test_early_swap_retry_and_timeout();
+  test_early_expiry_during_maintenance();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
   if (failures) {
