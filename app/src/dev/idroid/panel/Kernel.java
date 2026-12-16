@@ -192,6 +192,10 @@ final class Kernel {
             cmd.add(customSerial);
         }
         int beforeExtra = cmd.size();
+        // Decoder flags have already been separated. Leave custom boots and
+        // developer environment selection entirely under their owner's control.
+        if (!safe && device == Device.PHONE && program.isEmpty() && extra.isEmpty())
+            BiliSample.append(home, cmd);
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
