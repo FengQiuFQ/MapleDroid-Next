@@ -21,7 +21,6 @@ import java.util.zip.CRC32;
 /** API 31+. Submit exactly one AVC packet at a time and verify its tag before advancing. */
 public final class AvcOrder {
     private static final String AVC = MediaFormat.MIMETYPE_VIDEO_AVC;
-    private static final String ORDER = "vendor.qti-ext-dec-picture-order.enable";
 
     private static int picture(MediaCodec codec, int tag) throws IOException {
         // 不送下一包或 EOS，格式变更也不能重置等待期限。
@@ -67,8 +66,10 @@ public final class AvcOrder {
         try {
             // Selection may prefer semi-planar. Change only the picture order in this comparison.
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
-            if (!codec.getSupportedVendorParameters().contains(ORDER))
-                throw new IOException("Selected hardware AVC decoder does not advertise " + ORDER);
+            AvcProtocol.DecodeOrder order = AvcProtocol.decodeOrder(codec.getSupportedVendorParameters());
+            if (order == null)
+                throw new IOException("Selected hardware AVC decoder advertises no supported order key");
+            System.out.println("advertised=" + order.key + " requested=" + (baseline ? "default" : order.value));
             System.out.println("decoder=" + codec.getName() + " mode=" + (baseline ? "default" : "decode-order"));
             if (baseline) {
                 codec.configure(format, null, null, 0);
