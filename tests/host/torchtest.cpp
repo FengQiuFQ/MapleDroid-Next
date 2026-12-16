@@ -525,8 +525,8 @@ static bool test_lock_scanout(hostlink::Picture* pic) {
 
 static void test_unlock_scanout() { pthread_mutex_unlock(&g_scan_lock); }
 
-// A paused video starts on black. Change only the left 16 pixels, keeping
-// both halves of the vector block identical and the rest of the panel still.
+// A paused video expands from the left block to the whole row and back.
+// Both halves of each 16-pixel vector block are identical.
 static uint32_t g_video[32];
 
 static bool video_scanout(hostlink::Picture* pic) {
@@ -537,10 +537,9 @@ static bool video_scanout(hostlink::Picture* pic) {
 
 static void check_video_frames(int fd) {
   hostlink::set_scanout(video_scanout, test_unlock_scanout);
-  constexpr uint32_t frames[] = {0xff000000u, 0xff112233u, 0xff000000u};
-  for (uint32_t color : frames) {
+  for (int width : {0, 16, 32, 16, 0}) {
     pthread_mutex_lock(&g_scan_lock);
-    for (int i = 0; i < 16; ++i) g_video[i] = color;
+    for (int i = 0; i < 32; ++i) g_video[i] = i < width ? 0xff112233u : 0xff000000u;
     pthread_mutex_unlock(&g_scan_lock);
     hostlink::changed();
     uint32_t hdr[4], pixels[32];
@@ -549,9 +548,9 @@ static void check_video_frames(int fd) {
       check(false, "panel dropped a changed video block");
       break;
     }
-    const uint32_t rgba = color == 0xff000000u ? color : 0xff332211u;
-    check(pixels[0] == rgba && pixels[15] == rgba && pixels[16] == 0xff000000u,
-          "panel sends video pixels and preserves the black border");
+    bool ok = true;
+    for (int i = 0; i < 32; ++i) ok &= pixels[i] == (i < width ? 0xff332211u : 0xff000000u);
+    check(ok, "panel sends the changed video area and restores the border on return");
   }
   hostlink::changed();
   pollfd pfd = {fd, POLLIN, 0};
