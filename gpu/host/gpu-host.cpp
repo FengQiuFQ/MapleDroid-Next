@@ -1003,9 +1003,11 @@ class Host {
           auto& bytes = replies[count];
           volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
           RgfxMsgHeader h = {};
+          RgfxComplete plain;
           memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
           if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data ||
-              !snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied, bytes)) {
+              !snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied,
+                                      RGFX_EVT_COMPLETE, plain, bytes)) {
             say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
             abort();
           }
@@ -1024,7 +1026,14 @@ class Host {
             flush_control();
             continue;
           }
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
+          if (h.type == RGFX_EVT_COMPLETE) {
+            // Return ring space before taking present_lock_. Only waiters need owned bytes.
+            if (present_answered(h.seqno, bytes.empty() ? plain.status : status_of(bytes))) continue;
+            if (bytes.empty()) {
+              const auto* copy = reinterpret_cast<const uint8_t*>(&plain);
+              bytes.assign(copy, copy + sizeof plain);
+            }
+          }
           if (++count == replies.size()) flush_control();
         }
         flush_control();
