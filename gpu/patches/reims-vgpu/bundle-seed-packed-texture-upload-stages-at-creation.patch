@@ -26,25 +26,34 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  2 files changed, 42 insertions(+), 3 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index 80f6052ae3ab28baa4f16a1e1eccf471b68a1c66..29f75745a397550b4de4e816114be29b2268eb18 100644
+index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..31095aa057c42f63608f5d4d4c880ea54bea865e 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
-@@ -2745,15 +2745,20 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
- 	id<MTLDevice> device = self.device;
- 	id<MTLCommandQueue> queue = rgfxCopyQueue(device);
- 	uint64_t stageImage = shape.rowBytes * shape.rows;
--	id<MTLBuffer> stage = [device newBufferWithLength:stageImage * shape.images
--	                                          options:MTLResourceStorageModeShared];
+@@ -2928,8 +2928,13 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 	// Held to the end of the call, past its last use (the blit), as the copy out reads its bytes
+ 	// after; read without a message, which would park it in the caller's autorelease pool
+ 	// (RgfxBufferContents).
 +	const uint64_t length = stageImage * shape.images;
 +	// A packed upload can seed the whole buffer. The slab then zeroes only
 +	// dirty bytes past length instead of clearing bytes we immediately replace.
 +	const bool seed = !toBytes && queue != nil && shape.images == 1 && bytesPerRow == shape.rowBytes;
-+	id<MTLBuffer> stage =
+ 	NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> stage =
+-	    [device newBufferWithLength:stageImage * shape.images options:MTLResourceStorageModeShared];
 +	    seed ? [device newBufferWithBytes:caller length:length options:MTLResourceStorageModeShared]
 +	         : [device newBufferWithLength:length options:MTLResourceStorageModeShared];
- 	uint8_t *staged = static_cast<uint8_t *>([stage contents]);
- 	if (staged == nullptr) {
- 		static std::atomic<bool> logged{false};
+ 	uint8_t *staged = static_cast<uint8_t *>(RgfxBufferContents(stage));
+ 	// A staging buffer the Shared pool refused: the copy goes through the device's reserve, in
+ 	// slices, and its bytes arrive (rgfxCopyRegionInSlices:).
+@@ -2943,7 +2948,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 		                        bytesPerRow:bytesPerRow
+ 		                         imageBytes:imageBytes
+ 		                            toBytes:toBytes
+-		                            staging:stageImage * shape.images
++		                            staging:length
+ 		                             device:(id<RgfxCopyReserving>)device
+ 		                              queue:queue];
+ 	}
+@@ -2952,7 +2957,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  		rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
  		return NO;
  	}
@@ -54,10 +63,10 @@ index 80f6052ae3ab28baa4f16a1e1eccf471b68a1c66..29f75745a397550b4de4e816114be29b
  	}
  	// Serialize command-buffer allocation, blit encoding and commit on the shared copy queue
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index a221a3375ab611892d6e650a71161ebd5e71623c..3de6de84abd6328b2c606a37d144f173f3b4039f 100644
+index 754a97a72306cc4b2f54dfe6e211ea8b1b76b789..7bb4c60a5060512041c4e6e3ea8345b40ab2d9f3 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -306,10 +306,12 @@ void syncAsCommitted(std::initializer_list<id> textures);
+@@ -317,10 +317,12 @@ void syncAsCommitted(std::initializer_list<id> textures);
  @property(nonatomic, strong) NSMutableData *tail;
  @property(nonatomic) NSUInteger texelBytes;
  @property(nonatomic) NSUInteger blits;
@@ -70,7 +79,7 @@ index a221a3375ab611892d6e650a71161ebd5e71623c..3de6de84abd6328b2c606a37d144f173
  - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format;
  @end
  @interface RgfxTailBlit : NSObject
-@@ -428,6 +430,14 @@ void syncAsCommitted(std::initializer_list<id> textures);
+@@ -439,6 +441,14 @@ void syncAsCommitted(std::initializer_list<id> textures);
  	stage.bytes = [NSMutableData dataWithLength:length];
  	return stage;
  }
@@ -85,7 +94,7 @@ index a221a3375ab611892d6e650a71161ebd5e71623c..3de6de84abd6328b2c606a37d144f173
  - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
  {
  	(void)format;
-@@ -4243,12 +4253,14 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
+@@ -4474,12 +4484,14 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
  		CHECK(std::memcmp(out, memory.data() + 0xf00, 256) == 0);
  		CHECK(std::memcmp(out + 256, tail, 256) == 0);
  		CHECK(device.blits == 1 && device.lastY == 16 && device.lastRows == 1);
@@ -100,7 +109,7 @@ index a221a3375ab611892d6e650a71161ebd5e71623c..3de6de84abd6328b2c606a37d144f173
  		CHECK(ringEmpty(fx.ring)); // a Shared buffer's writes post nothing
  		// A copy inside the length blits nothing.
  		[rows getBytes:out bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 2) mipmapLevel:0];
-@@ -4275,6 +4287,7 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
+@@ -4506,6 +4518,7 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
  		CHECK(std::memcmp(memory.data() + length - 8, in, 8) == 0);
  		CHECK(std::memcmp(tail, in + 8, 56) == 0);
  		CHECK(pastUntouched() && device.blits == 4);
@@ -108,7 +117,7 @@ index a221a3375ab611892d6e650a71161ebd5e71623c..3de6de84abd6328b2c606a37d144f173
  		CHECK(ringEmpty(fx.ring));
  
  		// A no-copy buffer's bytes past its length are the app's own memory, which Metal's CPU
-@@ -4303,6 +4316,27 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
+@@ -4534,6 +4547,27 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
  		[appRows replaceRegion:MTLRegionMake2D(0, 15, 64, 2) mipmapLevel:0 withBytes:in bytesPerRow:256];
  		CHECK(std::memcmp(app + 0xf00, in, 512) == 0);
  		CHECK(device.blits == 4);

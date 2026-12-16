@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "pidfd.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -194,6 +196,9 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
 
 // The host's socket, "" for none. Set before the first fork.
 std::string g_host;
+// The handshake peer is shared by this boot's clients, including forked children.
+int g_host_pidfd = -1;
+pid_t g_host_pid = -1;
 
 // Connections of no client's, for surface and shared event calls from any thread: one a call
 // or batch in flight, kept for the next. A fork's child has none of its parent's.
@@ -610,6 +615,19 @@ bool use_host(const char* socket_path) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  ucred peer{};
+  socklen_t len = sizeof peer;
+  if (ok && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
+    g_host_pid = peer.pid;
+    // Guest CLOEXEC_DEFAULT cleanup closes unnamed low descriptors on spawn.
+    const int pfd = pidfd::open(peer.pid);
+    if (pfd >= fileport::kPrivate) {
+      g_host_pidfd = pfd;
+    } else if (pfd >= 0) {
+      g_host_pidfd = fcntl(pfd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      ::close(pfd);  // On failure has_host() uses the handshake PID.
+    }
+  }
   ::close(fd);
   if (!ok) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
@@ -620,6 +638,16 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool has_host() {
+  if (!g_present || g_host.empty() || g_host_pid <= 0) return false;
+  if (g_host_pidfd < 0) return kill(g_host_pid, 0) == 0 || errno == EPERM;
+  pollfd peer{g_host_pidfd, POLLIN, 0};
+  int n;
+  do {
+    n = poll(&peer, 1, 0);
+  } while (n < 0 && errno == EINTR);
+  return n == 0;
+}
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 
@@ -931,6 +959,25 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 }
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
+
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value) {
+  uint64_t out = 0;
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
+                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
+  // A lost reply may follow a completed present. Do not replay it.
+  const auto reply = gpulink::swap_reply(result == 0, out);
+  if (reply == gpulink::SwapResult::Unconfirmed) {
+    // Order the hide after the producer, but do not give this source to the panel.
+    // We cannot tell whether the host already signalled the compositor.
+    event_wait(wait_name, wait_value, timeout_ms);
+    // A completed swap can leave the host layer covering the panel.
+    present_surface(0);
+  }
+  return reply;
+}
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;

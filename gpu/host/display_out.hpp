@@ -63,8 +63,13 @@ class DisplayOut {
   uint32_t height() const { return height_; }
 
   // Whether the app shows what is presented now.
-  bool showing() {
-    std::lock_guard<std::mutex> hold(lock_);
+  bool showing(bool try_only = false) {
+    std::unique_lock<std::mutex> hold(lock_, std::defer_lock);
+    if (try_only) {
+      if (!hold.try_lock()) return false;
+    } else {
+      hold.lock();
+    }
     return link_ >= 0 && showing_ && !retired_;
   }
 

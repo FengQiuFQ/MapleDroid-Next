@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "gpu_link.h"
+
 namespace idroid::gpu {
 
 // The class of the accelerator's registry entry Metal matches.
@@ -31,6 +33,8 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// A recorded accelerator can be enumerated but cannot execute Metal blits.
+bool has_host();
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();
@@ -93,6 +97,11 @@ void event_signal(uint64_t name, uint64_t value);
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 // its part of the frame against (kernel/gpu_link.h's kPresent).
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+
+// The single-layer case with no outstanding release from the previous swap.
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //

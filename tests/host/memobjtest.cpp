@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -255,6 +256,35 @@ static void cleanup_dir(const char* dir) {
   if (rmdir(dir) != 0) fatal("rmdir %s failed", dir);
 }
 
+// Give the threshold test a fresh arena so its views do not affect later collections.
+static bool no_backing_candidates() {
+  shm::init();
+  memobj::init();
+  uint64_t size = 2 * vm::kPage;
+  uint32_t root, spare;
+  if (memobj::make_entry(&size, 0, 0x020000, 0, &root) ||
+      memobj::make_entry(&size, 0, 0x020000, 0, &spare)) return false;
+  static int scans = 0;
+  proc::g_host_pids_hook = [](int32_t*, int) { ++scans; return 0; };
+  // Cross 1024 entries with just one unreferenced sub-range. It has no file of its own.
+  size = vm::kPage;
+  for (int i = 0; i < 1023; ++i) {
+    uint32_t view;
+    if (memobj::make_entry(&size, 0, 0, root, &view)) return false;
+    if (i == 0) ipc::port_deallocate(view);
+  }
+  if (scans) return false;
+  // The released view left 1023 live slots at collection, setting the next trigger
+  // to 2046. The first loop ended with 1024 slots. Drop a backing and cross 2046.
+  ipc::port_deallocate(spare);
+  for (int i = 0; i < 1023; ++i) {
+    uint32_t view;
+    if (memobj::make_entry(&size, 0, 0, root, &view)) return false;
+    if (i < 1022 && scans) return false;
+  }
+  return scans == 1;
+}
+
 int main() {
   const char* base = getenv("TMPDIR");
   if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -262,6 +292,13 @@ int main() {
   snprintf(root, sizeof root, "%s/memobjtest.XXXXXX", base);
   if (!mkdtemp(root)) fatal("mkdtemp failed");
   snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/shm", root);
+
+  pid_t child = fork();
+  if (child == 0) _exit(no_backing_candidates() ? 0 : 1);
+  int status = 0;
+  check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "scan process maps only for unreferenced backing candidates");
+  cleanup_dir(path::g_shm_dir);
 
   // Reserve a portion of the remote VA window as PROT_NONE so MAP_FIXED is safe on any host.
   void* res = mmap(reinterpret_cast<void*>(0x410000000ull), 64ull << 20, PROT_NONE,

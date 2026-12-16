@@ -14,10 +14,10 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  1 file changed, 38 insertions(+), 35 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index a9ebf028063f7cd6d8f6d1cbc8e7889ba414273d..dc441d1db5e525f3314eb9212e5b3c27eee7fa8d 100644
+index d11c5ff0525ee8818aa5d66c002f8e8f3a5dc709..1274fe4713adac124e74644c3a9a97d0576959b4 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3086,20 +3086,22 @@ impl RenderCompiled {
+@@ -3438,20 +3438,22 @@ impl RenderCompiled {
          // A pass's own positions: the locations are dynamic state, so the ones given here, each
          // sample at the pixel's centre, are ignored, and the structure is valid all the same (the
          // pass's count is one of the device's `sampleLocationSampleCounts`, `crate::positions`).
@@ -53,7 +53,7 @@ index a9ebf028063f7cd6d8f6d1cbc8e7889ba414273d..dc441d1db5e525f3314eb9212e5b3c27
              multisample = multisample.push_next(&mut locations);
          }
          let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-@@ -3140,28 +3142,29 @@ impl RenderCompiled {
+@@ -3477,28 +3479,29 @@ impl RenderCompiled {
          // Where device creation enabled the attachment feedback loop, its enable: each draw sets
          // the colour aspect where it reads an attachment through the loop, none elsewhere
          // (`crate::render_encoder`), so a pipeline takes no create flag of the loop's.

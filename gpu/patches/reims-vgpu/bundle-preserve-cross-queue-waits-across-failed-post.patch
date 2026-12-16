@@ -7,6 +7,10 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
+Keep the new SURFACE_ORDER timeline path and its posted-only
+publication. Roll back the separate named commit dependencies on
+a failed post. Check the failed ring and retry before the upload tests.
+
 Naming advances the queue's ledger before its encoder can fail to
 obtain a block or a batch can be refused. Another buffer may then
 omit a wait that the host never received.
@@ -26,40 +30,38 @@ only for a producer slot without a pending event wait.
 Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
- guest/bundle/src/RgfxCommandObjects.mm | 42 ++++++++++----------
+ guest/bundle/src/RgfxCommandObjects.mm | 30 ++++++++++-----
  guest/bundle/src/RgfxCommitOrder.hpp   | 16 ++++++++
- guest/bundle/tests/shell_tests.mm      | 53 ++++++++++++++++++++++++++
- 3 files changed, 91 insertions(+), 20 deletions(-)
+ guest/bundle/tests/shell_tests.mm      | 51 ++++++++++++++++++++++++++
+ 3 files changed, 87 insertions(+), 10 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index f333504c903922986003d3c87fc48586c686d82d..ce4db52900219019672c132ba54822b42d294ea2 100644
+index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..876dab219e6a8547bfb4ccf647642a698340b453 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -719,11 +719,9 @@ struct RgfxBarrierSlot {
+@@ -734,9 +734,9 @@ struct RgfxBarrierSlot {
  - (void)rgfxNotePresents;
  /// Whether a buffer of the queue has presented a drawable (rgfxNotePresents).
  - (BOOL)rgfxPresents;
 -/// Before a buffer of the queue goes on its ring: the buffers of the process's other queues it
 -/// is to be committed after (RgfxCommitOrder::name), none where the queue takes no part.
 -- (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder;
--/// A buffer of the queue went on its ring at `seqno` (RgfxCommitOrder::posted).
--- (void)rgfxNotePosted:(uint64_t)seqno;
 +/// Name the other queues' posts, then account for whether this buffer reached its ring.
 +- (void)rgfxPrependCommitOrder:(RgfxEncoder *)encoder;
-+- (void)rgfxFinishCommitOrder:(bool)posted seqno:(uint64_t)seqno;
- /// The group finish waits on: a buffer committed with a reader enters it, and leaves it once it
- /// has completed and run its handlers.
- - (dispatch_group_t)rgfxCommittedGroup;
-@@ -815,6 +813,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
- 	std::shared_ptr<RgfxCommitOrder> _commitOrder;
++- (void)rgfxCancelCommitOrder;
+ /// A buffer of the queue went on its ring at `seqno` (RgfxCommitOrder::posted).
+ - (void)rgfxNotePosted:(uint64_t)seqno signalsUpload:(BOOL)signals namedUpload:(uint64_t)named;
+ /// The most recent upload that this queue has yet to wait for, if any.
+@@ -835,6 +835,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
  	size_t _commitSlot;
  	RgfxCommitNamed _commitNamed;
+ 	uint64_t _namedUpload;
 +	// Borrowed only by the front post, even if a handler commits recursively.
 +	std::vector<RgfxSurfaceOrderWait> _commitWaits;
  	// What Metal's base queue keeps for its SPI (MTLCommandQueueSPI, below): what its descriptor
  	// named (rgfxTakeDescriptor:), its switches, and the statistics' and counters' settings.
  	NSUInteger _qosLevel;
-@@ -950,18 +950,23 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+@@ -984,12 +986,19 @@ static void rgfxRaiseAtNilSet(BOOL adding)
  	return _commitOrder != nullptr && _commitSlot != RgfxCommitOrder::kNoSlot;
  }
  
@@ -75,22 +77,16 @@ index f333504c903922986003d3c87fc48586c686d82d..ce4db52900219019672c132ba54822b4
 +	_commitWaits.clear();
 +	_commitOrder->name(_commitSlot, _commitNamed, _commitWaits);
 +	encoder->prependCommitOrder(_commitWaits.data(), _commitWaits.size());
- }
- 
--- (void)rgfxNotePosted:(uint64_t)seqno
-+- (void)rgfxFinishCommitOrder:(bool)posted seqno:(uint64_t)seqno
- {
--	if (_commitOrder != nullptr)
-+	if (_commitOrder == nullptr)
-+		return;
-+	if (posted)
- 		_commitOrder->posted(_commitSlot, seqno);
-+	else if (!_commitWaits.empty())
++}
++
++- (void)rgfxCancelCommitOrder
++{
++	if (!_commitWaits.empty())
 +		_commitNamed.unposted(_commitWaits);
  }
  
- - (NSUInteger)maxCommandBufferCount
-@@ -2579,8 +2584,7 @@ enum RgfxStage : unsigned {
+ - (void)rgfxNotePosted:(uint64_t)seqno signalsUpload:(BOOL)signals namedUpload:(uint64_t)named
+@@ -2640,8 +2649,7 @@ enum RgfxStage : unsigned {
  	// The buffers of the process's other queues put on their rings since this queue last named
  	// them, which the host commits this one after, as Metal orders a tracked resource across
  	// queues by commit (RgfxCommitOrder.hpp); read before this one goes on its ring.
@@ -100,25 +96,17 @@ index f333504c903922986003d3c87fc48586c686d82d..ce4db52900219019672c132ba54822b4
  
  	// Post the command buffer on the queue's submission ring, waiting for room; one too
  	// large for the ring lies in a block of the queue's pool, which the ring names, held until
-@@ -2650,12 +2654,10 @@ enum RgfxStage : unsigned {
- 		if (expectedAt != 0 && _reader != nullptr)
- 			_reader->forget(expectedAt);
+@@ -2718,6 +2726,8 @@ enum RgfxStage : unsigned {
+ 		_onRing.store(true, std::memory_order_release);
+ 		if (publish)
+ 			_uploadPosted.store(true, std::memory_order_release);
++	} else {
++		[queue rgfxCancelCommitOrder];
  	}
--	// On its ring: the posts of other queues from here name it (RgfxCommitOrder::posted).
--	if (posted) {
--		[queue rgfxNotePosted:_seqno];
--		if (!held && [queue rgfxHasCommitOrder])
--			_commitOrderPosted.store(true, std::memory_order_release);
--	}
-+	// Only a published buffer conveyed its waits to the host.
-+	[queue rgfxFinishCommitOrder:posted seqno:_seqno];
-+	if (posted && !held && [queue rgfxHasCommitOrder])
-+		_commitOrderPosted.store(true, std::memory_order_release);
  	if (posted) {
  		{
- 			std::lock_guard<std::mutex> g(_namedLock);
 diff --git a/guest/bundle/src/RgfxCommitOrder.hpp b/guest/bundle/src/RgfxCommitOrder.hpp
-index 8a2f05b44d1013caf405003d655ec76b7966dede..c2291dee8a403f78e144045cff8b6b94f7a73b6a 100644
+index 73749f556ceac13bc4194d4198d185324d20b969..046321e19fe7f932c204491bd955394c1376668d 100644
 --- a/guest/bundle/src/RgfxCommitOrder.hpp
 +++ b/guest/bundle/src/RgfxCommitOrder.hpp
 @@ -45,6 +45,22 @@ struct RgfxCommitNamed {
@@ -145,22 +133,13 @@ index 8a2f05b44d1013caf405003d655ec76b7966dede..c2291dee8a403f78e144045cff8b6b94
  
  class RgfxCommitOrder {
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index de2249a7eec8b066be50092290a504d14163194b..a221a3375ab611892d6e650a71161ebd5e71623c 100644
+index 042b4563e38f5ace4fd3a3d195e46b55062aa733..754a97a72306cc4b2f54dfe6e211ea8b1b76b789 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -20490,6 +20490,7 @@ void test_commit_order()
- 	auto commit = [&](RgfxCommandQueue *q) {
- 		id<MTLCommandBuffer> cb = [q commandBuffer];
- 		[cb commit];
-+		CHECK([(RgfxCmdBuffer *)cb rgfxCommitOrderPosted] == [q rgfxHasCommitOrder]);
- 		RgfxMsgHeader h = {};
- 		std::vector<uint8_t> bytes;
- 		CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
-@@ -20550,10 +20551,61 @@ void test_commit_order()
- 		CHECK(b3.order &&
+@@ -21744,6 +21744,21 @@ void test_commit_order()
  		      b3.named == sorted({{a.rgfxObjId, a2.seqno}, {c.rgfxObjId, c1.seqno}}));
  		CHECK(!commit(apart).order);
-+
+ 
 +		// c names b3, then runs out of room: the buffer has no region and never
 +		// reaches the ring. The next one must name b3, but not a2 a second time.
 +		id<MTLCommandBuffer> lost = [c commandBuffer];
@@ -170,13 +149,16 @@ index de2249a7eec8b066be50092290a504d14163194b..a221a3375ab611892d6e650a71161ebd
 +			[blit fillBuffer:buffer range:NSMakeRange(4 * i, 4) value:1];
 +		[blit endEncoding];
 +		[lost commit];
-+		CHECK(![(RgfxCmdBuffer *)lost rgfxCommitOrderPosted]);
 +		RgfxMsgHeader h = {};
 +		std::vector<uint8_t> bytes;
 +		CHECK(!submit.next(&h, &bytes));
 +		CHECK(commit(c).named == Named({{b.rgfxObjId, b3.seqno}}));
 +		CHECK(!commit(c).order);
- 	}
++
+ 		// Without a timeline or a producer slot, the upload must wait on the CPU.
+ 		const bool previous = rgfxIOSurfaceOrderEnabled();
+ 		rgfxIOSurfaceSetOrder(false);
+@@ -21771,6 +21786,41 @@ void test_commit_order()
  	drainRing(control);
  }
  
@@ -218,9 +200,9 @@ index de2249a7eec8b066be50092290a504d14163194b..a221a3375ab611892d6e650a71161ebd
  // Two queues posting at once never name each other's buffers both ways: a post reads the other
  // queue's latest before its buffer goes on its ring and raises its own after, so where one waits
  // for the other, the other was on its ring before the read, and its own read came before this
-@@ -24248,6 +24300,7 @@ int main(int argc, char **argv)
- 		test_iosurface_full_records_take_this_process_s_slots();
+@@ -25602,6 +25652,7 @@ int main(int argc, char **argv)
  		test_iosurface_held_buffer_names_at_scheduling();
+ 		test_plain_signals_noted_where_the_host_ran_them();
  		test_commit_order();
 +		test_commit_order_retry_without_slot();
  		test_guest_times_where_the_queue_stamps();
