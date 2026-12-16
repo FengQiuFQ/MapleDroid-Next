@@ -75,6 +75,7 @@ pid_t fork_guest() {
   const int saved_errno = errno;
   probes_after_fork();
   if (child == 0) {
+    vm::reset_bitmap_lock_after_fork();
     shm::reset_after_fork();
     path::fork_child();
   }
