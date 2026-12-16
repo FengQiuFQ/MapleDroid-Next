@@ -548,6 +548,11 @@ static void test_method_fallbacks() {
   expect("record-only still rejects shared events", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
   gpu::hosted = true;
   expect("Metal backboardd falls back", call(driver, 1, 0, transfer), unsupported);
+  gpu::hosted = false;
+  expect("exited host allows event-free CPU transfer", call(driver, 1, 0, transfer), 0);
+  expect("exited host still rejects shared events", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
+  expect("unsupported extended transfer", call(driver, 1, 0, transfer + "more"), unsupported);
+  gpu::hosted = true;
   gpu::excluded = true;
   expect("excluded backboardd stays on CPU", call(driver, 1, 0, transfer), 0);
   gpu::excluded = false;
@@ -556,7 +561,7 @@ static void test_method_fallbacks() {
   expect("scalar GPU event", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
   memcpy(transfer.data() + 0x1ac, &ipc::kTestEvent, 4);
   expect("last in-band GPU event", call(driver, 1, 0, transfer), unsupported);
-  expect("unsupported transfers never reached CPU scaler", scaler::transfers, 4);
+  expect("unsupported transfers never reached CPU scaler", scaler::transfers, 5);
   gpu::hosted = false;
   gpu::available = false;
   g_exe_path[0] = 0;
