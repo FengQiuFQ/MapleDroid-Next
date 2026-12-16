@@ -336,7 +336,8 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
 // the global cross-process g->lock.
 void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
-  uint32_t cand_gen[kEntries] = {};
+  uint32_t cand_gen[kEntries];  // read only for candidates captured under the lock
+  bool have_backing = false;
   {
     shm::Hold h(g->lock);
     for (int i = 1; i < kEntries; ++i) {
@@ -344,11 +345,15 @@ void collect_unlocked(uint64_t claim_token = 0) {
           __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
         cand[i] = true;
         cand_gen[i] = g->entries[i].gen;
+        have_backing = true;
       }
     }
   }
   bool mapped[kEntries] = {};
-  const bool complete = scan_mapped_entries(mapped);
+  // Views pin their backing and have no file of their own. Without a candidate
+  // backing, no maps result could change what this pass can unlink. Still retire
+  // dead views, update the next threshold and release the collection claim.
+  const bool complete = !have_backing || scan_mapped_entries(mapped);
   int freed = 0;
   int used = 0;
   {
