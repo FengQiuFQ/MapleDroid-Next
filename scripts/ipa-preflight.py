@@ -170,7 +170,6 @@ def extract(archive, members, root, out):
     # Start in a fresh directory. Install leaf links last, so even a
     # case-insensitive host never follows one while creating regular files.
     os.mkdir(os.path.join(out, "Payload"))
-    bundle = os.path.realpath(os.path.join(out, root))
     links = []
     for name, info in members.items():
         dest = os.path.join(out, name)
@@ -190,9 +189,8 @@ def extract(archive, members, root, out):
     for name, dest, target in links:
         if os.path.isabs(target) or resolve(archive, members, root, name[len(root):]) is None:
             continue
-        resolved = os.path.realpath(os.path.join(os.path.dirname(dest), target))
-        if resolved == bundle or resolved.startswith(bundle + os.sep):
-            os.symlink(target, dest)
+        # Resolve against the complete index, including links not created yet.
+        os.symlink(target, dest)
 
 
 def preflight(archive, out=None):

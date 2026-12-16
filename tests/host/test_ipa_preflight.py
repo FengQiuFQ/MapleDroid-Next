@@ -263,26 +263,28 @@ class Staging(Installer):
     def test_executable_link_before_dotdot(self):
         root = "Payload/Demo.app/"
         for reverse in (False, True):
-            for cryptid in (0, 1):
-                with self.subTest(reverse=reverse, cryptid=cryptid):
-                    entries = [(self.link(root + "Alias"), b"Dir/Subdir"),
-                               (self.link(root + "Demo"), b"Alias/../Real")]
-                    with zipfile.ZipFile(self.ipa, "w") as archive:
-                        info = dict(CFBundleIdentifier="dev.demo", CFBundleExecutable="Demo")
-                        archive.writestr(root + "Info.plist", plistlib.dumps(info))
-                        archive.writestr(root + "Real", thin(1 - cryptid))
-                        archive.writestr(root + "Dir/Real", thin(cryptid))
-                        archive.writestr(root + "Dir/Subdir/", b"")
-                        for name, contents in reversed(entries) if reverse else entries:
-                            archive.writestr(name, contents)
-                    out = self.root / f"extract-{reverse}-{cryptid}"
-                    out.mkdir()
-                    result = self.preflight("--extract", out)
-                    self.assertEqual(result.returncode, 2 if cryptid else 0, result.stderr)
-                    if cryptid:
-                        self.assertFalse((out / "Payload").exists())
-                    else:
-                        self.assertEqual((out / root / "Demo").read_bytes(), thin())
+            for parents in (1, 2):
+                for cryptid in (0, 1):
+                    with self.subTest(reverse=reverse, parents=parents, cryptid=cryptid):
+                        target = "Alias/" + "../" * parents + "Real"
+                        entries = [(self.link(root + "Alias"), b"Dir/Subdir"),
+                                   (self.link(root + "Demo"), target)]
+                        with zipfile.ZipFile(self.ipa, "w") as archive:
+                            info = dict(CFBundleIdentifier="dev.demo", CFBundleExecutable="Demo")
+                            archive.writestr(root + "Info.plist", plistlib.dumps(info))
+                            archive.writestr(root + "Real", thin(cryptid if parents == 2 else 1 - cryptid))
+                            archive.writestr(root + "Dir/Real", thin(cryptid if parents == 1 else 1 - cryptid))
+                            archive.writestr(root + "Dir/Subdir/", b"")
+                            for name, contents in reversed(entries) if reverse else entries:
+                                archive.writestr(name, contents)
+                        out = self.root / f"extract-{reverse}-{parents}-{cryptid}"
+                        out.mkdir()
+                        result = self.preflight("--extract", out)
+                        self.assertEqual(result.returncode, 2 if cryptid else 0, result.stderr)
+                        if cryptid:
+                            self.assertFalse((out / "Payload").exists())
+                        else:
+                            self.assertEqual((out / root / "Demo").read_bytes(), thin())
 
     def test_indirect_external_link_is_not_staged(self):
         root = "Payload/Demo.app/"
