@@ -499,7 +499,9 @@ func TestLegacyStoreIndependentJobRetry(t *testing.T) {
 	writeTestApp(t, app, "org.example.music", "1")
 	xpc := filepath.Join(root, "System/Library/xpc")
 	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
-	for _, dir := range []string{xpc, filepath.Dir(cache), filepath.Join(root, "System/Library/AppPlaceholders/Music.app")} {
+	old := filepath.Join(root, "private/var/dirs_cleaner/old")
+	current := filepath.Join(root, "private/var/tmp/current")
+	for _, dir := range []string{xpc, filepath.Dir(cache), filepath.Join(root, "System/Library/AppPlaceholders/Music.app"), old, current} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -547,6 +549,12 @@ func TestLegacyStoreIndependentJobRetry(t *testing.T) {
 	if err := run(); !errors.Is(err, errLaunchIndex) {
 		t.Fatalf("lost index failure: %v", err)
 	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("index failure left previous boot's directory: %v", err)
+	}
+	if _, err := os.Stat(current); err != nil {
+		t.Errorf("current directory lost: %v", err)
+	}
 	services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
 	if services[wifiServiceID] == nil {
 		t.Error("index failure stranded en0")
@@ -589,6 +597,64 @@ func TestLegacyStoreIndependentJobRetry(t *testing.T) {
 		if state == "stale" && !os.IsNotExist(err) || state == "rebuilt" && (err != nil || string(b) != state) {
 			t.Fatalf("index %s after job: %q, %v", state, b, err)
 		}
+	}
+}
+
+func TestLegacyStoreDataRetry(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	app := filepath.Join(root, "Applications/Music.app")
+	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
+	live := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	version := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	disk := filepath.Join(base, "disks/disk0s1")
+	for _, dir := range []string{app, filepath.Join(root, "System/Library/AppPlaceholders/Music.app"),
+		filepath.Dir(cache), filepath.Dir(live), filepath.Dir(version), filepath.Dir(disk)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reuse a nonempty disk fixture so makeDisk never runs newfs_apfs.
+	for _, path := range []string{disk, cache} {
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(version, map[string]any{"ProductName": "iPhone OS", "ProductBuildVersion": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	const label = "com.apple.appstored"
+	jobs := map[string]any{label: map[string]any{"Label": label, "RunAtLoad": true}}
+	if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error { return dataCmd([]string{"-root", root, "-ikernel", "unused"}) }
+	if err := run(); err == nil || errors.Is(err, errLaunchIndex) {
+		t.Fatalf("missing Info.plist must still stop data preparation: %v", err)
+	}
+	writeTestApp(t, app, "org.example.music", "1")
+	if err := run(); err != nil {
+		t.Fatalf("blocked index stopped data preparation: %v", err)
+	}
+	active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+	if active[installerJobKey] == nil || active[label] == nil {
+		t.Fatal("index failure stranded launchd maintenance")
+	}
+	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
+		t.Fatal("retry source lost", err)
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(app); !os.IsNotExist(err) {
+		t.Errorf("data retry left the legacy path: %v", err)
+	}
+	bundles := existingBundleContainers(filepath.Join(root, "private/var/containers/Bundle/Application"))
+	if len(bundles) != 1 || bundles["org.example.music"] == "" {
+		t.Fatal("expected exactly one Music container")
 	}
 }
 
