@@ -701,9 +701,15 @@ bool wl_watchdog_locked() {
   return any_active;
 }
 
+// Under g_lock. A child can be published before the first kqueue.
+bool g_proc_requested = false;
+bool g_proc_started = false;
+bool start_proc_watcher();
+
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
+  uint64_t proc_retry_at = 0;
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
@@ -713,6 +719,13 @@ void* timer_main(void*) {
       KevHold h;
       uint64_t now = commpage::absolute_time();
       const uint64_t sec = ns_to_abs(1000000000ull);
+      // A published child cannot be rolled back if pthread_create failed.
+      // Retry without needing another syscall. No periodic wake in a leaf.
+      if (g_proc_requested && !g_proc_started) {
+        if (!proc_retry_at) proc_retry_at = now + ns_to_abs(50000000ull);
+        if (now >= proc_retry_at && !start_proc_watcher()) proc_retry_at = now + sec;
+        if (!g_proc_started) next = proc_retry_at;
+      }
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
@@ -812,9 +825,6 @@ void proc_check(int i) {
 }
 
 pthread_t g_proc_thread;
-// Under g_lock. A child can be published before the first kqueue.
-bool g_proc_requested = false;
-bool g_proc_started = false;
 
 void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
@@ -853,7 +863,7 @@ void start_threads() {
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   // Pid 1 also checks memory pressure. Leaf processes need no parked watcher.
   if (proc::events_word() && proc::self_pid() <= 1) g_proc_requested = true;
-  if (g_proc_requested) start_proc_watcher();
+  if (g_proc_requested && !start_proc_watcher()) kick_timers();
 }
 
 void kick_timers() {
@@ -2156,7 +2166,7 @@ void watch_processes() {
   if (proc::self_pid() <= 1) return;
   KevHold h;
   g_proc_requested = true;
-  if (g_threads_started) start_proc_watcher();
+  if (g_threads_started && !start_proc_watcher()) kick_timers();
 }
 
 bool watch_network(int fd) {
@@ -2266,6 +2276,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
           store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
           ++out;
+        } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+          return trap::Sys::fail(err);
         } else if (!first_err) {
           first_err = err;
         }
@@ -2434,6 +2446,8 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   KevHold h;
   const auto epoch = g_queue_epoch;
   int kq = workq_kq();
+  Kev evs[16];
+  int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
     Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
     int err = apply(kq, ch);
@@ -2442,12 +2456,17 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
       *data_left = data_size;
       return 0;
     }
-    if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
+    if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC && nerr < 16) {
+      ch.flags |= EV_ERROR;
+      ch.data = err;
+      evs[nerr++] = ch;
+    } else if (err) {
+      ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
+    }
   }
   uint64_t top = data_buf + data_size;
-  Kev evs[16];
   bool drained;
-  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0, &drained);
+  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true, manager ? 1 : 0, &drained);
   if (pending) *pending = !drained && workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)

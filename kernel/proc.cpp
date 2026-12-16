@@ -781,13 +781,20 @@ bool poll_children() {
 
 // The watcher takes the kevent lock, whose owner can be reading the process table.
 static void publish_child(int pslot, int32_t pid, pid_t host) {
+  bool live;
   {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
-    if (!p.used || p.pid != pid) return;
-    p.host_pid = host;
+    // A fast child may already have been reaped. Still report the fork,
+    // but never update a reused slot.
+    live = p.used && p.pid == pid;
+    if (live) p.host_pid = host;
+    self().forks++;
   }
-  kevent::watch_processes();
+  // A watcher that sees only a reserved slot can sleep indefinitely. Send
+  // the single NOTE_FORK wake once poll_children can see the host pid.
+  shm::wake_all(&g->events);
+  if (live) kevent::watch_processes();
 }
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
@@ -978,8 +985,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
     if (have_persona) adopt_persona(p, persona);
-    self().forks++;
-    shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     snprintf(p.path, sizeof p.path, "%s", gpath);
@@ -1196,8 +1201,6 @@ trap::Sys fork() {
     p.dyld = self().dyld;
     p.image = self().image;  // the same image, and the descriptor on it is inherited
     memcpy(p.comm, self().comm, sizeof p.comm);
-    self().forks++;
-    shm::wake_all(&g->events);
   }
   pid_t host = fork_guest();
   if (host < 0) {
