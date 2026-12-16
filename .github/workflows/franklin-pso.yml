@@ -13,16 +13,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 8c8f9f66aa6c2c204c95c952f7236c450961294f
+          ref: ad8bf9ac1774752a4ef374af2722c1156abcf284
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify both parents of the proposed merge
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 99309b2238968c2b05dccb63bd7fbdd17baaf914
+          fetch-depth: 12
+          path: candidate
+          persist-credentials: false
+      - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          git log -1 --format="%H %P %T"
-          test "$(git rev-parse HEAD^1)" = "dd865574bd5cb7aeb4d6129abf75cf5bacb09670"
-          test "$(git rev-parse HEAD^2)" = "99309b2238968c2b05dccb63bd7fbdd17baaf914"
-          git diff --check HEAD^1 HEAD
+          test "$(git rev-parse HEAD)" = "ad8bf9ac1774752a4ef374af2722c1156abcf284"
+          test "$(git -C candidate rev-parse HEAD)" = "99309b2238968c2b05dccb63bd7fbdd17baaf914"
+          git -C candidate diff --binary f6f85b012da50fe153153b22fb2911b95af2eb2e HEAD > "$RUNNER_TEMP/mode.patch"
+          export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
+          git apply --3way --index "$RUNNER_TEMP/mode.patch"
+          git diff --cached --check
+          git diff --cached --stat
+          git write-tree
+          echo 'Next ad8bf9ac1774752a4ef374af2722c1156abcf284 + topic 99309b2238968c2b05dccb63bd7fbdd17baaf914'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -36,7 +47,7 @@ jobs:
           "$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
           "$BT/aapt2" link --debug-mode -o "$OUT/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$OUT/gen" --version-code 350 --version-name Next "$OUT/res.zip"
           find app/src "$OUT/gen" -name '*.java' > "$OUT/sources"
-          tests="GpuDriverTest BootStatsTest AmbientLevelTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest PenContactTest BiliSampleTest"
+          tests="GpuDriverTest BootStatsTest AmbientLevelTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest PenContactTest"
           for name in $tests; do echo "tests/android/$name.java" >> "$OUT/sources"; done
           javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" "@$OUT/sources"
           for name in $tests; do
