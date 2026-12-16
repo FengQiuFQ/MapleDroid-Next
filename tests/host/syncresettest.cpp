@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "../../kernel/bsd.cpp"
+#include "../../kernel/loader.cpp"
 #include "../../kernel/signals.cpp"
 
 static int aio_resets, fork_resets;
@@ -30,6 +31,7 @@ static void protect_tables(int prot) {
   protect(g_mutex_grants);
   protect(g_rw_queues);
   protect(idroid::g_live);
+  protect(idroid::loader::g_known);
 }
 
 static void check_reset() {
@@ -42,6 +44,11 @@ static void check_reset() {
 }
 
 int main() {
+  using namespace idroid::loader;
+  auto register_paths = [] {
+    for (uint64_t i = 0; i < 16; ++i) register_file(1, i, "/inherited/path");
+  };
+  register_paths();
   idroid::ThreadHost self{}, peer{};
   idroid::g_tls_th = &self;
   idroid::g_live[1] = &self;
@@ -68,6 +75,17 @@ int main() {
   pid_t child = fork();
   if (child < 0) std::abort();
   if (!child) {
+    // Re-registering identical files after exec must not dirty the inherited pages.
+    g_nknown = 0;
+    protect_tables(PROT_READ);
+    register_paths();
+    protect_tables(PROT_READ | PROT_WRITE);
+    assert(g_nknown == 16 && !strcmp(known_path(1, 15), "/inherited/path"));
+    g_nknown = 0;
+    register_file(1, 0, "/new");
+    register_file(2, 1, "/inherited/path");
+    assert(!strcmp(known_path(1, 0), "/new") && known_path(2, 1));
+    assert(!known_path(1, 1) && !known_path(1, 2));
     idroid::threads_retired_reset();
     assert(!idroid::g_retired_lock && idroid::g_live[1] == &self);
     assert(!idroid::g_live[idroid::kMaxLive - 1]);
@@ -82,6 +100,7 @@ int main() {
   }
   int status;
   if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) std::abort();
+  assert(g_nknown == 16 && !strcmp(known_path(1, 0), "/inherited/path"));
   assert(idroid::g_retired_lock == 1 && idroid::g_live[idroid::kMaxLive - 1] == &peer);
   assert(g_rw_lock == 1 && g_rw_queues[0].first[1] == &waiter && g_mutex_grants[0].grants == 5);
   if (mutex_slot(addr)->grants != 1 || psynch_mutexwait(addr).err || mutex_slot(addr)->grants) std::abort();
