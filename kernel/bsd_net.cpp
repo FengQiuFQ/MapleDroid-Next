@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -74,6 +75,17 @@ NetworkRoute network_route() {
   return route;
 }
 
+uint32_t dns_scope_id(const char* zone) {
+  // Inet6Address.getHostAddress() can emit a decimal index instead of an
+  // interface name. Linux interface indices are positive signed ints.
+  const char* end = zone + strlen(zone);
+  // Only decimal digits denote an index; "-7" may be an interface name.
+  unsigned index = 0;
+  auto [ptr, ec] = std::from_chars(zone, end, index);
+  if (ptr != end) return if_nametoindex(zone);
+  return ec == std::errc{} && index <= INT_MAX ? index : 0;
+}
+
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -110,7 +122,7 @@ Sys open_route_socket(int type) {
 // Tracks PF_SYSTEM control socketpairs: inert controls use non-blocking sends so their
 // unread peer buffer never stalls, while com.apple.network.statistics (id 2) answers
 // Darwin ntstat queries on the peer end.
-constexpr int kInertBits = 1024;
+constexpr int kInertBits = 65536;
 constexpr uint32_t kNstatCtlId = 2;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
 
@@ -706,6 +718,13 @@ bool inet_udp(int fd) {
   return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
+// A stale probe describes the name only until the next bind. Keep the probe
+// and unlink together across fork, without waiting for an unrelated port.
+shm::Lock& lo_lock(uint16_t port) {
+  auto* locks = static_cast<shm::Lock*>(proc::shared_slot("loopback", proc::kLoopbackPorts * sizeof(shm::Lock)));
+  return locks[port];
+}
+
 // A name left by a socket that is gone: nothing answers a connect to it.
 bool lo_stale(const sockaddr_un& un, socklen_t len) {
   int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -718,7 +737,7 @@ bool lo_stale(const sockaddr_un& un, socklen_t len) {
 // A private port has one bound socket, even across dup. Linux forgets a connected
 // Unix datagram peer when it closes. Keep the destination by local port for the
 // next send (inherited on fork, with no lock to inherit from another thread).
-std::atomic<uint16_t> g_lo_peers[65536]{};
+std::atomic<uint16_t> g_lo_peers[proc::kLoopbackPorts]{};
 std::atomic<bool> g_has_loopback{false};
 
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
@@ -745,6 +764,7 @@ int lo_convert(int fd, uint32_t port) {
       p = 49152 + r % 16384;
     }
     if (!lo_name(p, &un, &len, dir)) { error = errno; break; }
+    shm::Hold hold(lo_lock(p));
     if (bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) { bound = p; break; }
     if ((error = errno) != EADDRINUSE) break;
     if (lo_stale(un, len) && unlink(un.sun_path) == 0 && bind(s, reinterpret_cast<sockaddr*>(&un), len) == 0) {
@@ -1018,20 +1038,20 @@ int message_flags(uint32_t flags) {
 
 // Control messages: Darwin's header is 32-bit length, level, type (data at 12, each
 // message 4-byte aligned); Linux's has a size_t length (data at 16, 8-byte aligned).
-// Descriptor passing works both ways; IPv4 packet metadata is receive-only.
+// Descriptor passing and IPv4 TOS work both ways; destination and interface are receive-only.
 constexpr int kDarwinSolSocket = 0xffff;
-constexpr int kIpRecvDstAddr = 7, kIpRecvIf = 20;  // Darwin netinet/in.h
+constexpr int kIpTos = 3, kIpRecvDstAddr = 7, kIpRecvIf = 20, kIpRecvTos = 27;  // Darwin netinet/in.h
 constexpr uint32_t kDarwinCmsgHeader = 12;
 constexpr uint32_t kMaxPassedFds = 253;  // Linux's SCM_MAX_FD
 constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3) & ~3u; }
 
 // The guest's control messages as Linux's, into `out` (room for kMaxPassedFds). Returns
 // 0 or a Darwin errno.
-int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
+int control_to_host(int fd, uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
   const uint8_t* p = gp<uint8_t>(addr);
   std::vector<int> fds;
-  fds.reserve(kMaxPassedFds);
+  int tos = -1;
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
     uint32_t clen;
     int32_t level, type;
@@ -1039,7 +1059,20 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     memcpy(&level, p + at + 4, 4);
     memcpy(&type, p + at + 8, 4);
     if (clen < kDarwinCmsgHeader || clen > len - at) return d::EINVAL_;
-    if (level != kDarwinSolSocket || type != SCM_RIGHTS) return d::ENOTSUP_;
+    if (level == IPPROTO_IP && type == kIpTos) {
+      // Darwin uses the low byte of the first int. Keep it local to this
+      // datagram: a socket-wide setsockopt would also mark other sends.
+      if (at && tos < 0) return d::ENOTSUP_;  // not mixed with SCM_RIGHTS
+      if (clen != kDarwinCmsgHeader + sizeof(int)) return d::EINVAL_;
+      if (tos < 0) {
+        memcpy(&tos, p + at + kDarwinCmsgHeader, sizeof tos);
+        tos &= 0xff;
+      }
+      at += clen;
+      continue;
+    }
+    if (level != kDarwinSolSocket || type != SCM_RIGHTS || tos >= 0) return d::ENOTSUP_;
+    fds.reserve(kMaxPassedFds);
     uint32_t count = (clen - kDarwinCmsgHeader) / 4;
     if (count > kMaxPassedFds - fds.size()) return d::EINVAL_;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1050,13 +1083,15 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     }
     at += darwin_cmsg_align(clen);
   }
-  if (fds.empty()) return 0;
-  out.assign(CMSG_SPACE(fds.size() * sizeof(int)), 0);
+  if (tos >= 0 && !inet_udp(fd)) return d::ENOTSUP_;
+  if (tos < 0 && fds.empty()) return 0;
+  size_t size = tos >= 0 ? sizeof tos : fds.size() * sizeof(int);
+  out.assign(CMSG_SPACE(size), 0);
   auto* c = reinterpret_cast<cmsghdr*>(out.data());
-  c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
-  c->cmsg_level = SOL_SOCKET;
-  c->cmsg_type = SCM_RIGHTS;
-  memcpy(CMSG_DATA(c), fds.data(), fds.size() * sizeof(int));
+  c->cmsg_len = CMSG_LEN(size);
+  c->cmsg_level = tos >= 0 ? IPPROTO_IP : SOL_SOCKET;
+  c->cmsg_type = tos >= 0 ? IP_TOS : SCM_RIGHTS;
+  memcpy(CMSG_DATA(c), tos >= 0 ? &tos : fds.data(), size);
   return 0;
 }
 
@@ -1064,20 +1099,19 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 // that do not fit are closed and the message marked truncated. Returns the bytes written.
 uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
-  auto ipv4 = [&](int type, const void* data, uint32_t size) {
-    uint32_t len = kDarwinCmsgHeader + size;
-    if (len > room - at) { *truncated = true; return; }
-    const uint32_t header[] = {len, IPPROTO_IP, static_cast<uint32_t>(type)};
-    memcpy(dst + at, header, sizeof header);
-    memcpy(dst + at + sizeof header, data, size);
-    at += len;  // both payloads are multiples of four
-  };
+  // Linux may deliver IP_PKTINFO and IP_TOS before IP_ORIGDSTADDR.
+  // Save the IPv4 fields so the guest always sees XNU's ip_savecontrol order.
+  sockaddr_in addr{};
+  uint8_t link[20]{};
+  int tos = -1;
   for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS && c->cmsg_len == CMSG_LEN(1)) {
+      tos = *CMSG_DATA(c);
+      continue;
+    }
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_ORIGDSTADDR &&
         c->cmsg_len == CMSG_LEN(sizeof(sockaddr_in))) {
-      sockaddr_in addr;
       memcpy(&addr, CMSG_DATA(c), sizeof addr);
-      if (addr.sin_family == AF_INET) ipv4(kIpRecvDstAddr, &addr.sin_addr, sizeof addr.sin_addr);
       continue;
     }
     if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
@@ -1096,11 +1130,12 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
       }
       // Darwin net/if_dl.h: sockaddr_dl, AF_LINK, name only. Use the
       // guest indices and types from net_rt_iflist, not Linux's ifindex.
-      uint8_t link[20] = {20, 18, 0, 0, 0, 3};
+      link[0] = sizeof link;
+      link[1] = 18;
       link[2] = loop ? 1 : kInterfaceIndex;
       link[4] = loop ? 0x18 : 0x06;
+      link[5] = 3;
       memcpy(link + 8, loop ? "lo0" : "en0", 3);
-      ipv4(kIpRecvIf, link, sizeof link);
       continue;
     }
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -1119,6 +1154,28 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
     memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
     for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
     at = std::min(room, darwin_cmsg_align(clen) + at);
+  }
+  // Copy a prefix, never skip a larger record to fit a later one. Descriptors
+  // above still require whole slots and must be closed if they don't fit.
+  auto append = [&](const void* data, uint32_t size) {
+    uint32_t n = std::min(room - at, size);
+    if (n < size) *truncated = true;
+    memcpy(dst + at, data, n);
+    at += n;
+  };
+  if (addr.sin_family == AF_INET) {
+    const uint32_t dest[] = {16, IPPROTO_IP, kIpRecvDstAddr, addr.sin_addr.s_addr};
+    append(dest, sizeof dest);
+  }
+  if (link[0]) {
+    const uint32_t header[] = {kDarwinCmsgHeader + sizeof link, IPPROTO_IP, kIpRecvIf};
+    append(header, sizeof header);
+    append(link, sizeof link);
+  }
+  if (tos >= 0) {
+    // One byte on receive, with three zero pad bytes outside cmsg_len.
+    const uint32_t mark[] = {kDarwinCmsgHeader + 1, IPPROTO_IP, kIpRecvTos, static_cast<uint32_t>(tos)};
+    append(mark, sizeof mark);
   }
   return at;
 }
@@ -1177,7 +1234,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       return net_ctl_write(fd, flat.data(), flat.size());
     }
     if (h.control && h.control_len) {
-      if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
+      if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
@@ -1193,10 +1250,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (control_room) {
     if (!vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
     uint32_t fds = std::min(kMaxPassedFds, control_room / 4);
-    // Linux may put IP_PKTINFO first. Read both records before deciding
-    // what fits: 16 guest bytes can still hold the destination alone.
+    // Collect the enabled IPv4 records before deciding what fits in
+    // the guest's smaller, differently aligned control buffer.
     size_t space = CMSG_SPACE(fds * sizeof(int));
-    const size_t ipv4 = CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(sockaddr_in));
+    const size_t ipv4 = CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(sockaddr_in)) + CMSG_SPACE(1);
     if (space < ipv4 && inet_udp(fd)) space = ipv4;
     control.assign(space, 0);
     msg.msg_control = control.data();
@@ -1269,6 +1326,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
     ctl_register(pair[0], keep);
+    kevent::socket_waiting(pair[0]);
     return Sys::ok(pair[0]);
   }
   ILOG(kMissing, "socket domain %d type %d protocol %d (%s)", domain, type, protocol, g_exe_path);
@@ -1334,12 +1392,29 @@ Sys connect_socket(int fd, Address& dst) {
 // XNU truncates a socket option to the caller's buffer, including a zero-length
 // request. Use copyout for both objects: neither pointer need be aligned or writable.
 template <typename T>
-Sys option_result(const uint64_t* a, const T& value) {
-  socklen_t n = 0;
-  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+Sys option_result(const uint64_t* a, const T& value, socklen_t n) {
   n = std::min<socklen_t>(n, sizeof value);
   if ((n && !copy_out(a[3], &value, n)) || !copy_out(a[4], &n, sizeof n)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
+}
+
+template <typename T>
+Sys option_result(const uint64_t* a, const T& value) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  return option_result(a, value, n);
+}
+
+// XNU getsockopt / sogetoptlock: read the length before consuming SO_ERROR,
+// even though the value copyout may be short, empty or fail. Translate the
+// full host errno before returning its requested prefix.
+Sys socket_error(int fd, const uint64_t* a) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  int value = 0;
+  socklen_t size = sizeof value;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  return option_result(a, value ? d::err(value) : 0, n);
 }
 
 // SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
@@ -1488,19 +1563,26 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return Sys::ok();
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
+  const int darwin_level = level, darwin_opt = opt;
   bool nosigpipe = false;
   bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
   bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
   bool bytes_policy = false; // variable-length NECP attributes option
   bool is_timeval = false;
-  if (level == 0xffff) {
+  bool known = true;
+  if (out_if) {
+  } else if (level == 0xffff) {
     // Darwin SOL_SOCKET option numbers (XNU bsd/sys/socket.h & bsd/sys/socket_private.h).
+    constexpr int kSoAcceptConn = 0x0002;
     constexpr int kSoReuseAddr = 0x0004;
     constexpr int kSoKeepAlive = 0x0008;
+    constexpr int kSoDontRoute = 0x0010;
     constexpr int kSoBroadcast = 0x0020;
     constexpr int kSoLinger = 0x0080;
     constexpr int kSoOobInline = 0x0100;
     constexpr int kSoReusePort = 0x0200;
+    constexpr int kSoTimestamp = 0x0400;
+    constexpr int kSoTimestampMonotonic = 0x0800;
     constexpr int kSoSndBuf = 0x1001;
     constexpr int kSoRcvBuf = 0x1002;
     constexpr int kSoSndLowat = 0x1003;
@@ -1532,8 +1614,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     constexpr int kSoNoApnFallbk = 0x20000;
     level = SOL_SOCKET;
     switch (opt) {
+      case kSoAcceptConn: opt = SO_ACCEPTCONN; break;
       case kSoReuseAddr: opt = SO_REUSEADDR; break;
       case kSoKeepAlive: opt = SO_KEEPALIVE; break;
+      case kSoDontRoute: opt = SO_DONTROUTE; break;
       case kSoBroadcast: opt = SO_BROADCAST; break;
       case kSoLinger: case kSoLingerSec: return socket_linger(fd, a, get, opt == kSoLinger);
       case kSoOobInline: opt = SO_OOBINLINE; break;
@@ -1544,7 +1628,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoRcvLowat: opt = SO_RCVLOWAT; break;
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
-      case kSoError: opt = SO_ERROR; break;
+      case kSoError:
+        if (get) return socket_error(fd, a);
+        opt = SO_ERROR;
+        break;
       case kSoType: opt = SO_TYPE; break;
       case kSoNread:
       case kSoNwrite:
@@ -1554,6 +1641,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
+      case kSoTimestamp:
+      case kSoTimestampMonotonic:
       case kSoNoAddrErr:
       case kSoRestrictions:
       case kSoTrafficClass:
@@ -1578,14 +1667,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoNecpAttributes:
         bytes_policy = true;
         break;
-      default: return Sys::fail(d::ENOPROTOOPT_);
+      default: known = false; break;
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_IP && (opt == kIpRecvDstAddr || opt == kIpRecvIf) && inet_udp(fd)) {
-    // Separate Linux options keep both flags independent across dup and fork.
+  } else if (level == IPPROTO_IP &&
+             (opt == kIpRecvDstAddr || opt == kIpRecvIf || opt == kIpRecvTos) && inet_udp(fd)) {
+    // Separate Linux options keep the flags independent across dup and fork.
     if (!get && a[4] != sizeof(int)) return Sys::fail(d::EINVAL_);
-    opt = opt == kIpRecvDstAddr ? IP_RECVORIGDSTADDR : IP_PKTINFO;
+    opt = opt == kIpRecvDstAddr ? IP_RECVORIGDSTADDR : opt == kIpRecvIf ? IP_PKTINFO : IP_RECVTOS;
   } else if (level == IPPROTO_IP && opt >= 9 && opt <= 13) {
     // Darwin netinet/in.h. Pass only address-based requests, never Linux's
     // extended ip_mreqn with a host interface index.
@@ -1599,32 +1687,72 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     constexpr int multicast[] = {IP_MULTICAST_IF, IP_MULTICAST_TTL, IP_MULTICAST_LOOP,
                                  IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP};
     opt = multicast[opt - 9];
+  } else if (level == IPPROTO_IP) {
+    switch (opt) {
+      case kIpTos: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      case 25: case 28:  // IP_BOUND_IF (one interface), IP_DONTFRAG
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default: known = false; break;
+    }
   } else if (level == IPPROTO_TCP) {
-    if (opt == 1) opt = TCP_NODELAY;
-    else if (opt == 0x106 || opt == 0x200 || opt == 0x201) {
-      int type;
-      socklen_t size = sizeof type;
-      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
-      if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
-      if (opt != 0x201) {
-        if (!get) return Sys::fail(d::ENOPROTOOPT_);
-        return tcp_info_option(fd, a, opt == 0x106);
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;  // TCP_KEEPALIVE: idle seconds before probes
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x106: case 0x200: case 0x201: {
+        int type;
+        socklen_t size = sizeof type;
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
+        if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
+        if (opt != 0x201) {
+          if (!get) return Sys::fail(d::ENOPROTOOPT_);
+          return tcp_info_option(fd, a, opt == 0x106);
+        }
+        // TCP_NOTSENT_LOWAT is in bytes on both hosts. Darwin rejects a negative threshold.
+        int value;
+        if (!get) {
+          if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+          if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+          if (value < 0) return Sys::fail(d::EINVAL_);
+          return host(setsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, sizeof value));
+        }
+        size = sizeof value;
+        if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
+        return option_result(a, value);
       }
-      // TCP_NOTSENT_LOWAT is in bytes on both hosts. Darwin rejects a negative threshold.
-      int value;
-      if (!get) {
-        if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
-        if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
-        if (value < 0) return Sys::fail(d::EINVAL_);
-        return host(setsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, sizeof value));
-      }
-      size = sizeof value;
-      if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
-      return option_result(a, value);
-    } else return Sys::fail(d::ENOPROTOOPT_);
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
-  } else if (!out_if) {
+      // TCP_NOPUSH, TCP_NOOPT, TCP_CONNECTIONTIMEOUT, TCP_RXT_CONNDROPTIME, TCP_RXT_FINDROP,
+      // TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN
+      case 4: case 8: case 0x20: case 0x80: case 0x100: case 0x103: case 0x104: case 0x105:
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default: known = false; break;
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: opt = IPV6_UNICAST_HOPS; break;
+      case 27: opt = IPV6_V6ONLY; break;
+      case 36: opt = IPV6_TCLASS; break;
+      case 62: case 125:  // IPV6_DONTFRAG, IPV6_BOUND_IF
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default: known = false; break;
+    }
+  } else {
+    known = false;
+  }
+  if (!known) {
+    // Unknown here: refused (logged), so the caller sees it is not supported and can take
+    // another path. An option that only tunes the connection is listed above as advisory;
+    // one whose effect a caller relies on (a multicast membership) needs a real mapping.
+    ILOG(kMissing, "%ssockopt fd %d level %#x option %#x: refused", get ? "get" : "set", fd, darwin_level,
+         darwin_opt);
     return Sys::fail(d::ENOPROTOOPT_);
   }
   if (uuid_policy) {
@@ -1683,7 +1811,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
@@ -1692,15 +1820,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 1;
     } else if (policy) {
       value = 0;
-    } else if (out_if) {
+    } else {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
-    } else {
-      if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
-      if (value) value = d::err(value);
     }
     *gp<int>(a[3]) = value;
     return Sys::ok();
@@ -1806,13 +1931,37 @@ bool have_clients() {
 }
 
 void stop_unused_route_watch() {
-  if (g_route_source < 0 || have_clients()) return;
+  if (have_clients() || g_route_source < 0) return;
   close(g_route_source);
   g_route_source = -1;
 }
 
+// A route lookup that fails once (Android moving the default network between Wi-Fi and
+// mobile data, a netd rule update) would mark every NECP path unsatisfied, and Safari shows
+// "not connected to the Internet" for a page it was loading. A route seen in the last 15
+// seconds still counts; past that the network is down.
+constexpr uint64_t kRouteGraceTicks = 15ull * commpage::kFrequency;
+uint64_t g_route_last_up = 0;      // guarded by g_necp_lock
+NetworkRoute g_route_last;        // guarded by g_necp_lock
+bool g_route_seen_up = false;      // guarded by g_necp_lock
+
 void refresh_route() {
-  const auto route = network_route();
+  auto route = network_route();
+  const uint64_t now = commpage::absolute_time();
+  if (route.addr) {
+    g_route_seen_up = true;
+    g_route_last_up = now;
+    g_route_last = route;
+  } else if (g_route_seen_up) {
+    const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
+    ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
+    if (recent) {
+      route = g_route_last;
+    } else {
+      g_route_seen_up = false;
+      g_route_last = {};
+    }
+  }
   // A duplicate inherited across fork may already have seen this handover.
   // Take the generation from shared states, including for new subscribers.
   uint32_t generation = 0;
@@ -1839,19 +1988,24 @@ void refresh_route() {
 }
 
 Sys necp_open() {
-  std::lock_guard<std::mutex> lock(g_necp_lock);
-  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  if (fd < 0) return host(fd);
-  void* p = mmap(nullptr, sizeof(NecpState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (p == MAP_FAILED) {
-    int error = errno;
-    close(fd);
-    return Sys::fail(d::err(error));
+  int fd = -1;
+  bool was_open = false;
+  {
+    std::lock_guard<std::mutex> lock(g_necp_lock);
+    fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return host(fd);
+    void* p = mmap(nullptr, sizeof(NecpState), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+      int error = errno;
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+    auto& desc = g_necp.emplace_back();
+    desc.state.reset(new (p) NecpState);
+    desc.fds.push_back({fd, true});
+    was_open = g_has_necp.exchange(true, std::memory_order_acq_rel);
   }
-  auto& desc = g_necp.emplace_back();
-  desc.state.reset(new (p) NecpState);
-  desc.fds.push_back({fd, true});
-  g_has_necp = true;
+  if (!was_open) kevent::wake_timers();
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
@@ -2040,7 +2194,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint32_t scope = 0;
     if (char* pct = strchr(ip, '%')) {
       *pct = 0;
-      scope = if_nametoindex(pct + 1);
+      scope = dns_scope_id(pct + 1);
       if (!scope) return;
     }
     in6_addr v6{};
@@ -2201,6 +2355,8 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
   return sent(true, r);
 }
 
+bool necp_has_route_watch() { return g_has_necp.load(std::memory_order_acquire); }
+
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
@@ -2245,6 +2401,18 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
     }
   }
   return Sys::fail(d::EBADF_);
+}
+
+bool net_is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  {
+    std::lock_guard<std::mutex> lock(g_necp_lock);
+    if (fd == g_route_source) return true;
+  }
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (const auto& s : g_ctl_sockets)
+    if (s.peer == fd) return true;
+  return false;
 }
 
 void net_fd_closed(int fd) {
@@ -2361,7 +2529,9 @@ void net_lo_closed(int port) {
   LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
-  if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
+  if (port < 0 || port > UINT16_MAX || !lo_name(static_cast<uint32_t>(port), &un, &len, dir)) return;
+  shm::Hold hold(lo_lock(port));
+  if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
@@ -2485,6 +2655,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           memcpy(&ctl_id, gp<uint8_t>(a[1]) + 4, 4);
           ctl_connect(fd, ctl_id);
         }
+        kevent::socket_connecting(fd);
         *out = Sys::ok();  // PF_SYSTEM control socket
       } else if (e) *out = Sys::fail(e);
       else {
@@ -2552,6 +2723,38 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
+      return true;
+    }
+    case B_recvmsg_x: case B_sendmsg_x: {
+      // Batches of datagrams (Network.framework's UDP: QUIC, DNS). struct msghdr_x is
+      // Darwin's msghdr and then size_t msg_datalen: one message at a time through
+      // socket_message, the ones after the first without waiting, as XNU does.
+      constexpr uint64_t kSize = 56;
+      const bool receive = n == B_recvmsg_x;
+      if (!receive && torch::is_inherited_writable(fd)) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      uint64_t count = std::min<uint64_t>(a[2], 256);
+      if (!count || !vm::range_in_guest(a[1], count * kSize)) {
+        *out = Sys::fail(count ? d::EFAULT_ : d::EINVAL_);
+        return true;
+      }
+      int flags = message_flags(a[3]);
+      uint64_t done = 0;
+      for (; done < count; ++done) {
+        uint64_t m = a[1] + done * kSize;
+        Sys r = socket_message(fd, m, done ? flags | MSG_DONTWAIT : flags, receive);
+        if (r.err) {
+          if (!done) *out = r;
+          break;
+        }
+        if (!copy_out(m + 48, &r.v0, sizeof r.v0)) {
+          if (!done) *out = Sys::fail(d::EFAULT_);
+          break;
+        }
+      }
+      if (done) *out = Sys::ok(done);
       return true;
     }
     case B_listen:

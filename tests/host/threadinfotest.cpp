@@ -59,6 +59,9 @@ int protect(uint64_t, uint64_t, int) { return 0; }
 int deallocate(uint64_t, uint64_t) { return 0; }
 bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
+int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_flush(uint32_t, uint64_t*) { return 4; }
+int reclaim_resize(uint32_t, uint64_t*) { return 4; }
 }  // namespace vm
 
 namespace ipc {
@@ -86,8 +89,13 @@ mig::Kobj kobject_of(uint32_t port, uint64_t*) {
   return port == kStartingPort ? mig::Kobj::kThread : mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+static uint32_t owned_thread;
+uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+  return name && name == owned_thread && kind == mig::Kobj::kThread ? 1 : 0;
+}
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
+bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
 
 namespace proc {
@@ -95,6 +103,7 @@ int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
 bool cred_of_pid(int32_t, Cred*) { return false; }
+bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t) { return -1; }
 int task_of_pid(int32_t) { return -1; }
@@ -124,7 +133,23 @@ bool ios() { return true; }
 }  // namespace identity
 
 namespace iokit {
-bool serve(mig::Kobj, const mig::Request&, mig::ReplySpec&) { return false; }
+static int direct_count;
+// Exercise the real MIG writer with both the legacy and the direct IOKit path.
+bool serve(mig::Kobj, const mig::Request& rq, mig::ReplySpec& out) {
+  if (rq.id != 2865 && rq.id != 2866) return false;
+  const uint8_t bytes[] = {9, 0, 1};
+  const uint64_t scalar = 0x1122334455667788ull;
+  if (rq.remote == 1) {
+    out.inband(bytes, sizeof bytes);
+    out.u32(1);
+    out.u64(scalar);
+    out.u64(0);
+  } else {
+    out.method_output(bytes, sizeof bytes, &scalar, 1, 0);
+    if (out.method.written) ++direct_count;
+  }
+  return true;
+}
 }  // namespace iokit
 
 namespace kevent {
@@ -133,6 +158,7 @@ void dump_state() {}
 
 namespace trap {
 void dispatch(Ctx&, int) {}
+void task_counters(int, uint8_t (&)[96], bool) {}
 int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
 int32_t audit_auid_of(int32_t) { return -1; }
@@ -240,7 +266,34 @@ static void* peer_main(void* arg) {
   return nullptr;
 }
 
+static void check_method_replies() {
+  for (uint32_t id : {2865u, 2866u}) {
+    for (unsigned cap = 0; cap <= 80; ++cap) {
+      uint8_t reply[2][80];
+      memset(reply, 0xa5, sizeof reply);
+      uint32_t sizes[2]{};
+      iokit::direct_count = 0;
+      for (int i = 0; i < 2; ++i) {
+        mig::Request rq{};
+        rq.id = id;
+        rq.local = 0x2003;
+        rq.remote = i + 1;
+        trap::Ctx ctx{};
+        uint64_t notifier = 0;
+        mig::serve(ctx, mig::Kobj::kIoConnect, rq, reply[i], cap, &sizes[i], &notifier);
+      }
+      if (sizes[0] != 64 || sizes[1] != sizes[0] || memcmp(reply[0], reply[1], 80) ||
+          iokit::direct_count != (cap >= 64)) {
+        check(false, "IOConnect reply and trailer");
+        return;
+      }
+    }
+  }
+  check(true, "IOConnect reply and trailer");
+}
+
 int main() {
+  check_method_replies();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);
@@ -331,6 +384,17 @@ int main() {
         "peer basic CPU time range");
   check(pbi[5] == 1 && (pbi[6] == 1 || pbi[6] == 3) && pbi[8] == 0, "peer basic running/waiting");
 
+  const uint32_t timeshare[] = {63, 31, 31, 0, 0};
+  ReplyView sched{};
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "timeshare requires a live local send right");
+  ipc::owned_thread = PeerState::kPort;
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 32, 8, &sched) &&
+        sched.ret == kKernSuccess && sched.count == 5 && memcmp(sched.words, timeshare, sizeof timeshare) == 0,
+        "peer timeshare defaults");
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 4, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "timeshare short count rejected");
+
   ReplyView pidr{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 4, 6, 8, &pidr), "peer identifier parsed");
   check(pidr.ret == kKernSuccess && pidr.count == 6, "peer identifier KERN_SUCCESS count 6");
@@ -380,6 +444,8 @@ int main() {
   ReplyView pgone{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 3, 10, 8, &pgone), "retired peer reply parsed");
   check(pgone.ret == kKernInvalidArgument, "retired peer returns KERN_INVALID_ARGUMENT");
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "retired peer timeshare rejected");
 
   // 5. Error paths: short buffers, unknown flavor, invalid kobject, unknown port, short request.
   ReplyView err{};
@@ -399,8 +465,7 @@ int main() {
         "truncated request rejected");
 
   // 6. Scheduling flavors validate output capacity before checking the policy.
-  const uint32_t timeshare[] = {63, 31, 31, 0, 0};
-  ReplyView sched{};
+  ipc::owned_thread = kSelfPort;
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 10, 4, 8, &err) && err.ret == kKernInvalidArgument,
         "timeshare short count rejected");
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 10, 32, 8, &sched) && sched.ret == kKernSuccess &&
@@ -416,6 +481,7 @@ int main() {
         "FIFO returns KERN_INVALID_POLICY");
 
   // 7. H264SW queries a newly created worker before host_thread_main publishes its TID.
+  ipc::owned_thread = ipc::kStartingPort;
   ReplyView start{};
   check(call_thread_info(ipc::kStartingPort, mig::Kobj::kThread, 3, 10, 8, &start) &&
             start.ret == kKernSuccess && start.count == 10 && start.words[0] == 0 && start.words[1] == 0 &&

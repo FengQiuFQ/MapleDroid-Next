@@ -48,7 +48,15 @@ done
 [ -n "$IPA" ] || { usage >&2; exit 2; }
 [ -f "$IPA" ] || { echo "error: file not found: $IPA" >&2; exit 1; }
 
-python3 "$(dirname "$0")/ipa-preflight.py" "$IPA"
+command -v adb >/dev/null 2>&1 || {
+  echo "error: adb is not on PATH: install Android platform-tools" >&2
+  echo "       (or, with the .ipa already on the phone, share it to iDroid instead)" >&2
+  exit 1
+}
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+APP_NAME="$(python3 "$(dirname "$0")/ipa-preflight.py" "$IPA" --extract "$TMP")"
 
 if [ -z "$SERIAL" ]; then
   # Prefer USB-connected device, falling back to first ready device.
@@ -58,73 +66,6 @@ if [ -z "$SERIAL" ]; then
   fi
 fi
 [ -n "$SERIAL" ] || { echo "error: no connected adb device found" >&2; exit 1; }
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-APP_NAME="$(python3 - "$IPA" "$TMP" <<'PY'
-import os, sys, zipfile
-
-ipa_path, out_dir = sys.argv[1], sys.argv[2]
-if not zipfile.is_zipfile(ipa_path):
-    sys.stderr.write(f"error: not a valid ZIP/IPA archive: {ipa_path}\n")
-    sys.exit(1)
-
-found_payload = False
-app_bundle = ""
-out_real = os.path.realpath(out_dir)
-
-with zipfile.ZipFile(ipa_path) as zf:
-    for info in zf.infolist():
-        name = info.filename
-        if not name.startswith("Payload/"):
-            continue
-        found_payload = True
-        parts = name.split("/")
-        if len(parts) >= 2 and parts[1].endswith(".app") and not app_bundle:
-            app_bundle = parts[1]
-        dest = os.path.realpath(os.path.join(out_dir, name))
-        if dest != out_real and not dest.startswith(out_real + os.sep):
-            continue
-        if info.is_dir():
-            os.makedirs(dest, exist_ok=True)
-            continue
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        # Keep symlinks only when they resolve inside their .app bundle.
-        mode = (info.external_attr >> 16) & 0o170000
-        if mode == 0o120000:
-            target = zf.read(info).decode("utf-8", errors="surrogateescape")
-            if os.path.isabs(target):
-                continue
-            bundle_root = (
-                os.path.realpath(os.path.join(out_real, "Payload", parts[1]))
-                if len(parts) >= 2 and parts[1].endswith(".app")
-                else out_real
-            )
-            resolved = os.path.realpath(os.path.join(os.path.dirname(dest), target))
-            if resolved != bundle_root and not resolved.startswith(bundle_root + os.sep):
-                continue
-            if os.path.lexists(dest):
-                os.unlink(dest)
-            os.symlink(target, dest)
-        else:
-            with zf.open(info) as src, open(dest, "wb") as dst:
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-            perm = (info.external_attr >> 16) & 0o777
-            if perm:
-                os.chmod(dest, perm)
-
-if not found_payload:
-    sys.stderr.write(f"error: no Payload/ directory in {ipa_path}\n")
-    sys.exit(1)
-
-print(app_bundle or "unknown.app")
-PY
-)"
 
 ENTRY="$(date +%Y%m%d-%H%M%S)-$$"
 

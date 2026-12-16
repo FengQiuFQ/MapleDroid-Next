@@ -109,6 +109,15 @@ Android app received packet registration, network technology, data connection
 and signal callbacks and read a known SIM state twice. It was removed without
 restarting Next. No subscriber identity or location is required by that test.
 
+On Android 13+ the foreground phone panel observes packet registration only
+on a cellular IPv4 default. It binds to the active data subscription and
+requires exactly one PS/WWAN record. Bit 7 in the network-v4 flags records
+positive confirmation; clear also covers missing, ambiguous or retired
+observations. A change refreshes the guest NECP interface generation even
+at the same address. It never decides reachability, cost, radio technology
+or signal quality. The snapshot can outlive its writer: it is a path change
+hint, not a live telephony API. The callback and NECP tests are offline.
+
 In the original 24B156 launch cache, the two mutually exclusive CommCenter
 jobs share 13 service names including `com.apple.commcenter.coretelephony.xpc`.
 The cellular job has three more. No job in the prepared cache provides any
@@ -118,6 +127,18 @@ also omits the modem. Restoring just the noncellular job would not establish
 radio service. The [OneiOS SM8850 experiment](https://github.com/akshaynexus/OneiOS/blob/c801314e0f97ca7f1fbd4cc4446667c5462ecf19/docs/cellular.md#L270-L284)
 targets a different handset in exclusive takeover mode. Test the native
 status bar, Control Center and Settings independently on loss and recovery.
+
+For a guest sharing the system bootstrap namespace, run `ctlookup lookup-ct`,
+`ctlookup lookup-cc`, `ctgetter getter` and `ctgetter observe` separately.
+The last command arms the public [CoreTelephony notification](https://developer.apple.com/documentation/coretelephony/ctserviceradioaccesstechnologydidchangenotification)
+before the first read and watches for two seconds. Exit 0 requires local
+delivery and a nonempty second read, not just stale initial data. A nil
+refresh exits 24 and an empty one 26. Exit 27 means a quiet window,
+28 an incomplete observation, 10 no bootstrap and 124 a whole-process timeout.
+Neither a send right nor a notification proves a live reply. Do not infer a
+packet registration failure from silence in this radio technology test.
+The missing link is a provider contract binding real data service state and
+its withdrawal to the guest's subscription context, not a network route flag.
 
 ### Settings scroll
 

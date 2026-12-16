@@ -100,6 +100,50 @@ void test_pending() {
   puts("workqueue: admission matches linear FIFO");
 }
 
+void test_event_overflow() {
+  PendingRequests q;
+  EventOverflow<2> events;
+  std::atomic<bool> requested[2]{true, true};
+  Request r{};
+  auto pop = [&](bool allow) { return events.pop(q, allow, r, requested); };
+  for (unsigned i = 0; i < kCapacity; ++i) check(q.push({0, i}));
+  check(!events.push(q, {kFlagOvercommit}));
+  // One notification per source; no more pushes needed to deliver these.
+  constexpr unsigned wl = kFlagKevent | kFlagWorkloop | 6;
+  check(events.push(q, {kFlagKevent}));
+  check(events.push(q, {wl, 41}));
+  check(events.push(q, {kFlagKevent | kFlagManager}));
+  check(events.push(q, {wl, 42}));
+  check(pop(false) && r.upcall_flags == kFlagKevent);
+  check(pop(false) && r.upcall_flags == wl && r.wl_id == 41);
+  check(pop(false) && (r.upcall_flags & kFlagManager));
+  check(pop(false) && r.wl_id == 42 && !pop(false));
+
+  // A returning servicer rescan can spend a reservation before or
+  // after a slot opens. No stale request should displace new work.
+  for (unsigned i = 0; i < kCapacity; ++i) {
+    requested[0] = true;
+    check(events.push(q, {kFlagKevent}));
+    if (i % 2) requested[0] = false;
+    check(pop(true) && r.wl_id == i);
+    requested[0] = false;
+    check(q.push({kFlagOvercommit, i}));
+  }
+  check(events.push(q, {wl, 43}));
+  check(pop(false) && r.wl_id == 0);
+  check(q.push({0, 44}));
+  for (unsigned i = 1; i < kCapacity; ++i) check(pop(true) && r.wl_id == i);
+  check(pop(true) && r.upcall_flags == wl && r.wl_id == 43);
+  check(pop(true) && r.wl_id == 44 && !pop(true));
+
+  for (unsigned i = 0; i < kCapacity; ++i) check(q.push({0}));
+  check(events.push(q, {wl, 45}));
+  q.clear();
+  events.clear();
+  check(!pop(false) && !pop(true));
+  puts("workqueue: saturated single notifications, order, rescan and reset ok");
+}
+
 // Keep the operation opaque to the driver so a compiler cannot fold the
 // push/pop of a known request class into one constant result.
 template <class Queue>
@@ -142,6 +186,7 @@ void compare(const char* name, unsigned depth, Before before, After after) {
 
 int main(int argc, char** argv) {
   test_pending();
+  test_event_overflow();
   if (argc != 2 || std::strcmp(argv[1], "--bench") != 0) return 0;
   puts("mode,depth,before_ns,after_ns");
   for (bool bypass : {false, true}) {
