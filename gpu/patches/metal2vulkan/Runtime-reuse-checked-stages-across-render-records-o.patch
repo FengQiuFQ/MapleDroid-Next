@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:06:58 +0000
+Subject: [PATCH] Runtime: reuse checked stages across render records on one
+ device
+
+A blend change can require a new pipeline but use the same stages.
+Keep up to 32 stages read by descriptor records on this device. Only
+admit encodings up to 64 KiB after full compile-key verification.
+The encoding limit does not bound the decoded memory.
+
+Leave the descriptor lookup, linking, reflection and errors in place.
+Do not retain misses or hold the LRU lock over I/O, decode or eviction
+drops. Test two blend states with distinct digests on fresh devices.
+
+Port only FengQiuFQ's 0054 from MapleDroid-Next #25, with the v0.9
+capacity-only LRU stamp and existing file lookup counter.
+
+MapleDroid-Next: 060b360f0bffb7a50a23454209c5ee6834f069e6 (#25)
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 14 ++++--
+ crates/metal2vulkan-runtime/src/counters.rs   |  7 +--
+ crates/metal2vulkan-runtime/src/pipeline.rs   | 28 +++++++++--
+ crates/metal2vulkan-runtime/src/render.rs     | 12 ++---
+ .../metal2vulkan-runtime/src/tests/render.rs  | 46 +++++++++++++++++++
+ 5 files changed, 91 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 530ddeb2a84492cac60302dd45bd1e0b8ea23bf5..143a10aa1ef76282b567fcad3efc9a65040aa21c 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -76,14 +76,17 @@
+ //! its fragment function's lowering for the no inputs form where it has one ([`Lowerings`]). A
+ //! state of a content the device does not hold
+ //! reads its record in place of the translator's key of its compile (`Device::render_variant_key`),
+-//! which decodes and specializes both functions, and then reads the lowerings the record names. The
++//! which decodes and specializes both functions, and then takes the lowerings the record names.
++//! Different descriptors can name the same stage. A device keeps up to 32 recently used
++//! stages read by record whose encodings are at most 64 KiB each. Like a resident pipeline, a stage
++//! can outlive its file; a hit needs no file lookup and does not promote an old file. The
+ //! record's name covers everything that can change either lowering: every field of the descriptor,
+ //! the fields the specialization reads among them; each function by its library's AIR hash (the
+ //! library's content), its entry, its constant values as supplied, its linked functions and its
+ //! dynamic libraries; the device profile's fingerprint; and the translator's semantics version. Its
+ //! bytes ([`record_bytes`]) hold the translator's semantics and artifact format versions and the
+ //! descriptor's key again, under a checksum, so a record of another version or of another content,
+-//! or one cut short, is a miss, and is removed. A record whose lowering the store no longer holds
++//! or one cut short, is a miss, and is removed. A record missing a stage both in memory and on disk
+ //! is a miss too, counted (`Metrics::render_records_stale`): the state takes the path of a content
+ //! with no record, and keeps the record again. A record is [`RECORD_LEN`] bytes, written and
+ //! counted as a lowering is, within the store's cap.
+@@ -106,7 +109,7 @@
+ //! the dead generation and ends, so no thread that submits, waits for or completes work removes
+ //! files. So a file stays at least half the cap and at most the cap of other writes and moves
+ //! after its last use, until a newer translator's open (below), opening reads one file whatever
+-//! the store holds, and nothing per file is kept in memory. The same thread removes the
++//! the store holds, and the store keeps no file index. The same thread removes the
+ //! `pipelines/` directories under young and old in which an earlier version kept one file of
+ //! pipeline data per `VkPipeline`; their bytes stay counted in young until it moves on.
+ //!
+@@ -141,11 +144,13 @@
+ 
+ use crate::counters::{Counters, Gauge, Metric};
+ use crate::device::{lock, Core};
++use crate::kernel_map::Lru;
+ use crate::pipeline::VariantRefusal;
+ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+ use metal2vulkan::error::PartialThreadgroupsCause;
++use metal2vulkan::library::CompiledFunction;
+ use std::borrow::Cow;
+ use std::collections::VecDeque;
+ use std::fs::{self, File};
+@@ -1083,6 +1088,8 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
+ /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
+ /// is made through, with its blob.
+ pub(crate) struct Caches {
++    /// Recently decoded render stages. Each entry came from a checked file on this device.
++    pub(crate) render_stages: Mutex<Lru<Hash256, CompiledFunction>>,
+     store: Option<Arc<Store>>,
+     /// The cache directory, where there is one.
+     dir: Option<PathBuf>,
+@@ -1414,6 +1421,7 @@ impl Caches {
+     /// removal thread counts in `counters`' thread gauge.
+     pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
+         Caches {
++            render_stages: Mutex::new(Lru::new(32)),
+             store: dir
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
+             dir: dir.map(Path::to_owned),
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 705b21d7afca783495083a96a1adca466523f4ad..4b941d073c9d58590899f32d0471680bf800d797 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -4032,7 +4032,8 @@ pub struct Metrics {
+     /// of its functions that the cache directory did not hold. A state of a content the device
+     /// holds lowers nothing.
+     pub translations: u64,
+-    /// Lowered kernels a pipeline state took from the cache directory in place of a lowering.
++    /// Lowerings taken from the cache directory instead of compiling, including render stages
++    /// reused in memory from earlier reads.
+     pub translations_loaded: u64,
+     /// The nanoseconds of [`host_time`](crate::host_time) the runtime's calls into the translator
+     /// took, in total, those refused among them: the translation's side of a pipeline's make.
+@@ -4067,8 +4068,8 @@ pub struct Metrics {
+     ///
+     /// [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir
+     pub render_records_read: u64,
+-    /// Render contents whose record in the cache directory named a lowering the directory no
+-    /// longer held (a removed generation took it, or it was not written): each took the path of
++    /// Render contents whose record named a lowering neither retained nor on disk (a removed
++    /// generation took it, or it was not written): each took the path of
+     /// a content with no record, decoding and specializing its functions, and kept the record
+     /// again.
+     pub render_records_stale: u64,
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 13239a96132576cfa54564882b834f1997646b78..8245fda0fcf394f0aa6e4afb3a02dfb93d5c79d0 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1777,10 +1777,30 @@ fn made(
+ /// The lowering of `FunctionCompileKey` digest `key` a device kept in the cache directory, where
+ /// its bytes decode for that key; not counted.
+ pub(crate) fn loaded(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
+-    let translator = &core.translator;
+-    let key = FunctionCompileKey::new(*key);
+-    (core.caches).translation(key.digest(), |bytes| {
+-        CompiledFunction::from_bytes_for_key(bytes, &key, translator).ok()
++    read_stage(core, key).map(|(function, _)| function)
++}
++
++/// Only descriptor records use the short per-device LRU. Other callers still read the file.
++pub(crate) fn recorded_stage(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
++    let stages = &core.caches.render_stages;
++    if let Some(held) = lock(stages).get(key, ()) {
++        return Some(held);
++    }
++    // Do not hold the lock across disk I/O, decoding or the drop of an evicted stage.
++    let (function, size) = read_stage(core, key)?;
++    if size > 64 * 1024 {
++        return Some(function);
++    }
++    let (kept, evicted) = lock(stages).keep(*key, function, ());
++    drop(evicted);
++    Some(kept)
++}
++
++fn read_stage(core: &Core, key: &Hash256) -> Option<(CompiledFunction, usize)> {
++    core.caches.translation(key, |bytes| {
++        let key = FunctionCompileKey::new(*key);
++        let function = CompiledFunction::from_bytes_for_key(bytes, &key, &core.translator).ok()?;
++        Some((function, bytes.len()))
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 0012c740a08df81d52e5e004b9d457e026931db3..a4388338542aee0402d8dc53e8cc1c2bff5cfaba 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -112,8 +112,8 @@ use crate::hazard::Access;
+ use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
+ use crate::pass::Pass;
+ use crate::pipeline::{
+-    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
+-    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
++    access, created_through_cache, lower, made_through_cache, number_samplers, of_the_device,
++    reads_input_attachments, reads_second_planes, recorded_stage, slot_usage, texture_access,
+     translating, FieldValue, Numbered,
+ };
+ use crate::reaper::{Free, Job};
+@@ -2363,14 +2363,14 @@ fn lowered_content(
+ 
+ /// `descriptor` with each `Function` stage the lowering its content's record names, where the
+ /// cache directory holds the record of `content`, the descriptor's key, and every lowering it
+-/// names (the key holds each stage's kind, so the record names a lowering for each `Function`
+-/// stage the compile lowered, as [`lower_stages`] kept them): read with no decode or
++/// names (including stages retained from earlier reads; the record names a lowering for each
++/// `Function` stage the compile lowered, as [`lower_stages`] kept them): read with no decode or
+ /// specialization of a function, counted
+ /// ([`Metrics::render_records_read`](crate::Metrics::render_records_read), each lowering in
+ /// `translations_loaded`); with it, the descriptor of the content's no inputs form, its fragment
+ /// stage the record's lowering of it, where the record names one ([`Bare`]), and the record's
+ /// lowerings. None where it holds no record, and the content takes the path of a content with no
+-/// record; a record that names a lowering the directory no longer holds is counted
++/// record; a record that names a lowering neither retained nor on disk is counted
+ /// ([`Metrics::render_records_stale`](crate::Metrics::render_records_stale)).
+ fn recorded(
+     core: &Core,
+@@ -2382,7 +2382,7 @@ fn recorded(
+     Lowerings,
+ )> {
+     let lowerings = core.caches.record(content)?;
+-    let read = |key: Option<Hash256>| key.map(|key| loaded(core, &key));
++    let read = |key: Option<Hash256>| key.map(|key| recorded_stage(core, &key));
+     let (vertex, fragment) = (read(lowerings.vertex), read(lowerings.fragment));
+     let bare = read(lowerings.bare);
+     if [&vertex, &fragment, &bare]
+diff --git a/crates/metal2vulkan-runtime/src/tests/render.rs b/crates/metal2vulkan-runtime/src/tests/render.rs
+index 786919e5f16a812f10b435204d4fca4433d95ee2..4f04265e8668e6d9664919fa7b01cb9ac76f1f1f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render.rs
+@@ -477,6 +477,52 @@ mod on_device {
+         within("the teardown", || counters.gauges() == Gauges::default());
+     }
+ 
++    #[test]
++    fn different_blend_records_read_their_shared_stages_once_per_device() {
++        let Some(library) = library() else {
++            return;
++        };
++        let plain = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
++        let mut blended = plain.clone();
++        let color = blended.color_attachments[0].as_mut().unwrap();
++        color.blending_enabled = true;
++        color.source_rgb_blend_factor = BlendFactor::SourceAlpha;
++        color.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++        let both = [plain, blended];
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty());
++        for (name, physical) in &devices {
++            let dir = std::env::temp_dir().join(format!("m2v-blend-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            let device = on_directory(name, physical, &dir);
++            let want = both
++                .each_ref()
++                .map(|d| state(name, &device, d).content_digest());
++            assert_ne!(want[0], want[1]);
++            torn_down(device);
++            for _ in 0..2 {
++                let device = on_directory(name, physical, &dir);
++                let store = device.core().caches.store_for_test().unwrap();
++                let lookups = || store.file_opens.load(std::sync::atomic::Ordering::Relaxed);
++                let before = lookups();
++                let got = both
++                    .each_ref()
++                    .map(|d| state(name, &device, d).content_digest());
++                assert_eq!(got, want);
++                let m = device.counters().metrics();
++                assert_eq!((m.render_records_read, m.translations_loaded), (2, 4));
++                assert_eq!((m.render_records_stale, m.translations), (0, 0));
++                // Two distinct records, but only the first opens the two stage files.
++                let opens = lookups() - before;
++                println!("{name}: two records, four stage references, {opens} lookups");
++                assert_eq!(opens, 4, "{name}");
++                torn_down(device);
++            }
++            std::fs::remove_dir_all(dir).unwrap();
++        }
++    }
++
+     /// A device on a cache directory a device before it made a render content in takes the
+     /// content by its record: it reads the two lowerings the record names, and reads neither
+     /// function's AIR (the translator's stage entries count no read of a stage, to specialize it

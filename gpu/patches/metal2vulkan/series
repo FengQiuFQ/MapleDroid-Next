@@ -72,3 +72,4 @@ Runtime-skip-partial-units-for-whole-block-requests.patch
 Runtime-share-the-render-pass-format-key-between-pip.patch
 Runtime-return-empty-units-after-racing-placements.patch
 Runtime-trace-driver-feedback-and-primary-render-bin.patch
+Runtime-reuse-checked-stages-across-render-records-o.patch
