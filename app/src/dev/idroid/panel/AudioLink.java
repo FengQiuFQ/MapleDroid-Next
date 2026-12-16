@@ -16,6 +16,8 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
@@ -57,15 +59,31 @@ final class AudioLink {
     private Runnable onData, onEnd;
     private Interruption interrupted;
 
-    // One token per replacement reader. An old reader reaching idle late
-    // must never clear the next reader's interruption.
+    // Readers share only the result for one burst. Idle and later bursts
+    // belong to the individual reader, even when an old query returns late.
+    static final class Burst {
+        final int boot;
+        final CountDownLatch checked;
+        volatile boolean normal;
+
+        Burst(int boot, boolean checking) {
+            this.boot = boot;
+            checked = new CountDownLatch(checking ? 1 : 0);
+        }
+    }
+
     static final class Interruption {
-        volatile int pendingBoot;
+        volatile Burst pending;
         final AudioManager audio;
 
-        Interruption(int boot, AudioManager audio) {
-            this.pendingBoot = boot;
+        Interruption(Burst pending, AudioManager audio) {
+            this.pending = pending;
             this.audio = audio;
+        }
+
+        Burst forBoot(int boot) {
+            Burst burst = pending;
+            return burst != null && burst.boot == boot ? burst : null;
         }
     }
 
@@ -241,8 +259,9 @@ final class AudioLink {
                 int halLatencyMs = DEFAULT_HAL_MS;
                 // start() observes the generation after Kernel.boot(), which
                 // may differ from the one observed when the panel opened.
-                boolean discard = interrupted != null && interrupted.pendingBoot == boot;
-                if (discard) s.setSoTimeout(IDLE_MS);
+                Burst discard = interrupted == null ? null : interrupted.forBoot(boot);
+                boolean firstChunk = true;
+                if (discard != null) s.setSoTimeout(IDLE_MS);
                 while (running) {
                     if (trackActive && carry == 0) {
                         int avail = in.available();
@@ -266,36 +285,51 @@ final class AudioLink {
                     }
                     int n;
                     try {
-                        n = in.read(buf, carry, buf.length - carry);
+                        // Finish a discarded partial frame before resuming.
+                        int limit = discard != null && carry != 0 ? frame : buf.length;
+                        n = in.read(buf, carry, limit - carry);
                     } catch (SocketTimeoutException e) {
                         n = 0;
                     }
-                    if (n > 0 && !discard && interrupted != null) {
+                    if (n > 0 && discard != null && carry == 0) {
+                        // Hold the first chunk briefly for an inherited mode
+                        // query. If it runs longer, recheck on subsequent reads.
+                        if (firstChunk) discard.checked.await(IDLE_MS, TimeUnit.MILLISECONDS);
+                        firstChunk = false;
+                        if (discard.normal) discard = null;
+                    }
+                    if (n > 0 && discard == null && interrupted != null) {
                         // Publish the new burst before getMode() can block. A
                         // replacement after stop() must inherit it even if the
                         // call ends while this reader is still in Binder.
                         synchronized (this) {
                             if (!running) break;
-                            interrupted.pendingBoot = boot;
+                            discard = new Burst(boot, true);
+                            interrupted.pending = discard;
                         }
-                        if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
-                            interrupted.pendingBoot = -1;
+                        try {
+                            discard.normal = interrupted.audio.getMode() == AudioManager.MODE_NORMAL;
+                        } finally {
+                            discard.checked.countDown();
+                        }
+                        if (discard.normal) {
+                            interrupted.pending = null;
                             interrupted = null;
+                            discard = null;
                         } else {
-                            discard = true;
                             s.setSoTimeout(IDLE_MS);
                         }
                     }
-                    if (discard) {
+                    if (discard != null) {
                         if (n < 0) break;
                         // A socket timeout can split a frame. Keep counting
                         // discarded bytes until an idle, frame-aligned boundary.
                         carry = (carry + n) % frame;
                         if (n > 0 || carry != 0) continue;
-                        discard = false;
+                        discard = null;
                         // The old burst ended even if the call is still active.
                         // Check the mode again when the next bytes arrive.
-                        interrupted.pendingBoot = -1;
+                        interrupted.pending = null;
                         s.setSoTimeout(0);
                         continue;
                     }

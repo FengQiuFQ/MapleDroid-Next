@@ -85,11 +85,13 @@ class AudioManager {
     volatile int mode;
     int requests;
     boolean pauseModeRead;
+    Thread modeReader;
     final Semaphore observed = new Semaphore(0), resume = new Semaphore(0);
     int getMode(){
         int result=mode;
         if(pauseModeRead){
             pauseModeRead=false;
+            modeReader=Thread.currentThread();
             observed.release();
             resume.acquireUninterruptibly();
         }
@@ -285,25 +287,43 @@ class Test {
         s.power.interactive=true;a.hide();stopped(busy);s.power.interactive=false;
         HostSocket interrupted=music(1);check(AudioTrack.current.frames==0);
         interrupted.write(-2,1);interrupted.write(1,1);check(AudioTrack.current.frames>0);
-        // Retire the reader after it observes a call on the first chunk
-        // following idle. Reopen after hangup but before getMode returns.
-        a.hide();confirm(interrupted);
-        s.audio.mode=AudioManager.MODE_IN_CALL;
-        s.audio.held.listener.accept(-2);stopped(interrupted);
-        HostSocket retiring=music(1);retiring.write(-2,1);
-        s.audio.pauseModeRead=true;
-        retiring.chunks.add(1);
-        HostSocket next;
-        try {
-            check(s.audio.observed.tryAcquire(3,TimeUnit.SECONDS));
-            s.power.interactive=true;a.hide();stopped(retiring);s.power.interactive=false;
-            s.audio.mode=AudioManager.MODE_NORMAL;
-            next=music(1);check(AudioTrack.current.frames==0);
-        } finally {
-            s.audio.resume.release();
+        // Reopen before getMode returns. Vary the observed mode and whether
+        // the successor has already encountered another interruption.
+        for(int i=0;i<3;i++){
+            a.hide();confirm(interrupted);
+            s.audio.mode=AudioManager.MODE_IN_CALL;
+            s.audio.held.listener.accept(-2);stopped(interrupted);
+            HostSocket retiring=music(1);retiring.write(-2,1);
+            if(i!=0)s.audio.mode=AudioManager.MODE_NORMAL;
+            s.audio.pauseModeRead=true;
+            retiring.chunks.add(1);
+            HostSocket next;
+            try {
+                check(s.audio.observed.tryAcquire(3,TimeUnit.SECONDS));
+                s.power.interactive=true;a.hide();stopped(retiring);s.power.interactive=false;
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                next=music(1);check(AudioTrack.current.frames==0);
+                if(i==1)next.fragment(4,1);
+                if(i==2){
+                    next.write(-2,1);
+                    s.audio.mode=AudioManager.MODE_IN_CALL;
+                    next.write(1,1);check(AudioTrack.current.frames==0);
+                    s.audio.mode=AudioManager.MODE_NORMAL;
+                }
+            } finally {
+                s.audio.resume.release();
+            }
+            s.audio.modeReader.join(3000);check(!s.audio.modeReader.isAlive());
+            if(i==1)next.fragment(5,3);
+            next.write(2,1);
+            if(i!=1){
+                check(AudioTrack.current.frames==0);
+                next.write(-2,1);next.write(2,1);
+            }
+            check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==2);
+            interrupted=next;
         }
-        next.write(-2,1);next.write(1,1);check(AudioTrack.current.frames>0);
-        s.power.interactive=true;a.hide();stopped(next);s.power.interactive=false;
+        s.power.interactive=true;a.hide();stopped(interrupted);s.power.interactive=false;
         HostSocket call=music(10);a.hide();confirm(call);
         AudioFocusRequest lost=s.audio.held;
         s.audio.mode=AudioManager.MODE_IN_CALL;
@@ -370,7 +390,7 @@ class Test {
             Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement, lock/unlock, power, exit");
+        System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
         Thread t=new Thread(() -> {

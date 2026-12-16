@@ -93,10 +93,9 @@ public final class BackgroundService extends Service {
         AudioLink link = new AudioLink();
         if (s != null) {
             AudioManager audio = s.getSystemService(AudioManager.class);
-            int boot = Kernel.generation();
-            boolean pending = s.interrupted != null && s.interrupted.pendingBoot == boot;
-            if (pending || audio.getMode() != AudioManager.MODE_NORMAL) {
-                s.interrupted = new AudioLink.Interruption(pending ? boot : -1, audio);
+            AudioLink.Burst pending = s.interrupted == null ? null : s.interrupted.forBoot(Kernel.generation());
+            if (pending != null || audio.getMode() != AudioManager.MODE_NORMAL) {
+                s.interrupted = new AudioLink.Interruption(pending, audio);
                 link.skipInterruptedBurst(s.interrupted);
             } else {
                 s.interrupted = null;
@@ -175,7 +174,7 @@ public final class BackgroundService extends Service {
 
         void interrupt() {
             if (playback != this) return;
-            interrupted = new AudioLink.Interruption(boot, audio);
+            interrupted = new AudioLink.Interruption(new AudioLink.Burst(boot, false), audio);
             stop();
         }
 
