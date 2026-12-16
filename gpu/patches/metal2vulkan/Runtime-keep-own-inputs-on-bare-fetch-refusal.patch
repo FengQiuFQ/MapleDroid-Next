@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 14:58:42 +0000
+Subject: [PATCH] Runtime: keep own inputs on bare fetch refusal
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Compiling the optional no-inputs pipeline can require a feedback
+loop even when the descriptor was lowered or loaded successfully.
+Use the original own-inputs pipeline in that case. Keep all other
+compile errors, including unrelated format refusals, visible.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs | 50 +++++++++++++++++++----
+ 1 file changed, 42 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 1274fe4713adac124e74644c3a9a97d0576959b4..12d3644e15b78cda357f45f7fbb50a9d000b70c3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2411,6 +2411,46 @@ struct Content {
+     mesh: Option<MeshThreads>,
+ }
+ 
++fn needs_feedback_loop(u: &metal2vulkan::error::Unsupported) -> bool {
++    u.feature == metal2vulkan::error::Feature::FramebufferFetch
++        && u.needs
++            == metal2vulkan::error::Needs::AnyOf(vec![vec![
++                metal2vulkan::error::Capability::Feature(
++                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
++                ),
++            ]])
++}
++
++// The optional no-inputs variant can fail at link time even after lowering succeeded.
++// Only a missing feedback loop permits us to keep just the compiled own-inputs pipeline.
++fn compiled_bare<T>(result: Result<T, metal2vulkan::error::Error>) -> Result<Option<T>, Error> {
++    match result {
++        Ok(pipeline) => Ok(Some(pipeline)),
++        Err(metal2vulkan::error::Error::Unsupported(u)) if needs_feedback_loop(&u) => Ok(None),
++        Err(error) => Err(Error::translation(error)),
++    }
++}
++
++#[test]
++fn only_a_missing_feedback_loop_can_drop_the_compiled_bare_variant() {
++    use metal2vulkan::device::VkFeature;
++    use metal2vulkan::error::{Capability, Feature, Unsupported};
++
++    let missing = Capability::Feature(VkFeature::AttachmentFeedbackLoopLayout);
++    let fetch = Unsupported::needs(Feature::FramebufferFetch, missing.clone());
++    assert_eq!(compiled_bare(Ok(7)).unwrap(), Some(7));
++    assert_eq!(compiled_bare::<()>(Err(fetch.into())).unwrap(), None);
++    for other in [
++        Unsupported::not_implemented(Feature::FramebufferFetch),
++        Unsupported::needs(Feature::Format, missing),
++    ] {
++        assert!(matches!(
++            compiled_bare::<()>(Err(other.clone().into())),
++            Err(Error::Translation { error, .. }) if error == other.into()
++        ));
++    }
++}
++
+ /// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because the fragment
+ /// shader requires in-place input attachments (an `RGB10A8_2P_XR10` alpha-plane framebuffer fetch
+ /// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
+@@ -2431,13 +2471,7 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
+     let metal2vulkan::error::Error::Unsupported(u) = inner else {
+         return false;
+     };
+-    (u.feature == metal2vulkan::error::Feature::FramebufferFetch
+-        && u.needs
+-            == metal2vulkan::error::Needs::AnyOf(vec![vec![
+-                metal2vulkan::error::Capability::Feature(
+-                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
+-                ),
+-            ]]))
++    needs_feedback_loop(u)
+         || (u.feature == metal2vulkan::error::Feature::Format
+             && u.needs == metal2vulkan::error::Needs::NotImplemented
+             && matches!(
+@@ -2474,7 +2508,7 @@ impl RenderCompiled {
+                     let compiled = translating(core, of, || {
+                         translator.compile_render_pipeline(&bare, budget)
+                     });
+-                    Some(compiled.map_err(Error::translation)?)
++                    compiled_bare(compiled)?
+                 }
+                 Err(error) if is_in_place_only_refusal(&error) => None,
+                 Err(error) => return Err(error),
