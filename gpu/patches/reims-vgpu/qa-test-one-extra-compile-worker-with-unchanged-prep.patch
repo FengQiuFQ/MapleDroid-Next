@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 00:57:31 +0000
+Subject: [PATCH] qa: test one extra compile worker with unchanged prepass cap
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep the original pool by default. Only opt-in profiling hosts with at least five CPUs try one more worker. Keep one thread in reserve for other contexts and report actual counts.
+
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/reims-vgpu/src/graphics/compile.rs | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 110e305b7e46dadac5ec3dbcb4ec45a6d427043f..0b71270d844f0b8f2c7d948eac82d0a073d70603 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -150,7 +150,7 @@ use reims_vgpu_vulkan::core::trace;
+ use reims_vgpu_vulkan::exit_gate;
+ use zerocopy::FromBytes;
+ 
+-/// The most compile threads a device runs.
++/// The normal limit. Only the opt-in profiling run trials one extra worker.
+ const MAX_THREADS: usize = 4;
+ 
+ /// The target of each compile's line.
+@@ -444,14 +444,27 @@ pub(crate) struct CompilePool {
+ }
+ 
+ impl CompilePool {
+-    /// A pool of one thread per core the host offers, two at the least and [`MAX_THREADS`] at
++    /// A pool of one thread per core the host offers, two at the least and the chosen limit at
+     /// the most. A thread the host refuses is not started; with none, compiles run where they
+     /// are handed over. `now` reads the platform's monotonic clock.
+     pub(crate) fn new(now: Now) -> CompilePool {
++        let extra = std::env::var("MAPLE_QA_PSO_EXTRA").as_deref() == Ok("1");
+         let threads = std::thread::available_parallelism()
+             .map_or(2, |n| n.get())
+-            .clamp(2, MAX_THREADS);
+-        CompilePool::with_threads(threads, now)
++            .clamp(2, MAX_THREADS + usize::from(extra));
++        let pool = CompilePool::with_threads(threads, now);
++        // Keep the pre-pass ceiling unchanged. The last real worker is still
++        // reserved for a different context, including after a spawn failure.
++        let mut state = pool.shared.state.lock();
++        state.prepasses_most = state.prepasses_most.min(MAX_THREADS - 1);
++        let limits = [
++            pool.threads as u64,
++            state.held_most as u64,
++            state.prepasses_most as u64,
++        ];
++        drop(state);
++        trace::event("qapool", &limits);
++        pool
+     }
+ 
+     /// The platform's monotonic clock, as the pool reads it.
