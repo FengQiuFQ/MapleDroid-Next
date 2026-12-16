@@ -84,7 +84,8 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
+                     const char* stale = nullptr);
 
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per

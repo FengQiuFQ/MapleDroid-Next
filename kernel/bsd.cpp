@@ -2573,7 +2573,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int fd = -1;
       int err = d::ENOENT_;
       bool stale = true;
-      if (lookup_inode_path(fsid, ino, guest, sizeof guest)) {
+      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
+      if (cached) {
         fd = try_open(guest, &err, &stale);
         if (fd < 0 && stale && lookup_local_inode_path(fsid, ino, local, sizeof local) &&
             strcmp(local, guest) != 0) {
@@ -2581,7 +2582,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (fd < 0 && stale) {
-        if (find_inode_path(fsid, ino, guest, sizeof guest)) {
+        if (find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr)) {
           fd = try_open(guest, &err, &stale);
         } else {
           ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
