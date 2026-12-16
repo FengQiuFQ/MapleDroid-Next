@@ -52,3 +52,4 @@ Runtime-reuse-the-vertex-lowering-for-a-bare-fragmen.patch
 runtime-keep-earlier-image-releases-ahead-of-later-w.patch
 Runtime-classify-texture-attachment-aliases-in-one-w.patch
 Link-patch-shared-shader-words-from-resolved-relocat.patch
+Runtime-reuse-checked-stages-across-render-records-o.patch
