@@ -42,11 +42,11 @@ inline bool range_in_guest(uint64_t a, uint64_t len) {
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();
-// Only the forking thread survives in the child. No other thread can release its bitmap lock.
-void reset_bitmap_lock_after_fork();
 
 // Drops every guest mapping and starts over (exec).
 void reset();
+void before_fork();
+void after_fork();
 
 struct Range { uint64_t lo, hi; };  // page-aligned [lo, hi)
 // Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited
@@ -88,10 +88,12 @@ struct ReclaimGuard {
   ReclaimGuard& operator=(const ReclaimGuard&) = delete;
 };
 int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
-                     uint64_t* sampling_period_out);
-int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out);
-int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out);
-int reclaim_update_accounting(uint64_t* bytes_reclaimed_out);
+                     uint64_t* timestamp_out);
+int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out,
+                  uint64_t* timestamp_out);
+int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out,
+                   uint64_t* timestamp_out);
+int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
 void reset_reclaim_lock_after_fork();
 
 // Writes n bytes over executable guest code and leaves the pages readable and executable.
