@@ -104,7 +104,13 @@ The [Next guest service](../../guest/cellular/idroid-cellular.c) starts on
 demand, independently of DNS and Apple services. Only its entitled phone
 binary reads net.idroid.cellular. The [native subscriber](../../guest/cellular/subscribe.c)
 and provider require each other's Next-only entitlement. The provider dates a
-full snapshot each second while watched. The client suppresses duplicates and
+full snapshot each second while watched. Watch v3 includes the host lease's
+remaining duration in the 16-byte snapshot. Update kernel, provider and
+subscriber together. The subscriber uses the earlier of host expiry and
+the three-second transport deadline. Late snapshots withdraw. Queued CT
+reads check the deadline before and after the lookup. A fresh sample after
+expiry restarts observation even if the line looks unchanged.
+The client suppresses duplicates during a continuous lease and
 retires the previous binding before a replacement, even on a same-RAT switch.
 An all-zero snapshot withdraws, not "no SIM". On interruption, malformed
 data or three seconds of silence, discard the session and resubscribe. Queued

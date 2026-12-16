@@ -67,7 +67,8 @@ static void test_publication(IDroidCellularLine line) {
   IDroidCTPublication state{};
   uint64_t session = 1, now = 2;
   auto sample = [&] {
-    return idroid_receive_line(&sub, &line, sizeof line, now, now, events);
+    IDroidCellularSample report{line, line.generation ? 5000000000ULL : 0};
+    return idroid_receive_line(&sub, &report, sizeof report, now, now, events);
   };
   auto step = [&](const IDroidCTOwner* proof, uint64_t ack = 0) {
     return idroid_ct_step(&state, &sub, session, now, proof, ack);
@@ -149,13 +150,38 @@ static void test_subscription() {
   IDroidSubscription sub{};
   IDroidCellularLine events[2]{}, line{7, IDROID_PS_REGISTERED, IDROID_RAT_LTE};
   test_publication(line);
+  IDroidCellularSample snapshot{line, 50};
+  sub.opened = 1;
+  auto delayed = [&](uint64_t sent, uint64_t now) {
+    return idroid_receive_line(&sub, &snapshot, sizeof snapshot, sent, now, events);
+  };
+  check(delayed(10, 59) == 1 && sub.expires == 60 && events[0].generation == 7,
+        "remaining host time includes transport delay");
+  check(delayed(60, 110) == 1 && !events[0].generation && !sub.expires && sub.sampled == 60,
+        "late delivery withdraws the line without losing transport");
+  check(delayed(111, 112) == 1 && events[0].generation == 7 && sub.expires == 161,
+        "a fresh sample recovers on the same connection");
+  check(delayed(161, 161) == 2 && !events[0].generation && events[1].generation == 7 &&
+            sub.expires == 211, "a same-line renewal after expiry reactivates the consumer");
+  snapshot.remaining_ns = 0;
+  check(delayed(162, 162) < 0 && sub.sampled == 161, "a line requires a source lifetime");
+  snapshot.remaining_ns = 5000000001ULL;
+  check(delayed(162, 162) < 0 && sub.sampled == 161, "reject excess source lifetime");
+  snapshot.line = {};
+  snapshot.remaining_ns = 1;
+  check(delayed(162, 162) < 0 && sub.sampled == 161, "withdrawal cannot carry a lifetime");
+  check(idroid_receive_line(&sub, &line, sizeof line, 162, 162, events) < 0,
+        "reject version 2 samples without a lifetime");
+  sub = {};
   auto receive = [&](uint64_t sent, uint64_t now) {
-    return idroid_receive_line(&sub, &line, sizeof line, sent, now, events);
+    IDroidCellularSample report{line, line.generation ? 5000000000ULL : 0};
+    return idroid_receive_line(&sub, &report, sizeof report, sent, now, events);
   };
   sub.opened = 1;
   check(receive(3000000001ULL, 3000000001ULL) < 0 && !sub.sampled,
         "a late first response cannot revive a timed-out session");
-  check(receive(1, 1) == 1 && receive(2, 2) == 0 && sub.sampled == 2,
+  check(receive(1, 1) == 1 && receive(2, 2) == 0 && sub.sampled == 2 &&
+            sub.expires == 3000000002ULL,
         "a stable subscriber sees a single event but renews liveness");
   check(receive(2, 3) < 0 && receive(4, 3) < 0 && receive(3, 3000000003ULL) < 0 && sub.sampled == 2,
         "replay, future and late packets cannot renew");
@@ -177,18 +203,21 @@ static void test_subscription() {
 
 static void test_line() {
   IDroidLineWatch watch{};
-  IDroidCellularLine line{}, events[2]{};
+  IDroidCellularSample sample{};
+  auto& line = sample.line;
+  IDroidCellularLine events[2]{};
   int64_t now = boottime_ns() / 1000000;
-  check(!sensors::active_line(&line) && idroid_line_update(&watch, line, events) == 1 &&
+  check(!sensors::active_line(&sample) && idroid_line_update(&watch, line, events) == 1 &&
             !events[0].generation, "initial absence explicitly withdraws");
   auto send = [&](sensors::LineReport report) {
     sensors::report_line(report);
-    sensors::active_line(&line);
+    sensors::active_line(&sample);
     return idroid_line_update(&watch, line, events);
   };
   sensors::LineReport lte{now, {77, IDROID_PS_REGISTERED, IDROID_RAT_LTE}};
   check(send(lte) == 1 && line.generation != 0 && line.generation != 77 &&
             events[0].technology == IDROID_RAT_LTE, "publish without forwarding the watch serial");
+  check(sample.remaining_ns && sample.remaining_ns <= 5000000000ULL, "host bounds the source lifetime");
   uint32_t old = line.generation;
   check(send(lte) == 0, "renewal without duplicate delivery");
   check(send({now, {77, IDROID_PS_REGISTERED, IDROID_RAT_NR}}) == 1 && line.generation == old &&
@@ -212,7 +241,12 @@ static void test_line() {
   IDroidLineWatch reconnected{};
   check(idroid_line_update(&reconnected, line, events) == 1 && events[0].generation == line.generation,
         "new peer gets current snapshot without waiting for a change");
+  lte.checked_ms = boottime_ns() / 1000000 - 4000;
+  send(lte);
+  check(sample.remaining_ns > 0 && sample.remaining_ns <= 1000000000ULL,
+        "a four-second-old ownership check has at most one second left");
   sensors::report_line({});
+  check(!sensors::active_line(&sample) && !sample.remaining_ns, "withdrawal also clears lifetime");
 }
 
 int main() {

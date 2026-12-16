@@ -388,7 +388,7 @@ Sys cellular_value(const uint64_t* a) {
   if (a[4] || a[5] || !identity::phone() || strcmp(g_exe_path, "/usr/libexec/idroid-cellular") ||
       !trap::entitlement(g_exe_path, "dev.idroid.cellular.read", value, sizeof value) || strcmp(value, "true"))
     return Sys::fail(d::EPERM_);
-  IDroidCellularLine line{};
+  IDroidCellularSample line{};
   if (!sensors::active_line(&line)) return Sys::fail(d::ENOENT_);
   if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
   uint64_t cap = 0, size = sizeof line;

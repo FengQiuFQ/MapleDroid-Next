@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // On-demand Next service, not a CommCenter endpoint. A subscriber sends
-// {watch: uint64(2)} once. A full dated sample each second lets a consumer
+// {watch: uint64(3)} once. A full dated sample each second lets a consumer
 // distinguish a stable line from a stalled service and reject late deliveries.
 #include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
@@ -14,11 +14,11 @@ extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
 
 static void refresh(xpc_connection_t peer) {
   uint64_t sampled = idroid_line_now();
-  struct IDroidCellularLine line = {0};
-  _Static_assert(sizeof line == 8, "Next cellular ABI");
+  struct IDroidCellularSample line = {0};
+  _Static_assert(sizeof line == 16, "Next cellular ABI");
   size_t size = sizeof line;
   if (sysctlbyname(IDROID_CELLULAR_NAME, &line, &size, NULL, 0) || size != sizeof line)
-    line = (struct IDroidCellularLine){0};
+    line = (struct IDroidCellularSample){0};
   xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_data(event, "line", &line, sizeof line);
   xpc_dictionary_set_uint64(event, "sampled", sampled);

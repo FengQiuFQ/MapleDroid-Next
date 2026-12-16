@@ -16,6 +16,14 @@ struct IDroidCellularLine {
   uint16_t technology;
 };
 
+// Private sysctl and watch v3. Pass a duration across the clock boundary.
+// Re-reading a line must never renew the host's ownership check.
+enum { IDROID_LINE_LEASE_MS = 5000 };
+struct IDroidCellularSample {
+  struct IDroidCellularLine line;
+  uint64_t remaining_ns;
+};
+
 static inline int idroid_valid_line(struct IDroidCellularLine line) {
   if (!line.generation) return 0;
   if (line.registration == IDROID_PS_UNREGISTERED) return line.technology == IDROID_RAT_UNKNOWN;

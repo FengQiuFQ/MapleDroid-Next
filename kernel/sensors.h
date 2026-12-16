@@ -46,7 +46,7 @@ struct LineReport {
 };
 static_assert(sizeof(LineReport) == 16);
 void report_line(const LineReport& report);
-bool active_line(IDroidCellularLine* out);
+bool active_line(IDroidCellularSample* out);
 
 // The shared state: made once, before the first fork.
 void init();

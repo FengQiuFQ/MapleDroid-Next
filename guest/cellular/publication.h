@@ -40,7 +40,7 @@ static inline enum IDroidCTStep idroid_ct_step(struct IDroidCTPublication* p,
     const struct IDroidSubscription* source, uint64_t session, uint64_t now,
     const struct IDroidCTOwner* verified, uint64_t ack) {
   const struct IDroidCellularLine* line = source ? &source->watch.current : NULL;
-  int live = line && session && source->sampled && idroid_subscription_live(source, now) &&
+  int live = line && session && now < source->expires && idroid_subscription_live(source, now) &&
              idroid_valid_line(*line) && line->registration == IDROID_PS_REGISTERED;
   int mapped = live && verified && verified->epoch && verified->session == session &&
                verified->generation == line->generation;

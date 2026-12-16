@@ -36,7 +36,7 @@ void init() { g_shared = new (shm::alloc(sizeof(Shared))) Shared(); }
 // The socket has a single ordered writer. Two missed 2 s ownership checks
 // plus scheduling slack invalidate the lease, including across suspend.
 static bool current(int64_t stamp, int64_t now) {
-  return stamp > 0 && stamp <= now && now - stamp < 5000;
+  return stamp > 0 && stamp <= now && now - stamp < IDROID_LINE_LEASE_MS;
 }
 
 void report_line(const LineReport& report) {
@@ -54,14 +54,16 @@ void report_line(const LineReport& report) {
   last = report;
 }
 
-bool active_line(IDroidCellularLine* out) {
+bool active_line(IDroidCellularSample* out) {
   *out = {};
   if (!g_shared) return false;
   shm::Hold hold(g_shared->lock);
   const auto& last = g_shared->line;
-  if (!current(last.checked_ms, boottime_ns() / 1000000)) return false;
-  *out = last.line;
-  out->generation = g_shared->line_generation;
+  const int64_t now = boottime_ns();
+  if (!current(last.checked_ms, now / 1000000)) return false;
+  out->line = last.line;
+  out->line.generation = g_shared->line_generation;
+  out->remaining_ns = IDROID_LINE_LEASE_MS * 1000000LL - (now - last.checked_ms * 1000000);
   return true;
 }
 

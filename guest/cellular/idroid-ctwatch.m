@@ -22,20 +22,24 @@ static atomic_uint_fast64_t revision;
 @end
 
 @implementation NextCTObserver
+- (BOOL)current {
+  return idroid_line_registered() && self.generation == atomic_load(&revision);
+}
+
 - (void)refresh {
-  if (self.generation != atomic_load(&revision)) return;
+  if (![self current]) return;
   @try {
     uint64_t reading = atomic_load(&_nativeChange);
     NSString *key = self.info.dataServiceIdentifier;
     NSString *entry = key.length ? [self.info.serviceCurrentRadioAccessTechnology objectForKey:key] : nil;
     NSString *after = self.info.dataServiceIdentifier;
-    if (self.generation != atomic_load(&revision)) return;
+    if (![self current]) return;
     if (reading != atomic_load(&_nativeChange) || (key != after && ![key isEqualToString:after]))
       puts("ct=changed");
     else if (!key.length) puts("ct=no-active-key");
     else puts(entry.length ? "ct=entry-unmapped" : "ct=no-active-entry");
   } @catch (id exception) {
-    if (self.generation == atomic_load(&revision)) puts("ct=unavailable");
+    if ([self current]) puts("ct=unavailable");
   }
 }
 
@@ -92,7 +96,7 @@ void idroid_line_changed(const struct IDroidCellularLine *line) {
     @autoreleasepool {
       [observer stop];
       observer = nil;
-      if (!registered || next != atomic_load(&revision)) return;
+      if (!registered || !idroid_line_registered() || next != atomic_load(&revision)) return;
       observer = [NextCTObserver new];
       observer.generation = next;
       @try {
@@ -100,7 +104,7 @@ void idroid_line_changed(const struct IDroidCellularLine *line) {
       } @catch (id exception) {
         [observer stop];
         observer = nil;
-        puts("ct=unavailable");
+        if (idroid_line_registered() && next == atomic_load(&revision)) puts("ct=unavailable");
       }
     }
   });

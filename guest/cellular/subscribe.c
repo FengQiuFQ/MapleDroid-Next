@@ -3,6 +3,7 @@
 // Native Next client. Own a single serial subscription for the lifetime of
 // the consumer. Errors retire the entire session, not just its last sample.
 #include <dispatch/dispatch.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <xpc/xpc.h>
 
@@ -15,8 +16,16 @@ static xpc_connection_t peer;
 static struct IDroidSubscription sub;
 static uint64_t session;
 static dispatch_source_t timer;
+static atomic_uint_fast64_t registered_until;
+
+int idroid_line_registered(void) {
+  uint64_t until = atomic_load(&registered_until);
+  uint64_t now = idroid_line_now();
+  return now && now < until;
+}
 
 static void retire(void) {
+  atomic_store(&registered_until, 0);
   ++session;  // Queued events from this connection cannot revive the line.
   xpc_connection_cancel(peer);
   xpc_release(peer);
@@ -28,7 +37,15 @@ static void retire(void) {
 static void tick(dispatch_queue_t queue) {
   uint64_t now = idroid_line_now();
   if (peer) {
-    if (!idroid_subscription_live(&sub, now)) retire();
+    if (!idroid_subscription_live(&sub, now)) {
+      retire();
+    } else if (sub.expires && now >= sub.expires) {
+      const struct IDroidCellularLine empty = {0, 0, 0};
+      struct IDroidCellularLine events[2];
+      sub.expires = 0;
+      atomic_store(&registered_until, 0);
+      if (idroid_line_update(&sub.watch, empty, events)) idroid_line_changed(&events[0]);
+    }
     return;
   }
   if (!now) return;
@@ -57,7 +74,13 @@ static void tick(dispatch_queue_t queue) {
       retire();
       return;
     }
-    for (int i = 0; i < n; i++) idroid_line_changed(&events[i]);
+    // Renewals can extend the deadline even when no change event fires.
+    if (!n && sub.watch.current.registration == IDROID_PS_REGISTERED)
+      atomic_store(&registered_until, sub.expires);
+    for (int i = 0; i < n; i++) {
+      atomic_store(&registered_until, events[i].registration == IDROID_PS_REGISTERED ? sub.expires : 0);
+      idroid_line_changed(&events[i]);
+    }
   });
   // Require the provider as well as having it authenticate the subscriber.
   if (xpc_connection_set_peer_entitlement_matches_value_requirement(
