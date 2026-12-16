@@ -543,7 +543,7 @@ void on_exit(int status) {
 // and until now the first thing to die under Android pressure was the panel app whole
 // (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 // MemAvailable and under pressure kills restartable guest processes: on-demand extensions
-// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
+// (widgets and complications first under swap pressure, other non-WebKit .appex below 12%),
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
@@ -635,15 +635,16 @@ bool is_early_shed_appex(const char* path) {
   const size_t slash = gp.rfind('/', appex);
   const std::string_view bundle =
       (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
+  // A live poster may be drawing the notification shade. There is no idle bit here.
+  if (bundle.find("Poster") != std::string_view::npos ||
+      bundle.find("Wallpaper") != std::string_view::npos) return false;
   return bundle.find("Widget") != std::string_view::npos ||
-         bundle.find("Poster") != std::string_view::npos ||
-         bundle.find("Wallpaper") != std::string_view::npos ||
          bundle.find("Complication") != std::string_view::npos;
 }
 
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                        int tier0_appex_count) {
-  if (total_kb <= 0) return false;
+  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return false;
   long pct = avail_kb * 100 / total_kb;
   if (pct < 12) return true;
   if (pct >= 35 || tier0_appex_count <= 16) return false;
@@ -672,7 +673,8 @@ void shed_under_pressure() {
   std::unique_lock guard(scan, std::try_to_lock);
   if (!guard || !last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+  // Missing counters must not look like zero available RAM or a full swap device.
+  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = -1;
   int seen = 0;
   if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
@@ -684,30 +686,16 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  if (total_kb <= 0) return;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-
-  // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
-  // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
-  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live restartable
-  // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
-  // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
-  // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6).
-  const bool low_mem = pct < 12;
-  int early_appex = 0;
-  if (!low_mem && pct < 35) {
-    shm::Hold h(g->lock);
-    for (const auto& p : g->procs) {
-      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      if (is_early_shed_appex(p.path)) ++early_appex;
-    }
+  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return;
+  const long pct = avail_kb * 100 / total_kb;
+  if (pct >= 35) {
+    g->mem_level = static_cast<int32_t>(pct);
+    return;
   }
-  const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
-  if (!shed_tier0) return;
+
+  // ZRAM can leave MemAvailable high while many restartable extensions accumulate.
+  // Count and select from the same snapshot, with no second pass under the table lock.
+  const bool low_mem = pct < 12;
   const bool severe = pct < 6;
 
   struct Victim {
@@ -724,14 +712,15 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos) {
+      if (!low_mem) {
+        if (!is_early_shed_appex(p.path)) continue;
+        tier = 0;
+      } else if (gp.find(".appex/") != std::string_view::npos) {
         if (is_webkit_helper(gp)) {
           if (!severe) continue;
           tier = 1;  // active WebKit helper: only shed under severe memory pressure
-        } else if (low_mem || is_early_shed_appex(p.path)) {
-          tier = 0;  // on-demand extension: shed first, restarted when asked again
         } else {
-          continue;  // interactive extension (e.g. Share.appex, Folder.appex): spare above 12%
+          tier = 0;  // on-demand extension: shed first, restarted when asked again
         }
       } else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
@@ -746,6 +735,10 @@ void shed_under_pressure() {
       ++n;
     }
   }
+  const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, n);
+  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
+  if (!shed_tier0) return;
+
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
   // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,

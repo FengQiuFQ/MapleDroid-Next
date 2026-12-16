@@ -85,9 +85,8 @@ int32_t memorystatus_level();
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
-// True for restartable background widget/poster/wallpaper .appex extensions that may be
-// shed early under ZRAM swap pressure (12-35% MemAvailable) without disrupting interactive
-// extensions such as Share.appex or Folder.appex.
+// Early candidates at 12-35% MemAvailable: widgets and complications only.
+// Neither poster renderers nor interactive extensions are eligible at this level.
 bool is_early_shed_appex(const char* path);
 // Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
 // and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).

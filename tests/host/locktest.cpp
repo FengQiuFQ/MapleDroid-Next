@@ -323,10 +323,8 @@ int main() {
   }
   // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
-      !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
-      !proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
       !proc::is_early_shed_appex("/Applications/Clock.app/PlugIns/ClockComplication.appex/ClockComplication")) {
-    printf("is_early_shed_appex(widget/poster/wallpaper/complication): FAILED (expected true)\n");
+    printf("is_early_shed_appex(widget/complication): FAILED (expected true)\n");
     failures++;
   }
   if (proc::is_early_shed_appex(nullptr) ||
@@ -338,6 +336,15 @@ int main() {
     printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
     failures++;
   }
+  // Poster processes can still be rendering the lock screen even under high ZRAM usage.
+  if (proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
+      proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
+      proc::is_early_shed_appex("/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension") ||
+      proc::is_early_shed_appex("/Extensions/WallpaperWidget.appex/WallpaperWidget") ||
+      proc::is_early_shed_appex("/Widgets.app/PlugIns/Share.appex/Share")) {
+    printf("is_early_shed_appex(poster/wallpaper/parent): FAILED (expected false)\n");
+    failures++;
+  }
   // ZRAM-aware tier-0 .appex shedding policy:
   if (proc::should_shed_tier0(0, 0, 0, 0, 100)) {
     printf("should_shed_tier0(total_kb=0): FAILED (expected false)\n");
@@ -345,6 +352,13 @@ int main() {
   }
   if (!proc::should_shed_tier0(16000000, 1600000, 0, 0, 0)) {
     printf("should_shed_tier0(pct=10%%): FAILED (expected true)\n");
+    failures++;
+  }
+  if (proc::should_shed_tier0(16000000, -1, 16000000, 0, 40) ||
+      proc::should_shed_tier0(16000000, 1920000, 16000000, -1, 17) ||
+      proc::should_shed_tier0(16000000, 1920000, 0, 0, 16) ||
+      !proc::should_shed_tier0(16000000, 1919999, 0, 0, 0)) {
+    printf("should_shed_tier0(incomplete counters / 12%% boundary): FAILED\n");
     failures++;
   }
   // Paired swap-threshold boundary test (independent of the >32 count trigger):
