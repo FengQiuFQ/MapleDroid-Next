@@ -300,8 +300,10 @@ command buffer completes, so it takes about a second of every second at any fram
 long: compare the two on a phone whose governor holds its CPUs slow.
 
 `--early-frame-hint` is an opt-in comparison with the normal session. After more than
-250 ms without a report it tries the same CPU/GPU workload notification before the
-display event wait, instead of after the window draw. It does not start a session or
+250 ms without a report it tries the same CPU/GPU workload notification before a
+validated combined swap's pending display event wait, after event import, instead
+of after the window draw. Standalone waits, rejected imports and already-ready events
+do not trigger it. It does not start a session or
 change the event waits. A recent successful notification suppresses only the duplicate
 on that session. `--no-frame-hint` takes precedence. Check the host log for
 `advance notification unavailable` or `advance at` (monotonic ns, result, call cost,
