@@ -484,7 +484,6 @@ class Host {
   // One connection, to its end.
   void serve(int fd) {
     pthread_setname_np(pthread_self(), "gpu-channel");
-    bool display = false;
     SwapTimes swaps;
     Client* client = nullptr;
     auto peer = peers_.add(fd);
@@ -570,22 +569,18 @@ class Host {
             rp.result = kIOReturnBadArgument;
             break;
           }
-          // The display connection arrives after the startup thread scan.
-          // Place its worker once, like the service and display relay threads.
-          if (!display) {
-            display = true;
-            pthread_setname_np(pthread_self(), "display-link-rx");
-            perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
-          }
+          // This channel can also serve ordinary requests. Keep its placement
+          // independent of the opcode. The display relay has its own worker.
           uint64_t now = 0;
           const double start = g_verbose ? trace_now_ms() : 0;
           double ready = 0, copied_at = 0;
           rp.scalars_out = 1;
+          const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           const auto result = gpulink::run_swap(
               [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess; },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
-                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2]) == kIOReturnSuccess;
+                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch) == kIOReturnSuccess;
               },
               [&] {
                 if (g_verbose) copied_at = trace_now_ms();
@@ -599,7 +594,7 @@ class Host {
         case gpulink::kPresent:
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0);
+                              rq.scalars_in > 2 ? rq.in[2] : 0, hide_epoch_.load(std::memory_order_relaxed));
           break;
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
@@ -3368,17 +3363,25 @@ class Host {
   // how long its frame took from there to the window's picture when it drew, or how long the
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, uint64_t epoch) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
-    if (surface == 0 || !display_out_->showing()) {
-      // None: the app's layer hides too, so the panel link's pictures show under it.
-      if (surface == 0) display_out_->hide();
-      present_none(surface == 0 ? nullptr : "the app shows nothing");
-      return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
+    if (!surface) {
+      // A replacement connection can hide the layer while an older swap is
+      // waiting. Order the hide with note_presented and reject stale requests.
+      std::lock_guard<std::mutex> hold(present_lock_);
+      hide_epoch_.fetch_add(1, std::memory_order_relaxed);
+      display_out_->hide();
+      if (shown_surface_) post_present(0);
+      return kIOReturnSuccess;
+    }
+    if (!display_out_->showing()) {
+      present_none("the app shows nothing");
+      return kIOReturnUnsupported;
     }
     std::unique_lock<std::mutex> hold(present_lock_);
-    if (surface == refused_surface_) return kIOReturnUnsupported;
+    if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
+      return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
@@ -3611,6 +3614,7 @@ class Host {
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
+  std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   struct CopyWaiter {
     CopyState state = CopyState::kPending;

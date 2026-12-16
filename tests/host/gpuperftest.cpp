@@ -456,6 +456,7 @@ void test_frame_thread_names() {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
+  check(!GpuPerf::is_frame_thread("gpu-channel"), "a shared connection is not the display relay");
   check(GpuPerf::is_frame_thread("gpu-client-0"), "guest requests are placed");
   check(!GpuPerf::is_frame_thread("gpu-host") && !GpuPerf::is_frame_thread(""), "and nothing else");
 }
