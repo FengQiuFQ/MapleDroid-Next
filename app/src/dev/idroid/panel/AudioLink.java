@@ -48,6 +48,50 @@ final class AudioLink {
     private volatile HostSocket socket;
     private Thread thread;
     private volatile int latencyMs;
+    private int boot;
+    private long firstSound, lastSound;
+    private Runnable onEnd;
+
+    // The speaker is mixed PCM, with no track metadata. Do not extend a short
+    // alert or a stream of zeroes into a screen-off playback session.
+    private static final int CONTINUOUS_MS = 1000;
+
+    synchronized boolean hold(Runnable ended) {
+        if (!running || boot != Kernel.generation() || lastSound - firstSound < CONTINUOUS_MS
+                || android.os.SystemClock.elapsedRealtime() - lastSound > MAX_SYNC_MS) return false;
+        onEnd = ended;
+        return true;
+    }
+
+    synchronized boolean takeBack(File current) {
+        if (!running || onEnd == null || boot != Kernel.generation() || !current.equals(path)) return false;
+        onEnd = null;
+        return true;
+    }
+
+    private synchronized boolean accept(byte[] pcm, int length) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (firstSound != 0 && now - lastSound >= CONTINUOUS_MS) endBurst();
+        if (!running) return false;
+        for (int i = 0; i < length; i++) {
+            if (pcm[i] == 0) continue;
+            if (firstSound == 0) firstSound = now;
+            lastSound = now;
+            break;
+        }
+        return true;
+    }
+
+    // A hidden speaker may finish its current burst, never reconnect or
+    // start the next one. The callback only posts to the service's main thread.
+    private synchronized void endBurst() {
+        firstSound = lastSound = 0;
+        if (onEnd != null) {
+            running = false;
+            onEnd.run();
+            onEnd = null;
+        }
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -65,6 +109,7 @@ final class AudioLink {
     synchronized void start(File path) {
         if (!running || started || path == null) return;
         this.path = path;
+        boot = Kernel.generation();
         started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
@@ -75,6 +120,7 @@ final class AudioLink {
         Thread t;
         synchronized (this) {
             running = false;
+            onEnd = null;
             s = socket;
             t = thread;
         }
@@ -204,6 +250,7 @@ final class AudioLink {
                                 playing = rate;
                             }
                             trackActive = false;
+                            endBurst();
                             latencyMs = 0;
                             written = 0;
                             played = 0;
@@ -223,6 +270,7 @@ final class AudioLink {
                         carry = rem;
                         continue;
                     }
+                    if (!accept(buf, usable)) break;
                     if (!trackActive) {
                         lastHead = track.getPlaybackHeadPosition();
                         written = 0;
@@ -287,12 +335,14 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {
+                endBurst();
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
                 }
                 if (track != null) track.release();
             }
+            if (!running) return;
             try {
                 Thread.sleep(500);
             } catch (InterruptedException e) {

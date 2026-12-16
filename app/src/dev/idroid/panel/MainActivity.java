@@ -799,7 +799,7 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        final AudioLink startSound = new AudioLink();
+        final AudioLink startSound = BackgroundService.takeSpeaker(this);
         sound = startSound;
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
@@ -1055,7 +1055,11 @@ public final class MainActivity extends Activity {
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
-        if (sound != null) sound.stop();
+        if (sound != null) {
+            if (isFinishing() || isChangingConfigurations() || mac || watch
+                    || !BackgroundService.keepSpeaker(sound)) sound.stop();
+            sound = null;
+        }
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
