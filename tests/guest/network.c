@@ -11,6 +11,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -211,6 +212,27 @@ static int refused(void) {
 }
 
 static int datagram(struct sockaddr* addr);
+extern kern_return_t mach_vm_copy(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t);
+
+// Put the value and length on distinct snapshot pages. Neither result may
+// update the original mapping, including on a truncated read.
+static int snapshot_type(int fd, int expected, socklen_t requested) {
+  const size_t size = 128 * 1024;
+  unsigned char* src = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (src == MAP_FAILED) return 1;
+  unsigned char* dst = src + size;
+  memset(src, 0xa5, size);
+  memcpy(src + size / 2, &requested, sizeof requested);
+  socklen_t* len = (socklen_t*)(dst + size / 2);
+  int bad = mach_vm_copy(mach_task_self(), (mach_vm_address_t)src, size,
+                         (mach_vm_address_t)dst) != KERN_SUCCESS ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, dst, len) || *len != requested ||
+            memcmp(dst, &expected, requested) || dst[requested] != 0xa5 ||
+            src[0] != 0xa5 || memcmp(src + size / 2, &requested, sizeof requested);
+  munmap(src, 2 * size);
+  return bad;
+}
+
 static int socket_pair_type(int expected) {
   int pair[2];
   if (socketpair(AF_UNIX, expected, 0, pair) != 0) { perror("socketpair"); return 1; }
@@ -218,6 +240,8 @@ static int socket_pair_type(int expected) {
   socklen_t len = sizeof type;
   int bad = getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &type, &len) != 0 ||
             len != sizeof type || type != expected;
+  bad |= snapshot_type(pair[0], expected, sizeof type);
+  bad |= snapshot_type(pair[0], expected, 1);
   close(pair[0]);
   close(pair[1]);
   printf("socketpair type %d: %s (type %d)\n", expected, bad ? "failed" : "ok", type);

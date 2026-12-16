@@ -1584,14 +1584,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  if (get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX) {  // SOL_SOCKET/SO_TYPE
+    // A transferred route socket need not have been opened by this process.
+    // Copy both results through guest memory, including writable CoW pages.
+    int type = SOCK_RAW;
+    socklen_t len = sizeof type;
+    if (!route_address(fd) && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len))
+      return Sys::fail(d::err(errno));
+    return option_result(a, type);
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
-  // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
-  // such as libuv use it to decide how those descriptors carry stdio.
-  const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
-  // SCM_RIGHTS can transfer a route socket to a process that never opened one.
-  if (type_query && route_address(fd)) return option_result(a, int{SOCK_RAW});
-  if (domain != AF_INET && domain != AF_INET6 &&
-      !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
+  if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
