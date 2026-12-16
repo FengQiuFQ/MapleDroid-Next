@@ -18,7 +18,9 @@ class PanelDrawTest {
     boolean surfaceReady = true, trackpadDrawn, orientationSynced, failed, stallPost, failPaint;
     Object orientationResync, stats, orientationSyncedBoot;
     Bitmap frame = new Bitmap();
-    long linkFrames;
+    boolean surfaceCleared, orientationResyncPosted;
+    long linkFrames, splashStart;
+    float iosShown(long now) { return 1; }
     int externalWidth, externalHeight;
     volatile boolean gpu;
     final CountDownLatch observedCpu = new CountDownLatch(1);

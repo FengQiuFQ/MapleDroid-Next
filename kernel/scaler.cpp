@@ -529,8 +529,12 @@ void copy_rows(void* ctx, int first, int last) {
       } else {
         sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), rgb_at, 4, false, in);
       }
+      for (int i = 0; i < 2; ++i) px[i] += c.walk[i].dxx, py[i] += c.walk[i].dxy;
       uint8_t* q = line + uint64_t(x) * out.bpe;
-      if (!d.yuv() && c.over) {
+      // The layer over a video may be clear over most of the picture. Transparent
+      // black leaves all four bytes alone, and an opaque sample replaces them.
+      if (c.over && in[3] != 65535) {
+        if (!(in[0] | in[1] | in[2] | in[3])) continue;
         const uint32_t keep = 65535 - in[3];
         for (int i = 0; i < 3; ++i)
           q[d_at[i]] = code8(std::min<uint32_t>(65535, apply(k, i, in) + (unit8(q[d_at[i]]) * keep + 32767) / 65535));
@@ -557,7 +561,6 @@ void copy_rows(void* ctx, int first, int last) {
           q[0] = code8(cb), q[1] = code8(cr);
         }
       }
-      for (int i = 0; i < 2; ++i) px[i] += c.walk[i].dxx, py[i] += c.walk[i].dxy;
     }
   }
 }
@@ -583,12 +586,12 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
   // in the source rectangle. Affine, so three points give it.
   auto src_at = [&](double X, double Y, double* sx, double* sy) {
     double u = (X - to.x) / to.w, v = (Y - to.y) / to.h;
-    if (transform & kMirrorX) u = 1 - u;
-    if (transform & kMirrorY) v = 1 - v;
-    if (transform & kTurn) {  // a quarter turn clockwise took (a, b) to (1 - b, a)
+    if (transform & kTurn) {  // a quarter turn clockwise took (a, b) to (1 - b, a); it came last
       const double a = v, b = 1 - u;
       u = a, v = b;
     }
+    if (transform & kMirrorX) u = 1 - u;
+    if (transform & kMirrorY) v = 1 - v;
     *sx = from.x + u * from.w, *sy = from.y + v * from.h;
   };
   double ox, oy, ax, ay, bx, by;

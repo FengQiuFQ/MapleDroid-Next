@@ -134,6 +134,7 @@ void test_entry_slots() {
   struct Slot {
     bool used;
     int value;
+    uint32_t gen = 0;
   };
   constexpr int n = 4096;
   Slot entries[n]{};
@@ -150,8 +151,10 @@ void test_entry_slots() {
   same = true;
   for (int i : {1, 64, 65, n - 1})
     if (slots.insert(entries, {true, i}) != i) same = false;
+  const auto generation = entries[n - 1].gen;
   slots.release(entries, n - 1);
-  check(same && slots.insert(entries, {true, n - 1}) == n - 1,
+  check(same && slots.insert(entries, {true, n - 1}) == n - 1 &&
+            entries[n - 1].gen == generation + 1,
         "entry slots: reclaim in lowest-id order and retry the last slot");
 
   std::mt19937 random(71);

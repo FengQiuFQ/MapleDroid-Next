@@ -333,6 +333,68 @@ int main() {
     expect(near(px, 0, 0, 255), "turned clockwise: the right comes to the bottom");
   }
 
+  // The turn with a mirror: the mirror first, then the turn (a back camera asks for 6), on a
+  // picture of four quarters: red, blue above green, white.
+  {
+    const iosurface::Props s = bgra(8, 4), t = bgra(4, 8);
+    std::vector<uint8_t> sm(s.alloc_size), tm(t.alloc_size);
+    for (uint64_t r = 0; r < 4; ++r)
+      for (uint64_t x = 0; x < 8; ++x) {
+        uint8_t* q = sm.data() + r * s.bytes_per_row + x * 4;
+        const bool right = x >= 4, bottom = r >= 2;
+        const int R = bottom == right ? 255 : 0, G = bottom ? 255 : 0, B = right ? 255 : 0;
+        q[0] = uint8_t(B), q[1] = uint8_t(G), q[2] = uint8_t(R), q[3] = 255;
+      }
+    // Each case: the colours at the top left, top right, bottom left and bottom right.
+    struct Case { uint32_t transform; int rgb[4][3]; const char* what; };
+    const Case cases[] = {
+        {scaler::kTurn, {{0, 255, 0}, {255, 0, 0}, {255, 255, 255}, {0, 0, 255}}, "turned"},
+        {scaler::kTurn | scaler::kMirrorY, {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}},
+         "mirrored top to bottom, then turned"},
+        {scaler::kTurn | scaler::kMirrorX, {{255, 255, 255}, {0, 0, 255}, {0, 255, 0}, {255, 0, 0}},
+         "mirrored left to right, then turned"},
+        {scaler::kTurn | scaler::kMirrorX | scaler::kMirrorY,
+         {{0, 0, 255}, {255, 255, 255}, {255, 0, 0}, {0, 255, 0}}, "turned three quarters"},
+    };
+    const uint64_t at[4][2] = {{0, 1}, {3, 1}, {0, 6}, {3, 6}};
+    for (const Case& c : cases) {
+      scaler::copy(s, sm.data(), {0, 0, 8, 4}, t, tm.data(), {0, 0, 4, 8}, c.transform);
+      bool ok = true;
+      int px[4];
+      for (int i = 0; i < 4; ++i) {
+        rgba_at(t, tm, at[i][0], at[i][1], px);
+        ok = ok && near(px, c.rgb[i][0], c.rgb[i][1], c.rgb[i][2]);
+      }
+      expect(ok, c.what);
+    }
+  }
+
+  // A video rectangle under transparent UI, with one opaque playback control.
+  // Reuse the panel target for a second frame and check the video changes.
+  for (uint32_t fmt : {k420v, k420f, kX420, kXf20}) {
+    const auto src = yuv(16, 8, fmt), panel = bgra(32, 16);
+    std::vector<uint8_t> video(src.alloc_size), ui(panel.alloc_size), screen(panel.alloc_size);
+    const bool ten = fmt == kX420 || fmt == kXf20, full = fmt == k420f || fmt == kXf20;
+    const int neutral = ten ? 512 : 128;
+    const size_t control = 8 * panel.bytes_per_row + 16 * 4;
+    ui[control + 2] = ui[control + 3] = 255;
+    bool ok = scaler::knows(src);
+    for (bool white : {false, true}) {
+      const int luma = full ? (white ? (ten ? 1023 : 255) : 0) : (white ? 235 : 16) * (ten ? 4 : 1);
+      fill_yuv(src, video, luma, neutral, neutral);
+      scaler::copy(src, video.data(), {0, 0, 16, 8}, panel, screen.data(), {4, 2, 24, 12}, 0);
+      scaler::copy(panel, ui.data(), {0, 0, 32, 16}, panel, screen.data(), {0, 0, 32, 16}, 0, true);
+      int px[4], level = white ? 255 : 0;
+      rgba_at(panel, screen, 15, 8, px);
+      ok &= near(px, level, level, level, 2) && px[3] == 255;
+      rgba_at(panel, screen, 16, 8, px);
+      ok &= near(px, 255, 0, 0) && px[3] == 255;
+      rgba_at(panel, screen, 3, 8, px);
+      ok &= near(px, 0, 0, 0);
+    }
+    expect(ok, "video changes behind clear UI while the control and border stay put");
+  }
+
   // Over: a premultiplied picture half transparent over grey.
   {
     const iosurface::Props s = bgra(4, 4), d = bgra(4, 4);
@@ -348,6 +410,20 @@ int main() {
     int px[4];
     rgba_at(d, dm, 2, 2, px);
     expect(near(px, 178, 50, 50, 2) && px[3] == 255, "over: half red over grey");
+  }
+
+  // A clear overlay except for two pixels. Advance through the clear pixels, do not
+  // treat nonzero colour with zero alpha as black, and leave the border untouched.
+  {
+    const iosurface::Props s = bgra(5, 1), d = bgra(7, 1);
+    std::vector<uint8_t> sm(s.alloc_size), dm(d.alloc_size, 42);
+    sm[4] = 17;
+    sm[12] = 35, sm[15] = 255;
+    auto expected = dm;
+    expected[8] += 17;
+    expected[16] = 35, expected[17] = 0, expected[18] = 0, expected[19] = 255;
+    scaler::copy(s, sm.data(), {0, 0, 5, 1}, d, dm.data(), {1, 0, 5, 1}, 0, true);
+    expect(dm == expected, "over: clear, additive and opaque pixels in a subrectangle");
   }
 
   printf(failures ? "FAILED\n" : "done\n");

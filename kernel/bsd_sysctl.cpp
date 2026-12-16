@@ -3,6 +3,8 @@
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory, and the device and system of the root (identity.h).
 #include <sys/sysinfo.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/auxv.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -13,13 +15,16 @@
 
 #include "bluetooth.h"
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "identity.h"
+#include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
 #include "sensors.h"
+#include "sysctl_reply.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -158,11 +163,17 @@ const Entry kEntries[] = {
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
-    {"hw.nperflevels", {0}, [] { return i32(1); }},
-    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.nperflevels", {0}, [] { return i32(cpu_topo::info().heterogeneous ? 2 : 1); }},
+    {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
+    {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -227,15 +238,22 @@ const Entry kEntries[] = {
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
+bool entry_visible(const Entry& e) {
+  return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
+}
+
 const Entry* by_name(const char* n, size_t len) {
   for (const auto& e : kEntries)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
+    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0)
+      return entry_visible(e) ? &e : nullptr;
   return nullptr;
 }
 
 const Entry* by_oid(const int* oid, unsigned n) {
-  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount)
-    return &kEntries[oid[0] - kSyntheticBase];
+  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount) {
+    const Entry& e = kEntries[oid[0] - kSyntheticBase];
+    return entry_visible(e) ? &e : nullptr;
+  }
   if (n != 2) return nullptr;
   static const struct OidTable {
     const Entry* tbl[10][128]{};
@@ -248,10 +266,13 @@ const Entry* by_oid(const int* oid, unsigned n) {
       }
     }
   } kOidTable;
-  if (oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128)
-    return kOidTable.tbl[oid[0]][oid[1]];
+  if (oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128) {
+    const Entry* e = kOidTable.tbl[oid[0]][oid[1]];
+    return (e && entry_visible(*e)) ? e : nullptr;
+  }
   for (const auto& e : kEntries)
-    if (e.oid[0] == oid[0] && e.oid[1] == oid[1]) return &e;
+    if (e.oid[0] == oid[0] && e.oid[1] == oid[1])
+      return entry_visible(e) ? &e : nullptr;
   return nullptr;
 }
 
@@ -295,7 +316,8 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
-constexpr int kLocationOid = 0x1ffd;  // net.idroid.location (bypassing g_dyn)
+constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
+constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 static_assert(kLocationOid != kProcCpuType && kLocationOid != kResolve4Oid && kProcCpuType != kResolve4Oid,
@@ -312,7 +334,38 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
   return read_value(cpu_type, oldp, oldlenp);
 }
 
+constexpr char kMotionName[] = "net.idroid.motion";
+constexpr int kMotionOid = 0x1ffb;
+
+// One foreground sample, shared by the motion and heading callbacks in the app.
+Sys motion_value(const uint64_t* a) {
+  if (a[4] || !identity::phone() || !panel::motion_client(g_exe_path)) return Sys::fail(d::EPERM_);
+  uint8_t sample[152];  // guest/panel/Motion.h
+  uint64_t length = sizeof sample, cap = 0;
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &length, sizeof length)) return Sys::fail(d::EFAULT_);
+  if (!a[2]) return Sys::ok();
+  if (cap < length) return Sys::fail(d::ENOMEM_);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  const int len = snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "idroid.motion.%u", getuid());
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return Sys::fail(d::EIO_);
+  timeval timeout{0, 100000};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+  ucred peer{};
+  socklen_t size = sizeof peer;
+  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
+            getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.uid == getuid() &&
+            recv(fd, sample, sizeof sample, MSG_WAITALL) == sizeof sample;
+  close(fd);
+  if (!ok) return Sys::fail(d::EAGAIN_);
+  return copy_out(a[2], sample, sizeof sample) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
 constexpr char kLocationName[] = "net.idroid.location";
+constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 
 // Whether this process's program may read net.idroid.location: its signature carries
 // sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
@@ -331,17 +384,36 @@ bool location_reader() {
 // read only, and only by a program entitled to it (EPERM for any other: an app gets where
 // it is from locationd, as the user lets it). The value: u32 count of fixes, u32 0, i64 age
 // in ms (since Android made the fix), then sensors::Fix. ENOENT before the first fix.
-Sys location_value(const uint64_t* a) {
+Sys location_value(const uint64_t* a, ThreadHost* th, bool blocking_wait) {
   struct __attribute__((packed)) Value {
     uint32_t generation, zero;
     int64_t age_ms;
     sensors::Fix fix;
   } v{};
   static_assert(sizeof v == 52);
-  if (a[4] || !location_reader()) return Sys::fail(d::EPERM_);
-  uint32_t generation;
-  int64_t age_ms;
-  if (!sensors::location(&v.fix, &generation, &age_ms)) return Sys::fail(d::ENOENT_);
+  if (!location_reader()) return Sys::fail(d::EPERM_);
+  if (!blocking_wait && a[4]) return Sys::fail(d::EPERM_);
+  uint32_t seen_gen = 0;
+  int32_t timeout_ms = -1;
+  if (blocking_wait && a[4]) {
+    if (a[5] == 4) {
+      if (!copy_in(&seen_gen, a[4], 4)) return Sys::fail(d::EFAULT_);
+    } else if (a[5] == 8) {
+      uint32_t req[2] = {};
+      if (!copy_in(req, a[4], 8)) return Sys::fail(d::EFAULT_);
+      seen_gen = req[0];
+      timeout_ms = static_cast<int32_t>(req[1]);
+      if (timeout_ms < -1) return Sys::fail(d::EINVAL_);
+    } else {
+      return Sys::fail(d::EINVAL_);
+    }
+  }
+  uint32_t generation = 0;
+  int64_t age_ms = 0;
+  bool ok = blocking_wait
+                ? sensors::wait_location(seen_gen, timeout_ms, &v.fix, &generation, &age_ms, th)
+                : sensors::location(&v.fix, &generation, &age_ms);
+  if (!ok) return Sys::fail(blocking_wait ? d::EAGAIN_ : d::ENOENT_);
   v.generation = generation;
   v.age_ms = age_ms;
   if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
@@ -476,45 +548,38 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-Sys sysctl(Ctx&, const uint64_t* a) {
+Sys sysctl(Ctx& c, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
     // sysctl.name2oid: newp = name, oldp = int[]
+    auto reply_oid = [&](const void* oid, uint64_t size) {
+      int e = sysctl_detail::write_oid_reply(a[2], a[3], oid, size, copy_in, copy_out);
+      return e ? Sys::fail(e) : Sys::ok();
+    };
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
-      if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
-      uint64_t len = sizeof kProcCpuType, cap = 0;
-      if (a[2] && !copy_in(&cap, a[3], 8)) return Sys::fail(d::EFAULT_);
-      if (!copy_out(a[3], &len, 8)) return Sys::fail(d::EFAULT_);
-      if (!a[2]) return Sys::ok();
-      if (cap < len) return Sys::fail(d::ENOMEM_);
-      return copy_out(a[2], &kProcCpuType, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return reply_oid(&kProcCpuType, sizeof kProcCpuType);
     }
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
-      uint64_t cap = 0, size = sizeof kIfCountOid;
-      if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
-      if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
-      if (!a[2]) return Sys::ok();
-      if (cap < size) return Sys::fail(d::ENOMEM_);
-      return copy_out(a[2], kIfCountOid, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
-      memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
-      uint64_t l = 4;
-      memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
-      return Sys::ok();
+      return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
+      return reply_oid(&kMotionOid, sizeof kMotionOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
-      if (!copy_out(a[2], &oid, 4)) return Sys::fail(d::EFAULT_);
-      uint64_t l = 4;
-      if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
-      return Sys::ok();
+      return reply_oid(&oid, sizeof oid);
+    }
+    if (nl == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, nl)) {
+      int oid = kLocationWaitOid;
+      return reply_oid(&oid, sizeof oid);
     }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
@@ -528,11 +593,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       }
       if (dv) {
         int oid = kDynBase + static_cast<int>(dv - g_dyn);
-        memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
-        uint64_t l = 4;
-        memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
         ILOG(kMissing, "sysctl name2oid %.*s (unknown: settable)", static_cast<int>(nl), nm);
-        return Sys::ok();
+        return reply_oid(&oid, sizeof oid);
       }
     }
     if (!e) {
@@ -543,15 +605,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     unsigned on = e->oid[0] ? 2 : 1;
     if (e->oid[0]) { oid[0] = e->oid[0]; oid[1] = e->oid[1]; }
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
-    memcpy(reinterpret_cast<void*>(a[2]), oid, on * 4);
-    uint64_t l = on * 4;
-    memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
-    return Sys::ok();
+    return reply_oid(oid, on * sizeof(int));
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
-  if (n == 1 && name[0] == kLocationOid) return location_value(a);
+  if (n == 1 && name[0] == kMotionOid) return motion_value(a);
+  if (n == 1 && name[0] == kLocationOid) return location_value(a, c.th, false);
+  if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, c.th, true);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -584,7 +645,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 }
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-Sys sysctlbyname(Ctx&, const uint64_t* a) {
+Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
@@ -592,7 +653,11 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
-  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1])) return location_value(a);
+  if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
+  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
+    return location_value(a, c.th, false);
+  if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
+    return location_value(a, c.th, true);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

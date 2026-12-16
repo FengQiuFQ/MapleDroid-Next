@@ -78,6 +78,12 @@ bool needs_metal() {
     return !gpu::kept_from_here();
   return true;
 }
+// A process excluded with --gpu-not has no accelerator even when the
+// window server uses Metal. Its private app patches must not cross exec.
+bool g_cache_cpu_apps = false;
+bool needs_cpu_apps() {
+  return identity::phone() && (!gpu::present() || gpu::kept_from_here());
+}
 bool g_cache_overflow = false;
 
 template <typename T>
@@ -239,8 +245,9 @@ void restore_metal_compositor() {
 // before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
-// With software compositing, idroid-cpu supplies this cache's fallbacks.
-// Its terminator keeps a short read from installing a partial overlay.
+// With software compositing, idroid-cpu supplies this cache's fallbacks;
+// for a phone process without Metal, idroid-cpu-apps supplies app fallbacks.
+// Their terminators keep a short read from installing a partial overlay.
 void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
   snprintf(p, sizeof p, "%s/%s", host_dir, file);
@@ -253,7 +260,7 @@ void apply_cache_words(const char* host_dir, const char* file) {
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
   if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
-  if (strcmp(file, "idroid-cpu") == 0) {
+  if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0) {
     if (memcmp(text + n - 4, "end\n", 4) != 0) return;
     n -= 4;
   }
@@ -460,17 +467,16 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   std::sort(patches.begin(), patches.end());
   uint8_t page_buf[vm::kPage];
   for (size_t i = 0; i < patches.size();) {
-    uint64_t page = vm::round_down(patches[i].first);
-    memcpy(page_buf, reinterpret_cast<const void*>(page), vm::kPage);
-    size_t j = i;
-    while (j < patches.size() && vm::round_down(patches[j].first) == page) {
-      uint64_t off = patches[j].first - page;
-      memcpy(page_buf + off, &patches[j].second, 4);
-      ++j;
-    }
-    if (!vm::write_code(page, page_buf, vm::kPage))
+    const uint64_t first = patches[i].first;
+    const uint64_t page = vm::round_down(first);
+    size_t j = i + 1;
+    while (j < patches.size() && vm::round_down(patches[j].first) == page) ++j;
+    // Keep one write per guest page without dirtying smaller host pages on either side.
+    const size_t len = patches[j - 1].first - first + sizeof(uint32_t);
+    memcpy(page_buf, reinterpret_cast<const void*>(first), len);
+    for (; i < j; ++i) memcpy(page_buf + (patches[i].first - first), &patches[i].second, 4);
+    if (!vm::write_code(first, page_buf, len))
       fatal("fast-svc patch page %#llx: %s", (unsigned long long)page, strerror(errno));
-    i = j;
   }
 }
 
@@ -582,8 +588,14 @@ int g_nknown;
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
-    g_known[g_nknown] = {dev, ino, {}};
-    snprintf(g_known[g_nknown].path, sizeof g_known[0].path, "%s", guest_path);
+    // Exec restarts at slot zero. Keep identical inherited records shared
+    // and write only the new C string when a path changes.
+    KnownFile& file = g_known[g_nknown];
+    if (file.dev != dev || file.ino != ino || strcmp(file.path, guest_path) != 0) {
+      file.dev = dev;
+      file.ino = ino;
+      snprintf(file.path, sizeof file.path, "%s", guest_path);
+    }
     ++g_nknown;
   }
 }
@@ -649,6 +661,8 @@ void map_shared_cache(const char* guest_dir) {
   if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
     apply_cache_words(host, "idroid-cpu");
   }
+  g_cache_cpu_apps = needs_cpu_apps();
+  if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
@@ -693,7 +707,8 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
+      !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
@@ -740,7 +755,28 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+// Look only in mapped dyld data segments. An absent or inconsistent section
+// leaves the initial record empty and does not change whether the image loads.
+static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped, Image* out) {
+  const char* name = reinterpret_cast<const char*>(seg + 8);
+  if (strncmp(name, "__DATA", 16) && strncmp(name, "__DATA_DIRTY", 16)) return;
+  uint32_t nsects = rd<uint32_t>(seg + 64);
+  if (nsects > (cmdsize - 72) / 80) return;  // segment_command_64 followed by section_64
+  uint64_t base = rd<uint64_t>(seg + 24), span = rd<uint64_t>(seg + 32);
+  if (mapped < base) return;
+  for (uint32_t i = 0; i < nsects; ++i) {
+    const uint8_t* sect = seg + 72 + i * 80;
+    if (memcmp(sect, "__all_image_info", 16) || memcmp(sect + 16, seg + 8, 16)) continue;
+    uint64_t addr = rd<uint64_t>(sect + 32), size = rd<uint64_t>(sect + 40);
+    if (!size || size > span || addr < base || addr - base > span - size) continue;
+    out->all_image_info_addr = mapped + (addr - base);
+    out->all_image_info_size = size;
+    return;
+  }
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
@@ -924,6 +960,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         }
         vm::mark(vmaddr, vmsize, true);
         memobj::bump_maps_gen();
+        if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }

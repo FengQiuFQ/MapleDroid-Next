@@ -25,7 +25,8 @@ struct Box {
   uint32_t x, y, w, h;
 };
 // The Transform option's bits: 1 mirrors left to right, 2 top to bottom, 4 turns the picture a
-// quarter turn clockwise (before the mirroring).
+// quarter turn clockwise, after the mirroring (as Android's buffer transforms, the same bits; an
+// iPad's back camera asks for 6 for its preview).
 inline constexpr uint32_t kMirrorX = 1, kMirrorY = 2, kTurn = 4;
 
 // Whether the scaler reads and writes a surface laid out as `p`: 32-bit BGRA, RGBA and ARGB,
