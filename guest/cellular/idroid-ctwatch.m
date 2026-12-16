@@ -12,6 +12,13 @@
 #include "subscription.h"
 
 static atomic_uint_fast64_t revision;
+static atomic_uint_fast64_t registered_until;
+
+static int idroid_line_registered(void) {
+  uint64_t until = atomic_load(&registered_until);
+  uint64_t now = idroid_line_now();
+  return now && now < until;
+}
 
 @interface NextCTObserver : NSObject <CTTelephonyNetworkInfoDelegate> {
   atomic_uint_fast64_t _nativeChange;
@@ -86,9 +93,14 @@ static atomic_uint_fast64_t revision;
 
 // Invalidate immediately on the serial transport queue, even if a CT read
 // on the main thread has not returned. Late callbacks check the same revision.
-void idroid_line_changed(const struct IDroidCellularLine *line) {
-  uint64_t next = atomic_fetch_add(&revision, 1) + 1;
-  int registered = line && line->registration == IDROID_PS_REGISTERED;
+void idroid_subscription_changed(const struct IDroidSubscription *source, int changed) {
+  const struct IDroidCellularLine *line = source ? &source->watch.current : NULL;
+  int registered = source && source->active_since;
+  // Invalidate the old observer before publishing a replacement deadline.
+  // A heartbeat only refreshes the deadline, without restarting CT.
+  uint64_t next = changed ? atomic_fetch_add(&revision, 1) + 1 : 0;
+  atomic_store(&registered_until, registered ? source->expires : 0);
+  if (!changed) return;
   puts(!line ? "feed=lost" : !line->generation ? "feed=withdrawn" :
        registered ? "feed=registered" : "feed=not-registered");
   dispatch_async(dispatch_get_main_queue(), ^{

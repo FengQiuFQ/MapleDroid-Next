@@ -4,11 +4,11 @@
 #include "subscription.h"
 
 // Next-side contract, not an Apple protocol. The backend must independently
-// verify which native context owns this exact source session and generation.
+// verify which native context owns this session, generation and lease.
 // epoch is a local lifetime counter for that context, not a service key.
 // Pass NULL without proof. A CT entry with matching RAT is not proof.
 struct IDroidCTOwner {
-  uint64_t session, epoch;
+  uint64_t session, epoch, active_since;
   uint32_t generation;
 };
 
@@ -37,23 +37,25 @@ static inline enum IDroidCTStep idroid_ct_issue(struct IDroidCTPublication* p, e
 // WITHDRAW must fence all earlier writes. Never queue a replacement here:
 // re-evaluate the latest dated sample and owner when the fence completes.
 static inline enum IDroidCTStep idroid_ct_step(struct IDroidCTPublication* p,
-    const struct IDroidSubscription* source, uint64_t session, uint64_t now,
+    const struct IDroidSubscription* source, uint64_t now,
     const struct IDroidCTOwner* verified, uint64_t ack) {
   const struct IDroidCellularLine* line = source ? &source->watch.current : NULL;
-  int live = line && session && now < source->expires && idroid_subscription_live(source, now) &&
+  int live = line && source->session && source->active_since &&
+             now < source->expires && idroid_subscription_live(source, now) &&
              idroid_valid_line(*line) && line->registration == IDROID_PS_REGISTERED;
-  int mapped = live && verified && verified->epoch && verified->session == session &&
-               verified->generation == line->generation;
+  int mapped = live && verified && verified->epoch && verified->session == source->session &&
+               verified->active_since == source->active_since && verified->generation == line->generation;
 
   if (p->pending == IDROID_CT_WITHDRAW) {
     if (ack != p->ticket) return IDROID_CT_WAIT;
-    const struct IDroidCTOwner none = {0, 0, 0};
+    const struct IDroidCTOwner none = {0, 0, 0, 0};
     const struct IDroidCellularLine empty = {0, 0, 0};
     p->owner = none;
     p->requested = empty;
     p->pending = IDROID_CT_IDLE;
   }
-  if (p->owner.epoch && (!mapped || p->owner.session != session ||
+  if (p->owner.epoch && (!mapped || p->owner.session != source->session ||
+      p->owner.active_since != source->active_since ||
       p->owner.generation != line->generation || p->owner.epoch != verified->epoch)) {
     return idroid_ct_issue(p, IDROID_CT_WITHDRAW);
   }

@@ -10,13 +10,6 @@
 enum { IDROID_WATCH_VERSION = 3 };
 #define IDROID_WATCH_TIMEOUT_NS 3000000000ULL
 
-// Start once. The native consumer supplies the callback, called on a
-// serial queue with a borrowed line. NULL means the transport was lost.
-void idroid_follow_lines(void);
-// Main-queue CT work may run after the last sample or before the next tick.
-int idroid_line_registered(void);
-void idroid_line_changed(const struct IDroidCellularLine* line);
-
 // Both endpoints live in the same guest. Date samples before reading the
 // kernel; a late message must not renew a dead producer from its arrival time.
 static inline uint64_t idroid_line_now(void) {
@@ -28,7 +21,15 @@ static inline uint64_t idroid_line_now(void) {
 struct IDroidSubscription {
   struct IDroidLineWatch watch;
   uint64_t opened, sampled, expires;
+  // Local connection and first sample of this continuous registration.
+  // A timer can miss a gap even when the peer and line stay the same.
+  uint64_t session, active_since;
 };
+
+// Borrowed on the serial transport queue. Renewals carry new deadlines
+// with changed=0. NULL means the transport was lost.
+void idroid_follow_lines(void);
+void idroid_subscription_changed(const struct IDroidSubscription* source, int changed);
 
 static inline int idroid_line_fresh(uint64_t sampled, uint64_t now) {
   return sampled && now >= sampled && now - sampled < IDROID_WATCH_TIMEOUT_NS;
@@ -36,6 +37,13 @@ static inline int idroid_line_fresh(uint64_t sampled, uint64_t now) {
 
 static inline int idroid_subscription_live(const struct IDroidSubscription* sub, uint64_t now) {
   return idroid_line_fresh(sub->sampled ? sub->sampled : sub->opened, now);
+}
+
+// Keep the transport and replay watermark while withdrawing the line.
+static inline void idroid_revoke_line(struct IDroidSubscription* sub) {
+  const struct IDroidCellularLine empty = {0, 0, 0};
+  sub->watch.current = empty;
+  sub->expires = sub->active_since = 0;
 }
 
 // Serial delivery. Return -1 to retire the connection. An explicit zero
@@ -58,6 +66,10 @@ static inline int idroid_receive_line(struct IDroidSubscription* sub, const void
   int expired = sub->expires && now >= sub->expires;
   sub->sampled = sampled;
   sub->expires = lifetime > now - sampled ? sampled + lifetime : 0;
+  if (!sub->expires || line.registration != IDROID_PS_REGISTERED)
+    sub->active_since = 0;
+  else if (expired || !sub->active_since || sub->watch.current.generation != line.generation)
+    sub->active_since = sampled;
   int n = idroid_line_update(&sub->watch, sub->expires ? line : empty, events);
   // An identical heartbeat may arrive after expiry but before the timer.
   // The main queue could already have dropped the expired activation.

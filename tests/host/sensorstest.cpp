@@ -67,13 +67,14 @@ static void test_publication(IDroidCellularLine line) {
   IDroidCTPublication state{};
   uint64_t session = 1, now = 2;
   auto sample = [&] {
+    sub.session = session;
     IDroidCellularSample report{line, line.generation ? 5000000000ULL : 0};
     return idroid_receive_line(&sub, &report, sizeof report, now, now, events);
   };
   auto step = [&](const IDroidCTOwner* proof, uint64_t ack = 0) {
-    return idroid_ct_step(&state, &sub, session, now, proof, ack);
+    return idroid_ct_step(&state, &sub, now, proof, ack);
   };
-  IDroidCTOwner owner{session, 1, line.generation};
+  IDroidCTOwner owner{session, 1, now, line.generation};
   check(sample() == 1 && step(nullptr) == IDROID_CT_UNMAPPED && !state.ticket,
         "a live Next lease alone issues no CT request");
   check(step(&owner) == IDROID_CT_BIND && step(&owner) == IDROID_CT_WAIT,
@@ -91,19 +92,20 @@ static void test_publication(IDroidCellularLine line) {
   ++line.generation;
   check(sample() == 2 && !events[0].generation && step(&owner, update) == IDROID_CT_WITHDRAW,
         "same-RAT replacement fences a late update");
-  IDroidCTOwner next{session, 2, line.generation};
+  IDroidCTOwner next{session, 2, now, line.generation};
   auto fence = state.ticket;
   check(step(&next, update) == IDROID_CT_WAIT && state.ticket == fence &&
             step(&owner, fence) == IDROID_CT_UNMAPPED,
         "old receipts cannot lift the fence and old proof cannot bind the replacement");
   check(step(&next) == IDROID_CT_BIND, "verified replacement after withdrawal");
   auto pending = state.ticket;
-  check(idroid_ct_step(&state, nullptr, session, now, nullptr, 0) == IDROID_CT_WITHDRAW,
+  check(idroid_ct_step(&state, nullptr, now, nullptr, 0) == IDROID_CT_WITHDRAW,
         "transport loss fences even an unacknowledged bind");
   fence = state.ticket;
   ++session;
   sub = {};
   sub.opened = ++now;
+  next.active_since = now;  // Isolate the session mismatch.
   check(sample() == 1 && step(&next, pending) == IDROID_CT_WAIT && step(&next, fence) == IDROID_CT_UNMAPPED,
         "same generation on reconnect needs new session proof");
   next.session = session;
@@ -116,6 +118,7 @@ static void test_publication(IDroidCellularLine line) {
   sub = {};
   sub.opened = ++now;
   next.session = ++session;
+  next.active_since = now;
   check(sample() == 1 && step(&next) == IDROID_CT_BIND, "fresh proof starts a new session");
   bind = state.ticket;
   now += 3000000000ULL;
@@ -125,6 +128,7 @@ static void test_publication(IDroidCellularLine line) {
   sub = {};
   sub.opened = ++now;
   next.session = ++session;
+  next.active_since = now;
   check(sample() == 1 && step(&next) == IDROID_CT_BIND && step(&next, state.ticket) == IDROID_CT_ACKED,
         "confirmed owner before a native context change");
   ++next.epoch;
@@ -138,7 +142,9 @@ static void test_publication(IDroidCellularLine line) {
         "an explicit negative report retires the binding");
   ++now;
   line.registration = IDROID_PS_REGISTERED;
-  check(sample() == 1 && step(&next) == IDROID_CT_BIND && state.requested.technology == IDROID_RAT_UNKNOWN,
+  check(sample() == 1 && step(&next) == IDROID_CT_UNMAPPED, "registration loss retires same-line proof");
+  next.active_since = now;
+  check(step(&next) == IDROID_CT_BIND && state.requested.technology == IDROID_RAT_UNKNOWN,
         "recovery does not inherit a previous radio technology");
   ++now;
   line = {};
@@ -146,10 +152,50 @@ static void test_publication(IDroidCellularLine line) {
         "a zero sample withdraws without reporting a radio state");
 }
 
+// A short source lease can lapse without hitting the transport timeout.
+// A fresh sample may win the race with the expiry timer on the same peer.
+static void test_lease_gap(IDroidCellularLine line) {
+  IDroidSubscription sub{};
+  sub.opened = 1;
+  sub.session = 1;
+  IDroidCellularSample report{line, 50};
+  IDroidCellularLine events[2]{};
+  IDroidCTPublication state{};
+  IDroidCTOwner owner{1, 1, 10, line.generation};
+  auto receive = [&](uint64_t now) {
+    return idroid_receive_line(&sub, &report, sizeof report, now, now, events);
+  };
+  auto step = [&](uint64_t ack) {
+    return idroid_ct_step(&state, &sub, sub.sampled, &owner, ack);
+  };
+  check(receive(10) == 1 && step(0) == IDROID_CT_BIND, "start a short lease");
+  auto bind = state.ticket;
+  check(receive(40) == 0 && sub.expires == 90 && step(0) == IDROID_CT_WAIT,
+        "silent renewal extends the pending operation");
+  check(receive(90) == 2 && !events[0].generation && events[1].generation == line.generation &&
+            step(bind) == IDROID_CT_WITHDRAW,
+        "a late receipt cannot bridge an expired lease on the same line");
+  auto fence = state.ticket;
+  check(step(bind) == IDROID_CT_WAIT && step(fence) == IDROID_CT_UNMAPPED,
+        "the old proof stays invalid after the withdrawal receipt");
+  owner.active_since = 90;
+  check(step(0) == IDROID_CT_BIND && step(bind) == IDROID_CT_WAIT && step(state.ticket) == IDROID_CT_ACKED,
+        "a new lease requires a new bind receipt");
+  owner.active_since = 140;
+  check(receive(140) == 2 && step(0) == IDROID_CT_WITHDRAW,
+        "fresh proof cannot skip retirement of an expired confirmed binding");
+  fence = state.ticket;
+  idroid_revoke_line(&sub);
+  check(!sub.active_since && !sub.expires && !sub.watch.current.generation && sub.sampled == 140 &&
+            receive(140) < 0 && step(fence) == IDROID_CT_IDLE,
+        "timer withdrawal keeps the replay watermark and retires the lease");
+}
+
 static void test_subscription() {
   IDroidSubscription sub{};
   IDroidCellularLine events[2]{}, line{7, IDROID_PS_REGISTERED, IDROID_RAT_LTE};
   test_publication(line);
+  test_lease_gap(line);
   IDroidCellularSample snapshot{line, 50};
   sub.opened = 1;
   auto delayed = [&](uint64_t sent, uint64_t now) {

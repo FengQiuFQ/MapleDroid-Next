@@ -110,8 +110,10 @@ subscriber together. The subscriber uses the earlier of host expiry and
 the three-second transport deadline. Late snapshots withdraw. Queued CT
 reads check the deadline before and after the lookup. A fresh sample after
 expiry restarts observation even if the line looks unchanged.
-The client suppresses duplicates during a continuous lease and
-retires the previous binding before a replacement, even on a same-RAT switch.
+The serial callback carries the connection and first sample time of the
+continuous registration. Silent renewals refresh the deadline without
+restarting CT. A lease gap retires the old observation first, even if the
+same line returns on the same connection before the expiry timer runs.
 An all-zero snapshot withdraws, not "no SIM". On interruption, malformed
 data or three seconds of silence, discard the session and resubscribe. Queued
 callbacks from the retired session are ignored. This is not a lossless event log.
@@ -132,7 +134,8 @@ The [publication contract](../../guest/cellular/publication.h) runs in
 [sensorstest](../../tests/host/sensorstest.cpp), not in a deployed daemon.
 It defines Next-side ordering, not an Apple protocol. A live observation
 without independent proof of the same native context stays unmapped. A
-request is not a receipt. Loss, expiry or a changed owner requires confirmed
+request is not a receipt. Proof must cover the current registration interval.
+Loss, expiry or a changed owner requires confirmed
 withdrawal before rebinding, even when a late reply matches the old request.
 The backend that verifies this association and confirms writes is missing.
 
