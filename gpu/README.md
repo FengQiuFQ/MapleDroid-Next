@@ -310,6 +310,30 @@ on that session. `--no-frame-hint` takes precedence. Check the host log for
 time to the next report). A zero result means the call succeeded, not that the GPU
 sped up. Compare actual motion and check that the call itself does not stall the swap.
 
+For a native Vulkan 1.3 diagnostic build only, enable the runtime's `trace-pso`
+feature in the local reims-vgpu workspace dependency on `metal2vulkan-runtime`
+(`features = ["trace-pso"]`). Rebuild the library. The default build leaves it out.
+Read the following records from one GPU host's stderr, with times in host nanoseconds.
+
+```
+m2v-pso create content request loaded own start end status duration
+m2v-pso bind content own at
+```
+
+This covers disk-loaded dual-form render contents at the default triangle state
+on the whole-pipeline path. Devices using graphics pipeline libraries are excluded,
+as are words twins, patches and encode-time variants. Match the request through
+loaded interval to a unique enclosing `rtpso` interval. The two forms share a
+process-local content number. For each driver call, `own` is 1 for own inputs and
+0 for bare. Status 0 means unavailable, 1 valid feedback without a reported
+application cache hit, 2 a reported hit and 3 a failed create. Only 1 and 2 have
+a driver-reported duration. The host intervals can overlap. Exclude failures,
+retries and incomplete pairs when comparing them.
+
+Each form logs its first recorded graphics bind. A bind can precede submission
+or be discarded with its command buffer. A missing bind in a capture leaves
+later use unknown. Compare frame times separately with diagnostics off.
+
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
 times, GPU start and duration, then render encoders (`R`) and compute dispatches (`C`).

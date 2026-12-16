@@ -156,7 +156,7 @@ index 13239a96132576cfa54564882b834f1997646b78..8245fda0fcf394f0aa6e4afb3a02dfb9
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index b3ec82e7fdc92b3275b0e6d11b1dc6667ba9c049..86d6f27e08ce2653bbc4a4bfb1b1c731c94a379e 100644
+index 0012c740a08df81d52e5e004b9d457e026931db3..a4388338542aee0402d8dc53e8cc1c2bff5cfaba 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -112,8 +112,8 @@ use crate::hazard::Access;
@@ -170,7 +170,7 @@ index b3ec82e7fdc92b3275b0e6d11b1dc6667ba9c049..86d6f27e08ce2653bbc4a4bfb1b1c731
      translating, FieldValue, Numbered,
  };
  use crate::reaper::{Free, Job};
-@@ -2340,14 +2340,14 @@ fn lowered_content(
+@@ -2363,14 +2363,14 @@ fn lowered_content(
  
  /// `descriptor` with each `Function` stage the lowering its content's record names, where the
  /// cache directory holds the record of `content`, the descriptor's key, and every lowering it
@@ -188,7 +188,7 @@ index b3ec82e7fdc92b3275b0e6d11b1dc6667ba9c049..86d6f27e08ce2653bbc4a4bfb1b1c731
  /// ([`Metrics::render_records_stale`](crate::Metrics::render_records_stale)).
  fn recorded(
      core: &Core,
-@@ -2359,7 +2359,7 @@ fn recorded(
+@@ -2382,7 +2382,7 @@ fn recorded(
      Lowerings,
  )> {
      let lowerings = core.caches.record(content)?;
