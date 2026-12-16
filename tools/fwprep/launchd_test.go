@@ -521,6 +521,16 @@ func TestAppLibraryUpgradeKeepsMediaServices(t *testing.T) {
 			if services[wifiServiceID] == nil {
 				t.Error("cache refresh stranded en0 registration")
 			}
+			checkJobs := func() {
+				t.Helper()
+				active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+				for key, want := range jobs {
+					if !reflect.DeepEqual(active[key], want) {
+						t.Errorf("changed on-demand service %s", key)
+					}
+				}
+			}
+			checkJobs()
 			if err := os.Remove(main); err != nil {
 				t.Fatal(err)
 			}
@@ -535,12 +545,7 @@ func TestAppLibraryUpgradeKeepsMediaServices(t *testing.T) {
 				if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
 					t.Fatalf("cache retry stamp %q: %v", b, err)
 				}
-				active := readDict(t, live)["LaunchDaemons"].(map[string]any)
-				for key, want := range jobs {
-					if !reflect.DeepEqual(active[key], want) {
-						t.Errorf("changed on-demand service %s", key)
-					}
-				}
+				checkJobs()
 			}
 		})
 	}
