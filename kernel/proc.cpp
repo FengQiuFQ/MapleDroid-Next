@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 
 #include "commpage.h"
@@ -664,7 +665,12 @@ void shed_under_pressure() {
   // exactly while events churn.
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
-  if (!last_ns.compare_exchange_strong(last, now)) return;
+  // Only pid 1 polls pressure. Share its scratch space instead of reserving 134 KiB
+  // in every thread. A slow pass can outlive its tick; don't race the snapshot or
+  // cooldown entries, or block another poll_children caller behind it.
+  static std::mutex scan;
+  std::unique_lock guard(scan, std::try_to_lock);
+  if (!guard || !last_ns.compare_exchange_strong(last, now)) return;
 
   long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
@@ -710,7 +716,7 @@ void shed_under_pressure() {
     int tier;
     char path[256];
   };
-  static thread_local Victim victims[kMaxProcs];
+  static Victim victims[kMaxProcs];
   int n = 0;
   {
     shm::Hold h(g->lock);
