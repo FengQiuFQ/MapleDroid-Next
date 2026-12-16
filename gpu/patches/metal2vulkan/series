@@ -67,3 +67,4 @@ Runtime-measure-the-oldest-idle-allocation-without-s.patch
 Runtime-keep-image-creation-rollback-handles-inline.patch
 Runtime-keep-own-inputs-on-bare-fetch-refusal.patch
 Runtime-skip-the-idle-long-scan-below-the-class-boun.patch
+Cache-order-struct-digest-fields-at-compile-time.patch
