@@ -212,6 +212,8 @@ final class Kernel {
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"));
+            BiliSample.configure(home, cmd, builder.environment(),
+                    !safe && device == Device.PHONE && program.isEmpty() && extra.isEmpty());
             builder.environment().remove("IDROID_BT_SOCKET");
             if (device == Device.PHONE) BluetoothLink.start(c, builder);
             process = builder.start();

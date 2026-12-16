@@ -71,3 +71,6 @@ Cache-order-struct-digest-fields-at-compile-time.patch
 Runtime-skip-partial-units-for-whole-block-requests.patch
 Runtime-share-the-render-pass-format-key-between-pip.patch
 Runtime-return-empty-units-after-racing-placements.patch
+Runtime-trace-driver-feedback-and-primary-render-bin.patch
+Runtime-recheck-texture-availability-before-a-pool-m.patch
+Runtime-keep-the-first-free-span-inline.patch

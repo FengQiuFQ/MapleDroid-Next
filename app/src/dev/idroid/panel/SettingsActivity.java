@@ -314,6 +314,10 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
+        ui.row(g, getString(R.string.settings_download_connections),
+                FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
+                R.string.settings_download_connections_help,
+                v -> FirmwareConnectionChooser.show(this, ui, this::render));
         if (current == Device.MAC) {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
@@ -409,6 +413,11 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.panel_ambient), getString(R.string.panel_ambient_detail),
                 panelPrefs.getBoolean(WindowBrightness.AMBIENT, false),
                 (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply());
+        if (current == Device.PHONE) {
+            ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
+                    panelPrefs.getBoolean(WindowBrightness.GUEST, false),
+                    (button, checked) -> panelPrefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply());
+        }
         if (current == Device.PAD) {
             LinearLayout input = group(null);
             boolean on = panelPrefs.getBoolean(PanelView.PAD_ZOOM, true);

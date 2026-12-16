@@ -38,3 +38,4 @@ bundle-reuse-the-completion-reader-snapshot-across-w.patch
 graphics-keep-the-owned-first-library-chunk-as-the-a.patch
 bundle-preserve-cross-queue-waits-across-failed-post.patch
 bundle-seed-packed-texture-upload-stages-at-creation.patch
+kext-skip-the-free-suffix-of-deferred-pipeline-answe.patch

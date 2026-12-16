@@ -3,6 +3,8 @@
 package main
 
 import (
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -428,6 +430,285 @@ func TestStageSystemAppsRecovery(t *testing.T) {
 	}
 	if _, err := os.Stat(lsCache); !os.IsNotExist(err) {
 		t.Fatalf("stale LaunchServices cache must be cleared after partial migration")
+	}
+}
+
+// The app boots even on a job error. Keep the old path until the launch index
+// can be invalidated and the migration can actually finish on the next boot.
+func TestLegacyStoreMigrationRetry(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	root := t.TempDir()
+	app := filepath.Join(root, "Applications/AppStore.app")
+	cache := filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/F/Library/Caches")
+	for _, dir := range []string{app, filepath.Join(root, "System/Library/AppPlaceholders/AppStore.app"), cache} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := filepath.Join(cache, "com.apple.LaunchServices-1-v2.csstore")
+	if err := os.WriteFile(db, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error { return jobCmd([]string{"-root", root}) }
+	if run() == nil {
+		t.Fatal("accepted an app without Info.plist")
+	}
+	if _, err := os.Stat(db); err != nil {
+		t.Fatal("removed index before validating the bundle")
+	}
+	writeTestApp(t, app, "org.example.store", "1")
+	if err := os.Chmod(cache, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	err := run()
+	if e := os.Chmod(cache, 0o755); e != nil {
+		t.Fatal(e)
+	}
+	if err == nil {
+		t.Error("missing invalidation error")
+	}
+	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
+		t.Error("retry source lost")
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Error("retry left stale LaunchServices index")
+	}
+	if _, err := os.Stat(app); !os.IsNotExist(err) {
+		t.Error("retry did not migrate app")
+	}
+	bundles := existingBundleContainers(filepath.Join(root, "private/var/containers/Bundle/Application"))
+	if len(bundles) != 1 || bundles["org.example.store"] == "" {
+		t.Fatal("expected exactly one App Store container")
+	}
+	if _, err := os.Stat(filepath.Join(bundles["org.example.store"], "AppStore.app/Info.plist")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A non-directory is a deterministic failure even when CI runs as root.
+// Staging must retry independently of launchd's on-demand job migration.
+func TestLegacyStoreIndependentJobRetry(t *testing.T) {
+	root := t.TempDir()
+	writeJobProduct(t, root, "iPhone OS")
+	app := filepath.Join(root, "Applications/Music.app")
+	writeTestApp(t, app, "org.example.music", "1")
+	xpc := filepath.Join(root, "System/Library/xpc")
+	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
+	old := filepath.Join(root, "private/var/dirs_cleaner/old")
+	current := filepath.Join(root, "private/var/tmp/current")
+	for _, dir := range []string{xpc, filepath.Dir(cache), filepath.Join(root, "System/Library/AppPlaceholders/Music.app"), old, current} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := filepath.Join(xpc, "launchd.plist")
+	labels := []string{"com.apple.appstored", "com.apple.homed"}
+	jobs := map[string]any{}
+	for _, label := range labels {
+		jobs[label] = map[string]any{"Label": label, "RunAtLoad": true, "MachServices": map[string]any{label: true}}
+	}
+	if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prefs := filepath.Join(root, scPrefsRelPath)
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	stamps := filepath.Join(root, "System/Library/Caches/idroid")
+	for _, d := range []string{filepath.Dir(prefs), dir, stamps} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(prefs, map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A matching UUID and current stamps must not hide the missing subcache.
+	overlay := filepath.Join(dir, cpuFile)
+	for path, value := range map[string]string{
+		filepath.Join(stamps, "cache-patches.version"): phoneCachePatchVersion,
+		filepath.Join(stamps, "soft-pacga.version"):    softPacgaVersion,
+		filepath.Join(dir, "dyld_shared_cache_arm64e"): string(make([]byte, 0x58)) + string(id),
+		overlay: "uuid " + phoneCacheUUID + "\n10040 11110000\nend\n",
+	} {
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func() error { return jobCmd([]string{"-root", root}) }
+	if err := run(); !errors.Is(err, errLaunchIndex) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected both index and missing subcache errors: %v", err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("ran success cleanup after overlay failure: %v", err)
+	}
+	services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
+	if services[wifiServiceID] == nil {
+		t.Error("index failure stranded en0")
+	}
+	if _, err := os.Stat(overlay); !os.IsNotExist(err) {
+		t.Errorf("index failure left stale overlay: %v", err)
+	}
+	// Isolate the index failure from the overlay failure above. Only the
+	// former permits the usual preboot cleanup to run.
+	if err := os.Remove(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); !errors.Is(err, errLaunchIndex) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected only the blocked index: %v", err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("index failure left previous boot's directory: %v", err)
+	}
+	if _, err := os.Stat(current); err != nil {
+		t.Errorf("current directory lost: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
+		t.Fatal("retry source lost", err)
+	}
+	active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+	for _, label := range labels {
+		job, _ := active[label].(map[string]any)
+		if job["Label"] != label || job["RunAtLoad"] != nil || job["MachServices"].(map[string]any)[label] != true {
+			t.Fatalf("staging failure stranded %s", label)
+		}
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(cache, "SystemDataOnly-com.apple.LaunchServices-1-v2.csstore")
+	for _, state := range []string{"stale", "rebuilt"} {
+		if err := os.WriteFile(index, []byte(state), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(app); !os.IsNotExist(err) {
+			t.Fatal("migration did not complete")
+		}
+		b, err := os.ReadFile(index)
+		if state == "stale" && !os.IsNotExist(err) || state == "rebuilt" && (err != nil || string(b) != state) {
+			t.Fatalf("index %s after job: %q, %v", state, b, err)
+		}
+	}
+}
+
+func TestLegacyStoreDataRetry(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	app := filepath.Join(root, "Applications/Music.app")
+	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
+	live := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	version := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	disk := filepath.Join(base, "disks/disk0s1")
+	for _, dir := range []string{app, filepath.Join(root, "System/Library/AppPlaceholders/Music.app"),
+		filepath.Dir(cache), filepath.Dir(live), filepath.Dir(version), filepath.Dir(disk)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reuse a nonempty disk fixture so makeDisk never runs newfs_apfs.
+	for _, path := range []string{disk, cache} {
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(version, map[string]any{"ProductName": "iPhone OS", "ProductBuildVersion": "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	const label = "com.apple.appstored"
+	jobs := map[string]any{label: map[string]any{"Label": label, "RunAtLoad": true}}
+	if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error { return dataCmd([]string{"-root", root, "-ikernel", "unused"}) }
+	if err := run(); err == nil || errors.Is(err, errLaunchIndex) {
+		t.Fatalf("missing Info.plist must still stop data preparation: %v", err)
+	}
+	writeTestApp(t, app, "org.example.music", "1")
+	// A blocked index on Music must not hide a later broken bundle.
+	later := filepath.Join(root, "Applications/Weather.app")
+	for _, path := range []string{later, filepath.Join(root, "System/Library/AppPlaceholders/Weather.app")} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(); err == nil || !errors.Is(err, os.ErrNotExist) || errors.Is(err, errLaunchIndex) {
+		t.Fatalf("blocked index hid a later missing Info.plist: %v", err)
+	}
+	if err := os.Remove(later); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err != nil {
+		t.Fatalf("blocked index stopped data preparation: %v", err)
+	}
+	active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+	if active[installerJobKey] == nil || active[label] == nil {
+		t.Fatal("index failure stranded launchd maintenance")
+	}
+	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
+		t.Fatal("retry source lost", err)
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(app); !os.IsNotExist(err) {
+		t.Errorf("data retry left the legacy path: %v", err)
+	}
+	bundles := existingBundleContainers(filepath.Join(root, "private/var/containers/Bundle/Application"))
+	if len(bundles) != 1 || bundles["org.example.music"] == "" {
+		t.Fatal("expected exactly one Music container")
+	}
+}
+
+func TestLegacyStoreContainerPaths(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
+	writeTestApp(t, filepath.Join(root, "Applications/Music.app"), "org.example.music", "1")
+	for _, dir := range []string{filepath.Join(root, "System/Library/AppPlaceholders/Music.app"), cache} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := []string{"com.apple.LaunchServices-1-v2.csstore", "SystemDataOnly-com.apple.LaunchServices-1-v2.csstore"}
+	keep := []string{"other.csstore", "com.apple.LaunchServices.error", "test.sqlite", "test.sqlite-wal", "test.sqlite-shm"}
+	for _, n := range append(stale, keep...) {
+		if err := os.WriteFile(filepath.Join(cache, n), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stageSystemApps(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Applications/Music.app")); !os.IsNotExist(err) {
+		t.Error("old Music path retained")
+	}
+	for _, n := range stale {
+		if _, err := os.Stat(filepath.Join(cache, n)); !os.IsNotExist(err) {
+			t.Errorf("stale LS index retained: %s", n)
+		}
+	}
+	for _, n := range keep {
+		if b, err := os.ReadFile(filepath.Join(cache, n)); err != nil || string(b) != "fixture" {
+			t.Errorf("unrelated file changed: %s", n)
+		}
 	}
 }
 
