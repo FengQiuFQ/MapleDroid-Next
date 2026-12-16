@@ -484,7 +484,6 @@ class Host {
   // One connection, to its end.
   void serve(int fd) {
     pthread_setname_np(pthread_self(), "gpu-channel");
-    bool display = false;
     SwapTimes swaps;
     Client* client = nullptr;
     auto peer = peers_.add(fd);
@@ -570,13 +569,8 @@ class Host {
             rp.result = kIOReturnBadArgument;
             break;
           }
-          // The display connection arrives after the startup thread scan.
-          // Place its worker once, like the service and display relay threads.
-          if (!display) {
-            display = true;
-            pthread_setname_np(pthread_self(), "display-link-rx");
-            perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
-          }
+          // This channel can also serve ordinary requests. Keep its placement
+          // independent of the opcode. The display relay has its own worker.
           uint64_t now = 0;
           const double start = g_verbose ? trace_now_ms() : 0;
           double ready = 0, copied_at = 0;
