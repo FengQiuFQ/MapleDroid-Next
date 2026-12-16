@@ -39,6 +39,14 @@ override, the original adapter or its staging directory suppress this
 comparison. Safe boot skips it too. An existing independent loader remains
 under its owner's control.
 
+Before passing the two settings to a guest process, the kernel checks for
+the app executable and its exact `application-identifier`. It accepts
+`746845GC96.tv.danmaku.bilianime` (the [published association](https://app-site-association.cdn-apple.com/a/v1/b23.tv))
+and `IDROIDAPPS.tv.danmaku.bilianime` (Next's local IPA signer). A different
+signing prefix, a missing entitlement or an extension skips the comparison.
+This scopes the compatibility setting by declared identity. It does not
+authenticate the publisher of a locally signed IPA.
+
 To roll back, stop the guest, remove only the comparison profile and start
 the guest again. The optional library can remain inert or be removed while
 stopped. Changing the profile leaves the currently running process alone.

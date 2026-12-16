@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bili_client.h"
 #include "bluetooth.h"
 #include "bsd_aio.h"
 #include "fileport.h"
@@ -303,6 +304,8 @@ int guest_env(const char* gpath, const char** out) {
       replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
     if (!replaced) out[n++] = g_guest_env[i];
   }
+  if (traced && g_log_only[0])
+    n = panel::restrict_bili_profile(gpath, out, n, identity::phone(), trap::entitlement);
   if (!strcmp(gpath, "/usr/sbin/bluetoothd") && bluetooth::enabled()) {
     bool specified = false;
     for (int i = 0; i < n; ++i)
