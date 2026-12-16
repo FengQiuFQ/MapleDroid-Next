@@ -528,11 +528,11 @@ static void test_method_fallbacks() {
   expect("open scaler and key store", driver != ~0ull && store != ~0ull, 1);
   if (driver == ~0ull || store == ~0ull) return;
   auto call = [](uint32_t conn, uint32_t selector, uint64_t scalar, const std::string& bytes,
-                 std::string* reply = nullptr) {
+                 std::string* reply = nullptr, uint32_t count = 1) {
     std::string req;
     put32(req, selector);
-    put32(req, 1);
-    put64(req, scalar);
+    put32(req, count);
+    for (uint32_t i = 0; i < count; ++i) put64(req, i + 1 == count ? scalar : 0);
     put32(req, static_cast<uint32_t>(bytes.size()));
     putBytes(req, bytes.data(), bytes.size());
     req.append(16, 0);  // out-of-line input
@@ -552,6 +552,8 @@ static void test_method_fallbacks() {
   expect("exited host allows event-free CPU transfer", call(driver, 1, 0, transfer), 0);
   expect("exited host still rejects shared events", call(driver, 1, ipc::kTestEvent, transfer), unsupported);
   expect("unsupported extended transfer", call(driver, 1, 0, transfer + "more"), unsupported);
+  expect("event in final scalar slot", call(driver, 1, ipc::kTestEvent, transfer, nullptr, 16), unsupported);
+  expect("oversized scalar list rejected", call(driver, 1, 0, transfer, nullptr, 17), unsupported);
   gpu::hosted = true;
   gpu::excluded = true;
   expect("excluded backboardd stays on CPU", call(driver, 1, 0, transfer), 0);
