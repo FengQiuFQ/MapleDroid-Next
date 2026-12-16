@@ -61,7 +61,12 @@ STUBS = {
         public static boolean detached;
         public static final int NETWORK_TYPE_LTE = 13, NETWORK_TYPE_NR = 20;
         private int bound = -1;
-        public int getSubscriptionId() { return detached ? -1 : bound; }
+        public static int bindingDelayMs;
+        public int getSubscriptionId() {
+            android.os.SystemClock.now += bindingDelayMs;
+            bindingDelayMs = 0;
+            return detached ? -1 : bound;
+        }
         public TelephonyManager createForSubscriptionId(int id) {
             TelephonyManager manager = new TelephonyManager();
             manager.bound = id;
@@ -794,6 +799,26 @@ public class Replay {
             android.os.SystemClock.now += 2000;
             Handler.checkLine();
             if (owner != line(2, 2)) throw new AssertionError("Wi-Fi replaced data line");
+            // Wi-Fi has no cellular route rename to recheck ownership. A switch
+            // during either a callback or a heartbeat must withdraw the old IDPS.
+            for (boolean heartbeat : new boolean[] {false, true}) {
+                android.os.SystemClock.now += 2000;
+                retired = listener;
+                SubscriptionManager.afterRead = () -> {
+                    SubscriptionManager.afterRead = null;
+                    SubscriptionManager.active++;
+                };
+                if (heartbeat) Handler.checkLine();
+                else retired.onServiceStateChanged(registered);
+                line(0, 0);
+                retired.onServiceStateChanged(registered);
+                Handler.checkLine();
+                line(0, 0);
+                listener.onServiceStateChanged(registered);
+                int rebound = line(2, 2);
+                if (owner == rebound) throw new AssertionError("old owner after mid-check switch");
+                owner = rebound;
+            }
             retired = listener;
             SubscriptionManager.active++;
             Handler.checkLine();
@@ -810,14 +835,19 @@ public class Replay {
             listener.onServiceStateChanged(new ServiceState(no));
             if (line(1, 0) == owner) throw new AssertionError("retained positive lease");
             listener.onServiceStateChanged(registered);
-            owner = line(2, 1);
-            android.os.SystemClock.now += 5000;
-            retired = listener;
-            Handler.checkLine();
-            retired.onServiceStateChanged(registered);
-            line(0, 0);
-            listener.onServiceStateChanged(registered);
-            if (owner == line(2, 1)) throw new AssertionError("resurrected expired watch");
+            // A lease can expire while checking the pinned manager, not
+            // just before the timer starts. Require a new radio callback.
+            for (int delay : new int[] {0, 5000}) {
+                owner = line(2, 1);
+                android.os.SystemClock.now += 5000 - delay;
+                TelephonyManager.bindingDelayMs = delay;
+                retired = listener;
+                Handler.checkLine();
+                retired.onServiceStateChanged(registered);
+                line(0, 0);
+                listener.onServiceStateChanged(registered);
+                if (owner == line(2, 1)) throw new AssertionError("resurrected expired watch");
+            }
             owner = line(2, 1);
             listener.onServiceStateChanged(new ServiceState(ps, ps));
             line(0, 0);

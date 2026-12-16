@@ -56,12 +56,17 @@ final class PacketRegistration {
     void refresh() {
         try {
             int id = PacketLine.current(app);
-            // If the kernel's lease has elapsed, do not resurrect a
-            // pre-suspend sample just because the subscription is unchanged.
-            if (lease != 0 && SystemClock.elapsedRealtime() - checkedAt >= 5000) close();
             if (watch != null && watch.id == id) {
-                if (watch.manager.getSubscriptionId() != id) close();
-                return;
+                // The pinned manager can still report the old ID during a switch.
+                // IDPS has no route rename to recheck ownership under Wi-Fi.
+                if (watch.manager.getSubscriptionId() != id ||
+                        (Build.VERSION.SDK_INT >= 34 && PacketLine.current(app) != id)) {
+                    close();
+                    return;
+                }
+                // Check expiry after the ownership reads: a stall during either
+                // must not let a pre-suspend observation renew an expired lease.
+                if (lease == 0 || SystemClock.elapsedRealtime() - checkedAt < 5000) return;
             }
             close();
             if (!SubscriptionManager.isUsableSubscriptionId(id)) return;

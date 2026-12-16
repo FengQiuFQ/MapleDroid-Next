@@ -80,7 +80,9 @@ A temporary switch may leave the preferred SIM and IP route unchanged.
 On Android 13 only a foreground phone with a cellular IPv4 default watches
 the line, for the route hint alone. On 14+ the foreground phone also watches
 under Wi-Fi, VPN and without IPv4, independently of routing. It rechecks
-ownership every two seconds on the main looper. A stable binding keeps its
+ownership every two seconds on the main looper. On 14+ it checks the active
+line before and after reading the pinned manager, then checks lease expiry.
+A mismatch withdraws even under Wi-Fi. A stable binding keeps its
 listener; no new permission, radio query or route write on a stable positive.
 An unreadable binding or permission denial invalidates the old watch. A new
 watch needs its own callback. This is not a deadline during a looper stall;
