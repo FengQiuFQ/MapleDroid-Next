@@ -56,6 +56,7 @@ EXPECTED_HOST_ORDER = [
     "threadinfotest",
     "shmtest",
     "inocachetest",
+    "fchmodexttest",
     "keventservicetest",
     "keventdeletetest",
     "workqtest",
