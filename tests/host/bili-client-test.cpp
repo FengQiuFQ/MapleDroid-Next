@@ -130,8 +130,12 @@ int main() {
   char path[] = "/tmp/bili-image-XXXXXX", other[] = "/tmp/bili-update-XXXXXX";
   int fd = image(path, official);
   auto exe = mapped(fd);
-  check(fd, exe, true);
-  check(fd, exe, true, program, true, soft);
+  // Leave the matching library in place. Only the profile changes.
+  const char* modes[] = {nullptr, sample, soft, nullptr};
+  for (const char* selection : modes) {
+    check(fd, exe, selection != nullptr, program, true, selection);
+    check(fd, exe, false, "/usr/libexec/videocodecd", true, selection);
+  }
   check_file_limit(fd, exe);
   // With the same blob bytes, a non-entitlement slot must not qualify.
   uint32_t slot = __builtin_bswap32(4u);
