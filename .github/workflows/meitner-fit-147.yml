@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner whole-block regression
+on:
+  push:
+    branches: ['qa/meitner-fit-147-be1e124a']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: be1e124acab1923d61ab5e7574e748357086c591
+          persist-credentials: false
+      - name: Replay and verify the exact runtime tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = be1e124acab1923d61ab5e7574e748357086c591
+          IDROID_GPU_PATCH_REPOS=metal2vulkan scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse 'HEAD^{tree}')" = d83922e91168017a33ca4ccb40d92e0d761c5189
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = 28c4b97bf573e850e187008e1b580958d110f798
+          test "$(git rev-parse HEAD~1:crates/metal2vulkan-runtime/src/memory.rs)" = dadc2d27b54125f8f20d13b074c0321d3de85018
+          rustup toolchain install
+      - name: Count range visits, verify failing baseline and run pristine regressions
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """QA only. Instrument the actual Ranges iterator and replace one predicate for the red run."""
+          from pathlib import Path
+          import sys
+          
+          root = Path("crates/metal2vulkan-runtime/src")
+          memory, places = root / "memory.rs", root / "places.rs"
+          m, p = memory.read_text(), places.read_text()
+          entry = "    fn serves(&self, len: u64) -> bool {"
+          assert m.count(entry) == 1
+          at = m.index(entry) + len(entry)
+          end = m.index("\n    }", at)
+          assert "self.len == len && self.live == 0" in m[at:end]
+          if sys.argv[1] == "before":
+              m = m[:at] + "\n        !self.retiring && (self.unit() || self.len == len)" + m[end:]
+          elif sys.argv[1] != "after":
+              raise ValueError(sys.argv[1])
+          hook = "(self.free.iter().enumerate()).find_map(|(index, &(start, end))| {"
+          assert p.count(hook) == 1
+          p = p.replace(hook, hook + "\n            super::memory::VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);")
+          m += r"""
+          pub(crate) static VISITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+          
+          #[test]
+          fn counted_holes() {
+              use std::sync::atomic::Ordering::Relaxed;
+              const LONG: u64 = 24_248_320;
+              for class in MemoryClass::ALL {
+                  let pool = Pool::new(None, Counters::new(), 1, 16);
+                  pool.stock_for_test(class, 2);
+                  pool.stock_sized_for_test(class, 1, LONG);
+                  let take = |len| pool.land_for_test(class, len).unwrap();
+                  let first = take(ALLOCATION_LEN);
+                  let next = take(ALLOCATION_LEN);
+                  let big = take(LONG);
+                  pool.give_back(first);
+                  pool.give_back(next);
+                  pool.give_back(big);
+                  let parts: Vec<_> = (0..128).map(|_| take(GRANULE)).collect();
+                  for &part in parts.iter().step_by(2) {pool.give_back(part);}
+                  for (len, target, old) in [(GRANULE,first,1),(ALLOCATION_LEN,next,66),(LONG,big,67)] {
+                      VISITS.store(0,Relaxed);
+                      for _ in 0..1000 {
+                          let hit = take(len);
+                          assert_eq!((hit.memory,hit.base),(target.memory,0));
+                          pool.give_back(hit);
+                      }
+                      let n = VISITS.load(Relaxed);
+                      println!("fragmented {class:?} {len} visits {n} for 1000 ID+offset matches");
+                      assert_eq!(n, if BEFORE {old * 1000} else {1000});
+                  }
+                  for &part in parts.iter().skip(1).step_by(2) {pool.give_back(part);}
+                  let recovered = take(ALLOCATION_LEN);
+                  assert_eq!(recovered.memory,first.memory);
+                  pool.give_back(recovered);
+              }
+          }
+          """.replace("if BEFORE", "if " + str(sys.argv[1] == "before").lower())
+          memory.write_text(m)
+          places.write_text(p)
+          PY
+          test_runtime() { cargo test -p metal2vulkan-runtime --lib -- --exact "$@"; }
+          for phase in before after; do
+            echo "phase=$phase"
+            python3 "$RUNNER_TEMP/probe.py" "$phase"
+            test_runtime memory::counted_holes --nocapture | tee "$RUNNER_TEMP/$phase.txt"
+            test "$(grep -c '^fragmented ' "$RUNNER_TEMP/$phase.txt")" = 6
+            if test "$phase" = before; then
+              if test_runtime memory::whole_takes_skip_partial_units > "$RUNNER_TEMP/red.txt" 2>&1; then exit 1; fi
+              grep -F 'assertion failed: !unit.serves(ALLOCATION_LEN)' "$RUNNER_TEMP/red.txt"
+            fi
+            git restore -- crates/metal2vulkan-runtime/src/{memory,places}.rs
+          done
+          git diff --exit-code HEAD
+          test_runtime \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '8 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          git diff --exit-code HEAD
