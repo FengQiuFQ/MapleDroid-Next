@@ -110,7 +110,7 @@ jobs:
                 guest=true ;;
               scripts/device.sh|guest/installer/*)
                 guest=true; host=true ;;
-              tests/host/*Test.java)
+              tests/host/*Test.java|tests/host/test_network_dns.py)
                 android=true ;;
               tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
                 host=true ;;

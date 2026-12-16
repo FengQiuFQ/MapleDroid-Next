@@ -2,6 +2,8 @@
 """Exercise NetworkLink's DNS publisher with real files and host Android stubs."""
 
 from pathlib import Path
+from fnmatch import fnmatchcase
+import re
 import subprocess
 import sys
 import tempfile
@@ -178,6 +180,17 @@ public final class NetworkDnsReplay {
     }
 }
 """
+
+
+class WorkflowSelectionTest(unittest.TestCase):
+    def test_fixture_change_enables_android_checks(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/test.yml"
+        case = workflow.read_text(encoding="utf-8").split('case "$f" in', 1)[1].split("esac", 1)[0]
+        for patterns, commands in re.findall(r"^\s*([^\n()]+)\)(.*?);;", case, re.M | re.S):
+            if any(fnmatchcase("tests/host/test_network_dns.py", p.strip()) for p in patterns.split("|")):
+                self.assertIn("android=true", commands)
+                return
+        self.fail("DNS fixture does not match a workflow filter")
 
 
 class NetworkDnsTest(unittest.TestCase):
