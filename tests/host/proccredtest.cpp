@@ -171,8 +171,8 @@ int main() {
   race({501, 502, 0, 10, 10, 10, true}, {false, cred::kSetEffective, 0, 0},
        {false, cred::kSetBoth, 501, 501},
        "saved-UID restoration versus setreuid has a serial result");
-  race(root, {true, cred::kSetBoth, 20, 21}, {true, cred::kSetBoth, 30, 31},
-       "concurrent setregid does not mix snapshots");
+  race(root, {true, cred::kSetBoth, cred::kNone, 21}, {true, cred::kSetBoth, 30, cred::kNone},
+       "concurrent setregid preserves updates to opposite fields");
 
   // The same process lock protects credential snapshots used by fork/spawn and
   // identity assumption. A waiter must authorize against the completed update.
