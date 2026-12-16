@@ -60,6 +60,7 @@ struct FdMeta {
 shm::Lock g_lock;
 pid_t g_table_pid = getpid();
 Entry g_entries[kMaxEntries];
+bool g_entries_dirty = false;  // Under g_lock. A consumed slot still has nonzero fields.
 uint64_t g_next_gen = 1;
 std::atomic<uint32_t> g_seq{0};
 
@@ -130,6 +131,7 @@ int reserve_slot(uint64_t uaiocbp, int fd, const FdMeta& meta, uint64_t* gen_out
   }
   if (free_idx < 0) return -1;
   uint64_t gen = g_next_gen++;
+  g_entries_dirty = true;
   g_entries[free_idx] = {true, false, fd, d::EINPROGRESS_, -1, uaiocbp, gen, meta.dev, meta.ino};
   *gen_out = gen;
   return free_idx;
@@ -485,16 +487,20 @@ void reset() {
   // Only a fork child can discard a lock held by a vanished thread.
   // In-place exec can still have a sibling updating the table.
   const pid_t pid = getpid();
-  if (pid != g_table_pid) {
+  const bool inherited = pid != g_table_pid;
+  if (inherited) {
     g_table_pid = pid;
     g_lock.s_.store(0, std::memory_order_relaxed);
   }
   shm::Hold h(g_lock);
-  // A fork can catch a partial reservation; aio_return clears only used.
-  // Check the entire slot, leaving already zero pages shared.
-  static constexpr unsigned char zero[sizeof(Entry)]{};
-  for (auto& e : g_entries) {
-    if (memcmp(&e, zero, sizeof e) != 0) memset(&e, 0, sizeof e);
+  // A fork can catch a partial reservation, so never trust the inherited flag.
+  // Spawn resets again at exec. With no intervening reservation the table is clean.
+  if (inherited || g_entries_dirty) {
+    static constexpr unsigned char zero[sizeof(Entry)]{};
+    for (auto& e : g_entries) {
+      if (memcmp(&e, zero, sizeof e) != 0) memset(&e, 0, sizeof e);
+    }
+    g_entries_dirty = false;
   }
   g_next_gen = 1;
   g_seq.fetch_add(1, std::memory_order_relaxed);

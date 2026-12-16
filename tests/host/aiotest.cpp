@@ -20,7 +20,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "../../kernel/bsd_aio.h"
+// Exercise the actual table without exporting a test hook.
+#include "../../kernel/bsd_aio.cpp"
 #include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
 
@@ -275,6 +276,44 @@ static void test_fsync_waits_for_write(int wfd, int sfd, int sync_op, off_t off,
         label);
   snprintf(label, sizeof label, "%s: reap write and fsync results", tag);
   check(run(B_aio_return, ptr(&wcb)).v0 == 4 && run(B_aio_return, ptr(&fcb)).v0 == 0, label);
+}
+
+static void test_clean_reset(int fd) {
+  reset();
+  // A same-process reset with no new reservation must not even read slot pages.
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const auto begin = reinterpret_cast<uintptr_t>(g_entries);
+  const auto lo = (begin + page - 1) / page * page;
+  const auto hi = (begin + sizeof g_entries) / page * page;
+  const auto seq = g_seq.load();
+  if (lo < hi && mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE)) abort();
+  reset();
+  if (lo < hi && mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE)) abort();
+  printf("AIO repeat reset: %zu inaccessible pages\n", hi > lo ? (hi - lo) / page : 0);
+  check(g_seq.load() == seq + 1 && g_next_gen == 1, "clean reset advances sequence");
+
+  // Simulate a partial reservation inherited with a stale clean flag.
+  pid_t child = fork();
+  if (child == 0) {
+    g_entries[kMaxEntries - 1].ino = 1;
+    reset();
+    _exit(g_entries[kMaxEntries - 1].ino != 0);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child > 0) {
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  }
+  check(waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "fork child scans even with a clean inherited flag");
+
+  char buf;
+  auto cb = make_cb(fd, 0, &buf, 0);
+  check(!run(B_aio_read, ptr(&cb)).err && !run(B_aio_return, ptr(&cb)).err,
+        "reserve and consume between resets");
+  reset();
+  static constexpr unsigned char zero[sizeof(Entry)]{};
+  check(!memcmp(&g_entries[0], zero, sizeof zero), "consumed slot cleared in full");
 }
 
 static void test_full_reset(int fd) {
@@ -638,6 +677,7 @@ int main() {
   reset();
   check(run(B_aio_error, ptr(&kcb)).err == d::EINVAL_, "reset() clears pending/done requests");
   test_full_reset(fd);
+  test_clean_reset(fd);
 
   close(fd);
   if (failures) return 1;

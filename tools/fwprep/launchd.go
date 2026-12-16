@@ -895,6 +895,9 @@ func jobCmd(args []string) (result error) {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// The app still boots after unrelated job/cache failures. This independent iOS
+	// repair must run on those returns too, without interrupting the other jobs.
+	defer func() { result = errors.Join(result, quarantineBrokenPosters(*root)) }()
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written. A current stamp alone
