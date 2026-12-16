@@ -95,6 +95,9 @@ subscription identifier. IDPS shares the same-UID battery stream. The
 [kernel](../../kernel/cellular.h) expires ownership after five seconds of
 boot time or on disconnect. The lease dates an ownership check, not a radio
 measurement. A new callback is needed after expiration.
+On Android 14+, a callback that takes five seconds or more from entry
+through the ownership check retires its listener, even before the first
+lease. Time queued before callback entry is outside this check.
 
 The [Next guest service](../../guest/cellular/idroid-cellular.c) starts on
 demand, independently of DNS and Apple services. Only its entitled phone

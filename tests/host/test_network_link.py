@@ -859,6 +859,22 @@ public class Replay {
             line(0, 0);
             Handler.checkLine();
             line(0, 0);
+            // No prior lease exists on reconnect. Even the first callback
+            // must finish reading the state and checking ownership in time.
+            for (int delay : new int[] {0, 2500, 5000}) {
+                byte[] withdrawal = BatteryLink.last;
+                retired = listener;
+                registered.onRead = () -> android.os.SystemClock.now += 5000 - delay;
+                TelephonyManager.bindingDelayMs = delay;
+                retired.onServiceStateChanged(registered);
+                registered.onRead = null;
+                if (withdrawal != BatteryLink.last) throw new AssertionError("published stale first callback");
+                Handler.checkLine();
+                if (listener == null || listener == retired) throw new AssertionError("did not rebind");
+                retired.onServiceStateChanged(registered);
+                if (withdrawal != BatteryLink.last) throw new AssertionError("replayed old callback");
+            }
+            TelephonyManager.bindingDelayMs = 4999;
             listener.onServiceStateChanged(registered);
             line(2, 1);
             if (!Files.isSameFile(snapshot, v4)) throw new AssertionError("rewrote Wi-Fi");

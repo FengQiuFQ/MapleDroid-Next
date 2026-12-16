@@ -26,6 +26,7 @@ final class PacketRegistration {
     static final int MAGIC = 0x53504449;  // IDPS
     private static final int UNKNOWN = 0, UNREGISTERED = 1, REGISTERED = 2;
     private static final int LTE = 1, NR = 2; // kernel/cellular.h
+    private static final long LEASE_MS = 5000;
     private static int nextLease;
     private long checkedAt;
     private int lease, packet, radio;
@@ -66,7 +67,7 @@ final class PacketRegistration {
                 }
                 // Check expiry after the ownership reads: a stall during either
                 // must not let a pre-suspend observation renew an expired lease.
-                if (lease == 0 || SystemClock.elapsedRealtime() - checkedAt < 5000) return;
+                if (lease == 0 || SystemClock.elapsedRealtime() - checkedAt < LEASE_MS) return;
             }
             close();
             if (!SubscriptionManager.isUsableSubscriptionId(id)) return;
@@ -115,6 +116,7 @@ final class PacketRegistration {
 
         @SuppressWarnings("deprecation")  // API 33: route hint only.
         @Override public void onServiceStateChanged(ServiceState state) {
+            long receivedAt = SystemClock.elapsedRealtime();
             synchronized (NetworkLink.class) {
                 if (watch != this) return;
                 int sample = 0, rat = 0;
@@ -139,6 +141,10 @@ final class PacketRegistration {
                 // The active subscription may change during the read, before a
                 // route callback. Only the still-bound watch may publish the result.
                 refresh();
+                // The first callback after a withdrawal has no lease to expire in
+                // refresh(). Count lock contention and both reads before issuing one.
+                if (watch == this && Build.VERSION.SDK_INT >= 34 &&
+                        SystemClock.elapsedRealtime() - receivedAt >= LEASE_MS) close();
                 if (watch == this) {
                     // A rapid loss/recovery can be coalesced by the transport.
                     // Even then the consumer must retire the old registration.
