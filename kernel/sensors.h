@@ -49,7 +49,7 @@ void report_location(const Report& r);
 bool location(Fix* out, uint32_t* generation, int64_t* age_ms);
 
 // Blocks on futex until fix_generation != seen_generation (or timeout_ms >= 0 expires),
-// then copies out the latest fix (0% idle CPU, sub-millisecond delivery).
+// then copies out the latest fix.
 bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t* generation,
                    int64_t* age_ms);
 

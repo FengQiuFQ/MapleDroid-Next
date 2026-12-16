@@ -108,6 +108,13 @@ int main() {
   check(woke && wgen == 4 && wf.latitude > 31.23 && wf.latitude < 31.24 && elapsed_ms < 500,
         "wait_location wakes via futex on fresh report before timeout");
 
+  // A report can arrive after the guest reads a generation but before it
+  // calls the blocking sysctl. A zero timeout must still see that report.
+  check(sensors::wait_location(3, 0, &wf, &wgen, &wage) && wgen == 4,
+        "wait_location sees a fix published before waiting");
+  check(!sensors::wait_location(4, 0, &wf, &wgen, &wage),
+        "wait_location does not replay a consumed generation");
+
   if (failures) {
     printf("%d failed\n", failures);
     return 1;
