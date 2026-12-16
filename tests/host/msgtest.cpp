@@ -272,9 +272,63 @@ static void sender_test(uint32_t port) {
   proc::g_cred = saved;
 }
 
+// A broker watches a service until a worker takes over its receive right.
+// The first request can already be queued when the worker checks in.
+static void service_handoff() {
+  const int broker = ipc::current_task();
+  const int worker = ipc::task_create_for_spawn(205, broker);
+  if (worker < 0) fatal("msgtest: no worker");
+  ipc::become_task(worker);
+  uint32_t inbox = ipc::port_allocate(1);
+  check(inbox && !ipc::special_port_set(worker, 4, inbox), "handoff: publish worker inbox");
+  ipc::become_task(broker);
+  uint32_t dest = 0;
+  check(!ipc::special_port_get(worker, 4, &dest) && dest, "handoff: worker send right");
+  uint32_t service = ipc::port_allocate(1);
+  uint32_t a = ipc::port_allocate(3), b = ipc::port_allocate(3);
+  check(!ipc::port_insert_member(service, a) && !ipc::port_insert_member(service, b),
+        "handoff: broker watches both sets");
+  uint32_t request[] = {20, 24, service, 0, 0, 43};
+  check(!ipc::kernel_send(service, 20, reinterpret_cast<const uint8_t*>(request), sizeof request) &&
+            ipc::peek(a, nullptr) && ipc::peek(b, nullptr), "handoff: first request pending");
+
+  // COPY_SEND to the inbox, one MOVE_RECEIVE port descriptor.
+  uint32_t msg[] = {0x80000013, 40, dest, 0, 0, 44, 1, service, 0, 16u << 16};
+  trap::Ctx ctx{};
+  ipc::MsgArgs send{};
+  send.options = 1;
+  send.bits = msg[0];
+  send.send_size = sizeof msg;
+  send.remote = dest;
+  send.id = msg[5];
+  send.buf = reinterpret_cast<uint64_t>(msg);
+  check(!ipc::mach_msg(ctx, send), "handoff: move receive right");
+  check(!ipc::peek(a, nullptr) && !ipc::peek(b, nullptr), "handoff: both broker sets are idle");
+
+  ipc::become_task(worker);
+  uint32_t out[16] = {}, size = 0;
+  auto receive = [&](uint32_t name) {
+    return ipc::receive_into(name, 2, reinterpret_cast<uint64_t>(out), sizeof out, &size);
+  };
+  check(!receive(inbox) && size == sizeof msg && ipc::port_is_receive(out[7]), "handoff: worker checks in");
+  uint32_t local = out[7], status[10] = {}, count = 10;
+  check(!ipc::port_get_attributes(local, 2, reinterpret_cast<uint64_t>(status),
+                                  reinterpret_cast<uint64_t>(&count)) &&
+            !status[0] && status[4] == 1, "handoff: queue survives without old memberships");
+  uint32_t set = ipc::port_allocate(3);
+  check(!ipc::port_insert_member(local, set) && !receive(set) && size == sizeof request &&
+            out[3] == local && out[5] == request[5] && !ipc::peek(set, nullptr),
+        "handoff: worker drains first request once");
+  ipc::become_task(broker);
+  ipc::task_destroy(worker, 205);
+  check(!ipc::port_deallocate(dest) && !ipc::port_mod_refs(a, 3, -1) && !ipc::port_mod_refs(b, 3, -1),
+        "handoff: release broker names");
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  service_handoff();
   // TASK_BOOTSTRAP_PORT (Darwin task_special_ports.h). A standalone ctlookup
   // gets success with no name. An inherited right may die after the get.
   {

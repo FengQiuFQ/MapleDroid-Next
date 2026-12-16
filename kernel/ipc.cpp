@@ -1022,6 +1022,10 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
       if (!e->recv) return false;
       e->recv = false;
       ILOG(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, p.recv_task, name);
+      // As for a port-destroyed handoff, the queue travels with the
+      // receive right. The old receiver's sets and watch stay behind.
+      leave_sets(id);
+      p.hook_task = -1;
       p.recv_task = -1;
       if (!e->send_urefs && !e->sonce) free_name(name);
       *right_out = R_RECEIVE;
