@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner first free span
+on:
+  push:
+    branches: ['qa/meitner-first-ranges-3a68dedf']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 3a68dedf244e278e1efde6eb5b8afecad10c5305
+          persist-credentials: false
+      - name: Replay and verify the exact runtime tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3a68dedf244e278e1efde6eb5b8afecad10c5305
+          IDROID_GPU_PATCH_REPOS=metal2vulkan scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse 'HEAD^{tree}')" = a26527341c88e1702cf376fe2eafbee561063b31
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/places.rs)" = bedc81fe8c89aba56011007cb4ca8ef9970a0986
+          rustup toolchain install
+      - name: Measure fresh host allocations and compare fragmented placement
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          file=crates/metal2vulkan-runtime/src/places.rs
+          git show HEAD^:"$file" > "$RUNNER_TEMP/old.rs"
+          cp "$file" "$RUNNER_TEMP/new.rs"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import sys, pathlib
+          d=pathlib.Path(sys.argv[1])
+          out=d/'ab.rs'
+          for name in ['old','new']:
+              s=(d/(name+'.rs')).read_text()
+              src=s[s.index("/// A block's free ranges,"):].split('#[test]')[0].rstrip()
+              with out.open('a') as f:
+                  f.write('mod '+name+' {\n'+src+'\n}\n')
+          PY
+          cat >> "$RUNNER_TEMP/ab.rs" <<'RS'
+          use std::alloc::{GlobalAlloc, Layout, System};
+          use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+          use std::hint::black_box;
+          use std::mem::size_of;
+          static CALLS: AtomicUsize = AtomicUsize::new(0);
+          struct Counter;
+          #[global_allocator] static ALLOC: Counter = Counter;
+          unsafe impl GlobalAlloc for Counter {
+              unsafe fn alloc(&self, l:Layout) -> *mut u8 {
+                  CALLS.fetch_add(1, Relaxed);
+                  unsafe { System.alloc(l) }
+              }
+              unsafe fn dealloc(&self, p:*mut u8, l:Layout) {
+                  unsafe { System.dealloc(p,l) }
+              }
+          }
+          macro_rules! count { ($name:ident,$len:expr) => {{
+              let before=CALLS.load(Relaxed);
+              for _ in 0..1000 {
+                  let mut r=black_box($name::Ranges::new(black_box($len)));
+                  assert_eq!(r.take($len,2<<20),Some(0));
+                  black_box(&r);
+                  r.give(0,$len);
+                  black_box(&r);
+              }
+              CALLS.load(Relaxed)-before
+          }}}
+          fn main(){
+              println!("range storage bytes {} -> {}",size_of::<old::Ranges>(),size_of::<new::Ranges>());
+              assert!(size_of::<new::Ranges>()<=size_of::<old::Ranges>());
+              for len in [16<<20,24_248_320] {
+                  let a=count!(old,len);
+                  let b=count!(new,len);
+                  println!("fresh {len} x1000 host allocations {a} -> {b}");
+                  assert_eq!((a,b),(1000,0));
+                  for base in [0,1,4095,65536,u64::MAX-1] {
+                      let mut old=old::Ranges::new(len);
+                      let mut new=new::Ranges::new(len);
+                      let mut state=731u64;
+                      let mut held=Vec::new();
+                      for _ in 0..20000 {
+                          state=state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                          if held.is_empty() || state >> 62 < 2 {
+                              let want=1+(state%131072);
+                              let align=1<<((state>>49)%18);
+                              let got=old.take_from(want,align,base);
+                              assert_eq!(got,new.take_from(want,align,base));
+                              if let Some(at)=got {held.push((at,want));}
+                          } else {
+                              let (at,n)=held.swap_remove(state as usize%held.len());
+                              old.give(at,n); new.give(at,n);
+                          }
+                          assert_eq!(old.free(),new.free());
+                      }
+                  }
+              }
+              println!("200000 identical range decisions and free lists");
+          }
+          RS
+          rustc --edition 2021 --cfg test "$RUNNER_TEMP/ab.rs" -o "$RUNNER_TEMP/ranges"
+          "$RUNNER_TEMP/ranges"
+          test_runtime() { cargo test -p metal2vulkan-runtime --lib -- --exact "$@"; }
+          test_runtime \
+            places::whole_ranges_need_no_heap_slots \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '13 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact memory::texture_take_rechecks_before_a_foreground_make memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks > "$RUNNER_TEMP/race.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 texture return and reserve tests passed'
+          git diff --exit-code HEAD
