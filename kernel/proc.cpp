@@ -32,6 +32,7 @@
 #include <cstring>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -304,8 +305,6 @@ int guest_env(const char* gpath, const char** out) {
       replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
     if (!replaced) out[n++] = g_guest_env[i];
   }
-  if (traced && g_log_only[0])
-    n = panel::restrict_bili_profile(gpath, out, n, identity::phone(), trap::entitlement);
   if (!strcmp(gpath, "/usr/sbin/bluetoothd") && bluetooth::enabled()) {
     bool specified = false;
     for (int i = 0; i < n; ++i)
@@ -493,8 +492,16 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   th->stopped = 0;
   guest_signals_on_exec(th);
 
-  uint64_t lo, hi;
-  uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
+  uint64_t lo, hi, sp;
+  {
+    // Only after mapping do we know which file and slice will actually run.
+    // Filter the full snapshot, including entries inherited across another exec.
+    std::vector<const char*> filtered;
+    const char* const* active = envp;
+    if (g_log_only[0] && !strcmp(g_log_only, "bili-universal"))
+      active = panel::restrict_bili_profile(path_buf, envp, identity::phone(), g_image_fd, exe, filtered);
+    sp = loader::build_stack(exe, path_buf, argc, argv, active, &lo, &hi, th->thread_port);
+  }
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
 

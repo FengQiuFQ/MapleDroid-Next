@@ -1,52 +1,107 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../kernel/bili_client.h"
 
+#include <fcntl.h>
+
 #include <cassert>
-#include <cstring>
+#include <cstdio>
+#include <string>
 
 namespace {
 constexpr auto program = "/private/var/containers/Bundle/Application/UUID/Bili.app/bili-universal";
 constexpr auto official = "746845GC96.tv.danmaku.bilianime";
 constexpr auto library = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-bili-next.dylib";
 constexpr auto mode = "IDROID_BILI_VIDEO=sample";
-const char* identifier;
-int reads;
+constexpr auto software = "IDROID_BILI_VIDEO=sample-software";
+constexpr auto custom = "DYLD_INSERT_LIBRARIES=custom";
 
-bool entitlement(const char* path, const char* key, char* out, size_t capacity) {
-  ++reads;
-  assert(!std::strcmp(path, program) && !std::strcmp(key, "application-identifier"));
-  if (!identifier) return false;
-  assert(std::strlen(identifier) < capacity);
-  std::strcpy(out, identifier);
-  return true;
+// Minimal LC_CODE_SIGNATURE with a CodeDirectory and optional XML entitlement.
+int image(char* name, const char* id) {
+  int fd = mkstemp(name);
+  assert(fd >= 0);
+  std::string xml = id ? std::string("<key>application-identifier</key>\n<string>") + id + "</string>" : "";
+  uint32_t size = 28 + 24 + 8 + xml.size();
+  auto be = [](uint32_t n) { return __builtin_bswap32(n); };
+  uint32_t data[] = {
+      0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0, 0x1d, 16, 48, size,
+      be(0xfade0cc0), be(size), be(2), 0, be(28), be(5), be(52),
+      be(0xfade0c02), be(24), 0, 0, 0, be(24), be(0xfade7171), be(8 + xml.size()),
+  };
+  assert(write(fd, data, sizeof data) == sizeof data);
+  assert(write(fd, xml.data(), xml.size()) == static_cast<ssize_t>(xml.size()));
+  return fd;
 }
 
-void check(const char* path, const char* id, bool phone, bool allowed, bool read) {
-  identifier = id;
-  reads = 0;
-  const char* env[] = {"A=1", mode, "B=2", library};
-  int n = idroid::panel::restrict_bili_profile(path, env, 4, phone, entitlement);
-  assert(n == (allowed ? 4 : 2) && reads == (read ? 1 : 0));
-  assert(!std::strcmp(env[0], "A=1") && !std::strcmp(env[allowed ? 2 : 1], "B=2"));
-  if (allowed) assert(env[1] == mode && env[3] == library);
+idroid::loader::Image mapped(int fd) {
+  struct stat st;
+  assert(fstat(fd, &st) == 0);
+  idroid::loader::Image exe;
+  exe.ino = st.st_ino;
+  exe.host_dev = st.st_dev;
+  return exe;
+}
+
+void check(int held, const idroid::loader::Image& exe, bool allowed, const char* path = program,
+           bool phone = true, const char* selection = mode) {
+  const char* env[] = {"A=1", selection, "B=2", library, nullptr};
+  std::vector<const char*> filtered;
+  auto result = idroid::panel::restrict_bili_profile(path, env, phone, held, exe, filtered);
+  assert((result == env) == allowed);
+  assert(result[0] == env[0] && result[allowed ? 2 : 1] == env[2] && !result[allowed ? 4 : 2]);
 }
 }  // namespace
 
 int main() {
-  check(program, official, true, true, true);
-  check(program, "IDROIDAPPS.tv.danmaku.bilianime", true, true, true);
-  check(program, nullptr, true, false, true);
-  check(program, "OTHERTEAM1.tv.danmaku.bilianime", true, false, true);
-  check(program, "746845GC96.tv.danmaku.bilianime.extra", true, false, true);
-  check(program, "IDROIDAPPS.org.example.Other", true, false, true);
-  check(program, official, false, false, false);
-  check("/usr/bin/bili-universal", official, true, false, false);
-  check("/App.app/PlugIns/Bili.appex/bili-universal", official, true, false, false);
-  const char* custom[] = {"DYLD_INSERT_LIBRARIES=custom", mode};
-  assert(idroid::panel::restrict_bili_profile(program, custom, 2, true, entitlement) == 1);
-  assert(!std::strcmp(custom[0], "DYLD_INSERT_LIBRARIES=custom"));
-  assert(idroid::panel::restrict_bili_profile(program, custom, 1, true, entitlement) == 1);
-  const char* incomplete[] = {library};
-  assert(idroid::panel::restrict_bili_profile(program, incomplete, 1, true, entitlement) == 0);
-  assert(reads == 0);
+  char path[] = "/tmp/bili-image-XXXXXX", other[] = "/tmp/bili-update-XXXXXX";
+  int fd = image(path, official);
+  auto exe = mapped(fd);
+  check(fd, exe, true);
+  check(fd, exe, true, program, true, software);
+  check(fd, exe, false, program, true, "IDROID_BILI_VIDEO=unknown");
+  check(fd, exe, false, program, false);
+  check(fd, exe, false, "/usr/bin/bili-universal");
+  check(fd, exe, false, "/App.app/PlugIns/Bili.appex/bili-universal");
+  check(-1, exe, false);
+  auto mismatch = exe;
+  ++mismatch.host_dev;
+  check(fd, mismatch, false);
+  mismatch = exe;
+  mismatch.slice_offset = 4096;
+  check(fd, mismatch, false);
+
+  // The same pathname now resolves to a different inode. Neither the
+  // outgoing identity nor a newly opened unrelated image may authorize it.
+  int replacement = image(other, "OTHERTEAM1.tv.danmaku.bilianime");
+  assert(rename(other, path) == 0);
+  int current = open(path, O_RDONLY);
+  assert(current >= 0 && mapped(current).ino == mapped(replacement).ino);
+  check(fd, mapped(current), false);
+  check(current, mapped(current), false);
+  check(current, exe, false);
+  check(fd, exe, true);  // mapped before rename
+  close(current);
+  close(replacement);
+  assert(unlink(path) == 0);
+
+  const char* inherited[] = {custom, mode, library, nullptr};
+  const char* duplicates[] = {software, mode, library, library, nullptr};
+  const char* incomplete[] = {library, nullptr};
+  const char* off[] = {custom, nullptr};
+  for (auto env : {inherited, duplicates, incomplete, off}) {
+    std::vector<const char*> filtered;
+    auto result = idroid::panel::restrict_bili_profile(program, env, true, fd, exe, filtered);
+    if (env == inherited || env == off) assert(result[0] == custom && !result[1]);
+    else assert(!result[0]);
+  }
+  close(fd);
+  const char* ids[] = {nullptr, "IDROIDAPPS.tv.danmaku.bilianime",
+                       "746845GC96.tv.danmaku.bilianime.extra", "IDROIDAPPS.org.example.Other"};
+  for (auto id : ids) {
+    char name[] = "/tmp/bili-signer-XXXXXX";
+    fd = image(name, id);
+    assert(unlink(name) == 0);
+    check(fd, mapped(fd), id == ids[1]);
+    close(fd);
+  }
+  puts("Playback profile: mapped file, replaced path, slice, identity and environment passed");
 }

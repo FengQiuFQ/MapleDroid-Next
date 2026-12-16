@@ -782,7 +782,11 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st) != 0) {
+    int e = darwin::err(errno);
+    close(fd);
+    return e;
+  }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t fat[8];
   if (pread(fd, fat, 8, 0) == 8) {
@@ -977,6 +981,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
+  out->host_dev = st.st_dev;
+  out->slice_offset = base;
   return 0;
 }
 

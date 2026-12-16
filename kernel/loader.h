@@ -42,6 +42,7 @@ struct Image {
   uint64_t all_image_info_addr = 0;  // slid __DATA/__DATA_DIRTY,__all_image_info (dyld)
   uint64_t all_image_info_size = 0;
   uint64_t dev = 0, ino = 0;
+  uint64_t host_dev = 0, slice_offset = 0;  // host file and slice actually mapped
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
