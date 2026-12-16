@@ -891,13 +891,17 @@ func jobCmd(args []string) error {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
 	}
-	if source.registrationFailed {
-		// A pending refresh used to check CPU targets before registration.
-		// Keep that check, not the in-place patches or overlay publication.
-		if dir, _, _ := pendingCachePatches(*root); dir != "" {
+	cryptex := filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	if !inPlace {
+		// Check pending targets not covered by the cryptex update below:
+		// a System cache, or either cache if registration blocked publication.
+		dir, _, _ := pendingCachePatches(*root)
+		if dir != "" && (dir != cryptex || source.registrationFailed) {
 			return errors.Join(jobErr, updateCPUOverlay(dir, false))
 		}
-		return jobErr
+		if source.registrationFailed {
+			return jobErr
+		}
 	}
 	if jobErr != nil || cacheErr != nil {
 		if jobErr == nil {
@@ -905,14 +909,14 @@ func jobCmd(args []string) error {
 		}
 		// A current cache stamp does not validate the separate CPU overlay.
 		if cacheErr == nil {
-			cacheErr = saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir))
+			cacheErr = saveCPUOverlay(cryptex)
 		}
 		return errors.Join(jobErr, cacheErr)
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
 	}
-	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
 	// The app runs this before every boot.

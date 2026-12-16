@@ -341,13 +341,35 @@ func TestJobPreferencesAfterRegistrationWriteFailure(t *testing.T) {
 // A pending refresh used to validate these targets before registration.
 // A failed write must not publish either overlay or advance the cache stamp.
 func TestJobPendingOverlayAfterRegistrationWriteFailure(t *testing.T) {
-	if os.Geteuid() == 0 {
+	installer := installerJob()
+	installer["Label"] = "outdated"
+	checkDeferredOverlay(t, filepath.Join("private/preboot/Cryptexes/OS", iosCacheDir), launchdPruneVersion,
+		map[string]any{installerJobKey: installer}, "write launchd.plist:")
+}
+
+// Without a cryptex, a deferred refresh must still check the System cache.
+// Neither a no-op registration nor an older native table needs a job write.
+func TestJobPendingSystemOverlay(t *testing.T) {
+	t.Run("read-only", func(t *testing.T) {
+		checkDeferredOverlay(t, iosCacheDir, launchdPruneVersion,
+			map[string]any{installerJobKey: installerJob()}, "launchd.plist.orig.tmp-")
+	})
+	t.Run("old-stamp", func(t *testing.T) {
+		checkDeferredOverlay(t, iosCacheDir, "old",
+			map[string]any{"native": map[string]any{"Label": "com.apple.amsaccountsd"}}, "restore the matching firmware")
+	})
+}
+
+func checkDeferredOverlay(t *testing.T, cacheDir, launchdVersion string, jobs map[string]any, wantErr string) {
+	t.Helper()
+	readOnly := launchdVersion == launchdPruneVersion
+	if readOnly && os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permissions")
 	}
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
 	live := filepath.Join(xpc, "launchd.plist")
-	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	dir := filepath.Join(root, cacheDir)
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	for _, d := range []string{xpc, dir, filepath.Dir(stamp)} {
@@ -361,17 +383,17 @@ func TestJobPendingOverlayAfterRegistrationWriteFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	installer := installerJob()
-	installer["Label"] = "outdated"
-	if err := writePlist(live, map[string]any{"LaunchDaemons": map[string]any{installerJobKey: installer}}); err != nil {
+	if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
 		t.Fatal(err)
 	}
 	write(live+".orig", []byte("bplist00"))
-	write(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdPruneVersion))
-	if err := os.Chmod(xpc, 0o555); err != nil {
-		t.Fatal(err)
+	write(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdVersion))
+	if readOnly {
+		if err := os.Chmod(xpc, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(xpc, 0o755)
 	}
-	defer os.Chmod(xpc, 0o755)
 
 	id, err := hex.DecodeString(phoneCacheUUID)
 	if err != nil {
@@ -393,15 +415,15 @@ func TestJobPendingOverlayAfterRegistrationWriteFailure(t *testing.T) {
 		pending := version != phoneCachePatchVersion
 		for range 2 {
 			err := jobCmd([]string{"-root", root})
-			if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "unmarshal launchd.plist.orig") ||
-				!strings.Contains(err.Error(), "write launchd.plist:") || strings.Contains(err.Error(), "unexpected CPU patch target") != pending {
+			if err == nil || errors.Is(err, os.ErrPermission) != readOnly || !strings.Contains(err.Error(), "unmarshal launchd.plist.orig") ||
+				!strings.Contains(err.Error(), wantErr) || strings.Contains(err.Error(), "unexpected CPU patch target") != pending {
 				t.Errorf("pending=%v: unexpected errors: %v", pending, err)
 			}
 			if _, err := os.Stat(overlay); (pending && !os.IsNotExist(err)) || (!pending && err != nil) {
 				t.Errorf("pending=%v: unexpected overlay state: %v", pending, err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, cpuAppsFile)); !os.IsNotExist(err) {
-				t.Fatal("published app overlay after registration failed")
+				t.Fatal("published app overlay while refresh was deferred")
 			}
 			for path, want := range map[string][]byte{stamp: []byte(version), main + ".17": b} {
 				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
