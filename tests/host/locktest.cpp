@@ -287,12 +287,13 @@ int main() {
 
   // Missing counters must never request a severe pressure scan. Healthy
   // samples remain independent of extension counts and swap usage.
-  if (proc::memory_level(0, 0) != -1 || proc::memory_level(100, -1) != -1 ||
-      proc::memory_level(100, 101) != -1 || proc::memory_level(10000, 0) != 0 ||
-      proc::memory_level(10000, 599) != 5 || proc::memory_level(10000, 600) != 6 ||
-      proc::memory_level(10000, 1199) != 11 || proc::memory_level(10000, 1200) != 12 ||
-      proc::memory_level(10000, 2500) != 25 || proc::memory_level(10000, 3499) != 34 ||
-      proc::memory_level(10000, 10000) != 100) {
+  const proc::MemoryPressure prior{80, false};
+  if (!prior.sample(0, 0).incomplete || !prior.sample(100, -1).incomplete ||
+      !prior.sample(100, 101).incomplete || prior.sample(10000, 0).level != 0 ||
+      prior.sample(10000, 599).level != 5 || prior.sample(10000, 600).level != 6 ||
+      prior.sample(10000, 1199).level != 11 || prior.sample(10000, 1200).level != 12 ||
+      prior.sample(10000, 2500).level != 25 || prior.sample(10000, 3499).level != 34 ||
+      prior.sample(10000, 10000).level != 100) {
     printf("host memory samples: FAILED\n");
     failures++;
   }

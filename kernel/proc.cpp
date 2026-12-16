@@ -143,12 +143,13 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
-  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
-                                   // so forks and other processes read pid 1's live value)
+  std::atomic<MemoryPressure> pressure;  // shared across guest processes
   std::atomic<int> proc_hi;  // one past the highest slot ever reserved, raised under lock
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
+static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
+static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
 Table* g;
 int g_self = 0;  // slot (== task) of this process
 
@@ -387,7 +388,7 @@ void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->proc_hi = 1;
   g->next_pid = pid + 1;
-  g->mem_level = 80;  // until the first pressure look, as this level always answered
+  g->pressure.store({80, false});  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
   shared_slot("loopback", kLoopbackPorts * sizeof(shm::Lock));
@@ -566,11 +567,8 @@ void on_exit(int status) {
 // (widget and poster .appex processes, which launchd starts again when asked) below 12%,
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
-int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
-
-int32_t memory_level(long total_kb, long avail_kb) {
-  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return -1;
-  return static_cast<int32_t>(avail_kb * 100 / total_kb);
+MemoryPressure memory_pressure() {
+  return g ? g->pressure.load() : MemoryPressure{80, false};
 }
 
 bool host_mem_available_bytes(uint64_t* out) {
@@ -675,11 +673,10 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  const int32_t pct = memory_level(total_kb, avail_kb);
-  if (pct < 0) return;
-  g->mem_level = pct;
-  if (pct >= 12) return;
-  const bool severe = pct < 6;
+  const auto pressure = memory_pressure().sample(total_kb, avail_kb);
+  g->pressure.store(pressure);
+  if (pressure.incomplete || pressure.level >= 12) return;
+  const bool severe = pressure.level < 6;
 
   struct Victim {
     int32_t pid;
@@ -754,7 +751,7 @@ void shed_under_pressure() {
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+           victims[i].pid, victims[i].path, victims[i].host, pressure.level, avail_kb, total_kb);
     }
   }
 }
