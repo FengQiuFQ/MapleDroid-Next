@@ -25,6 +25,8 @@ struct timer_call {
 };
 
 static const char *program_name;
+static const char *video_mode;
+static int config_lookups;
 static int failures, class_lookups, async_calls, switch_count;
 static unsigned long app_state;
 static void *async_queue, *async_context;
@@ -68,12 +70,19 @@ uintptr_t host_msg_send(void *object, SEL selector) {
 }
 
 const char *getprogname(void) { return program_name; }
+char *bili_test_getenv(const char *name) {
+  expect(!strcmp(name, "IDROID_BILI_VIDEO"), "only the playback mode is read");
+  return (char *)video_mode;
+}
 
 Class objc_getClass(const char *name) {
   class_lookups++;
   if (!strcmp(name, "BFCPlayerControllerV2")) return &player;
   if (!strcmp(name, "IJKVideoRenderer")) return &view_class;
-  if (!strcmp(name, "IJKMediaConfigParams")) return config_present ? &config_class : NULL;
+  if (!strcmp(name, "IJKMediaConfigParams")) {
+    config_lookups++;
+    return config_present ? &config_class : NULL;
+  }
   if (!strcmp(name, "IJKSampleBufferWrapView") || !strcmp(name, "IJKBGROffscreenWrapView") ||
       !strcmp(name, "UIApplication")) return &simple_class;
   return NULL;
@@ -108,6 +117,7 @@ void dispatch_after_f(unsigned long long when, void *queue, void *context,
 
 static void reset(const char *name) {
   program_name = name; class_lookups = 0; switch_count = 0; app_state = 0;
+  video_mode = "sample"; config_lookups = 0;
   config_present = 1; timer = (struct timer_call){0}; view = (struct test_object){0};
   config = (struct test_object){0}; parent = (struct test_class){0};
   player = (struct test_class){.own = {&policy}, .count = 1};
@@ -148,9 +158,14 @@ static void test_constructor(void) {
 }
 
 static void test_rejections(void) {
+  const char *disabled[] = {NULL, "", "off", "software", "sample-software-extra"};
+  for (size_t i = 0; i < sizeof disabled / sizeof disabled[0]; ++i) {
+    reset("bili-universal"); video_mode = disabled[i]; configure();
+    expect(class_lookups == 0 && unchanged(), "absent or invalid mode leaves the player alone");
+  }
   reset(NULL); configure();
   expect(class_lookups == 0 && unchanged(), "null process name is ignored");
-  reset("bili-universal-extra"); configure();
+  reset("bili-universal-extra"); video_mode = "sample-software"; configure();
   expect(class_lookups == 0 && unchanged(), "other process name is ignored");
   struct abi_case { Method method; const char *encoding, *what; } abi[] = {
       {&policy, "B16@0:16", "wrong policy ABI is ignored"},
@@ -170,6 +185,11 @@ static void test_rejections(void) {
 }
 
 static void test_decoder_compatibility(void) {
+  reset("bili-universal"); video_mode = "sample-software"; configure();
+  expect(renderer_installed() && getter.imp != (IMP)original_getter && !choose_hw_codec(),
+         "only explicit sample-software selects the software decoder");
+  reset("bili-universal"); video_mode = "sample-software"; inherit(&view_class, &current);
+  reject("a rejected renderer also leaves the software override off");
   struct decoder_case { int present, inherited; const char *encoding, *what; } cases[] = {
       {0, 0, "B16@0:8", "missing config class leaves decoder and renderer policy unchanged"},
       {1, 1, "B16@0:8", "inherited enableHwCodec leaves decoder and renderer policy unchanged"},
@@ -177,6 +197,7 @@ static void test_decoder_compatibility(void) {
   };
   for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
     reset("bili-universal"); config_present = cases[i].present;
+    video_mode = "sample-software";
     if (cases[i].inherited) inherit(&config_class, &getter);
     getter.encoding = cases[i].encoding;
     configure();
@@ -200,10 +221,9 @@ static void test_success_and_callbacks(void) {
   expect(getter.imp == (IMP)original_getter,
          "decoder getter is not installed before deferred setup");
   configure();
-  expect(policy.imp != (IMP)inert_method && switcher.imp != (IMP)original_switch &&
-             current.imp == (IMP)inert_method && getter.imp != (IMP)original_getter &&
-             choose_sample_buffer() && !choose_hw_codec(),
-         "valid setup installs renderer policy and decoder getter returning NO");
+  expect(renderer_installed() && config_lookups == 0 &&
+             getter.imp == (IMP)original_getter && choose_hw_codec(),
+         "sample mode never inspects or changes the decoder");
 
   view = (struct test_object){.window = &window, .renderer = kSampleBuffer};
   clear_calls();

@@ -28,6 +28,6 @@ output_dir="$root/build/bili-sample-test"
 mkdir -p "$output_dir"
 binary="$output_dir/bili-sample-test"
 
-"$compiler" -std=c11 -O2 -Wall -Wextra -Werror \
+"$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Dgetenv=bili_test_getenv \
   "$root/tests/host/bili-sample-test.c" "$source_file" -o "$binary"
 "$binary"

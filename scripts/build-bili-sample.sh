@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 out=build/guest-video
 mkdir -p "$out"
 src=guest/video/bili-sample.c
-lib=idroid-bili-sample.dylib
+lib=idroid-bili-next.dylib
 if [[ $(uname -s) == Darwin ]]; then
   xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -std=c11 -O2 \
     -Wall -Wextra -Werror -dynamiclib -lobjc -Wl,-install_name,/usr/libexec/$lib \
@@ -21,4 +21,12 @@ else
     -dylib -adhoc_codesign -undefined dynamic_lookup -install_name "/usr/libexec/$lib" \
     "$out/bili-sample.o" -o "$out/$lib"
 fi
+if command -v sha256sum >/dev/null; then
+  digest=$(sha256sum "$out/$lib")
+else
+  digest=$(shasum -a 256 "$out/$lib")
+fi
+for mode in sample sample-software; do
+  printf '%s %s\n' "$mode" "${digest%% *}" > "$out/$mode.profile"
+done
 echo "$out/$lib"

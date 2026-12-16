@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Opt-in guest adapter for the iOS Bilibili player. The offscreen renderer
-// receives decoded images on iDroid but does not submit them to the GPU.
+// Opt-in guest adapter for the iOS Bilibili player. Some builds show
+// decoded frames in Picture in Picture but leave the inline player black.
 // Select the player's own AVSampleBuffer path at controller setup so that
 // foreground playback and Picture in Picture agree on the active renderer.
 // The executable, class names and method encoding were checked at runtime.
@@ -10,6 +10,7 @@ typedef struct objc_selector *SEL;
 typedef struct objc_method *Method;
 typedef void (*IMP)(void);
 extern const char *getprogname(void);
+extern char *getenv(const char *);
 extern int strcmp(const char *, const char *);
 extern Class objc_getClass(const char *);
 extern SEL sel_registerName(const char *);
@@ -86,6 +87,10 @@ static void configure_player(void *ctx) {
   (void)ctx;
   const char *program = getprogname();
   if (!program || strcmp(program, "bili-universal")) return;
+  const char *mode = getenv("IDROID_BILI_VIDEO");
+  if (!mode) return;
+  _Bool software = !strcmp(mode, "sample-software");
+  if (!software && strcmp(mode, "sample")) return;
   Class player = objc_getClass("BFCPlayerControllerV2");
   Class view = objc_getClass("IJKVideoRenderer");
   if (!player || !view || !objc_getClass("IJKSampleBufferWrapView") ||
@@ -100,7 +105,9 @@ static void configure_player(void *ctx) {
   switch_renderer = (Switch)method_setImplementation(change, (IMP)select_renderer);
   method_setImplementation(choice, (IMP)prefer_sample_buffer);
 
-  // Older player versions may have only the renderer policy above.
+  // Keep the player's decoder policy unless the green-frame comparison
+  // was requested explicitly. Older players may lack this getter.
+  if (!software) return;
   Method hw = own_method(objc_getClass("IJKMediaConfigParams"), sel_registerName("enableHwCodec"), "B16@0:8");
   if (hw) method_setImplementation(hw, (IMP)enable_hw_codec);
 }
