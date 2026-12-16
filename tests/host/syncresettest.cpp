@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the inherited tables directly, without production test hooks.
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,6 +28,78 @@ bool idroid::vm::write_code(uint64_t addr, const void* bytes, size_t n) {
   return true;
 }
 void idroid::fatal(const char*, ...) { std::abort(); }
+uint32_t idroid::g_log_mask;
+void idroid::logf(const char*, ...) {}
+
+static void check_main_literals() {
+  const uint32_t page = sysconf(_SC_PAGESIZE), len = 3 * page;
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "literal-pages", 1));
+  if (fd < 0 || ftruncate(fd, len)) std::abort();
+  auto* p = static_cast<uint8_t*>(mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
+  close(fd);
+  if (p == MAP_FAILED) std::abort();
+  const auto addr = reinterpret_cast<uint64_t>(p);
+  constexpr uint64_t base = 0x100000000ull;
+  uint8_t seg[72 + 3 * 80]{};
+  auto put = [](uint8_t* dst, auto value) { memcpy(dst, &value, sizeof value); };
+  memcpy(seg + 8, "__TEXT", 6);
+  put(seg + 24, base);
+  put(seg + 32, uint64_t{len});
+  put(seg + 48, uint64_t{len});
+  put(seg + 64, 3u);
+  auto section = [&](uint32_t i, uint32_t off, uint64_t size, uint32_t flags) {
+    auto* s = seg + 72 + i * 80;
+    memcpy(s + 16, seg + 8, 16);
+    put(s + 32, base + off);
+    put(s + 40, size);
+    put(s + 48, off);
+    put(s + 64, flags);
+  };
+  section(0, page - 4, 4, 0x80000000);
+  section(2, 2 * page, 4, 0x400);
+  auto run = [&](uint32_t bytes) {
+    idroid::loader::rewrite_main_text(addr, len, seg, bytes, 32 + sizeof seg);
+  };
+  auto word = [&](uint32_t off) { return idroid::loader::rd<uint32_t>(p + off); };
+  // A full scan would fault. Rewrites and instruction-cache maintenance must
+  // reach the words on both sides without accessing the file page between.
+  if (mprotect(p + page, page, PROT_NONE)) std::abort();
+  for (unsigned type : {2u, 3u, 4u, 14u}) {
+    section(1, page, page, type);
+    put(p + page - 4, 0xd53bd061u);
+    put(p + 2 * page, 0xd53bd042u);
+    run(sizeof seg);
+    assert(word(page - 4) == 0xaa1203e1u && word(2 * page) == 0xaa1f03e2u);
+  }
+  if (mprotect(p + page, page, PROT_READ | PROT_WRITE)) std::abort();
+  constexpr uint32_t literal = 0xd53bd063u;
+  section(1, page + 1, page - 2, 2);
+  put(p + page + 4, literal);
+  run(sizeof seg);
+  assert(word(page + 4) == literal);
+  auto full = [&](uint32_t bytes) {
+    put(p + page + 4, literal);
+    run(bytes);
+    assert(word(page + 4) == 0xaa1203e3u);
+  };
+  full(sizeof seg - 1);
+  section(1, page, page, 0x402);  // instructions take precedence
+  full(sizeof seg);
+  section(1, page, page + 1, 2);  // overlap the next section
+  full(sizeof seg);
+  section(1, page, page - 4, 2);
+  put(seg + 72 + 80 + 48, page + 4);
+  full(sizeof seg);
+  section(1, page, page, 2);
+  section(0, page - 4, 4, 0);
+  section(2, 2 * page, 4, 0);
+  full(sizeof seg);  // no designated instructions
+  section(0, page - 4, 4, 0x80000000);
+  section(1, page, UINT64_MAX, 2);
+  full(sizeof seg);
+  munmap(p, len);
+  printf("main text skipped %u protected file bytes for 4 literal types, fallback ok\n", page);
+}
 
 static void check_cache_writes() {
   constexpr size_t page = idroid::vm::kPage;
@@ -77,6 +150,7 @@ static void check_reset() {
 int main() {
   using namespace idroid::loader;
   check_cache_writes();
+  check_main_literals();
   auto register_paths = [] {
     for (uint64_t i = 0; i < 16; ++i) register_file(1, i, "/inherited/path");
   };

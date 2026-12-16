@@ -755,6 +755,44 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+// The main image's executable __TEXT also maps strings and numeric literals.
+// Leave complete words of those sections demand-paged. Use the load commands
+// already read for mapping, and keep the full scan for ambiguous layouts.
+static void rewrite_main_text(uint64_t addr, uint64_t len, const uint8_t* seg,
+                              uint32_t cmdsize, uint64_t header_end) {
+  const uint32_t count = rd<uint32_t>(seg + 64);
+  const uint64_t base = rd<uint64_t>(seg + 24);
+  constexpr uint32_t instructions = 0x80000400u;  // PURE or SOME_INSTRUCTIONS
+  bool have_code = false;
+  uint64_t prev = header_end;
+  if (72 + 80ull * count != cmdsize || len > rd<uint64_t>(seg + 32))
+    return rewrite_tpidrro(addr, len);
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto* s = seg + 72 + 80ull * i;
+    const uint64_t off = rd<uint32_t>(s + 48), size = rd<uint64_t>(s + 40);
+    if (off < prev || off > len || size > len - off || memcmp(s + 16, seg + 8, 16) ||
+        rd<uint64_t>(s + 32) < base || rd<uint64_t>(s + 32) - base != off)
+      return rewrite_tpidrro(addr, len);
+    prev = off + size;
+    if (size && (rd<uint32_t>(s + 64) & instructions)) have_code = true;
+  }
+  if (!have_code) return rewrite_tpidrro(addr, len);
+
+  uint64_t cursor = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto* s = seg + 72 + 80ull * i;
+    const uint32_t flags = rd<uint32_t>(s + 64), type = flags & 0xff;
+    // Mach-O S_CSTRING_LITERALS and S_{4,8,16}BYTE_LITERALS.
+    if ((flags & instructions) || (type != 2 && type != 3 && type != 4 && type != 0xe)) continue;
+    const uint64_t off = rd<uint32_t>(s + 48);
+    const uint64_t lo = (off + 3) & ~3ull, hi = (off + rd<uint64_t>(s + 40)) & ~3ull;
+    if (lo >= hi) continue;
+    if (cursor < lo) rewrite_tpidrro(addr + cursor, lo - cursor);
+    cursor = hi;
+  }
+  if (cursor < len) rewrite_tpidrro(addr + cursor, len - cursor);
+}
+
 // Look only in mapped dyld data segments. An absent or inconsistent section
 // leaves the initial record empty and does not change whether the image loads.
 static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped, Image* out) {
@@ -920,7 +958,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            if (filetype == 2 && !fileoff && initprot == 5 && !strcmp(name, "__TEXT"))
+              rewrite_main_text(vmaddr, filesize, c, size, uint64_t{macho::kHeaderSize} + sizeofcmds);
+            else
+              rewrite_tpidrro(vmaddr, filesize);
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
