@@ -488,6 +488,70 @@ func TestLegacyStoreMigrationRetry(t *testing.T) {
 	}
 }
 
+// A non-directory is a deterministic failure even when CI runs as root.
+// Staging must retry independently of launchd's on-demand job migration.
+func TestLegacyStoreIndependentJobRetry(t *testing.T) {
+	root := t.TempDir()
+	writeJobProduct(t, root, "iPhone OS")
+	app := filepath.Join(root, "Applications/Music.app")
+	writeTestApp(t, app, "org.example.music", "1")
+	xpc := filepath.Join(root, "System/Library/xpc")
+	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
+	for _, dir := range []string{xpc, filepath.Dir(cache), filepath.Join(root, "System/Library/AppPlaceholders/Music.app")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := filepath.Join(xpc, "launchd.plist")
+	labels := []string{"com.apple.appstored", "com.apple.homed"}
+	jobs := map[string]any{}
+	for _, label := range labels {
+		jobs[label] = map[string]any{"Label": label, "RunAtLoad": true, "MachServices": map[string]any{label: true}}
+	}
+	if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error { return jobCmd([]string{"-root", root}) }
+	if err := run(); err == nil {
+		t.Fatal("moved Music despite an unreadable cache directory")
+	}
+	if _, err := os.Stat(filepath.Join(app, "Info.plist")); err != nil {
+		t.Fatal("retry source lost", err)
+	}
+	active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+	for _, label := range labels {
+		job, _ := active[label].(map[string]any)
+		if job["Label"] != label || job["RunAtLoad"] != nil || job["MachServices"].(map[string]any)[label] != true {
+			t.Fatalf("staging failure stranded %s", label)
+		}
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(cache, "SystemDataOnly-com.apple.LaunchServices-1-v2.csstore")
+	for _, state := range []string{"stale", "rebuilt"} {
+		if err := os.WriteFile(index, []byte(state), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(app); !os.IsNotExist(err) {
+			t.Fatal("migration did not complete")
+		}
+		b, err := os.ReadFile(index)
+		if state == "stale" && !os.IsNotExist(err) || state == "rebuilt" && (err != nil || string(b) != state) {
+			t.Fatalf("index %s after job: %q, %v", state, b, err)
+		}
+	}
+}
+
 func TestLegacyStoreContainerPaths(t *testing.T) {
 	root := t.TempDir()
 	cache := filepath.Join(root, "private/var/containers/Data/InternalDaemon/F/Library/Caches")
