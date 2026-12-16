@@ -1126,8 +1126,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {
+        // The fork child has reset queue aliases and is still single-threaded:
+        // no competing fd changes to reserve against. Even a vacant slot can
+        // have network bookkeeping, so keep cleanup before close.
+        if (!setexec) {
+          trap::net_fd_closed(fd);
+          close(fd);
+          continue;
+        }
         kevent::FdChange change(-1, fd);
-        if (setexec) kevent::fd_gone(fd);
+        kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         change.retired();
         close(fd);
