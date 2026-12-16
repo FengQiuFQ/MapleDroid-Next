@@ -640,6 +640,19 @@ func TestLegacyStoreDataRetry(t *testing.T) {
 		t.Fatalf("missing Info.plist must still stop data preparation: %v", err)
 	}
 	writeTestApp(t, app, "org.example.music", "1")
+	// A blocked index on Music must not hide a later broken bundle.
+	later := filepath.Join(root, "Applications/Weather.app")
+	for _, path := range []string{later, filepath.Join(root, "System/Library/AppPlaceholders/Weather.app")} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(); err == nil || !errors.Is(err, os.ErrNotExist) || errors.Is(err, errLaunchIndex) {
+		t.Fatalf("blocked index hid a later missing Info.plist: %v", err)
+	}
+	if err := os.Remove(later); err != nil {
+		t.Fatal(err)
+	}
 	if err := run(); err != nil {
 		t.Fatalf("blocked index stopped data preparation: %v", err)
 	}
