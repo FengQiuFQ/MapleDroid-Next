@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from collections import deque
 import os
 import plistlib
 import posixpath
@@ -29,25 +30,49 @@ def is_directory(info):
     return info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16)
 
 
+def resolve(archive, members, root, name):
+    # Expand links before "..", as the staged filesystem does.
+    parts = root.rstrip("/").split("/")
+    base = len(parts)
+    pending = deque(name.split("/"))
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if len(parts) == base:
+                return None
+            parts.pop()
+            continue
+        path = "/".join([*parts, part])
+        info = members.get(path)
+        if info is not None and stat.S_ISLNK(info.external_attr >> 16):
+            links += 1
+            if links > 40 or info.file_size > 4096:
+                return None
+            target = archive.read(info).decode("utf-8", errors="surrogateescape")
+            if not target or posixpath.isabs(target):
+                return None
+            pending.extendleft(reversed(target.split("/")))
+        else:
+            if pending and not (
+                info is not None and is_directory(info)
+                or info is None and any(key.startswith(path + "/") for key in members)
+            ):
+                return None
+            parts.append(part)
+    return "/".join(parts)
+
+
 def member(archive, members, root, name, code):
-    # Resolve an in-bundle link using the same normalized members as extraction.
-    seen = set()
-    path = root + name
-    while path.startswith(root) and path not in seen:
-        seen.add(path)
-        try:
-            info = members[path]
-        except KeyError:
-            fail(f"missing {path}", code)
-        if is_directory(info):
-            fail(f"missing {path}", code)
-        if not stat.S_ISLNK(info.external_attr >> 16):
-            return info
-        if info.file_size > 4096:
-            break
-        target = archive.read(info).decode("utf-8")
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-    fail(f"invalid link for {name}", code)
+    path = resolve(archive, members, root, name)
+    if path is None:
+        fail(f"invalid link for {name}", code)
+    info = members.get(path)
+    if info is None or is_directory(info):
+        fail(f"missing {path}", code)
+    return info
 
 
 def read_at(stream, offset, size, end):
@@ -155,15 +180,15 @@ def extract(archive, members, root, out):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         if stat.S_ISLNK(info.external_attr >> 16):
             if info.file_size <= 4096:
-                links.append((dest, archive.read(info).decode("utf-8", errors="surrogateescape")))
+                links.append((name, dest, archive.read(info).decode("utf-8", errors="surrogateescape")))
             continue
         with archive.open(info) as src, open(dest, "xb") as dst:
             shutil.copyfileobj(src, dst)
         perm = (info.external_attr >> 16) & 0o777
         if perm:
             os.chmod(dest, perm)
-    for dest, target in links:
-        if os.path.isabs(target):
+    for name, dest, target in links:
+        if os.path.isabs(target) or resolve(archive, members, root, name[len(root):]) is None:
             continue
         resolved = os.path.realpath(os.path.join(os.path.dirname(dest), target))
         if resolved == bundle or resolved.startswith(bundle + os.sep):

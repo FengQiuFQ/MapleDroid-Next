@@ -260,6 +260,43 @@ class Staging(Installer):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(self.output.exists())
 
+    def test_executable_link_before_dotdot(self):
+        root = "Payload/Demo.app/"
+        for reverse in (False, True):
+            for cryptid in (0, 1):
+                with self.subTest(reverse=reverse, cryptid=cryptid):
+                    entries = [(self.link(root + "Alias"), b"Dir/Subdir"),
+                               (self.link(root + "Demo"), b"Alias/../Real")]
+                    with zipfile.ZipFile(self.ipa, "w") as archive:
+                        info = dict(CFBundleIdentifier="dev.demo", CFBundleExecutable="Demo")
+                        archive.writestr(root + "Info.plist", plistlib.dumps(info))
+                        archive.writestr(root + "Real", thin(1 - cryptid))
+                        archive.writestr(root + "Dir/Real", thin(cryptid))
+                        archive.writestr(root + "Dir/Subdir/", b"")
+                        for name, contents in reversed(entries) if reverse else entries:
+                            archive.writestr(name, contents)
+                    out = self.root / f"extract-{reverse}-{cryptid}"
+                    out.mkdir()
+                    result = self.preflight("--extract", out)
+                    self.assertEqual(result.returncode, 2 if cryptid else 0, result.stderr)
+                    if cryptid:
+                        self.assertFalse((out / "Payload").exists())
+                    else:
+                        self.assertEqual((out / root / "Demo").read_bytes(), thin())
+
+    def test_indirect_external_link_is_not_staged(self):
+        root = "Payload/Demo.app/"
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                entries = [(self.link(root + "Resources/escape"), b"../Alias/../outside"),
+                           (self.link(root + "Alias"), b".")]
+                self.write_ipa(list(reversed(entries)) if reverse else entries)
+                result = self.run_installer()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with tarfile.open(self.output) as payload:
+                    self.assertNotIn(root + "Resources/escape", payload.getnames())
+                    self.assertTrue(payload.getmember(root + "Alias").issym())
+
     def test_invalid_executable_is_not_extracted(self):
         self.write_ipa(executable=thin(1))
         result = self.preflight("--extract", self.root)
