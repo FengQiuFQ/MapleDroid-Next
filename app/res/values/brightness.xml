@@ -4,4 +4,6 @@
     <string name="panel_brightness_follow">Follow system brightness</string>
     <string name="panel_ambient">Ambient light</string>
     <string name="panel_ambient_detail">Adjust the guest window using the light sensor. The settings above apply when no reading is available.</string>
+    <string name="panel_guest">Use guest brightness</string>
+    <string name="panel_guest_detail">When Ambient light is off, use the iPhone Control Center slider for the foreground window. Paused in picture-in-picture.</string>
 </resources>

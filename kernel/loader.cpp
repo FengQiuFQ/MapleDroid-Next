@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "bili_snapshot.h"
+#include "codesign_parse.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -789,14 +791,18 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool record_identity = false) {
   *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st) != 0) {
+    int e = darwin::err(errno);
+    close(fd);
+    return e;
+  }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t fat[8];
   if (pread(fd, fat, 8, 0) == 8) {
@@ -844,6 +850,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   // The header states the command table's size; it has to be in the slice, and the
   // commands inside it (XNU checks both before it reads any command).
   uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
+  if (record_identity)
+    out->has_entitlements_hash = trap::codesign_parse::entitlements_hash(fd, base, limit, out->entitlements_hash);
   if (!macho::commands_in_file(sizeofcmds, limit)) {
     close(fd);
     return 8;  // ENOEXEC
@@ -989,10 +997,18 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
+  out->host_dev = st.st_dev;
+  out->size = st.st_size;
+  out->ctime_sec = st.st_ctim.tv_sec;
+  out->ctime_nsec = st.st_ctim.tv_nsec;
+  out->slice_offset = base;
+  out->slice_size = limit;
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
+int map_executable(const char* guest_path, Image* out, bool record_identity) {
+  return map_macho(guest_path, 2, out, record_identity);
+}
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
@@ -1057,6 +1073,12 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   for (int i = 0; i < argc; ++i) ptrs[np++] = push_str(argv[i]);
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
+  if (panel::bili_fd >= 0 && nenv >= 2) {
+    // The two panel entries were appended last. Preserve their provenance
+    // through a subsequent exec without filtering caller-owned equal strings.
+    panel::bili_mode_addr = ptrs[np - 2];
+    panel::bili_library_addr = ptrs[np - 1];
+  }
   ptrs[np++] = 0;
   ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
