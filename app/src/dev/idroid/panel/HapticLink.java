@@ -128,9 +128,11 @@ final class HapticLink implements Closeable {
         try {
             while (!closed) {
                 if (detector == null) {
-                    if (sink.ready() && HomeReady.isSince(app, STARTED_MS))
-                        detector = new HapticDetector(RATE, sink);
-                    else if (System.currentTimeMillis() > deadline) return;
+                    // Only a missing Home Screen times out. While the host is still
+                    // probing, keep draining this connection without queuing playback.
+                    if (HomeReady.isSince(app, STARTED_MS)) {
+                        if (sink.ready()) detector = new HapticDetector(RATE, sink);
+                    } else if (System.currentTimeMillis() > deadline) return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
                 if (Os.poll(new StructPollfd[] {poll}, timeout) == 0) {
