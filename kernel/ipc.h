@@ -179,12 +179,13 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 // The optional live cookie is checked only during registration, never retained.
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie,
-                    const std::atomic<uint64_t>* live = nullptr);
+// Returns the port identity (including generation) for later re-enables.
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie,
+                        const std::atomic<uint64_t>* live = nullptr);
 void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name, uint64_t cookie);
 // An existing knote can regain its receive right under the same name.
-bool rearm_ready_hook(uint32_t name, uint64_t cookie, const std::atomic<uint64_t>& live);
+bool rearm_ready_hook(uint32_t name, uint64_t key, uint64_t cookie, const std::atomic<uint64_t>& live);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

@@ -80,7 +80,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   int edge_fd = -1;
-  uint64_t edge_token;
+  uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -530,7 +530,7 @@ int register_edge(int i, int fd) {
   // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
   if (waiting_socket(static_cast<int>(k.kev.ident))) {
     k.edge_fd = fd;
-    k.edge_token = 0;
+    k.watch_key = 0;
     return 0;
   }
   epoll_event ev{};
@@ -538,7 +538,7 @@ int register_edge(int i, int fd) {
   ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
   if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) return d::err(errno);
   k.edge_fd = fd;
-  k.edge_token = ev.data.u64;
+  k.watch_key = ev.data.u64;
   return 0;
 }
 
@@ -554,7 +554,7 @@ void unwatch_edge(Knote& k) {
   epoll_ctl(g_epoll, EPOLL_CTL_DEL, k.edge_fd, nullptr);
   close(k.edge_fd);
   k.edge_fd = -1;
-  k.edge_token = 0;
+  k.watch_key = 0;
 }
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
@@ -580,7 +580,7 @@ void* epoll_main(void*) {
         int j = fd & 0xffff;
         if (j >= g_knote_end) continue;
         Knote& k = g_knotes[j];
-        if (k.edge_token != evs[i].data.u64) continue;
+        if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
         if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
         activate(j);
         continue;
@@ -1043,8 +1043,9 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
         k.busy = true;
         temp_unlock();
         ipc::set_ready_batch_hook(ports_ready);
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
+        uint64_t key = ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
         g_lock.lock();
+        g_knotes[i].watch_key = key;
         g_knotes[i].busy = false;
         if (g_busy_waiters > 0) {
           g_busy_seq.fetch_add(1, std::memory_order_release);
@@ -1176,8 +1177,9 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       uint32_t port = static_cast<uint32_t>(k.kev.ident);
+      uint64_t key = k.watch_key;
       temp_unlock();
-      bool ready = ipc::rearm_ready_hook(port, cookie, g_mach_cookie[i]);
+      bool ready = ipc::rearm_ready_hook(port, key, cookie, g_mach_cookie[i]);
       g_lock.lock();
       if (!g_knotes[i].used || g_knotes[i].dying ||
           g_mach_cookie[i].load(std::memory_order_relaxed) != cookie ||
@@ -2046,7 +2048,7 @@ void fd_replaced(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.edge_fd != fd) continue;
-    k.edge_token = 0;
+    k.watch_key = 0;
     if (int err = register_edge(i, fd))
       ILOG(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
     break;

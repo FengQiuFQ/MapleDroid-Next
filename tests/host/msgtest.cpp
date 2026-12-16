@@ -940,15 +940,19 @@ int main() {
     check(!ipc::port_insert_right(port, port, 20), "keep send name for returning receive right");
     constexpr uint64_t returned = 0x200000001ULL;
     live.store(returned);
-    ipc::set_ready_hook(port, hook, returned, &live);
+    uint64_t key = ipc::set_ready_hook(port, hook, returned, &live);
     uint32_t move[] = {0x80000014, 40, inbox, 0, 0, 44, 1, port, 0, 16u << 16};
     check(!ipc::kernel_send(inbox, 20, reinterpret_cast<uint8_t*>(move), sizeof move) &&
               !ipc::port_is_receive(port), "move watched receive right out of the name");
+    check(key && ipc::set_ready_hook(port, hook, returned, &live) == key,
+          "send-only registration retains original port identity");
     uint32_t transferred[16]{};
     check(!ipc::receive_into(inbox, 2, reinterpret_cast<uint64_t>(transferred),
                              sizeof transferred, &osz) && transferred[7] == port &&
               ipc::port_is_receive(port), "return receive right to retained name");
-    check(!ipc::rearm_ready_hook(port, stale, live) && !ipc::rearm_ready_hook(port, returned, live),
+    check(!ipc::rearm_ready_hook(port, key + (1ull << 32), stale, std::atomic<uint64_t>{stale}) &&
+              !ipc::rearm_ready_hook(port, key, stale, live) &&
+              !ipc::rearm_ready_hook(port, key, returned, live),
           "rearm returned right while empty");
     uint32_t request[] = {20, 24, port, 0, 0, 45};
     check(!ipc::kernel_send(port, 20, reinterpret_cast<uint8_t*>(request), sizeof request),

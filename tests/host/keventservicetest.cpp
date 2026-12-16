@@ -351,8 +351,9 @@ static void post(ReadyHook hook, uint64_t cookie) {
 void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) { post(hook, cookie); }
 void clear_ready_hook(uint32_t) {}
 // Also exercise this test when stacked with Maple #22's registration cookies.
-void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>*) {
+uint64_t set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>*) {
   post(hook, cookie);
+  return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
 bool peek(uint32_t, uint32_t*, uint32_t*) {
@@ -362,7 +363,7 @@ bool peek(uint32_t, uint32_t*, uint32_t*) {
   }
   return message;
 }
-bool rearm_ready_hook(uint32_t name, uint64_t, const std::atomic<uint64_t>&) {
+bool rearm_ready_hook(uint32_t name, uint64_t, uint64_t, const std::atomic<uint64_t>&) {
   return peek(name, nullptr, nullptr);
 }
 uint64_t receive_into(uint32_t name, uint64_t, uint64_t buf, uint32_t cap,

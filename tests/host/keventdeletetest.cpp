@@ -40,11 +40,12 @@ void kevent_request(bool) {}
 }
 namespace ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
-void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie, const std::atomic<uint64_t>*) {
+uint64_t set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie, const std::atomic<uint64_t>*) {
   ready(cookie);
+  return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-bool rearm_ready_hook(uint32_t, uint64_t, const std::atomic<uint64_t>&) { return false; }
+bool rearm_ready_hook(uint32_t, uint64_t, uint64_t, const std::atomic<uint64_t>&) { return false; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
   std::abort();
 }

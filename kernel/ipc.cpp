@@ -3056,10 +3056,11 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 
 void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::memory_order_release); }
 
-bool rearm_ready_hook(uint32_t name, uint64_t cookie, const std::atomic<uint64_t>& live) {
+bool rearm_ready_hook(uint32_t name, uint64_t key, uint64_t cookie, const std::atomic<uint64_t>& live) {
   IpcHold h;
   Entry* e = entry(name);
-  if (!e || (!e->recv && !e->pset) || live.load(std::memory_order_relaxed) != cookie)
+  if (!e || (!e->recv && !e->pset) || port_key(e->port) != key ||
+      live.load(std::memory_order_relaxed) != cookie)
     return false;
   Port& p = g->ports[e->port];
   if (e->pset) {
@@ -3075,25 +3076,32 @@ bool rearm_ready_hook(uint32_t name, uint64_t cookie, const std::atomic<uint64_t
   return p.head != nullptr;
 }
 
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>* live) {
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>* live) {
   bool ready = false;
+  uint64_t key;
   {
     IpcHold h;
     // EV_DELETE can run while the installer has dropped the kevent lock.
-    if (live && live->load(std::memory_order_relaxed) != cookie) return;
+    if (live && live->load(std::memory_order_relaxed) != cookie) return 0;
     Entry* e = entry(name);
-    if (!e || (!e->recv && !e->pset)) return;
+    if (!e || e->port == kDead) return 0;
+    key = port_key(e->port);
     g_hook.store(hook, std::memory_order_release);
-    Port& p = g->ports[e->port];
-    p.hook_task = g_task;
-    p.hook_cookie = cookie;
-    p.hook_posted = false;
-    ready = p.head != nullptr;
-    if (p.kind == Kind::kSet)
-      for (uint32_t i = 0; i < p.nmembers; ++i) ready |= g->ports[p.members[i]].head != nullptr;
+    // A retained send name can regain receive authority. Start its watcher
+    // below, but never replace the current receiver's hook on its behalf.
+    if (e->recv || e->pset) {
+      Port& p = g->ports[e->port];
+      p.hook_task = g_task;
+      p.hook_cookie = cookie;
+      p.hook_posted = false;
+      ready = p.head != nullptr;
+      if (p.kind == Kind::kSet)
+        for (uint32_t i = 0; i < p.nmembers; ++i) ready |= g->ports[p.members[i]].head != nullptr;
+    }
   }
   start_watch();
   if (ready) hook(cookie);
+  return key;
 }
 
 void clear_ready_hook(uint32_t name, uint64_t cookie) {
