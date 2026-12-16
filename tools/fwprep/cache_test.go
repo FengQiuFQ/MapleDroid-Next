@@ -407,6 +407,42 @@ func patchCacheFile(secondSize uint64) []byte {
 	return b
 }
 
+func TestAppLibraryPairUpgrade(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	b := patchCacheFile(0x48)
+	// Retarget the second synthetic mapping. Use a fixture digest only.
+	le.PutUint64(b[0x60:], appLibraryPC-0x40)
+	sum := sha256.Sum256(b[0x2040:0x2048])
+	pair := []uint32{0xBBBBBBBB, 0xCCCCCCCC}
+	activePatches = []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: appLibraryPC, sum: hex.EncodeToString(sum[:]), words: pair},
+	}
+	for _, bad := range []string{"unaligned", "first-only", "second-only"} {
+		data := bytes.Clone(b)
+		switch bad {
+		case "unaligned":
+			data = append(data, make([]byte, 4)...)
+			copy(data[0x2044:], b[0x2040:0x2048])
+			le.PutUint64(data[0x70:], 0x2004)
+		case "first-only":
+			le.PutUint32(data[0x2040:], pair[0])
+		case "second-only":
+			le.PutUint32(data[0x2044:], pair[1])
+		}
+		before := bytes.Clone(data)
+		if _, err := applyCodePatches(data); err == nil || !bytes.Equal(before, data) {
+			t.Errorf("%s: expected rejection without any writes", bad)
+		}
+	}
+	for range 2 {
+		if n, err := applyCodePatches(b); err != nil || n != 2 || !slices.Equal(words(b, 0x2040, 0x2044), pair) {
+			t.Fatalf("pair upgrade: %d patches, %v", n, err)
+		}
+	}
+}
+
 func TestApplyCodePatches(t *testing.T) {
 	old := activePatches
 	activePatches = []codePatch{
@@ -631,7 +667,7 @@ func TestPhoneAndPadDisplayPatches(t *testing.T) {
 		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
 			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
 		}
-		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8} {
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168} {
 			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
 			if found != (uuid == phoneCacheUUID) {
 				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
