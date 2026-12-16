@@ -947,9 +947,9 @@ func jobCmd(args []string) (result error) {
 			cacheErr = refreshSoftPacga(*root, pacgaByCore)
 		}
 	}
-	if cacheErr == nil && !isWatch(*root) {
-		// Wi-Fi registration can retry next boot. A damaged preferences
-		// file must not prevent DNS registration or the CPU overlay refresh.
+	if !isWatch(*root) {
+		// Android can boot after a failed cache refresh. Keep en0 registration
+		// independent and return the cache error below so the next boot retries.
 		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
