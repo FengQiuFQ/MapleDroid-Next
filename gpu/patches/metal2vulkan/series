@@ -53,4 +53,5 @@ runtime-keep-earlier-image-releases-ahead-of-later-w.patch
 Runtime-classify-texture-attachment-aliases-in-one-w.patch
 Link-patch-shared-shader-words-from-resolved-relocat.patch
 Runtime-reject-GPU-calibration-that-predates-command.patch
+Runtime-share-identical-pooled-image-views.patch
 Runtime-checkpoint-a-small-warm-pipeline-burst-at-id.patch
