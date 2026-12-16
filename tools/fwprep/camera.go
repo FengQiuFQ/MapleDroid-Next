@@ -125,6 +125,10 @@ func cameraCmd(args []string) error {
 	if err = defaultCameraEncoding(root); err != nil {
 		return err
 	}
+	// Complete required registration before optional I/O can exhaust the boot timeout.
+	if err := publishCameraServices(filepath.Join(root, registryDir, registryFile)); err != nil {
+		return err
+	}
 	// The D27 guest selects robust panorama without a working robust processor.
 	// Its high-resolution result then lacks CropRect and Camera crashes on stop.
 	// Use the standard assembler for the bridged stream.
@@ -134,7 +138,7 @@ func cameraCmd(args []string) error {
 			fmt.Fprintln(os.Stderr, "camera: skipped panorama preference:", err)
 		}
 	}
-	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
+	return nil
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte, error) {

@@ -112,6 +112,19 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	if err := os.Remove(act); err != nil {
 		t.Fatal(err)
 	}
+	// A required registry failure must stop before seeding the optional default.
+	if err := os.Remove(registry); err != nil {
+		t.Fatal(err)
+	}
+	if err := cameraCmd([]string{root, module, caps}); err == nil {
+		t.Fatal("missing registry accepted")
+	}
+	if _, err := os.Stat(act); !os.IsNotExist(err) {
+		t.Fatalf("panorama preferences touched before publication: %v", err)
+	}
+	if err := os.WriteFile(registry, first, 0644); err != nil {
+		t.Fatal(err)
+	}
 	run("first", rear)
 	if !bytes.Equal(first, read(registry)) {
 		t.Fatal("second boot changed service IDs or duplicated services")
