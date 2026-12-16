@@ -316,6 +316,40 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
 one per line, after the driver's options.
 
+### Experimental ordered IOSurface imports
+
+Normally the host stalls a ShaderRead-only view creation until foreign writers
+retire. With `--ordered-imports` in `files/gpu-host.args`, the matching Metal
+bundle can pin a writer and carry the wait on the consuming command buffer
+through SURFACE_ORDER. This allows CPU preparation while the producer runs.
+The host strips the private suffix before publishing the ordinary device
+record. The command still samples only after the write.
+
+This requires a cached block, both negotiated order features, a single foreign
+writer queue, an exact block serial and sequence, and a readable render target
+of the same shape. CPU generations, multiple planes, shape changes and missing
+proof keep the import wait. CPU reads, swap waits and release fences are
+unchanged. During writer turnover the slot can briefly have a zero sequence.
+The bundle retains the imported dependency across that interval.
+
+After `scripts/gpu-sources.sh reims-vgpu`, run the host regression from the repository root.
+
+```sh
+rv=${IDROID_GPU_SRC:-work/src}/reims-vgpu
+mkdir -p build
+c++ -std=c++17 -Wall -Wextra -Werror -I"$rv/guest/kext/src" \
+    -I"$rv/crates/reims-vgpu-graphics/include" gpu/tests/ordered-imports.cpp -o build/ordered-imports
+build/ordered-imports
+```
+
+Use `-v` for a separate attribution run and count `import ordered at GPU use`
+against first samples. Compare off/on/on/off without verbose logging on a
+fixed-rate panel. Match temperature, wallpaper, resolution and guest rate.
+Separate cold and repeated pulls. Check WebKit tile repaint, shared texture
+views, indirect resource use, CPU readback, disconnect, video and rotation.
+Any stale tile, pixel difference, missing queue wait, cache promotion refusal
+or tail regression blocks rollout. Remove the option and restart to revert.
+
 ## Finding out what happens
 
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's

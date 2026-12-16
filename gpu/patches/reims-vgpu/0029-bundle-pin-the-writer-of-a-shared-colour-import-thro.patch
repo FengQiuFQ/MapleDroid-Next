@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:13:38 +0900
+Subject: [PATCH] bundle: pin the writer of a shared colour import through GPU
+ use
+
+Allow a matching Android host to verify one foreign writer before returning a read-only view. Keep the original queue dependency during the zero-sequence window of writer turnover. Ordinary creates keep their wire length.
+
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxIOSurface.h        |  2 +-
+ guest/bundle/src/RgfxIOSurface.mm       | 42 ++++++++++++--
+ guest/bundle/src/RgfxMetalDevice.mm     |  3 +-
+ guest/bundle/src/RgfxSerializer.cpp     | 14 ++++-
+ guest/bundle/src/RgfxSerializer.hpp     |  4 +-
+ guest/bundle/tests/serializer_tests.cpp | 28 +++++++++
+ guest/kext/src/RgfxImportOrder.hpp      | 77 +++++++++++++++++++++++++
+ 7 files changed, 158 insertions(+), 12 deletions(-)
+ create mode 100644 guest/kext/src/RgfxImportOrder.hpp
+
+diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
+index 293acde53c4db189e1d1ba1ef725c98e426b21a2..18c877d4b9a0bf9002c72f8d69e1f24342a8a334 100644
+--- a/guest/bundle/src/RgfxIOSurface.h
++++ b/guest/bundle/src/RgfxIOSurface.h
+@@ -300,7 +300,7 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
+ 
+ /// Whether the process names its command buffers' order over IOSurfaces: where the device's
+ /// feature word holds RGFX_FEATURE_SURFACE_ORDER, as the device is made.
+-void rgfxIOSurfaceSetOrder(bool on);
++void rgfxIOSurfaceSetOrder(bool on, bool imports = false);
+ 
+ /// Whether the process has the host fill a cached surface's device cache again once the read-write
+ /// lock that moved its generation has been let go (RGFX_SURFACE_USE_REFILL,
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index b860b8137f8995e64bd8dd60c0d067e9a5cc4fa3..8be9e9849bd640a1fd7fe7b74ed7d9c1032b368b 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -352,6 +352,7 @@ uint32_t ycbcrMatrix(IOSurfaceRef s)
+ /// The process names its command buffers' order over IOSurfaces (rgfxIOSurfaceSetOrder): every
+ /// surface a buffer uses is noted, and its commit names the buffers of other queues it runs after.
+ std::atomic<bool> gSurfaceOrder{false};
++std::atomic<bool> gImportOrder{false};
+ /// The process has the host fill a cached surface's device cache again once the read-write lock
+ /// that moved its generation has been let go (rgfxIOSurfaceSetRefill): each commit's use of the
+ /// surface reads the record in its block's header (RgfxSurfaceShadow::refillAt).
+@@ -664,6 +665,8 @@ void countCopy(RgfxSurfaceCopyReason reason, IOSurfaceRef surface)
+ 	SyncedWrite ownWrite;       // and the write lock held then (RgfxSurfaceHeader::writeHeld)
+ 	RgfxSurfaceWriters *writers = nullptr; // past the header: the buffers a present waits for
+ 	uint64_t writersAt = 0;                 // their offset in the block
++	RgfxImportPin importPin;
++	std::atomic<bool> hasImportPin{false};
+ 	std::mutex writersLock;                 // one change of this process's slots at a time
+ 	// By slot: the queue this process named there (0: none), and that queue while it lives.
+ 	uint64_t slotQueue[RGFX_SURFACE_WRITER_SLOTS] = {};
+@@ -1801,9 +1804,17 @@ + (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
+ 		                    (unsigned long)origin.x, (unsigned long)origin.y, (unsigned long)plane));
+ 		return nil;
+ 	}
++	RgfxImportOrder order = {};
++	if (gImportOrder.load(std::memory_order_relaxed) && shadow->shared && shadow->inPlace &&
++	    shadow->cached && shadow->writers && !shadow->madePlaneCount && !plane &&
++	    hostDesc.usage == MTLTextureUsageShaderRead) {
++		std::lock_guard<std::mutex> g(shadow->writersLock);
++		order = shadow->importPin.capture(*shadow->writers, shadow->block.offset, shadow->serial);
++		shadow->hasImportPin.store(shadow->importPin.saved.seqno != 0, std::memory_order_release);
++	}
+ 	RgfxCreated created = serializer->createTextureFromIOSurface(
+ 	    [(RgfxResource *)shadow->buffer rgfxObjId], p.offset + offset, p.pitch, shadow->surfaceId,
+-	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts());
++	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts(), order);
+ 	if (created.resource_id == 0) {
+ 		// No resource id left: no texture, as Metal answers one it cannot make.
+ 		logNoTexture(surface, "resource id", "every texture resource id is taken");
+@@ -2090,8 +2101,9 @@ void rgfxIOSurfaceNoteUse(RgfxEncoder *enc, __unsafe_unretained id resource)
+ 	}
+ }
+ 
+-void rgfxIOSurfaceSetOrder(bool on)
++void rgfxIOSurfaceSetOrder(bool on, bool imports)
+ {
++	gImportOrder.store(on && imports, std::memory_order_relaxed);
+ 	gSurfaceOrder.store(on, std::memory_order_relaxed);
+ }
+ 
+@@ -2192,13 +2204,32 @@ static void nameSlots(const RgfxSurfaceWriters *rec, uint64_t own,
+ 	// was posted before its slot named it, so before this post.
+ 	std::vector<RgfxSurfaceShadow *> seen;
+ 	std::vector<RgfxSurfaceOrderWait> waits;
++	auto nameWriters = [&](RgfxSurfaceShadow *s) {
++		if (!s->writers)
++			return;
++		nameSlots(s->writers, queueObjId, waits);
++		if (!s->hasImportPin.load(std::memory_order_acquire))
++			return;
++		std::lock_guard<std::mutex> g(s->writersLock);
++		const auto dep = s->importPin.dependency(*s->writers);
++		if (!dep.seqno)
++			s->hasImportPin.store(false, std::memory_order_release);
++		if (!dep.seqno || dep.queue_obj_id == queueObjId)
++			return;
++		for (auto &wait : waits) {
++			if (wait.queue_obj_id == dep.queue_obj_id) {
++				wait.seqno = std::max(wait.seqno, dep.seqno);
++				return;
++			}
++		}
++		waits.push_back({dep.queue_obj_id, dep.seqno});
++	};
+ 	for (const auto &w : writes) {
+ 		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
+ 		if (std::find(seen.begin(), seen.end(), s) != seen.end())
+ 			continue;
+ 		seen.push_back(s);
+-		if (s->writers != nullptr)
+-			nameSlots(s->writers, queueObjId, waits);
++		nameWriters(s);
+ 		nameSlots(s->readers, queueObjId, waits);
+ 	}
+ 	for (const auto &u : uses) {
+@@ -2206,8 +2237,7 @@ static void nameSlots(const RgfxSurfaceWriters *rec, uint64_t own,
+ 		if (std::find(seen.begin(), seen.end(), s) != seen.end())
+ 			continue;
+ 		seen.push_back(s);
+-		if (s->writers != nullptr)
+-			nameSlots(s->writers, queueObjId, waits);
++		nameWriters(s);
+ 		reads.push_back(u);
+ 	}
+ 	enc->prependSurfaceOrder(waits.data(), waits.size());
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 3f3d7653280f9ef247c84ba28af67eb29572b4dd..9a4c78ce46d87b2d2ad8f0b1451014c315efbac6 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -1200,7 +1200,8 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port
+ #endif
+ 	// Where the host orders command buffers of different queues over the surfaces they share,
+ 	// this process names each one's order (rgfxIOSurfaceNameOrder).
+-	rgfxIOSurfaceSetOrder((_caps.features() & RGFX_FEATURE_SURFACE_ORDER) != 0);
++	rgfxIOSurfaceSetOrder((_caps.features() & RGFX_FEATURE_SURFACE_ORDER) != 0,
++	                      (_caps.kextFeatures() & kRgfxImportOrder) != 0);
+ 	// Where the host commits in the order the process's queues put their buffers on their rings,
+ 	// each queue takes part in it (newCommandQueue; RgfxCommitOrder.hpp).
+ 	if ((_caps.features() & RGFX_FEATURE_COMMIT_ORDER) != 0)
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index 9113979e4c4f96eec697cf3b67acbbc233c0ef6d..c2a07face507e7b2362c5c43b36ac91401c1c723 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -1048,7 +1048,8 @@ RgfxCreated RgfxSerializer::createTextureFromIOSurface(RgfxObjId buffer, uint64_
+                                                        uint32_t iosurface_id, uint32_t plane,
+                                                        const RgfxTextureDescriptor &desc,
+                                                        uint64_t writers_offset,
+-                                                       const RgfxSurfaceFacts &facts)
++                                                       const RgfxSurfaceFacts &facts,
++                                                       RgfxImportOrder order)
+ {
+ 	RgfxCreated out = {};
+ 	out.resource_id = m_ids.allocResourceId();
+@@ -1056,7 +1057,13 @@ RgfxCreated RgfxSerializer::createTextureFromIOSurface(RgfxObjId buffer, uint64_
+ 		return out;
+ 	out.obj_id = m_ids.allocObjId();
+ 
+-	RgfxSurfaceTextureMessage msg = {};
++	struct Ordered {
++		RgfxSurfaceTextureMessage base;
++		RgfxImportOrder order;
++	} request = {};
++	static_assert(offsetof(Ordered, order) == kRgfxImportBytes);
++	auto &msg = request.base;
++	request.order = order;
+ 	msg.texture.obj_id = out.obj_id;
+ 	msg.texture.resource_id = out.resource_id;
+ 	msg.texture.buffer_obj_id = buffer;
+@@ -1068,7 +1075,8 @@ RgfxCreated RgfxSerializer::createTextureFromIOSurface(RgfxObjId buffer, uint64_
+ 	msg.texture.writers_offset = writers_offset;
+ 	msg.facts = facts;
+ 	out.posted =
+-	    m_control.tryPost(RGFX_CMD_TEXTURE_FROM_IOSURFACE, &msg, sizeof(msg), &out.seqno);
++	    m_control.tryPost(RGFX_CMD_TEXTURE_FROM_IOSURFACE, &request,
++	                      order.magic ? sizeof(request) : sizeof(msg), &out.seqno);
+ 	return out;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 3d0c9a2115e23fee21bc92a5827ed5be97d9a389..2f5bc590c477c20e5b73714f750f7cab22875912 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -37,6 +37,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "../../kext/src/RgfxImportOrder.hpp"
+ #include "RgfxKnownPipelines.hpp"
+ #include "RgfxObjectModel.hpp"
+ #include "RgfxRingWriter.hpp"
+@@ -697,7 +698,8 @@ public:
+ 	                                       uint64_t bytes_per_row, uint32_t iosurface_id,
+ 	                                       uint32_t plane, const RgfxTextureDescriptor &desc,
+ 	                                       uint64_t writers_offset,
+-	                                       const RgfxSurfaceFacts &facts);
++	                                       const RgfxSurfaceFacts &facts,
++	                                       RgfxImportOrder order = {});
+ 
+ 	// --- state objects --------------------------------------------------------
+ 
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index afaed0020f42e62e64d06fce47456011f75b6a9c..3d2db7a8cdd843e27e0d96d637312f2125941b9e 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -3748,6 +3748,34 @@ void test_held_creates()
+ 	CHECK(log.ring() == std::vector<RgfxObjId>({before.obj_id, surface.obj_id}));
+ 	CHECK(log.calls[1].types == std::vector<uint32_t>({RGFX_CMD_TEXTURE_FROM_IOSURFACE}));
+ 
++	// Only negotiated imports carry the private suffix, including when
++	// ordinary creates are batched. The legacy size stays unchanged.
++	struct Record {
++		uint32_t size;
++		RgfxImportOrder import;
++	} record = {};
++	auto inspect = [](void *context, const void *message, uint32_t size, uint64_t *seq,
++	                  uint32_t *) {
++		auto &r = *static_cast<Record *>(context);
++		r.size = size;
++		RgfxMsgHeader h;
++		std::memcpy(&h, message, sizeof(h));
++		CHECK(h.type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && h.size == size);
++		if (size == kRgfxImportBytes + sizeof(r.import))
++			std::memcpy(&r.import, static_cast<const uint8_t *>(message) + kRgfxImportBytes,
++			            sizeof(r.import));
++		*seq = 1;
++		return true;
++	};
++	RgfxRingWriter reader(inspect, &record, 4096);
++	RgfxSerializer sharing(reader, ids);
++	CHECK(sharing.createTextureFromIOSurface(1, 0, 16, 1, 0, desc, 32, {}).posted);
++	CHECK(record.size == kRgfxImportBytes);
++	RgfxImportOrder pinned{kRgfxImportMagic, 4096, 17, {33, 91}};
++	CHECK(sharing.createTextureFromIOSurface(1, 0, 16, 1, 0, desc, 32, {}, pinned).posted);
++	CHECK(record.size == kRgfxImportBytes + sizeof(pinned));
++	CHECK(std::memcmp(&record.import, &pinned, sizeof(pinned)) == 0);
++
+ 	// A writer that does not batch posts each at once.
+ 	KextLog plain;
+ 	RgfxRingWriter direct(&kextSubmit, &plain, 4096);
+diff --git a/guest/kext/src/RgfxImportOrder.hpp b/guest/kext/src/RgfxImportOrder.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d206b9593e90ab81e9c86678649cd9e16b6d839
+--- /dev/null
++++ b/guest/kext/src/RgfxImportOrder.hpp
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#pragma once
++#include "reims_graphics_wire.h"
++#include <cstdint>
++
++// Private to the Android host and the bundle. Never sent to the graphics device.
++constexpr uint64_t kRgfxImportOrder = 1ull << 48;
++struct RgfxImportOrder {
++	uint64_t magic;
++	uint64_t block;
++	uint64_t serial;
++	RgfxSurfaceWriter writer;
++};
++constexpr uint64_t kRgfxImportMagic = 0x49444f5244455201ull;
++constexpr uint32_t kRgfxImportBytes = RGFX_SURFACE_FACTS_OFFSET + sizeof(RgfxSurfaceFacts);
++
++// One pin per shared view, under its writersLock. The host accepts only a
++// snapshot covering ALL foreign writes. A new import cannot replace a live
++// pin with an unrelated writer. No lock crosses the call to the host.
++struct RgfxImportPin {
++	RgfxSurfaceWriter saved = {};
++	uint32_t index = 0;
++
++	static uint64_t read(const uint64_t &v)
++	{
++		return __atomic_load_n(&v, __ATOMIC_ACQUIRE);
++	}
++
++	RgfxImportOrder capture(const RgfxSurfaceWriters &slots, uint64_t block, uint64_t serial)
++	{
++		if (saved.seqno && read(slots.writers[index].queue_obj_id) == 0)
++			saved = {};
++		RgfxSurfaceWriter found = {};
++		uint32_t at = 0;
++		for (uint32_t i = 0; i < RGFX_SURFACE_WRITER_SLOTS; ++i) {
++			const auto &slot = slots.writers[i];
++			const uint64_t q = read(slot.queue_obj_id);
++			if (!q)
++				continue;
++			const uint64_t seq = read(slot.seqno);
++			if (found.seqno || !seq || read(slot.queue_obj_id) != q)
++				return {};
++			found = {q, seq};
++			at = i;
++		}
++		if (!found.seqno || (saved.seqno && (index != at ||
++		    saved.queue_obj_id != found.queue_obj_id || saved.seqno > found.seqno)))
++			return {};
++		saved = found;
++		index = at;
++		return {kRgfxImportMagic, block, serial, saved};
++	}
++
++	// give() can briefly show a zero seqno or two different IDs. In those
++	// windows the ordinary slot scan may miss the dependency. A queue ID of
++	// zero, however, is published only by emptySlot after completion or
++	// teardown. A stable successor either follows this writer (takeOver)
++	// or occupies a retired slot. Never substitute for the normal scan.
++	RgfxSurfaceWriter dependency(const RgfxSurfaceWriters &slots)
++	{
++		if (!saved.seqno)
++			return {};
++		const auto &slot = slots.writers[index];
++		const auto q = read(slot.queue_obj_id);
++		if (!q) {
++			saved = {};
++			return {};
++		}
++		const auto seq = read(slot.seqno);
++		if (!seq || read(slot.queue_obj_id) != q)
++			return saved;
++		// Carry a stable successor through its own handoff. An older
++		// queue ID must not be reintroduced at the next transition.
++		saved = {q, seq};
++		return saved;
++	}
++};
