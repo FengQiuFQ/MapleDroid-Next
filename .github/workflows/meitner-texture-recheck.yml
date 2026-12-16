@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner texture allocation recheck
+on:
+  push:
+    branches: ['qa/meitner-texture-recheck-7486187d']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 7486187dfa2a2261da9c9db6cf3bece6687c2928
+          persist-credentials: false
+      - name: Replay and verify the exact runtime tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 7486187dfa2a2261da9c9db6cf3bece6687c2928
+          IDROID_GPU_PATCH_REPOS=metal2vulkan scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse 'HEAD^{tree}')" = b42d84b26f36564f1aabdb630dc02179eebe5f55
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = fef1bcf4a3d324c05054fe3a0bb14d027e694cac
+          rustup toolchain install
+      - name: Compare miss decisions and test pool boundaries
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          file=crates/metal2vulkan-runtime/src/memory.rs
+          test_runtime() { cargo test -p metal2vulkan-runtime --lib -- --exact "$@"; }
+          # Hold numbering and fixtures constant, turn off only the second fit.
+          sed -i '/^            if texture$/s/if texture/if false \&\& texture/' "$file"
+          git diff --stat
+          if test_runtime memory::texture_take_rechecks_before_a_foreground_make > "$RUNNER_TEMP/red.txt" 2>&1; then exit 1; fi
+          tail -n 20 "$RUNNER_TEMP/red.txt"
+          grep -F 'unnecessary make for 16777216' "$RUNNER_TEMP/red.txt"
+          sed -i '/^fn texture_take_rechecks_before_a_foreground_make()/,/^}/s/\[ALLOCATION_LEN, 24_248_320\]/[24_248_320, ALLOCATION_LEN]/' "$file"
+          if test_runtime memory::texture_take_rechecks_before_a_foreground_make > "$RUNNER_TEMP/long.txt" 2>&1; then exit 1; fi
+          grep -F 'unnecessary make for 24248320' "$RUNNER_TEMP/long.txt"
+          git restore -- "$file"
+          git diff --exit-code HEAD
+          test_runtime \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '12 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact memory::texture_take_rechecks_before_a_foreground_make memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks > "$RUNNER_TEMP/race.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 texture return and reserve tests passed'
+          git diff --exit-code HEAD
