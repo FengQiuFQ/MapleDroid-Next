@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Numeric diagnostics regression
+        shell: bash
         run: |
           mkdir -p build/gpu-host-qa
           for test in framehinttest surfaceflowtest queueownerstest surfacewritestest queuewaiterstest; do
@@ -37,6 +38,7 @@ jobs:
           done
           python3 -m unittest discover -s gpu/perf 2>&1 | tee build/gpu-host-qa/perf.log
       - name: Surface ownership negative controls
+        shell: bash
         run: |
           ulimit -c 0
           python3 -B tests/host/test_surface_ownership.py | tee build/gpu-host-qa/ownership-negative.log
