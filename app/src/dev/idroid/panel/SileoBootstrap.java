@@ -58,6 +58,41 @@ final class SileoBootstrap {
                 || new File(jb, ".installed_dopamine").isFile();
     }
 
+    // Only roots with a bootstrap or its cached jobs need the strict preflight.
+    // Ordinary roots retain their existing job-migration failure behavior.
+    static void disablePackageJobs(File fwprep, File root) throws IOException {
+        File jb = new File(root, "private/var/jb");
+        boolean needed = Files.exists(jb.toPath(), LinkOption.NOFOLLOW_LINKS);
+        File cache = new File(root, "System/Library/xpc/launchd.plist");
+        if (!needed && cache.isFile()) {
+            String raw = new String(readAll(cache), StandardCharsets.ISO_8859_1);
+            String key = "/System/Library/LaunchDaemons/dev.idroid.package.";
+            String wide = new String(key.getBytes(StandardCharsets.UTF_16BE), StandardCharsets.ISO_8859_1);
+            needed = raw.contains(key) || raw.contains(wide);
+        }
+        if (!needed) return;
+        Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "disable", root.getPath())
+                .redirectErrorStream(true)
+                .redirectOutput(new File(root.getParentFile(), "fwprep-rootless-off.log")).start();
+        boolean interrupted = false;
+        try {
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
+                throw new IOException("rootless package cleanup timed out");
+            }
+            if (p.exitValue() != 0) throw new IOException("rootless package jobs remain; see fwprep-rootless-off.log");
+        } catch (InterruptedException e) {
+            interrupted = true;
+            p.destroyForcibly();
+            try { p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException again) { interrupted = true; }
+            throw new IOException("rootless package cleanup interrupted", e);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
     static void installOrRefresh(Archive archive, File root, boolean enabled) throws IOException {
         installOrRefresh(archive, root, enabled, SileoBootstrap::setPosixMode);
     }

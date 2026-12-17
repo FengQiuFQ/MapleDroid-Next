@@ -148,6 +148,13 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileo = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        if (!sileo) {
+            try {
+                SileoBootstrap.disablePackageJobs(new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"), root);
+            } catch (IOException e) {
+                return launchFailed(c, boot, "cannot disable rootless package jobs", e);
+            }
+        }
         GuestFiles.install(c, root, camera, sileo);
         sileo = sileo && SileoBootstrap.isInstalled(root);
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);

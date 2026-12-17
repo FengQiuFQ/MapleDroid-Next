@@ -70,9 +70,11 @@ jobs:
           set -euo pipefail
           cp kernel/proc.cpp "$RUNNER_TEMP/proc-candidate.cpp"
           cp kernel/proc.h "$RUNNER_TEMP/proc-candidate.h"
+          cp kernel/codesign.cpp "$RUNNER_TEMP/codesign-candidate.cpp"
           git fetch --no-tags --depth=1 origin cde0d496bf98b8577b7ac35f0df5d7f062410827
           git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/proc.cpp > kernel/proc.cpp
           git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/proc.h > kernel/proc.h
+          git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/codesign.cpp > kernel/codesign.cpp
           c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
             -fdata-sections -pthread -Wl,--gc-sections \
             tests/host/execinjecttest.cpp kernel/fairplay.cpp kernel/path.cpp \
@@ -80,6 +82,7 @@ jobs:
             -o "$RUNNER_TEMP/execinject-delayed"
           cp "$RUNNER_TEMP/proc-candidate.cpp" kernel/proc.cpp
           cp "$RUNNER_TEMP/proc-candidate.h" kernel/proc.h
+          cp "$RUNNER_TEMP/codesign-candidate.cpp" kernel/codesign.cpp
           if timeout 30 "$RUNNER_TEMP/execinject-delayed" > "$RUNNER_TEMP/exec-inject-delayed.log" 2>&1; then
             cat "$RUNNER_TEMP/exec-inject-delayed.log"
             echo 'Delayed publication unexpectedly preserved the replacement image'

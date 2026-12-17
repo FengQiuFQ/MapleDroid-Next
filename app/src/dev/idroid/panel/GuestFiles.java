@@ -28,6 +28,10 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
+    static void install(Context c, File root, boolean enableCamera) {
+        install(c, root, enableCamera, false);
+    }
+
     static void install(Context c, File root, boolean enableCamera, boolean enableSileo) {
         Device device = Device.current(c);
         if (device == Device.MAC) {

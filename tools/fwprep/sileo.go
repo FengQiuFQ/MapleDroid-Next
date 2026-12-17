@@ -57,6 +57,10 @@ var sileoInputs = []sileoInput{
 
 func sileoCmd(args []string) error {
 	switch {
+	case len(args) == 2 && args[0] == "disable":
+		// Unlike general migration errors, failure here must keep a boot that
+		// explicitly disabled packages from starting their old launchd jobs.
+		return errors.Join(syncPackageJobs(args[1], false), syncTweakDaemons(args[1], false))
 	case len(args) == 1 && args[0] == "list":
 		for _, in := range sileoInputs {
 			fmt.Printf("%s\t%d\t%s\t%s\n", in.name, in.size, in.sha256, in.url)
