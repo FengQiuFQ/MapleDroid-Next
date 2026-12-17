@@ -34,8 +34,14 @@ ThreadHost* current_thread() { return nullptr; }
 
 static std::atomic<int> created_helpers{0}, failed_helpers{0};
 static std::atomic<bool> fail_helpers{false};
+using HostStart = void* (*)(void*);
+static std::atomic<HostStart> failed_start{nullptr};
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
-  if (fail_helpers.load()) { ++failed_helpers; return EAGAIN; }
+  if (fail_helpers.load()) {
+    HostStart expected = nullptr;
+    failed_start.compare_exchange_strong(expected, main);
+    if (failed_start.load() == main) { ++failed_helpers; return EAGAIN; }
+  }
   int error = pthread_create(t, attr, main, arg);
   if (!error) ++created_helpers;
   return error;
@@ -254,7 +260,11 @@ void lazy_watcher(bool init, bool signal = false) {
       created_helpers.store(0);
       kevent::reset_after_fork();
       auto q = kevent::kqueue_create();
-      _exit(!q.err && created_helpers.load() == 2 ? 0 : 9);
+      if (q.err || created_helpers.load() != 2) _exit(9);
+      proc::g_child_scans.store(0);
+      kevent::watch_processes();
+      for (int i = 0; i < 2000 && (proc::g_child_scans.load() == 0 || created_helpers.load() < 3); ++i) sleep_ms(1);
+      _exit(created_helpers.load() == 3 && proc::g_child_scans.load() > 0 ? 0 : 11);
     }
     if (waitpid(active_child, &status, 0) != active_child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(10);
     // Same-process reset retains the already-live timer and process watcher.
@@ -290,7 +300,7 @@ void early_watcher_demand(bool republish) {
       if (created_helpers.load() != 1 || proc::g_child_scans.load() == 0) _exit(3);
     }
     auto q = kevent::kqueue_create();
-    for (int i = 0; i < 2000 && proc::g_child_scans.load() == 0; ++i) sleep_ms(1);
+    for (int i = 0; i < 2000 && (proc::g_child_scans.load() == 0 || created_helpers.load() < 3); ++i) sleep_ms(1);
     _exit(!q.err && created_helpers.load() == 3 && proc::g_child_scans.load() > 0 ? 0 : 2);
   }
   int status = 0;
@@ -299,7 +309,58 @@ void early_watcher_demand(bool republish) {
                         "failed early demand recovers when the timer first starts");
 }
 
+// kevent_id applies subscriptions before start_threads. A failed process
+// watcher must create one retry timer and coalesce the remaining registrations.
+void early_subscription_batch() {
+  using namespace idroid;
+  pid_t child = fork();
+  if (!child) {
+    alarm(8);
+    kevent::reset_after_fork();
+    fail_helpers.store(true);
+    proc::count_failure_batch = true;
+    KeventQos watches[20]{};
+    for (unsigned i = 0; i < 18; ++i)
+      watches[i] = {101 + i, -5, 1, 0x400, 0, 0x20000000, 0, 0, {}};
+    watches[18] = {12, -6, 1, 0x400, 0, 0, 0, 0, {}};
+    watches[19] = {13, -6, 1, 0x400, 0, 0, 0, 0, {}};
+    trap::Ctx ctx{};
+    constexpr uint64_t id = 0x7700;
+    uint64_t args[8] = {id, reinterpret_cast<uint64_t>(watches), 20, 0, 0, 0, 0, 0};
+    auto registered = kevent::kevent(ctx, 375, args);
+    proc::count_failure_batch = false;
+    if (registered.err || proc::proc_batch_attempts != 1 || proc::signal_batch_attempts != 1) {
+      fprintf(stderr, "pre-timer subscription attempts: PROC=%d SIGNAL=%d, expected 1/1\n",
+              proc::proc_batch_attempts, proc::signal_batch_attempts);
+      _exit(1);
+    }
+    proc::g_execs.fetch_add(1);
+    fail_helpers.store(false);
+    for (int i = 0; i < 2000 && (proc::g_child_scans.load() == 0 || created_helpers.load() < 2); ++i) sleep_ms(1);
+    if (created_helpers.load() != 2 || proc::g_child_scans.load() == 0) _exit(2);
+    struct { uint64_t id; KeventQos events[16]; } batch{};
+    uint64_t left = 0;
+    uint32_t seen = 0;
+    for (int round = 0; round < 2; ++round) {
+      int n = kevent::workloop_collect(id, 0, 0, reinterpret_cast<uint64_t>(batch.events),
+                                      0, 0, &left, round != 0, 0x203);
+      if (n != (round ? 2 : 16)) _exit(3);
+      for (int i = 0; i < n; ++i) {
+        const auto& e = batch.events[i];
+        if (e.ident < 101 || e.ident > 118 || !(e.fflags & 0x20000000)) _exit(4);
+        seen |= 1u << (e.ident - 101);
+      }
+    }
+    _exit(seen == (1u << 18) - 1 ? 0 : 5);
+  }
+  int status = 0;
+  const bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+  if (!ok) fprintf(stderr, "early subscription child_status=%#x\n", status);
+  check(ok, "pre-timer workloop subscriptions coalesce failure and retain the same events");
+}
+
 int main(int argc, char** argv) {
+  early_subscription_batch();
   early_watcher_demand(false);
   early_watcher_demand(true);
   if (argc == 2 && !strcmp(argv[1], "--retry-only")) {

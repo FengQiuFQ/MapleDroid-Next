@@ -935,13 +935,33 @@ bool start_proc_watcher() {
   return false;
 }
 
+// May also start the retry service before the first kqueue. Publication reads
+// liveness without g_lock, so claim startup atomically and undo a failed claim.
+void start_timer_helper() {
+  bool expected = false;
+  if (!g_timer_live.compare_exchange_strong(expected, true)) return;
+  if (create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr)) g_timer_live.store(false);
+}
+
+// Called from subscription changes under g_lock, or child publication without it.
+void request_proc_watcher(bool publication) {
+  if (proc::self_pid() <= 1 || !proc::events_word()) return;
+  const bool requested = g_proc_requested.exchange(true);
+  if (requested && (!publication || g_proc_started.load() || g_timer_live.load())) return;
+  if (!start_proc_watcher()) {
+    // A workloop registration may precede start_threads. Ensure its retained
+    // subscriptions have a timer-backed retry, rather than retrying per knote.
+    if (!publication) start_timer_helper();
+    kick_timers();
+  }
+}
+
 void start_threads() {
-  if (g_threads_started) return;
+  if (g_threads_started) { start_timer_helper(); return; }
   g_threads_started = true;
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  if (!g_timer_live)
-    g_timer_live = create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr) == 0;
+  start_timer_helper();
   // PID 1 monitors pressure; a leaf starts no parked process watcher.
   if (proc::events_word() && proc::self_pid() <= 1 && !g_proc_requested.exchange(true))
     if (!start_proc_watcher()) kick_timers();
@@ -1177,7 +1197,7 @@ int apply(int kq, const Kev& c) {
         // count and the watch are taken under one lock, so a child's exit cannot slip between
         // the two steps with its SIGCHLD dropped.
         k.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
-        watch_processes();  // this process's watcher consumes the counts under g_lock
+        request_proc_watcher(false);  // this process's watcher consumes the counts under g_lock
         break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
@@ -1193,7 +1213,7 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         k.p_status = status;
-        watch_processes();
+        request_proc_watcher(false);
         if (exited) {
           k.p_pending = NOTE_EXIT;
           activate(i);
@@ -2242,16 +2262,7 @@ void reset_after_fork() {
 
 void wake_timers() { kick_timers(); }
 
-void watch_processes() {
-  if (proc::self_pid() <= 1 || !proc::events_word()) return;
-  // Only first demand attempts synchronously. Once creation fails, later
-  // registrations share the timer-backed retry instead of bypassing its delay.
-  const bool requested = g_proc_requested.exchange(true);
-  // Before any timer exists there is no retry service: a later child
-  // publication must still be able to recover a failed initial start.
-  if (requested && (g_proc_started.load() || g_timer_live.load())) return;
-  if (!start_proc_watcher()) kick_timers();
-}
+void watch_processes() { request_proc_watcher(true); }
 
 bool watch_network(int fd) {
   KevHold h;
