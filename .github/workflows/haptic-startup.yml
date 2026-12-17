@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Haptic startup
+on:
+  pull_request:
+    paths:
+      - 'app/src/dev/idroid/panel/HapticLink.java'
+      - 'tests/android/test_haptic_startup.py'
+      - '.github/workflows/haptic-startup.yml'
+  push:
+    branches: ['integration/next-haptic-startup']
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Discovery and shutdown regression
+        run: |
+          git show 3ca14c4e2d66037fe53dc56e81a7c453ab68ca85:app/src/dev/idroid/panel/HapticLink.java > "$RUNNER_TEMP/HapticLink-before.java"
+          if python3 tests/android/test_haptic_startup.py "$RUNNER_TEMP/HapticLink-before.java" > "$RUNNER_TEMP/haptic-before.log" 2>&1; then
+            echo "Previous head unexpectedly passed the discovery boundary test"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/haptic-before.log"
+          grep -q 'AssertionError' "$RUNNER_TEMP/haptic-before.log"
+          python3 tests/android/test_haptic_startup.py
