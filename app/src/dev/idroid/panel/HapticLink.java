@@ -35,8 +35,9 @@ final class HapticLink implements Closeable {
     private static final int STARTED_MS = 3000;  // of the Home Screen: iOS has started
 
     private final Context app;
+    private final File path;
     private final LocalSocket bound;
-    private final LocalServerSocket listener;
+    private LocalServerSocket listener;  // installed by serve under this monitor
     private final DelayedSink sink;
     private volatile boolean closed;
     private LocalSocket current;  // guarded by this
@@ -55,16 +56,8 @@ final class HapticLink implements Closeable {
 
     private HapticLink(Context c, File home, IntSupplier audioLatencyMs) throws IOException {
         app = c.getApplicationContext();
-        File path = new File(home, "haptic.sock");  // beside the root: where ikernel looks
-        path.delete();  // only here: as this link closes, the next one's may be there
+        path = new File(home, "haptic.sock");  // beside the root: where ikernel looks
         bound = new LocalSocket(LocalSocket.SOCKET_SEQPACKET);
-        try {
-            bound.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-            listener = new LocalServerSocket(bound.getFileDescriptor());
-        } catch (IOException e) {
-            bound.close();
-            throw e;
-        }
         sink = new DelayedSink(() -> Haptics.of(app), audioLatencyMs);
         Thread t = new Thread(this::serve, "haptic-link");
         t.setPriority(Thread.MAX_PRIORITY);
@@ -75,7 +68,7 @@ final class HapticLink implements Closeable {
     public void close() {
         synchronized (this) {
             closed = true;
-            shutdown(bound.getFileDescriptor());  // ends accept()
+            if (listener != null) shutdown(bound.getFileDescriptor());  // ends accept()
             if (current != null) shutdown(current.getFileDescriptor());
         }
         sink.close();
@@ -87,10 +80,16 @@ final class HapticLink implements Closeable {
 
     private void serve() {
         try {
+            // Without a listener, the guest's nonblocking open fails for that
+            // effect. No connection or waveform can queue across discovery.
+            if (!sink.awaitReady()) return;
+            synchronized (this) {
+                if (closed) return;
+                path.delete();
+                bound.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+                listener = new LocalServerSocket(bound.getFileDescriptor());
+            }
             while (!closed) {
-                // An already idle listener and a ready backend establish a clean
-                // boundary. Otherwise play must drain records queued during probe.
-                boolean ready = sink.ready() && idle(listener.getFileDescriptor());
                 LocalSocket accepted = listener.accept();
                 try (LocalSocket peer = accepted) {
                     synchronized (this) {
@@ -102,7 +101,7 @@ final class HapticLink implements Closeable {
                     // play() drains and discards records until the Home Screen guard opens, then
                     // starts detection fresh on that same connection.
                     if (peer.getPeerCredentials().getUid() == android.os.Process.myUid())
-                        play(peer.getFileDescriptor(), ready);
+                        play(peer.getFileDescriptor());
                 } catch (ErrnoException | IOException e) {  // this connection's: the next may do
                     Log.w(TAG, "haptic link", e);
                 } finally {
@@ -112,19 +111,8 @@ final class HapticLink implements Closeable {
         } catch (IOException e) {
             if (!closed) Log.w(TAG, "haptic link closed", e);
         } finally {
-            try { listener.close(); } catch (IOException ignored) { }
+            if (listener != null) try { listener.close(); } catch (IOException ignored) { }
             try { bound.close(); } catch (IOException ignored) { }
-        }
-    }
-
-    private static boolean idle(FileDescriptor fd) {
-        StructPollfd poll = new StructPollfd();
-        poll.fd = fd;
-        poll.events = (short) OsConstants.POLLIN;
-        try {
-            return Os.poll(new StructPollfd[] {poll}, 0) == 0;
-        } catch (ErrnoException e) {
-            return false;
         }
     }
 
@@ -132,7 +120,7 @@ final class HapticLink implements Closeable {
      *  guard opens are read and discarded as they come (never queued for playback), and
      *  detection starts fresh from the first record after the guard; a 30 s deadline stops
      *  a boot that never reaches the guard from pinning this thread on the connection. */
-    private void play(FileDescriptor fd, boolean ready) throws ErrnoException {
+    private void play(FileDescriptor fd) throws ErrnoException {
         HapticDetector detector = null;
         long deadline = System.currentTimeMillis() + 30_000;
         byte[] record = new byte[1 << 14];  // an IO cycle is 256 samples, 4096 at most
@@ -142,14 +130,9 @@ final class HapticLink implements Closeable {
         try {
             while (!closed) {
                 if (detector == null) {
-                    // Only a missing Home Screen times out. While the host is still
-                    // probing, keep draining this connection without queuing playback.
-                    // Do not reclassify the record that woke a pre-ready poll.
-                    // Start at the first empty receive queue after discovery.
-                    if (!ready && sink.ready()) ready = idle(fd);
-                    if (HomeReady.isSince(app, STARTED_MS)) {
-                        if (ready) detector = new HapticDetector(RATE, sink);
-                    } else if (System.currentTimeMillis() > deadline) return;
+                    if (HomeReady.isSince(app, STARTED_MS))
+                        detector = new HapticDetector(RATE, sink);
+                    else if (System.currentTimeMillis() > deadline) return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
                 if (Os.poll(new StructPollfd[] {poll}, timeout) == 0) {
@@ -161,7 +144,7 @@ final class HapticLink implements Closeable {
                 // A record read while the guard was still closed may already postdate
                 // readiness (the poll above spanned it): start detection on it instead
                 // of discarding the first post-guard record.
-                if (detector == null && ready && HomeReady.isSince(app, STARTED_MS))
+                if (detector == null && HomeReady.isSince(app, STARTED_MS))
                     detector = new HapticDetector(RATE, sink);
                 if (detector != null) detector.feed(record, n);
             }
@@ -176,6 +159,7 @@ final class HapticLink implements Closeable {
     // never let a stop overtake its start. Equal deadlines run in insertion order.
     static final class DelayedSink implements HapticDetector.Sink, Closeable {
         private HapticDetector.Sink target;  // guarded by this
+        private boolean initialized;
         private final IntSupplier delayMs;
         private final HandlerThread thread = new HandlerThread("haptic-sync");
         private final Handler handler;
@@ -190,17 +174,30 @@ final class HapticLink implements Closeable {
             // Probe the vibrator on the playback queue, before the first event.
             // Do not hold the monitor over Binder calls: close() can race startup.
             handler.post(() -> {
-                HapticDetector.Sink ready;
+                HapticDetector.Sink ready = null;
                 try {
                     ready = factory.get();
                 } catch (RuntimeException e) {
                     Log.w(TAG, "cannot initialize haptics", e);
-                    return;
                 }
                 synchronized (this) {
                     if (!closed) target = ready;
+                    initialized = true;
+                    notifyAll();
                 }
             });
+        }
+
+        synchronized boolean awaitReady() {
+            while (!closed && !initialized) {
+                try {
+                    wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return ready();
         }
 
         synchronized boolean ready() {
@@ -242,6 +239,7 @@ final class HapticLink implements Closeable {
         @Override
         public synchronized void close() {
             closed = true;
+            notifyAll();
             thread.quit();
             if (target != null) target.sustainEnd();
         }
