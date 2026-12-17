@@ -23,6 +23,7 @@ selected handler ABIs before accepting connections.
 | `getCurrentDataSubscriptionContext:` | The canonical native context for that descriptor |
 | `getCurrentDataServiceDescriptor:` | That same live descriptor |
 | `registerForNotifications:completion:` | Registers the accepted peer for lifecycle invalidations |
+| `sendRequest:completionHandler:` / native `CTXPCGetRadioAccessTechnologyRequest` | Native request model dispatch to the context-scoped read handler; real known LTE/NR, otherwise `ENODATA` |
 | `getDataStatus:completion:` | `ESTALE` for a retired context; otherwise `ENODATA` because attachment/roaming are unknown |
 
 The descriptor's instance is a bridge-local opaque routing ordinal, not a
@@ -33,7 +34,12 @@ CT's own `contextWithServiceDescriptor:` and
 published. The native UUID is a local routing key, never an ICCID, IMEI, account
 or claimed Apple hardware UUID. No private ivars are patched.
 
-Same-lifetime heartbeats keep the binding. Replacement revokes the old binding
+Same-lease heartbeats keep the binding, including when PS is unregistered.
+A local lease epoch is independent of the registration observation; it is not
+added to the wire. A renewal sampled before the old deadline remains valid
+when the owner processes it after that deadline. Once a read/timer has retired
+the context, a newer valid renewal receives a new identity, and the old
+context stays invalid. Replacement revokes the old binding
 before creating the new one. Every read rechecks the source deadline and lease;
 a 100ms timer also withdraws expired bindings in an idle service. A closed
 transport session stays closed. Retired activations and old samples are rejected,
@@ -41,7 +47,8 @@ including the positive half replayed after withdrawal at the same sample time.
 A new authenticated session receives a new local identity.
 
 `subscriptionInfoDidChange` and `activeSubscriptionsDidChange` invalidate the
-native consumer's cached view on binding/revocation. These carry no SIM,
+native consumer's cached view on binding/revocation and observed RAT or
+registration changes within the same lease. These carry no SIM,
 carrier, signal or attachment assertions. They are ordered on one service queue;
 a reply already sent can still be in transit. Anonymous delegate delivery is
 not a claim that SpringBoard acknowledged revocation.
@@ -55,9 +62,13 @@ context constructors are used only for their identity, with no setters claiming
 these properties. A complete `CTDataStatus` would encode unsupported booleans as
 facts, so it is returned as unavailable. No label, signal bars, SystemStatus
 override, write-success fallback, account, baseband, root request or radio control
-is added. The current runtime lacks the reference's old
-`copyRadioAccessTechnology:completion:` service selector; it is not silently
-registered as a working current request.
+is added. The old external service selector
+`copyRadioAccessTechnology:completion:` is absent in this runtime. The actual
+client uses `sendRequest:completionHandler:` with a native
+`CTXPCGetRadioAccessTechnologyRequest`; the native request model dispatches to
+our context-scoped handler and builds its own response. This path is executed
+by the installed-firmware regression, rather than inferring support from the
+legacy selector. Unknown request methods remain errors.
 
 ## Reversible activation
 
@@ -80,15 +91,20 @@ are retained. It does not implicitly enable the independent raw receiver.
 fwprep job -root ROOT -no-ct-native
 ```
 
-The next planned boot withdraws this job without removing the provider or the
-raw opt-in. Editing an offline root is not proof that a running daemon exited.
+Opt-out reconciles the live job table before unrelated maintenance that can
+fail. Both native and raw executables check their own regular-file opt-in
+before creating a listener or subscribing, so a stale cached job cannot undo
+an opt-out. The next planned boot withdraws this job without removing the
+provider or the raw opt-in. Editing an offline root is not proof that a running daemon exited.
 
 ## Actions checks and actual device boundary
 
 `tests/guest/ctpublish.m` compiles the actual production service into its test,
 using the installed firmware's real model classes/protocols, anonymous NSXPC and
 `CoreTelephonyClient`. No system service name or user subscription is used by
-the test. It verifies container/context transport, canonical conversion,
+the test. A real `CoreTelephonyClient` discovers the descriptor and reads known
+RAT through the native request model with that context. It verifies
+container/context transport, canonical conversion,
 heartbeat identity, ordered replacement, retired context, explicit no-service,
 loss, reconnect, timeout and stale replay. Only selectors, counts and fixed
 verdicts are logged. It is not a device UI test. The guest cache includes the
@@ -97,8 +113,15 @@ production module so a changed implementation forces a fresh binary.
 `TestCellularNativeOptIn`/`Flags` exercise defaults, opt-in/out, existing-owner
 preservation, provider/program prerequisites, raw coexistence, Wi-Fi, non-phone
 identity and project-only cache rejection. Existing raw/transport regressions
-remain in place. New results are recorded at the tested head, not inferred from
-older #51 Xcode/guest successes.
+remain in place. `TestCellularNativeOptOutOnUnrelatedFailure` also checks both
+independent opt-outs across a real `disabled.plist` read failure. The runner
+requires both the producer's zero exit and its `done` verdict; a missing legacy
+radio selector is an explicit skip. New results are recorded at the tested head, not inferred from
+older #51 Xcode/guest successes. At `3f41b9e6`, Test `50014638117` executed
+37 installed-firmware assertions and APK `50014637901` succeeded. The review
+regression at `46611d2c` then reproduced two renewal gaps in the production
+owner. Later heads must pass those additional cases before delivery; the
+37-assertion result alone is not their validation.
 
 The older `ctnative` test is a negative control: the real native info reader
 requests domain-1 descriptors, and its unavailable-owner control returns

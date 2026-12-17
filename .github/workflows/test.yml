@@ -396,8 +396,15 @@ jobs:
         run: |
           cp launchd.go "$RUNNER_TEMP/ct-launchd-head.go"
           trap 'cp "$RUNNER_TEMP/ct-launchd-head.go" launchd.go' EXIT
-          git fetch --no-tags --depth=1 origin 46611d2ccd76fe37b587e9001dc2fb4b6e4f16b1
-          git show 46611d2ccd76fe37b587e9001dc2fb4b6e4f16b1:tools/fwprep/launchd.go > launchd.go
+          # Remove only this fix, preserving concurrent launchd maintenance.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("launchd.go")
+          source = path.read_text()
+          start = source.index("\tif *noCtNative || *noCtStatus {")
+          end = source.index("\n\t// The app still boots", start)
+          path.write_text(source[:start] + source[end:])
+          PY
           old_status=0
           ./with-apfs.sh test -count=1 -run '^TestCellularNativeOptOutOnUnrelatedFailure$' . > "$RUNNER_TEMP/ct-optout-old.log" 2>&1 || old_status=$?
           cat "$RUNNER_TEMP/ct-optout-old.log"
