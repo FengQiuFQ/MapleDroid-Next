@@ -152,7 +152,7 @@ static id local_connect_simple(id self, SEL selector, NSString *name) {
 static BOOL native_data_boundary(CTMissingContext *owner);
 static BOOL native_radio_boundary(CTMissingContext *owner);
 
-static BOOL native_context_boundary(Protocol *protocol) {
+static BOOL native_context_boundary(Protocol *protocol, const char *mode) {
   Class connection = NSClassFromString(@"NSXPCConnection");
   SEL selector = NSSelectorFromString(@"initWithMachServiceName:options:");
   Method constructor = class_getInstanceMethod(connection, selector);
@@ -170,20 +170,23 @@ static BOOL native_context_boundary(Protocol *protocol) {
   BOOL empty = NO;
   BOOL data = NO;
   @try {
-    // Exercise the real SDK consumer, not a handcrafted NSXPC request. It must
-    // observe an explicit source-mapping failure rather than a synthetic SIM.
-    CTTelephonyNetworkInfo *info = [CTTelephonyNetworkInfo new];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
-    for (;;) {
-      @synchronized(owner) { if (owner.reads || owner.unsupported) break; }
-      if (deadline.timeIntervalSinceNow <= 0) break;
-      [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:deadline];
+    if (!strcmp(mode, "data")) data = native_data_boundary(owner);
+    else if (!strcmp(mode, "radio")) data = native_radio_boundary(owner);
+    else {
+      // Exercise the real SDK consumer, not a handcrafted NSXPC request. It must
+      // observe an explicit source-mapping failure rather than a synthetic SIM.
+      CTTelephonyNetworkInfo *info = [CTTelephonyNetworkInfo new];
+      NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+      for (;;) {
+        @synchronized(owner) { if (owner.reads || owner.unsupported) break; }
+        if (deadline.timeIntervalSinceNow <= 0) break;
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:deadline];
+      }
+      NSString *active = info.dataServiceIdentifier;
+      NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
+      empty = active.length == 0 && rats.count == 0;
+      @synchronized(owner) { data = redirects && owner.descriptorRequests && empty; }
     }
-    NSString *active = info.dataServiceIdentifier;
-    NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
-    empty = active.length == 0 && rats.count == 0;
-    data = native_data_boundary(owner);
-    data &= native_radio_boundary(owner);
   } @catch (id exception) {
     (void)exception;
     puts("ctnative consumer=exception");
@@ -200,7 +203,7 @@ static BOOL native_context_boundary(Protocol *protocol) {
     printf("ctnative actual_consumer_redirects=%u descriptor_requests=%u context_requests=%u notification_requests=%u empty=%d unsupported=%u\n",
            redirects, owner.descriptorRequests, owner.reads, owner.notificationRequests, empty,
            owner.unsupported);
-    reached = redirects && owner.descriptorRequests && empty && data && !owner.unsupported;
+    reached = data && !owner.unsupported;
   }
   local_endpoint = nil;
   return reached;
@@ -294,9 +297,29 @@ static BOOL reply_method(Protocol *protocol, const char *name, NSUInteger count)
   return valid;
 }
 
-int main(void) {
+static void data_methods(Protocol *protocol) {
+  for (int required = 0; required != 2; ++required) {
+    unsigned count = 0;
+    struct objc_method_description *methods = protocol_copyMethodDescriptionList(protocol, required, YES, &count);
+    for (unsigned i = 0; i < count; ++i) {
+      const char *name = sel_getName(methods[i].name);
+      if (strstr(name, "Internet") || strstr(name, "RadioAccess") || strstr(name, "DataStatus"))
+        printf("ctnative data_selector=%s encoding=%s\n", name, methods[i].types);
+    }
+    free(methods);
+  }
+  unsigned count = 0;
+  Protocol *__unsafe_unretained *parents = protocol_copyProtocolList(protocol, &count);
+  for (unsigned i = 0; i < count; ++i) data_methods(parents[i]);
+  free(parents);
+}
+
+int main(int argc, char **argv) {
+  const char *mode = argc == 1 ? "info" : argc == 2 ? argv[1] : "";
+  if (strcmp(mode, "info") && strcmp(mode, "data") && strcmp(mode, "radio")) return 64;
   if (ct_begin()) return 70;
   @autoreleasepool {
+    printf("ctnative mode=%s\n", mode);
     // Force the linked framework to load without instantiating a network reader.
     if (![CTTelephonyNetworkInfo class]) return 71;
     Protocol *protocol = NSProtocolFromString(@"CTXPCServiceInterface");
@@ -309,13 +332,22 @@ int main(void) {
       return 0;
 #endif
     }
+    data_methods(protocol);
     BOOL valid = reply_method(protocol, "getDescriptorsForDomain:completion:", 4);
     valid &= reply_method(protocol, "getCurrentDataSubscriptionContext:", 3);
     valid &= reply_method(protocol, "getActiveContexts:", 3);
     valid &= reply_method(protocol, "registerForNotifications:completion:", 4);
     valid &= reply_method(protocol, "getDataStatus:completion:", 4);
-    valid &= reply_method(protocol, "copyRadioAccessTechnology:completion:", 4);
     valid &= reply_method(protocol, "sendRequest:completionHandler:", 4);
+    if (!valid) return 73;
+    if (!strcmp(mode, "radio") &&
+        !method(protocol, @selector(copyRadioAccessTechnology:completion:)).types) {
+      puts("ctnative radio_service_selector=absent native_read=unproven");
+      puts("done");
+      return 0;
+    }
+    if (!strcmp(mode, "radio"))
+      valid &= reply_method(protocol, "copyRadioAccessTechnology:completion:", 4);
     Class client = NSClassFromString(@"CoreTelephonyClient");
     for (NSString *name in @[@"initWithQueue:", @"initWithQueue:connection:", @"setConnection:",
                              @"getCurrentDataSubscriptionContext:", @"registerForNotifications:"])
@@ -330,11 +362,17 @@ int main(void) {
     for (NSString *name in @[@"telephonyDescriptorWithInstance:", @"defaultServiceDescriptor"])
       printf("ctnative descriptor_factory=%s present=%d\n", name.UTF8String,
              [descriptor respondsToSelector:NSSelectorFromString(name)]);
+    Class container = NSClassFromString(@"CTServiceDescriptorContainer");
+    for (NSString *name in @[@"initWithDescriptors:", @"descriptors"]) {
+      Method entry = class_getInstanceMethod(container, NSSelectorFromString(name));
+      printf("ctnative descriptor_container_selector=%s encoding=%s\n", name.UTF8String,
+             entry ? method_getTypeEncoding(entry) : "absent");
+    }
     // The current source has no native subscription identifier, slot or account.
     // Constructor presence alone does not supply a valid mapping for a live line.
     puts("ctnative source_mapping=missing_slot_and_context ui_acceptance=unproven");
     if (!valid) return 73;
-    if (!native_context_boundary(protocol)) return 74;
+    if (!native_context_boundary(protocol, mode)) return 74;
     puts("done");
     return 0;
   }

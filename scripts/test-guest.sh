@@ -43,6 +43,19 @@ passed() {
 
 failed=0
 for t in $TESTS; do
+  if [ "$t" = ctnative ]; then
+    # Native clients can share a process-wide connection. Isolate their error
+    # paths so the missing-descriptor control cannot poison a later request.
+    for mode in info data radio; do
+      if IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/ctnative "$mode" 2>&1 | passed "$t"; then
+        echo "ok      $t/$mode"
+      else
+        echo "FAILED  $t/$mode"
+        failed=1
+      fi
+    done
+    continue
+  fi
   if IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/$t 2>&1 | passed "$t"; then
     echo "ok      $t"
   else
