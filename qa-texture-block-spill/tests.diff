@@ -1,0 +1,303 @@
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 897c669..7089d21 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -962,6 +962,9 @@ labels! {
+     SlotUsage = "slot_usage",
+     SmallLevels = "small_levels",
+     Spill = "spill",
++    TextureBlockNoSpill = "texture_block_no_spill",
++    TextureBlockSpillControls = "texture_block_spill_controls",
++    TextureBlockFallbackPixels = "texture_block_fallback_pixels",
+     Square = "square",
+     SrgbDrawVariants = "srgb_draw_variants",
+     SrgbDraws = "srgb_draws",
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index a879a65..d3487cb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -189,6 +189,7 @@ struct Driver {
+     cmd_write_timestamp2: vk::PFN_vkCmdWriteTimestamp2,
+     map_memory: vk::PFN_vkMapMemory,
+     allocate_memory: vk::PFN_vkAllocateMemory,
++    get_buffer_memory_requirements: vk::PFN_vkGetBufferMemoryRequirements,
+     bind_image_memory: vk::PFN_vkBindImageMemory,
+     flush_mapped_memory_ranges: vk::PFN_vkFlushMappedMemoryRanges,
+     invalidate_mapped_memory_ranges: vk::PFN_vkInvalidateMappedMemoryRanges,
+@@ -209,6 +210,7 @@ struct Record {
+     feedback_moves: HashMap<vk::Device, u64>,
+     /// Each recorded device's driver commands.
+     drivers: HashMap<vk::Device, Driver>,
++    allocation_probes: HashMap<vk::Device, AllocationProbe>,
+     /// Each recorded device's `vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges`
+     /// calls and their ranges' bytes ([`coherence_calls`]).
+     coherence: HashMap<vk::Device, [u64; 4]>,
+@@ -328,6 +330,55 @@ fn record() -> MutexGuard<'static, Record> {
+     RECORD.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++/// A test's second memory type aliases the first at the driver boundary. No invented index
++/// reaches Vulkan. Only this thread sees the extra buffer requirement or injected failures.
++struct AllocationProbe {
++    thread: thread::ThreadId,
++    first: u32,
++    alternate: u32,
++    failures: u32,
++    error: vk::Result,
++    calls: Vec<(u32, u64, i32)>,
++}
++
++/// Installs a controlled spare buffer type on this recorded device. The real driver still
++/// allocates its original type: this is a two-type decision test, not a second physical heap.
++pub(crate) fn allocation_probe(device: vk::Device, first: u32, failures: u32, error: vk::Result) {
++    let alternate = if first == 31 { 30 } else { 31 };
++    record().allocation_probes.insert(device, AllocationProbe {
++        thread: thread::current().id(), first, alternate, failures, error, calls: Vec::new(),
++    });
++}
++
++/// Ends the probe and returns requested type, bytes and result for every intercepted call.
++pub(crate) fn allocation_probe_done(device: vk::Device) -> Vec<(u32, u64, i32)> {
++    record().allocation_probes.remove(&device).expect("an allocation probe").calls
++}
++
++/// The controlled spare index, which is translated back before a real allocation.
++pub(crate) fn allocation_probe_type(device: vk::Device) -> u32 {
++    record().allocation_probes[&device].alternate
++}
++
++unsafe extern "system" fn get_buffer_memory_requirements(
++    device: vk::Device, buffer: vk::Buffer, needs: *mut vk::MemoryRequirements,
++) {
++    let driver = record().drivers[&device];
++    // SAFETY: the caller's live buffer and output.
++    unsafe { (driver.get_buffer_memory_requirements)(device, buffer, needs) };
++    let r = record();
++    if let Some(probe) = r.allocation_probes.get(&device) {
++        if probe.thread == thread::current().id() {
++            // SAFETY: the driver initialized the caller's output. The spare is an alias of a
++            // type these requirements already allow; allocate_memory translates it back.
++            let needs = unsafe { &mut *needs };
++            if needs.memory_type_bits & (1 << probe.first) != 0 {
++                needs.memory_type_bits |= 1 << probe.alternate;
++            }
++        }
++    }
++}
++
+ /// Every layout recorded for `image` of `device`, in the order its commands named them.
+ pub(crate) fn named(device: vk::Device, image: vk::Image) -> Vec<Named> {
+     (record().named.iter())
+@@ -729,6 +780,7 @@ pub(crate) unsafe fn recorded(
+             allocate_memory: std::mem::transmute::<*const c_void, vk::PFN_vkAllocateMemory>(load(
+                 c"vkAllocateMemory",
+             )),
++            get_buffer_memory_requirements: std::mem::transmute::<*const c_void, vk::PFN_vkGetBufferMemoryRequirements>(load(c"vkGetBufferMemoryRequirements")),
+             bind_image_memory: std::mem::transmute::<*const c_void, vk::PFN_vkBindImageMemory>(
+                 load(c"vkBindImageMemory"),
+             ),
+@@ -777,6 +829,7 @@ pub(crate) unsafe fn recorded(
+             b"vkCmdWriteTimestamp2" => cmd_write_timestamp2 as *const c_void,
+             b"vkMapMemory" => map_memory as *const c_void,
+             b"vkAllocateMemory" => allocate_memory as *const c_void,
++            b"vkGetBufferMemoryRequirements" => get_buffer_memory_requirements as *const c_void,
+             b"vkBindImageMemory" => bind_image_memory as *const c_void,
+             b"vkFlushMappedMemoryRanges" => flush_mapped_memory_ranges as *const c_void,
+             b"vkInvalidateMappedMemoryRanges" => invalidate_mapped_memory_ranges as *const c_void,
+@@ -874,8 +927,30 @@ unsafe extern "system" fn allocate_memory(
+     // SAFETY: the caller's info, whose chain is of Vulkan structures, read before the driver
+     // takes the handle.
+     let imported = unsafe { chain_holds((*info).p_next, &imports) };
+-    // SAFETY: the caller's arguments, passed on.
+-    let result = unsafe { (driver.allocate_memory)(device, info, allocator, memory) };
++    // SAFETY: the caller's initialized allocation info; its chain remains live below.
++    let mut actual = unsafe { *info };
++    let requested = actual.memory_type_index;
++    let injected = {
++        let mut r = record();
++        r.allocation_probes.get_mut(&device).filter(|probe| probe.thread == thread::current().id()).and_then(|probe| {
++            if requested == probe.alternate {
++                actual.memory_type_index = probe.first;
++            }
++            if requested == probe.first && probe.failures > 0 {
++                probe.failures -= 1;
++                Some(probe.error)
++            } else {
++                None
++            }
++        })
++    };
++    // SAFETY: the original info, or the test's alias translated to the original, allowed type.
++    let result = injected.unwrap_or_else(|| unsafe { (driver.allocate_memory)(device, &actual, allocator, memory) });
++    if let Some(probe) = record().allocation_probes.get_mut(&device) {
++        if probe.thread == thread::current().id() {
++            probe.calls.push((requested, actual.allocation_size, result.as_raw()));
++        }
++    }
+     if result == vk::Result::SUCCESS {
+         // SAFETY: the call wrote the memory.
+         let memory = unsafe { *memory };
+diff --git a/crates/metal2vulkan-runtime/src/tests/spill.rs b/crates/metal2vulkan-runtime/src/tests/spill.rs
+index 266c27c..7077dad 100644
+--- a/crates/metal2vulkan-runtime/src/tests/spill.rs
++++ b/crates/metal2vulkan-runtime/src/tests/spill.rs
+@@ -118,4 +118,159 @@ mod on_device {
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+         });
+     }
++    /// The real Places/Pool/allocate_spilling path with a controlled spare type at the Vulkan
++    /// boundary (layouts::allocation_probe). Both sizes reach the driver; only the spare's
++    /// index is mapped back to a valid real type. This is not a second physical memory heap.
++    #[test]
++    fn every_device_texture_block_avoids_a_spare_allocation_it_must_discard() {
++        use crate::tests::allocation_retries::{idle, settle};
++        use crate::tests::command::on_device::{each_device, PATIENCE};
++        use crate::tests::layouts::{allocation_probe, allocation_probe_done, Recording};
++        use ash::vk;
++        let _record = Recording::start();
++        each_device(Label::TextureBlockNoSpill, |name, _, device| {
++            settle(&device);
++            let core = device.core();
++            let _ahead = core.pool.hold_ahead();
++            let _clock = core.pool.hold_idle_clock();
++            let unit = MemoryClass::Private.block_len();
++            let reserve = device.take_block(MemoryClass::Private, unit).unwrap();
++            let first = core.memory_type(MemoryClass::Private);
++            let mut discarded = 0;
++            for bytes in [16_777_216, 24_248_320] {
++                for retry in [false, true] {
++                    assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
++                    if retry {
++                        idle(name, &device, MemoryClass::Private, bytes + unit);
++                    }
++                    let before = device.counters().metrics();
++                    allocation_probe(device.raw().device, first, u32::MAX, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                    let result = core.places.place(core, bytes, 65_536);
++                    let calls = allocation_probe_done(device.raw().device);
++                    assert!(result.err().is_some_and(|error| error.is_out_of_device_memory()));
++                    let first_calls = calls.iter().filter(|&&(index, _, _)| index == first).count();
++                    let spare_calls = calls.len() - first_calls;
++                    let successful = calls.iter().filter(|&&(_, _, result)| result == vk::Result::SUCCESS.as_raw()).count();
++                    assert_eq!(first_calls, if retry { 2 } else { 1 }, "{name}: preserved first-type retries");
++                    assert!(calls.iter().all(|&(_, size, _)| size >= bytes));
++                    assert_eq!(device.counters().metrics().allocation_retries - before.allocation_retries, u64::from(retry));
++                    assert_eq!(core.places.blocks(), 0);
++                    println!("texture block spare: {name}: bytes={bytes} retry={retry} first={first_calls} spare={spare_calls} driver_success={successful}");
++                    discarded += spare_calls;
++                }
++            }
++            device.release_block(reserve).unwrap();
++            assert_eq!(discarded, 0, "a texture block must not allocate a spare it discards");
++        });
++    }
++
++    #[test]
++    fn every_device_texture_block_spill_controls_preserve_recovery_and_errors() {
++        use crate::counters::{Gauge, Site};
++        use crate::memory;
++        use crate::tests::allocation_retries::{idle, settle};
++        use crate::tests::command::on_device::{each_device, PATIENCE};
++        use crate::tests::layouts::{allocation_probe, allocation_probe_done, allocation_probe_type, Recording};
++        use crate::{Error, Limit};
++        use ash::vk;
++        let _record = Recording::start();
++        each_device(Label::TextureBlockSpillControls, |name, _, device| {
++            settle(&device);
++            let core = device.core();
++            let _ahead = core.pool.hold_ahead();
++            let _clock = core.pool.hold_idle_clock();
++            let unit = MemoryClass::Private.block_len();
++            let reserve = device.take_block(MemoryClass::Private, unit).unwrap();
++            let first = core.memory_type(MemoryClass::Private);
++            for bytes in [16_777_216, 24_248_320] {
++                for retry in [false, true] {
++                    assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
++                    if retry { idle(name, &device, MemoryClass::Private, bytes + unit); }
++                    allocation_probe(device.raw().device, first, u32::from(retry), vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                    let (place, _) = core.places.place(core, bytes, 65_536).unwrap();
++                    let calls = allocation_probe_done(device.raw().device);
++                    assert_eq!(calls.len(), if retry { 2 } else { 1 });
++                    assert!(calls.iter().all(|&(index, _, _)| index == first));
++                    core.places.release(core, place);
++                    println!("texture block recovery: {name}: bytes={bytes} retry={retry} first_calls={}", calls.len());
++                }
++                assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
++                allocation_probe(device.raw().device, first, 1, vk::Result::ERROR_DEVICE_LOST);
++                assert!(matches!(core.places.place(core, bytes, 65_536), Err(Error::Vulkan { result: vk::Result::ERROR_DEVICE_LOST, .. })));
++                assert_eq!(allocation_probe_done(device.raw().device).len(), 1);
++                // Ordinary buffer allocations still accept the spare and account its host charge.
++                allocation_probe(device.raw().device, first, 1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                let ordinary = core.take_memory(MemoryClass::Private, bytes, Site::take(MemoryClass::Private)).unwrap();
++                assert!(ordinary.spilled());
++                assert_eq!(allocation_probe_done(device.raw().device).len(), 2);
++                core.pool.give_back(ordinary);
++                assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
++                // A dedicated image's allocation site must retain its walk and host charge, too.
++                let before = device.counters().gauges();
++                allocation_probe(device.raw().device, first, 1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                let spare = allocation_probe_type(device.raw().device);
++                let info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(first);
++                // SAFETY: the spare aliases first at the test's driver boundary; these are raw,
++                // unbound allocations, freed below before any use.
++                let (memory, spilled) = unsafe { memory::allocate_spilling(core, MemoryClass::Private, (1 << first) | (1 << spare), &info, bytes, Some(Site::Texture), None) }.unwrap();
++                assert!(spilled);
++                assert_eq!(allocation_probe_done(device.raw().device).len(), 2);
++                assert_eq!(device.counters().gauges().host_bytes, before.host_bytes + bytes);
++                // SAFETY: no resource was bound to this raw memory.
++                unsafe { memory::free(&core.device, memory) };
++                core.counters.fall(Gauge::Blocks);
++                core.counters.fall_by(Gauge::HostBytes, bytes);
++                assert_eq!(device.counters().gauges().host_bytes, before.host_bytes);
++                // The live allocation cap remains an error, with no extra driver allocation.
++                core.allocation_cap.store(u32::try_from(device.counters().gauges().blocks).unwrap(), Relaxed);
++                allocation_probe(device.raw().device, first, 0, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                assert!(matches!(core.places.place(core, bytes, 65_536), Err(Error::Limit(Limit::MemoryAllocations { .. }))));
++                assert!(allocation_probe_done(device.raw().device).is_empty());
++                core.allocation_cap.store(0, Relaxed);
++                println!("texture block controls: {name}: bytes={bytes} ordinary_spill=1 dedicated_spill=1 device_lost=preserved cap=preserved");
++            }
++            device.release_block(reserve).unwrap();
++        });
++    }
++
++    /// Native one-type Vulkan, no spare-type view. Failing the block's first call keeps the
++    /// existing dedicated-image fallback, its zero before read, nonzero pixels and teardown.
++    #[test]
++    fn every_device_texture_block_failure_keeps_native_fallback_pixels() {
++        use crate::tests::allocation_retries::settle;
++        use crate::tests::command::on_device::{each_device, PATIENCE};
++        use crate::{PixelFormat, Region};
++        each_device(Label::TextureBlockFallbackPixels, |name, _, device| {
++            settle(&device);
++            let core = device.core();
++            let _ahead = core.pool.hold_ahead();
++            let _clock = core.pool.hold_idle_clock();
++            let reserve = device.take_block(MemoryClass::Private, MemoryClass::Private.block_len()).unwrap();
++            for (width, height, format, texel) in [(2048, 2048, PixelFormat::RGBA8Unorm, 4), (1170, 2532, PixelFormat::RGBA16Float, 8)] {
++                assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
++                let mut descriptor = TextureDescriptor::new(TextureType::Type2D, format, width, height);
++                descriptor.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++                let before = device.counters().metrics();
++                core.fail_private.store(1, Relaxed);
++                let texture = device.new_texture_for_views(&descriptor).unwrap();
++                assert_eq!(core.fail_private.load(Relaxed), 0, "block failure was exercised");
++                assert_eq!(core.places.blocks(), 0, "dedicated fallback, no pooled place");
++                assert!(device.counters().gauges().texture_own_bytes > 0);
++                let region = Region { origin: [width - 4, height - 4, 0], size: [4, 4, 1] };
++                let pitch = 4 * texel;
++                let mut read = vec![255; 16 * texel as usize];
++                texture.get_bytes(&mut read, pitch, 0, region, 0, 0).unwrap();
++                assert!(read.iter().all(|&byte| byte == 0), "native fallback starts zero");
++                let pattern: Vec<u8> = (0..read.len()).map(|i| if texel == 8 { [0x00, 0x3c][i % 2] } else { (i as u8) ^ 0x5a }).collect();
++                texture.replace_region(region, 0, 0, crate::HostBytes::from(&pattern[..]), pitch, 0).unwrap();
++                texture.get_bytes(&mut read, pitch, 0, region, 0, 0).unwrap();
++                assert_eq!(read, pattern);
++                let made = device.counters().metrics().texture_allocations;
++                println!("texture block native pixels: {name}: {width}x{height} {format:?} dedicated_calls={} bytes={} zero_and_16_texels=correct", made.count - before.texture_allocations.count, made.bytes - before.texture_allocations.bytes);
++                drop(texture);
++            }
++            device.release_block(reserve).unwrap();
++        });
++    }
++
+ }

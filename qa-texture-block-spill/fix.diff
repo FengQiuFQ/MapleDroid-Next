@@ -1,0 +1,24 @@
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index d99424d..c95fa1a 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4329,6 +4329,10 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
+ /// the spill the plan decided, on the allocation's own error and never a budget poll. Returns the
+ /// memory and whether it spilled. Each call is counted at `site`, where it names one.
+ ///
++/// A foreground texture block never spills: `Places::place` discards such a block before any
++/// image binds it, then the image takes its own allocation. Keep its first-type recovery below,
++/// but do not allocate, bind or map an alternate-type block that no image can use.
++///
+ /// A call of a Shared allocation, and a spill's call, holds host memory: each such call takes
+ /// `bytes`, the allocation's bytes in its gauges, more of the host charge before the driver is
+ /// called, where the charge stays within the consumer's limit ([`charge_host`]), and gives them
+@@ -4421,7 +4425,7 @@ pub(crate) unsafe fn allocate_spilling(
+             }
+         }
+     }
+-    if class == MemoryClass::Shared {
++    if class == MemoryClass::Shared || matches!(site, Some(Site::TextureBlock)) {
+         return result.map(|memory| (memory, false));
+     }
+     for index in (0..u32::BITS).filter(|&index| index != first && bits & (1 << index) != 0) {

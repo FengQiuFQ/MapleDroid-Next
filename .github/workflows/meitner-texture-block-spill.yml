@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner texture block spill
+on:
+  push:
+    branches: ['qa/meitner-texture-block-spill']
+permissions:
+  contents: read
+jobs:
+  allocations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: --cfg m2v_cpu_icd
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      METAL2VULKAN_TEST_UNVALIDATED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Replay the exact unchanged 86-item baseline and add tests only
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/allocation-proof"
+          git merge-base --is-ancestor 209b01768a3dee65a6660767b361b496584b43e7 HEAD
+          test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 03388987f92ecb5c42b6ee7d46a383733d5a6427
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = 3c4bce02ac68d47231224aa152a92609b7726387
+          git apply "$GITHUB_WORKSPACE/qa-texture-block-spill/tests.diff"
+          rustup toolchain install
+          cargo fmt --all
+      - name: Install actual Vulkan CPU driver and authored fixture assembler
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-alloc.gpg > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-alloc.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm-alloc.list
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-21
+          echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
+          driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$driver" vulkaninfo --summary | tee "$RUNNER_TEMP/allocation-proof/device.txt"
+      - name: Original source allocates and then discards the spare in both exact sizes
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          set +e
+          timeout 420 cargo test -p metal2vulkan-runtime --lib every_device_texture_block_avoids_a_spare_allocation_it_must_discard -- --test-threads=1 --nocapture > "$RUNNER_TEMP/allocation-proof/before.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/allocation-proof/before.txt"
+          test "$code" -eq 101
+          grep -F 'a texture block must not allocate a spare it discards' "$RUNNER_TEMP/allocation-proof/before.txt"
+          grep -F 'bytes=16777216 retry=false first=1 spare=1 driver_success=1' "$RUNNER_TEMP/allocation-proof/before.txt"
+          grep -F 'bytes=24248320 retry=true first=2 spare=1 driver_success=1' "$RUNNER_TEMP/allocation-proof/before.txt"
+          timeout 120 cargo test -p metal2vulkan-runtime --lib every_device_texture_block_spill_controls -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/allocation-proof/before-controls.txt"
+          timeout 120 cargo test -p metal2vulkan-runtime --lib every_device_texture_block_failure_keeps_native_fallback_pixels -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/allocation-proof/before-pixels.txt"
+      - name: Candidate omits only the disposable spare and keeps first-type recovery
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          git apply "$GITHUB_WORKSPACE/qa-texture-block-spill/fix.diff"
+          cargo fmt --all
+          for case in every_device_texture_block_avoids_a_spare_allocation_it_must_discard every_device_texture_block_spill_controls every_device_texture_block_failure_keeps_native_fallback_pixels; do
+            timeout 180 cargo test -p metal2vulkan-runtime --lib "$case" -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/allocation-proof/after-$case.txt"
+            grep -F '1 passed; 0 failed' "$RUNNER_TEMP/allocation-proof/after-$case.txt"
+            ! grep -F 'SKIPPED:' "$RUNNER_TEMP/allocation-proof/after-$case.txt"
+          done
+          grep -F 'bytes=16777216 retry=false first=1 spare=0 driver_success=0' "$RUNNER_TEMP/allocation-proof/after-every_device_texture_block_avoids_a_spare_allocation_it_must_discard.txt"
+          grep -F 'bytes=24248320 retry=true first=2 spare=0 driver_success=0' "$RUNNER_TEMP/allocation-proof/after-every_device_texture_block_avoids_a_spare_allocation_it_must_discard.txt"
+          git diff --check
+          git diff --binary > "$RUNNER_TEMP/allocation-proof/runtime.diff"
+          for f in memory.rs tests/layouts.rs tests/spill.rs tests/labels.rs; do
+            mkdir -p "$RUNNER_TEMP/allocation-proof/source/$(dirname "$f")"
+            cp "crates/metal2vulkan-runtime/src/$f" "$RUNNER_TEMP/allocation-proof/source/$f"
+          done
+      - name: Adjacent retry, spill, host limit, texture places and first-read zero paths
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          bash "$GITHUB_WORKSPACE/qa-texture-block-spill/isolated.sh" "$exe" allocation_retries spill host_limit places labels | tee "$RUNNER_TEMP/allocation-proof/adjacent.txt"
+          timeout 120 cargo test -p metal2vulkan-runtime --lib every_device_reads_zero_from_a_new_texture_where_another_was_written -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/allocation-proof/zeros.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/allocation-proof/zeros.txt"
+      - name: Retain numerical proof and exact source, never images or user content
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: texture-block-spill-proof
+          path: ${{ runner.temp }}/allocation-proof
+          if-no-files-found: ignore
+          retention-days: 7
