@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Compare IPC batch and key lookup
+on:
+  push:
+    branches: [qa/ipc-pair-1217]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Matched regression, static frames and guard counts
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          head=a5e2ce75a42f7ec58ed973d24a78d5324ce05fed
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git rev-parse "$head~2")" = "$base"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/qa-ipc-pair-1217.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          c++ --version
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread)
+          c++ "${flags[@]}" -c kernel/shm.cpp -o shm.o
+          c++ "${flags[@]}" -c kernel/counter.cpp -o counter.o
+          c++ "${flags[@]}" -c tests/host/msgtest.cpp -o test.o
+          for label in base pair; do
+            rev="$base"
+            if [ "$label" = pair ]; then rev="$head"; fi
+            git show "$rev:kernel/ipc.cpp" > kernel/ipc.cpp
+            c++ "${flags[@]}" -fstack-usage -c kernel/ipc.cpp -o "$label.o"
+            c++ "${flags[@]}" test.o "$label.o" shm.o counter.o -o "$label-test"
+            TMPDIR=/dev/shm timeout 100 ./"$label-test" > "$label.log"
+            grep -Fx 'msgtest: all ok' "$label.log"
+            grep -F 'handle-only teardown releases each surface once' "$label.log"
+            grep -F 'key lookup did not retain a send right' "$label.log"
+            echo "$label checks: $(grep -c '^ok ' "$label.log")"
+            grep 'kobject_key(' "$label.su"
+          done
+          diff -u <(grep '^ok ' base.log | sort) <(grep '^ok ' pair.log | sort)
+          python3 - <<'PY'
+          from pathlib import Path
+          def size(label):
+              rows=[s for s in Path(label+'.su').read_text().splitlines() if 'kobject_key(' in s and 'lambda' not in s]
+              assert len(rows)==1,rows
+              return int(rows[0].split('\t')[1])
+          print('kobject_key stack bytes: %d -> %d'%(size('base'),size('pair')))
+          assert size('pair') < size('base')
+          PY
+          cat > count.cpp <<'EOF'
+          #include <cstdio>
+          #include <cstdlib>
+          thread_local unsigned enters, leaves;
+          extern "C" void orig_in(void*) asm("__real__ZN6idroid3shm12QuiesceGuardC1Ev");
+          extern "C" void orig_out(void*) asm("__real__ZN6idroid3shm12QuiesceGuardD1Ev");
+          extern "C" void __wrap__ZN6idroid3shm12QuiesceGuardC1Ev(void* p) { orig_in(p); ++enters; }
+          extern "C" void __wrap__ZN6idroid3shm12QuiesceGuardD1Ev(void* p) { ++leaves; orig_out(p); }
+          void audit_reset() { enters = leaves = 0; }
+          void audit_done(const char* name, unsigned expected) {
+              printf("%s guards: %u/%u expected=%u\n",name,enters,leaves,expected);
+              if (enters!=expected || leaves!=expected) exit(2);
+          }
+          void audit_release() { if (enters <= leaves) exit(3); }
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('tests/host/msgtest.cpp')
+          s=p.read_text()
+          s='void audit_reset();\nvoid audit_done(const char*,unsigned);\nvoid audit_release();\n'+s
+          def before(key, insertion):
+              global s
+              assert s.count(key)==1,key
+              s=s.replace(key,insertion+'\n'+key)
+          before('    const int self = ipc::current_task();\n    const int child = ipc::task_create_for_spawn(204, self);', '''
+              audit_reset();
+              for(unsigned i=0;i<5000;++i) {
+                  uint32_t p=ipc::port_allocate(1);
+                  if (!p || ipc::port_destruct(p,0,0)) return 7;
+              }
+              audit_done("5000 empty pairs", EXPECT_EMPTY);
+          ''')
+          before('    ipc::task_destroy(child, 204);','    audit_reset();')
+          before('  if (id < 17) ++released[id];','  if (id < 17) audit_release();')
+          before('    bool once = true;\n    for (int n : iosurface::released)', '    audit_done("17 deferred handles", 1);')
+          p.write_text(s)
+          PY
+          for label in base pair; do
+            n=10000
+            if [ "$label" = pair ]; then n=0; fi
+            c++ "${flags[@]}" -DEXPECT_EMPTY="$n" tests/host/msgtest.cpp count.cpp "$label.o" shm.o counter.o \
+              -Wl,--wrap=_ZN6idroid3shm12QuiesceGuardC1Ev,--wrap=_ZN6idroid3shm12QuiesceGuardD1Ev -o "$label-guard"
+            TMPDIR=/dev/shm timeout 100 ./"$label-guard" > "$label-guard.log"
+            grep -E 'guards:|handle-only teardown|msgtest: all ok' "$label-guard.log"
+          done
