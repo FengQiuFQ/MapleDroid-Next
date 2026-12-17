@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Direct IOKit method reply regression
+on:
+  push:
+    branches: [qa/iokit-direct-method-replies-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact current-base serialization and IOKit build
+        env:
+          PORT_HEAD: b2b9dd0b3935582926a63e4e5f94f059a6c08090
+          PORT_BASE: 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$PORT_HEAD"
+          test "$(git rev-parse "$PORT_HEAD^")" = "$PORT_BASE"
+          test "$(git diff --name-only "$PORT_HEAD" HEAD)" = .github/workflows/qa-iokit-direct-method.yml
+          test "$(git ls-tree "$PORT_HEAD" scripts/test-host.sh | awk '{print $1}')" = 100755
+          git diff --check "$PORT_BASE" "$PORT_HEAD"
+          python3 scripts/check-pr-hygiene.py --base "$PORT_BASE" --head "$PORT_HEAD"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/methodreplytest.cpp -o "$RUNNER_TEMP/layout"
+          "$RUNNER_TEMP/layout"
+          c++ "${flags[@]}" tests/host/threadinfotest.cpp kernel/mig.cpp kernel/signals.cpp -o "$RUNNER_TEMP/reply"
+          timeout 45 "$RUNNER_TEMP/reply"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -c kernel/iokit.cpp -o "$RUNNER_TEMP/iokit.o"
+          bash -n scripts/test-host.sh
