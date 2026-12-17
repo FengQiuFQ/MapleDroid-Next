@@ -1,6 +1,7 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND BSD-2-Clause-Patent
 # Delta against akshaynexus/OneiOS 8e4f942efdbedd21ca0b25b6224dae0656f706f8
-# Reject truncated bodies and keep signer initialisation request-triggered.
+# service.rs: MIT; OneiOSAppleID.mm: BSD-2-Clause-Patent.
+# Keep HTTP integrity/lazy initialization and complete native Mescal requests.
 --- a/tools/sapd/src/service.rs
 +++ b/tools/sapd/src/service.rs
 @@ -7,2 +7,2 @@
@@ -69,3 +70,133 @@
 +        let body = &request[body_start..body_start + content_length];
 @@ -329,0 +279 @@
 +        400 => "Bad Request",
+--- a/tools/sapd/compat/OneiOSAppleID.mm
++++ b/tools/sapd/compat/OneiOSAppleID.mm
+@@ -521 +521 @@
+-                                  if (status == 200 && body.length > 0) {
++                                  if (!taskError && status == 200 && body.length > 0) {
+@@ -531,0 +532,94 @@
++}
++
++/* Independently authored Mescal consumer. Only selector/ABI facts are taken from
++ * OneiOS 8e4f942e build_sapd.rs and HakiOS 507298ae interface declarations.
++ * No HakiOS implementation, readiness override or account state is included.
++ */
++@protocol MapleMescalMutablePromise <NSObject>
++- (BOOL)finishWithResult:(id)result;
++- (BOOL)finishWithError:(NSError *)error;
++@end
++
++static IMP maple_original_mescal_session;
++static IMP maple_original_mescal_signature;
++static BOOL maple_mescal_session_hooked;
++static BOOL maple_mescal_signature_hooked;
++
++static id maple_mescal_promise(id data)
++{
++    // The HTTP service accepts at most 1 MiB. Preserve native handling of all
++    // other input shapes, including nil and zero-length data.
++    if (![data isKindOfClass:NSData.class] || [data length] == 0 || [data length] > (1u << 20))
++        return nil;
++    Class promiseClass = objc_getClass("AMSMutablePromise");
++    if (!promiseClass)
++        return nil;
++    static const char *const kFinishArgs[] = {"@", ":", "@"};
++    Method result = class_getInstanceMethod(promiseClass, sel_registerName("finishWithResult:"));
++    Method failure = class_getInstanceMethod(promiseClass, sel_registerName("finishWithError:"));
++    if (!result || !failure ||
++        !oneios_matches_signature(result, "BOOL", kFinishArgs, 3) ||
++        !oneios_matches_signature(failure, "BOOL", kFinishArgs, 3) ||
++        !class_getInstanceMethod(promiseClass, sel_registerName("thenWithBlock:")))
++        return nil;
++    id<MapleMescalMutablePromise> promise = [[promiseClass alloc] init];
++    if (!promise)
++        return nil;
++    // NSURLSession owns one completion; retaining the actual promise in that
++    // block keeps it alive without blocking its caller or inventing readiness.
++    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
++        if (signature)
++            [promise finishWithResult:signature];
++        else
++            [promise finishWithError:error];
++    });
++    return promise;
++}
++
++static id maple_mescal_session_sign(id self, SEL selector, id data, id bag)
++{
++    id promise = maple_mescal_promise(data);
++    if (promise)
++        return promise;
++    auto original = reinterpret_cast<id (*)(id, SEL, id, id)>(maple_original_mescal_session);
++    return original(self, selector, data, bag);
++}
++
++static id maple_mescal_signature(id self, SEL selector, id data, NSInteger type, id bag)
++{
++    // The pinned public SAP caller evidence uses mode 1. Other modes keep their
++    // own native signing semantics; an NSInteger is never retained as an object.
++    if (type == 1) {
++        id promise = maple_mescal_promise(data);
++        if (promise)
++            return promise;
++    }
++    auto original = reinterpret_cast<id (*)(id, SEL, id, NSInteger, id)>(maple_original_mescal_signature);
++    return original(self, selector, data, type, bag);
++}
++
++static BOOL maple_mescal_activate(NSError **error)
++{
++    static const char *const kSessionArgs[] = {"@", ":", "@", "@"};
++    static const char *const kSignatureArgs[] = {"@", ":", "@", @encode(NSInteger), "@"};
++    Class session = objc_getClass("AMSMescalSession");
++    Class mescal = objc_getClass("AMSMescal");
++    os_unfair_lock_lock(&oneios_appleid_lock);
++    NSError *first = nil;
++    BOOL ok = oneios_replace_method(session, "signData:bag:", "@", kSessionArgs, 4,
++                                    reinterpret_cast<IMP>(maple_mescal_session_sign),
++                                    &maple_original_mescal_session, &maple_mescal_session_hooked,
++                                    @"-[AMSMescalSession signData:bag:]", &first);
++    NSError *second = nil;
++    if (!oneios_replace_method(object_getClass(mescal), "signaturePromiseFromData:type:bag:", "@",
++                               kSignatureArgs, 5, reinterpret_cast<IMP>(maple_mescal_signature),
++                               &maple_original_mescal_signature, &maple_mescal_signature_hooked,
++                               @"+[AMSMescal signaturePromiseFromData:type:bag:]", &second)) {
++        ok = NO;
++        if (!first)
++            first = second;
++    }
++    os_unfair_lock_unlock(&oneios_appleid_lock);
++    if (!ok && error)
++        *error = first;
++    return ok;
+@@ -1817,2 +1911,7 @@
+-    if (!ssvFairPlaySAPSession)
+-        return YES;
++    NSError *mescalError = nil;
++    BOOL mescalOk = maple_mescal_activate(&mescalError);
++    if (!ssvFairPlaySAPSession) {
++        if (!mescalOk && error)
++            *error = mescalError;
++        return mescalOk;
++    }
+@@ -1822,2 +1921,2 @@
+-    BOOL ok = YES;
+-    NSError *first = nil;
++    BOOL ok = mescalOk;
++    NSError *first = mescalError;
+@@ -2107,0 +2207,5 @@
++        if (oneios_active_roles & kOneiOSAppleIDRoleMescal) {
++            error = nil;
++            if (!maple_mescal_activate(&error))
++                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
++        }
+--- a/tools/sapd/compat/OneiOSCompatLogic.h
++++ b/tools/sapd/compat/OneiOSCompatLogic.h
+@@ -23,0 +24 @@
++    kOneiOSAppleIDRoleMescal = 1u << 4,
+@@ -47,0 +49,4 @@
++    // A catalogue request in Music only needs the async SAP consumer. Keep
++    // keychain, bag, User-Agent and device-type behavior native in this process.
++    if (!strcmp(progname, "Music"))
++        return kOneiOSAppleIDRoleMescal;

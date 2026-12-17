@@ -21,7 +21,7 @@ jobs:
       - name: Replay the unchanged 85-item GPU baseline
         run: |
           set -euo pipefail
-          git merge-base --is-ancestor 22e2a0e6310cde3146e1c5ed11e65e3e4661ab69 HEAD
+          git merge-base --is-ancestor 52f85b12226361c6cdd65501c799f00624e23254 HEAD
           test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 99bf1f410da74c9f3503fd68ae6413ec4573b2a6
           scripts/test-gpu-patches.sh series
           cd build/gpu-patches/metal2vulkan
@@ -59,9 +59,8 @@ jobs:
           grep -F 'heap Type2D stores=true creates=2 expected=1' "$RUNNER_TEMP/bound-proof/before.txt"
           grep -F 'buffer in_place=true stores=true creates=2' "$RUNNER_TEMP/bound-proof/before.txt"
           grep -F 'surface OpaqueFd InPlace stores=true creates=2' "$RUNNER_TEMP/bound-proof/before.txt"
-          for scope in 'tests::over::' 'tests::heap::' 'tests::surface::' 'tests::present::'; do
-            timeout 240 cargo test -p metal2vulkan-runtime --lib "$scope" -- --test-threads=1 --nocapture | tee -a "$RUNNER_TEMP/bound-proof/baseline-adjacent.txt"
-          done
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          bash "$GITHUB_WORKSPACE/qa-bound-elements/isolated.sh" "$exe" over heap surface present | tee "$RUNNER_TEMP/bound-proof/baseline-adjacent.txt"
       - name: Common one-owner path preserves counts and actual storage pixels
         working-directory: build/gpu-patches/metal2vulkan
         run: |
@@ -87,9 +86,8 @@ jobs:
         working-directory: build/gpu-patches/metal2vulkan
         run: |
           set -euo pipefail
-          for scope in 'tests::make_parts::' 'tests::read_write_tier::' 'tests::over::' 'tests::heap::' 'tests::surface::' 'tests::present::' 'tests::labels::'; do
-            timeout 240 cargo test -p metal2vulkan-runtime --lib "$scope" -- --test-threads=1 --nocapture | tee -a "$RUNNER_TEMP/bound-proof/adjacent.txt"
-          done
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          bash "$GITHUB_WORKSPACE/qa-bound-elements/isolated.sh" "$exe" make_parts read_write_tier over heap surface present labels | tee "$RUNNER_TEMP/bound-proof/adjacent.txt"
           timeout 180 cargo test -p metal2vulkan-runtime --lib every_device_reads_zero_from_a_new_texture_where_another_was_written -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-proof/zeros.txt"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bound-proof/zeros.txt"
           exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')

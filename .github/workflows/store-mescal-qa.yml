@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Mescal native consumer QA
+on:
+  pull_request:
+    paths:
+      - scripts/store-components/sapd-reject-incomplete-body.patch
+      - scripts/test-mescal-consumer.py
+      - tests/host/mescal-consumer.mm
+      - tests/host/test_mescal_injection.py
+      - kernel/fairplay.cpp
+      - .github/workflows/store-mescal-qa.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  injection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: d63bf543c7b656847e390afd3e83936c24986012
+          path: build/mescal-loader-before
+          sparse-checkout: kernel/fairplay.cpp
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Compile the real target helper, original red and candidate green
+        run: python3 tests/host/test_mescal_injection.py --control build/mescal-loader-before/kernel/fairplay.cpp --candidate kernel/fairplay.cpp --work "$RUNNER_TEMP/mescal-injection"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mescal-injection-qa
+          path: ${{ runner.temp }}/mescal-injection/*.log
+          if-no-files-found: warn
+  consumer:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: akshaynexus/OneiOS
+          ref: 8e4f942efdbedd21ca0b25b6224dae0656f706f8
+          path: build/mescal-source
+          sparse-checkout: tools/sapd
+          persist-credentials: false
+      - name: Real source, precise red controls and asynchronous candidate regressions
+        run: python3 scripts/test-mescal-consumer.py --oneios build/mescal-source --work "$RUNNER_TEMP/mescal-qa"
+      - name: Compile and sign the patched production iOS consumer
+        run: |
+          SOURCE="$RUNNER_TEMP/mescal-qa/source/tools/sapd/compat/OneiOSAppleID.mm"
+          IMAGE="$RUNNER_TEMP/mescal-qa/liboneios-appleid.dylib"
+          xcrun --sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=16.5 -std=c++17 -fobjc-arc -fblocks -O2 -dynamiclib \
+            -framework Foundation -framework Security -framework CoreFoundation -lz "$SOURCE" \
+            -install_name /usr/libexec/liboneios-appleid.dylib -o "$IMAGE"
+          codesign --force --sign - --identifier org.mapledroid.mescal-consumer "$IMAGE"
+          codesign --verify --strict "$IMAGE"
+          test "$(xcrun lipo -archs "$IMAGE")" = arm64e
+          shasum -a 256 "$IMAGE" scripts/store-components/sapd-reject-incomplete-body.patch
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mescal-native-consumer-qa
+          path: ${{ runner.temp }}/mescal-qa/*.log
+          if-no-files-found: warn

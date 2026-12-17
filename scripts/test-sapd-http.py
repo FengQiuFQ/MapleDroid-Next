@@ -46,6 +46,11 @@ def main():
         print(observed.stdout)
         if observed.returncode != 101 or failure not in observed.stdout:
             raise RuntimeError("original service did not reproduce unsolicited signer initialisation")
+    for name in ("OneiOSAppleID.mm", "OneiOSCompatLogic.h"):
+        compat = work / "upstream/tools/sapd/compat" / name
+        compat.parent.mkdir(parents=True, exist_ok=True)
+        compat.write_bytes(subprocess.check_output([
+            "git", "-C", str(args.oneios), "show", kit.ONEIOS + ":tools/sapd/compat/" + name]))
     kit.run("patch", "--batch", "--fuzz=0", "-d", work / "upstream", "-p1", "-i", kit.HTTP_PATCH)
     current = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (work / "current.log").write_text(current.stdout)
