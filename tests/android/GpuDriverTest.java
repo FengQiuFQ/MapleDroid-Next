@@ -88,7 +88,29 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static void checkDriverPolicy() {
+        File host = new File("libs", Gpu.HOST);
+        for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+            Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.WATCH, Gpu.DriverMode.AUTO, mode, false);
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.SYSTEM,
+                    Gpu.TurnipMode.values()[(mode.ordinal() + 1) % Gpu.TurnipMode.values().length], true);
+            List<Gpu.Attempt> order = Gpu.attempts(policy.device,
+                    Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, policy.appsOnly);
+            for (Gpu.Attempt attempt : order) {
+                List<String> cmd = attempt.command("libs", host, policy.turnip);
+                if (attempt.driver == Gpu.Driver.TURNIP) {
+                    for (String env : mode.env)
+                        if (!cmd.contains(env)) throw new AssertionError("Turnip policy changed");
+                }
+            }
+            if (policy.device != Device.WATCH || policy.driver != Gpu.DriverMode.AUTO || policy.appsOnly
+                    || policy.turnip != mode || next.device != Device.PHONE)
+                throw new AssertionError("a later policy altered the current operation");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        checkDriverPolicy();
         checkAttempts();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
