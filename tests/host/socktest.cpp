@@ -525,6 +525,23 @@ static void necp_monitor() {
   trap::necp_route_event();
   check("NECP parent reports same generation after shared handover", consume(first, true, &before) &&
         consume(first, true) && consume(second, true, &after) && before == after && details(first, 5, 0x1401, after));
+  // The child can observe and drain a withdrawal before the parent
+  // processes the panel's next rename. Only the alias is shared.
+  check("NECP confirm PS before fork", change(registered, true));
+  route_addr = 0;
+  trap::necp_before_fork();
+  pid_t withdrawing = fork();
+  trap::necp_after_fork();
+  if (withdrawing == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(publish_route(false) && consume(alias, true) && consume(alias, true) && !readable(alias) ? 0 : 1);
+  }
+  check("NECP child drains shared PS withdrawal", withdrawing > 0 &&
+        waitpid(withdrawing, &switched, 0) == withdrawing && WIFEXITED(switched) && WEXITSTATUS(switched) == 0);
+  check("NECP stale parent cannot restore shared PS from panel alone",
+        publish_route(true, ip, registered, 0, false) && !readable(first) &&
+        consume(second, true, &after) && details(first, 5, 0x1401, after));
+  check("NECP live source restores PS across descriptors after fork", change(registered, true));
   // A stale panel source must not lend the live route its transport or gateway.
   route_addr = htonl(ip + 1);
   trap::necp_route_tick();
