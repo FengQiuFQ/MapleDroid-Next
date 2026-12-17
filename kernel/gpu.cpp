@@ -646,6 +646,7 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool is_host_pidfd(int fd) { return fd >= 0 && fd == g_host_pidfd; }
 bool has_host() {
   if (!g_present || g_host.empty() || g_host_pid <= 0) return false;
   if (g_host_pidfd < 0) return kill(g_host_pid, 0) == 0 || errno == EPERM;

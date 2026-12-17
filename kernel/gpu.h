@@ -35,6 +35,8 @@ bool use_host(const char* socket_path);
 bool present();
 // A recorded accelerator can be enumerated but cannot execute Metal blits.
 bool has_host();
+// The immutable boot-time liveness descriptor, inherited by guest forks.
+bool is_host_pidfd(int fd);
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();
