@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell PR 3074 targeted review fix
+on:
+  push:
+    branches: [qa/russell-review-3074-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Check exact contribution and targeted regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=a0b85fa2f1a81207470027cda40c13d4e6c97025
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-review-3074.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          for name in memobjtest memobjsnapshotpintest memobjsharedsnapshottest; do
+            extra=()
+            if [ "$name" = memobjtest ]; then extra=(kernel/memobj.cpp); fi
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+              -ffunction-sections -fdata-sections -Wl,--gc-sections \
+              "tests/host/$name.cpp" "${extra[@]}" kernel/shm.cpp kernel/counter.cpp \
+              -o "$RUNNER_TEMP/$name"
+            timeout 90 "$RUNNER_TEMP/$name" | tee "$RUNNER_TEMP/$name.log"
+          done
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
