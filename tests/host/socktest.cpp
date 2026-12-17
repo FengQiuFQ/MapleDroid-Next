@@ -1238,7 +1238,11 @@ static void dns_answers() {
                         : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
-    if (!sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) return false;
+    if (!sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
+      printf("resolver fixture: faults=%u got=%zd sent=%d err=%d bytes=%zu expected=%zu\n",
+             faults, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
+      return false;
+    }
     size_t pos = kData;
     for (uint32_t ip : expected) {
       if (*P<uint32_t>(pos) != htonl(ip)) return false;

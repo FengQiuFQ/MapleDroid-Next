@@ -16,9 +16,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - name: Reproduce against PR base and verify the candidate
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Reproduce the old transfer and verify the candidate
         shell: bash
         run: |
           set -euo pipefail
@@ -28,16 +26,25 @@ jobs:
               tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp \
               kernel/counter.cpp kernel/darwin.cpp -o "$1"
           }
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
           cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
-          git show "$BASE_SHA:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          # Keep every other network fix from the candidate. The negative
+          # control restores only the old single-call request/status transfer.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          fixed = '    if (send_exact(query, n) && recv_exact(status, sizeof status) &&\n        !memcmp(status, "222", sizeof status)) {'
+          old = '    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&\n        !memcmp(status, "222", 4)) {'
+          assert s.count(fixed) == 1
+          p.write_text(s.replace(fixed, old))
+          PY
           build "$RUNNER_TEMP/socktest-base"
           set +e
           timeout 90 "$RUNNER_TEMP/socktest-base" > "$RUNNER_TEMP/base.log" 2>&1
           base_status=$?
           set -e
           if [[ "$base_status" == 0 ]]; then
-            echo 'The PR base unexpectedly passes the short-I/O regressions'
+            echo 'The old transfer unexpectedly passes the short-I/O regressions'
             exit 1
           fi
           for check in \
