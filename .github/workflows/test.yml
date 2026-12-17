@@ -197,6 +197,7 @@ jobs:
       - name: Java unit tests
         if: needs.plan.outputs.android == 'true'
         run: |
+          python3 tests/android/test_screen_audio.py
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/AmbientLevel.java tests/android/AmbientLevelTest.java \
@@ -210,6 +211,7 @@ jobs:
             app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
+            app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
             app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
@@ -221,6 +223,8 @@ jobs:
             app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
             app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
             app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
+            app/src/dev/idroid/panel/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
+            app/src/dev/idroid/panel/BootWait.java tests/android/BootWaitTest.java \
             app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
             app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
             app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
@@ -228,10 +232,11 @@ jobs:
             app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
             app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
           for cls in AmbientLevelTest PenContactTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
-                     ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest IpaSpaceTest IpaPayloadTest \
+                     ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
+                     FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
                      OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest AppCrashesTest \
-                     BootStatsTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
+                     BootStatsTest GpuCacheKeyTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
                      NetworkSummaryTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done

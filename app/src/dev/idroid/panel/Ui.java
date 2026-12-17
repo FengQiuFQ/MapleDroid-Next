@@ -132,8 +132,7 @@ final class Ui {
     }
 
     /**
-     * The same card, its outline in {@code stroke} where that is not 0: the one the start
-     * notice is framed with, so that the page reads as one warning rather than two cards.
+     * The same card, its outline in {@code stroke} where that is not 0.
      */
     LinearLayout card(LinearLayout body, String heading, int stroke) {
         if (heading != null) {
@@ -263,25 +262,6 @@ final class Ui {
         words.addView(f);
         row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         body.addView(row, wrap(dp(16)));
-    }
-
-    /**
-     * A row of a card that says something rather than going somewhere: its label and a line
-     * under it, with no chevron and nothing to tap (the start notice's "what to expect").
-     */
-    void noteRow(LinearLayout group, CharSequence title, CharSequence detail) {
-        separator(group);
-        LinearLayout r = new LinearLayout(a);
-        r.setOrientation(LinearLayout.VERTICAL);
-        r.setPadding(dp(16), dp(12), dp(16), dp(12));
-        TextView l = label(r, title, 16, textPrimary);
-        l.setTypeface(Typeface.DEFAULT_BOLD);
-        l.setText(words(title));
-        if (detail != null) {
-            TextView d = label(r, detail, 14, warn);
-            d.setText(words(detail));
-        }
-        group.addView(r);
     }
 
     /** A block of code: monospaced, selectable, on the card's own colour. */

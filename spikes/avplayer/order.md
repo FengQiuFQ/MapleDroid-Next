@@ -7,9 +7,12 @@ the standard low-latency feature was absent. Even forcing the standard
 low-latency key in a separate probe left multiple pictures buffered.
 Draining only the first IDR moved the stall to the next sample.
 
-When the selected AVC decoder advertises
-`vendor.qti-ext-dec-picture-order.enable` on Android 12 or later,
-the app requests decode order. A returned buffer still carries the
+On Android 12 or later the app and this probe use the same selector.
+They prefer `vendor.qti-ext-dec-picture-order.enable` set to 1, then
+`vendor.sec-dec-output.display-delay.value` set to 0 on decoders
+advertising only the Exynos key. Record the advertised key and decoder
+name for both runs. Without either key the app keeps its default order
+and this comparison is inapplicable. A returned buffer still carries the
 tag of the input sample. The guest uses its original presentation time.
 The app waits up to one second for the current picture on each
 such request, returning as soon as it arrives. If the current picture
@@ -21,7 +24,7 @@ so a reorder queue can fill. No stream headers are changed.
 
 ## Reproduce on an Android device
 
-Use a test device with the parameter above, JDK 17+, Android SDK 36,
+Use a test device advertising either parameter above, JDK 17+, Android SDK 36,
 FFmpeg, Python 3 and Bash. Select the device with `ANDROID_SERIAL`.
 From the repository root, build the test with the app's codec setup
 and pixel packer. The test does not boot an iPhone or use a network.

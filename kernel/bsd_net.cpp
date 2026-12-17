@@ -43,10 +43,9 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "store_net.h"
 #include "trap.h"
 #include "vm.h"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 bool net_lo_reconnect(int fd);
@@ -55,8 +54,8 @@ Sys net_ctl_write(int fd, const void* buf, size_t len);
 
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
-NetworkRoute network_route() {
-  NetworkRoute route{net_ipv4_source()};
+static NetworkRoute route_for_source(uint32_t addr) {
+  NetworkRoute route{addr};
   if (!route.addr) return route;
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
@@ -73,6 +72,10 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+NetworkRoute network_route() {
+  return route_for_source(net_ipv4_source());
 }
 
 uint32_t dns_scope_id(const char* zone) {
@@ -101,6 +104,16 @@ constexpr int kIpOutIf = 0x25e0;
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
 std::atomic<bool> g_has_routes{false};
+
+bool route_address(int fd) {
+  sockaddr_un local{}, peer{};
+  socklen_t len = sizeof local, n = sizeof peer;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
+         len <= sizeof local && !local.sun_path[0] &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
+         !memcmp(&local, &peer, len);
+}
 
 Sys open_route_socket(int type) {
   if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
@@ -1382,10 +1395,28 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
+// Independent limits so repeated path updates never hide a socket outcome.
+std::atomic<uint64_t> g_store_counts[4]{};
+
+void store_event(int stage, int code) {
+  int role = store_net::role(g_exe_path);
+  if (!role) return;
+  uint64_t i = g_store_counts[stage].fetch_add(1, std::memory_order_relaxed);
+  if (i > 128) return;
+  int saved = errno;
+  logf("store-net %d %d %d %u", role, stage, i == 128 ? -3 : code, unsigned(i + 1));
+  errno = saved;
+}
+
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
+  if (log_on(Log::kStoreNet) && (dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6)) {
+    int e = result.err;
+    bool pending = e == d::EINPROGRESS_ || e == d::EALREADY_ || e == d::EAGAIN_;
+    store_event(2, !e || pending || store_net::connection_error(e) ? e : -1);
+  }
   return result;
 }
 
@@ -1408,13 +1439,17 @@ Sys option_result(const uint64_t* a, const T& value) {
 // XNU getsockopt / sogetoptlock: read the length before consuming SO_ERROR,
 // even though the value copyout may be short, empty or fail. Translate the
 // full host errno before returning its requested prefix.
-Sys socket_error(int fd, const uint64_t* a) {
+Sys socket_error(int fd, int domain, const uint64_t* a) {
   socklen_t n = 0;
   if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-  return option_result(a, value ? d::err(value) : 0, n);
+  int code = value ? d::err(value) : 0;
+  Sys result = option_result(a, code, n);
+  if (log_on(Log::kStoreNet) && (domain == AF_INET || domain == AF_INET6))
+    store_event(3, store_net::option_code(code, n, result.err));
+  return result;
 }
 
 // SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
@@ -1551,6 +1586,24 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
+  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    int value = 0;
+    socklen_t size = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    return option_result(a, value);
+  }
+  if (get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX) {  // SOL_SOCKET/SO_TYPE
+    // A transferred route socket need not have been opened by this process.
+    // Copy both results through guest memory, including writable CoW pages.
+    int type = SOCK_RAW;
+    socklen_t len = sizeof type;
+    if (!route_address(fd) && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len))
+      return Sys::fail(d::err(errno));
+    return option_result(a, type);
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -1629,7 +1682,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
       case kSoError:
-        if (get) return socket_error(fd, a);
+        if (get) return socket_error(fd, domain, a);
         opt = SO_ERROR;
         break;
       case kSoType: opt = SO_TYPE; break;
@@ -1897,6 +1950,7 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+bool g_poll_route_reads = false;  // guarded by g_necp_lock
 
 NecpDescriptor* necp_descriptor(int fd) {
   for (auto& desc : g_necp)
@@ -1912,8 +1966,23 @@ void start_route_watch() {
   if (g_route_source >= 0) return;
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
-  if (access((home + "/network-v4").c_str(), F_OK) == 0) {
+  // After a failed publication NetworkLink removes network-v4 and writes
+  // an empty network-dns. Also watch for its retry. Keep the original
+  // sampling on reads for this watch, even across later withdrawals.
+  g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
+  if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
+    // Give the timer and its lazy epoll descriptor priority over this watch.
+    if (g_poll_route_reads) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    // Don't spend the last slot on a retry watch. The live IPv4 probe
+    // needs one temporary socket even in polling mode.
+    if (fd >= 0 && g_poll_route_reads) {
+      int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (spare < 0) {
+        close(fd);
+        fd = -1;
+      } else close(spare);
+    }
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
@@ -1946,7 +2015,16 @@ NetworkRoute g_route_last;        // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
+  constexpr uint32_t kPsRegistered = 0x80;
   auto route = network_route();
+  // A later open can consume the probe's last slot. Drop only the
+  // optional retry watch and sample again before applying route grace.
+  if (!route.addr && g_poll_route_reads && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+    close(g_route_source);
+    g_route_source = -1;
+    route = network_route();
+  }
+  std::vector<std::unique_lock<shm::Lock>> grace_locks;
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -1956,6 +2034,42 @@ void refresh_route() {
     const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
     if (recent) {
+      if (g_route_last.functional_type() == 5) {
+        // Fork copies the cache but shares descriptors. A peer can recover
+        // while we read an older panel inode. Keep file I/O outside the
+        // shared locks and validate every generation before publishing.
+        NetworkRoute panel{};
+        std::vector<uint32_t> before(g_necp.size());
+        grace_locks.reserve(g_necp.size());
+        for (int attempt = 0; ; ++attempt) {
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            shm::Hold hold(g_necp[i].state->lock);
+            before[i] = g_necp[i].state->generation;
+          }
+          panel = route_for_source(g_route_last.addr);
+          // Descriptors are appended and erased in place. All processes
+          // acquire the shared subset in the same creation order.
+          bool stable = true;
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            grace_locks.emplace_back(g_necp[i].state->lock);
+            if (before[i] != g_necp[i].state->generation) stable = false;
+          }
+          if (stable) break;
+          if (attempt) return;  // Continued churn: defer to the next event or timer tick.
+          grace_locks.clear();
+        }
+        uint32_t sampled = 0;
+        for (auto& desc : g_necp) {
+          auto& state = *desc.state;
+          if (state.generation <= sampled || state.route.addr != g_route_last.addr ||
+              (state.route.flags >> 8) != (g_route_last.flags >> 8)) continue;
+          sampled = state.generation;
+          g_route_last.flags = (g_route_last.flags & ~kPsRegistered) | (state.route.flags & kPsRegistered);
+        }
+        // Only a live probe can grant PS. The panel alone can withdraw it.
+        if (!(panel.flags & kPsRegistered) || (panel.flags >> 8) != (g_route_last.flags >> 8))
+          g_route_last.flags &= ~kPsRegistered;
+      }
       route = g_route_last;
     } else {
       g_route_seen_up = false;
@@ -1964,11 +2078,14 @@ void refresh_route() {
   }
   // A duplicate inherited across fork may already have seen this handover.
   // Take the generation from shared states, including for new subscribers.
+  auto lock_state = [&](NecpState& state) {
+    return grace_locks.empty() ? std::unique_lock(state.lock) : std::unique_lock<shm::Lock>{};
+  };
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     bool different = state.route != route;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -1976,7 +2093,7 @@ void refresh_route() {
   if (!changed) return;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     // A Wi-Fi/cellular handover can keep the same source address. The
     // result's interface generation lets clients notice that change too.
     if (state.generation > generation || (state.route == route && state.generation == generation)) continue;
@@ -2034,7 +2151,7 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
 }
 constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
-Sys necp_action(const uint64_t* a) {
+Sys necp_action(const uint64_t* a, int& path_bits) {
   const int fd = static_cast<int>(a[0]);
   std::lock_guard<std::mutex> lock(g_necp_lock);
   auto* owner = necp_descriptor(fd);
@@ -2058,7 +2175,7 @@ Sys necp_action(const uint64_t* a) {
     Interface iface{};
     if (req_index == kInterfaceIndex) {
       auto& state = *owner->state;
-      if (!state.nclients || g_route_source < 0) refresh_route();
+      if (!state.nclients || g_route_source < 0 || g_poll_route_reads) refresh_route();
       shm::Hold hold(state.lock);
       const auto& route = state.route;
       uint32_t flags = route.routed() ? 0x1400u : 0u;  // IPV4_ROUTABLE | HAS_DNS
@@ -2083,7 +2200,7 @@ Sys necp_action(const uint64_t* a) {
     if (!size) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
     refresh_route();
-  } else if (copy && (action == 4 || g_route_source < 0)) {
+  } else if (copy && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
@@ -2131,6 +2248,13 @@ Sys necp_action(const uint64_t* a) {
         return Sys::fail(d::EINVAL_);
       }
       memcpy(buf, out, n);
+      // Use the FLAGS TLV we just copied. Never re-read guest memory or log
+      // while holding the NECP lock.
+      if (log_on(Log::kStoreNet)) {
+        uint32_t flags;
+        memcpy(&flags, out + 5, sizeof flags);
+        path_bits = (flags & 0x20 ? 1 : 0) | (flags & 0x100000 ? 2 : 0);
+      }
       c->read = true;
       result = Sys::ok(n);
       break;
@@ -2333,14 +2457,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_route_fd(int fd) {
-  if (!g_has_routes) return false;
-  sockaddr_un local{}, peer{};
-  socklen_t len = sizeof local, n = sizeof peer;
-  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
-         len <= sizeof local && !local.sun_path[0] &&
-         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
-         !memcmp(&local, &peer, len);
+  return g_has_routes && route_address(fd);
 }
 
 // write and writev are sends too. Keep the whole vector in one datagram and
@@ -2484,6 +2601,9 @@ void necp_after_fork() { g_ctl_lock.unlock(); g_necp_lock.unlock(); }
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  // A child inherits the counters even if it inherited no NECP descriptors.
+  if (how != NecpReset::Exec)
+    for (auto& count : g_store_counts) count.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(g_ctl_lock);
     if (how == NecpReset::Exec || how == NecpReset::Fork) {
@@ -2556,6 +2676,37 @@ void net_lo_closed(int port) {
   if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
+// dnsproxyd prefixes each native sockaddr and canonical name with a
+// big-endian length. A name can be returned even without AI_CANONNAME.
+static size_t read_dnsproxyd_answers(int fd, uint8_t* out, size_t cap) {
+  auto read_exact = [fd](void* dst, size_t size) {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (size) {
+      ssize_t n = recv(fd, p, size, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      p += n;
+      size -= n;
+    }
+    return true;
+  };
+  size_t written = 0;
+  // Bound ignored records too, since they consume no output space.
+  for (unsigned i = 0; i < 256 && cap - written >= 4; ++i) {
+    uint32_t present, header[5], name_len;
+    if (!read_exact(&present, sizeof present) || !present || !read_exact(header, sizeof header)) break;
+    const size_t size = ntohl(header[4]);
+    sockaddr_storage addr{};
+    if (size > sizeof addr || !read_exact(&addr, size) || !read_exact(&name_len, sizeof name_len)) break;
+    char name[1024];
+    if (ntohl(name_len) > sizeof name || !read_exact(name, ntohl(name_len))) break;
+    if (size != sizeof(sockaddr_in) || addr.ss_family != AF_INET) continue;
+    memcpy(out + written, &reinterpret_cast<const sockaddr_in*>(&addr)->sin_addr, 4);
+    written += 4;
+  }
+  return written;
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -2586,18 +2737,7 @@ Sys resolve4(const uint64_t* a) {
     used_android_dns = true;
     if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
         !memcmp(status, "222", 4)) {
-      // Presence, flags, family, type, protocol and address length are big-endian.
-      // The sockaddr itself is native. No canonical name was requested.
-      uint32_t present;
-      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-      static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-             result.addr.sin_family == AF_INET && !result.canon_len) {
-        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-        *len += 4;
-      }
+      *len = read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap);
     }
   }
   close(fd);
@@ -2789,7 +2929,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
     case B_necp_open: *out = necp_open(); return true;
-    case B_necp_client_action: *out = necp_action(a); return true;
+    case B_necp_client_action: {
+      int path_bits = -1;
+      *out = necp_action(a, path_bits);
+      if (path_bits >= 0) store_event(1, path_bits);
+      return true;
+    }
     default: return false;
   }
 }

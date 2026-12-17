@@ -28,10 +28,20 @@ void* shared_slot(const char* name, size_t size);
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
 
-// Replaces the guest image and enters dyld. The path is copied before reset.
-// argv, envp and their strings must be host storage (main's arguments or
-// copy_strings snapshots), valid until build_stack copies them into the new image.
-[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+// Record the executable identity and retain a private descriptor for csops.
+// host_out has path::kMax bytes. The caller owns the returned mapping fd.
+// On failure return a negative Darwin errno and retain the path for diagnostics.
+int record_exec_image(const char* guest_path, char* host_out);
+
+// The location reader entitlement is cached only for this image.
+bool location_reader();
+// An explicit container wins over CFFIXED_USER_HOME, then HOME.
+const char* spawn_home(const char* explicit_path, const char* const* envp);
+
+// argv and envp are host snapshots. For guest launches, append points at
+// the reserved end of envp for options selected after the child's file actions.
+[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp,
+                             char** append = nullptr, const char* spawn_container = nullptr);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
@@ -44,7 +54,7 @@ trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 trap::Sys getppid();
-// The guest path of a process's executable (false: no such process).
+// The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
@@ -81,7 +91,18 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe insi
 void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
-int32_t memorystatus_level();
+// Publish the percentage and the validity of the latest poll together.
+struct MemoryPressure {
+  int16_t level;
+  bool incomplete;
+
+  MemoryPressure sample(long total_kb, long avail_kb) const {
+    if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return {level, true};
+    return {static_cast<int16_t>(static_cast<__int128>(avail_kb) * 100 / total_kb), false};
+  }
+};
+MemoryPressure memory_pressure();
+inline int32_t memorystatus_level() { return memory_pressure().level; }
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);

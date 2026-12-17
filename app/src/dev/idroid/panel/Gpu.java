@@ -122,15 +122,51 @@ final class Gpu {
         }
     }
 
+    /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
+    private static final String CPU_PREF = "cpu_rendering";
+
+    static boolean cpuChosen(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);
+    }
+
+    static void chooseCpu(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(CPU_PREF, on).apply();
+    }
+
     /**
-     * Starts the host and returns ikernel's options for a boot that draws with it; none
-     * where there is no host to start. See attempts() for driver and compositor selection.
+     * The guide offers CPU fallback after the app-capable drivers fail. Settings
+     * can revoke that choice. A development boot can still omit the GPU explicitly.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
-        if (!supportsHost()) return Collections.emptyList();
+    static boolean cpuAllowed(Context c, File home) {
+        return cpuChosen(c) || new File(home, "no-gpu").exists();
+    }
+
+    /** The host for this boot only, still ours to stop until a guest takes it. */
+    static final class Host {
+        private final Process process;
+        final List<String> options;
+
+        Host(Process process, List<String> options) {
+            this.process = process;
+            this.options = options;
+        }
+
+        void stop() {
+            try {
+                if (!end(process)) Log.w(TAG, "unused GPU host has not exited");
+            } catch (InterruptedException e) {
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Starts the host with the driver and compositor from attempts(), or returns null. */
+    static Host start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+        if (!supportsHost()) return null;
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        if (!host.exists() || new File(home, "no-gpu").exists()) return null;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -140,7 +176,7 @@ final class Gpu {
             if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
-                if (!hasMacBundle) return Collections.emptyList();
+                if (!hasMacBundle) return null;
             }
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
@@ -185,10 +221,10 @@ final class Gpu {
                         }
                     }
                     if (a.probe == Probe.SERVICES)
-                        return serviceOptions(home, true, device == Device.PHONE && enableCamera);
+                        return new Host(p, serviceOptions(home, true, device == Device.PHONE && enableCamera));
                     List<String> o = options(c, home, a.small, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
-                    return o;
+                    return new Host(p, o);
                 }
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
@@ -199,7 +235,7 @@ final class Gpu {
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
-        return Collections.emptyList();
+        return null;
     }
 
     private static boolean hasCameraProvider(File home) {
@@ -299,7 +335,14 @@ final class Gpu {
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly);
+        return attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+    }
+
+    /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
+        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
+        return order;
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
@@ -475,14 +518,7 @@ final class Gpu {
     private static boolean listens(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
-        for (int i = 0; i < 150; i++) {
-            // Its line first, then whether it runs: a host that ends after the line is no.
-            boolean said = says(log, from, ready);
-            if (!p.isAlive()) return false;
-            if (said) return true;
-            Thread.sleep(100);
-        }
-        return false;
+        return BootWait.await(p, 15, () -> says(log, from, ready));
     }
 
     /**
@@ -647,35 +683,50 @@ final class Gpu {
         return allowed;
     }
 
-    /** Clear compiled pipeline/shader caches when the APK, GPU binaries, or OS fingerprint changes. */
+    /** On reinstall, compare GPU inputs before dropping the two compiled caches. */
     private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
         File bundleBin = new File(bundleDst, "reims-graphics");
         if (!bundleBin.exists()) bundleBin = new File(bundleDst, "Contents/MacOS/reims-graphics");
         File apk = new File(c.getApplicationInfo().sourceDir);
-        String fp = apk.length() + ":" + apk.lastModified()
+        String fp = "v2|" + apk.getPath() + "|" + apk.length() + ":" + apk.lastModified()
                 + "|" + host.length() + ":" + host.lastModified()
                 + "|" + bundleBin.length() + ":" + bundleBin.lastModified()
                 + "|" + Build.FINGERPRINT;
         File marker = new File(dir, ".cache-version");
         List<String> prev = Kernel.lines(marker);
-        if (!prev.isEmpty() && fp.equals(prev.get(0).trim())) return;
+        if (prev.size() == 2 && fp.equals(prev.get(0))) return;
+        String key = null;
         try {
-            resetCaches(dir, marker, fp);
+            key = GpuCacheKey.content(host, bundleBin, Build.FINGERPRINT);
+        } catch (IOException e) {
+            Log.w(TAG, "GPU cache identity unavailable", e);
+        }
+        try {
+            updateCaches(dir, marker, prev, fp, key);
         } catch (IOException e) {
             Log.w(TAG, "GPU cache invalidation incomplete; will retry", e);
         }
     }
 
-    static void resetCaches(File dir, File marker, String fp) throws IOException {
+    static void updateCaches(File dir, File marker, List<String> prev, String fp, String key) throws IOException {
+        if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
+            // A failed cleanup must never leave a reusable key for a later rollback.
+            Files.deleteIfExists(marker.toPath());
+            resetCaches(dir);
+            if (key == null) return;
+        }
+        try (FileOutputStream out = new FileOutputStream(marker)) {
+            out.write((fp + "\n" + key + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void resetCaches(File dir) throws IOException {
         File cacheDir = new File(dir, ".cache");
         if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
                 && !Files.isDirectory(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS))
             throw new IOException("invalid GPU cache directory " + cacheDir);
         deleteTree(new File(cacheDir, "reims-vgpu-rt"));
         deleteTree(new File(cacheDir, "mesa"));
-        try (FileOutputStream out = new FileOutputStream(marker)) {
-            out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
-        }
     }
 
     private static void deleteTree(File f) throws IOException {

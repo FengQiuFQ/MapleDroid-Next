@@ -31,6 +31,29 @@ public class GpuDriverTest {
         checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        // Without opt-in all app-capable compatibility attempts remain in order.
+        List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
+        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        for (Gpu.Attempt a : gpuOnly)
+            if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
+        checkAttempt(gpuOnly.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(gpuOnly.get(4), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        for (Device device : Device.values()) {
+            for (boolean shim : new boolean[]{false, true}) {
+                for (boolean apps : new boolean[]{false, true}) {
+                    List<Gpu.Attempt> original = Gpu.attempts(device, bundled, shim, apps);
+                    for (boolean allow : new boolean[]{false, true}) {
+                        List<Gpu.Attempt> selected = Gpu.attempts(device, bundled, shim, apps, allow);
+                        int i = 0;
+                        for (Gpu.Attempt a : original) {
+                            if (allow || !a.probe.cpuRendering())
+                                checkAttempt(selected.get(i++), a.driver, a.small, a.adapt, a.probe);
+                        }
+                        if (i != selected.size()) throw new AssertionError(device + " unexpected fallback");
+                    }
+                }
+            }
+        }
         List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
@@ -52,11 +75,10 @@ public class GpuDriverTest {
         Files.write(marker.toPath(), Arrays.asList("old"));
         Files.createFile(cache.toPath());
         try {
-            Gpu.resetCaches(home, marker, "new");
+            Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "new", "key");
             throw new AssertionError("invalid cache root accepted");
         } catch (java.io.IOException expected) {
-            if (!Files.readAllLines(marker.toPath()).equals(Arrays.asList("old")))
-                throw new AssertionError("failed cleanup advanced version");
+            if (marker.exists()) throw new AssertionError("failed cleanup left a reusable marker");
         }
         Files.delete(cache.toPath());
         File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
@@ -64,11 +86,19 @@ public class GpuDriverTest {
             Files.createDirectories(f.toPath());
             Files.createFile(new File(f, "stale").toPath());
         }
-        Gpu.resetCaches(home, marker, "new");
-        if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new")))
+        Gpu.updateCaches(home, marker, java.util.Collections.emptyList(), "new", "key");
+        if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new", "key")))
             throw new AssertionError("cache retry");
-        Gpu.resetCaches(home, marker, "again");
-        Files.delete(marker.toPath());
+        Files.createDirectory(rt.toPath());
+        Files.createDirectory(mesa.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "again", "key");
+        if (!rt.exists() || !mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("again", "key")))
+            throw new AssertionError("same GPU inputs lost the cache on reinstall");
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "changed", "other");
+        if (rt.exists() || mesa.exists()) throw new AssertionError("different GPU inputs kept stale cache");
+        Files.createDirectory(rt.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "unknown", null);
+        if (marker.exists() || rt.exists()) throw new AssertionError("unknown GPU inputs accepted");
         Files.delete(cache.toPath());
     }
 

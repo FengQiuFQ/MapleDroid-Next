@@ -18,7 +18,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v22\n"
+const launchdPruneVersion = "p1-2-v23\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -189,7 +189,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-	"com.apple.rapportd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
@@ -209,7 +208,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
@@ -312,13 +310,16 @@ var accountServiceLabels = []string{
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
-//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
-//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
-//	Both start on demand only.
+//	com.apple.rapportd: homed looks up com.apple.CompanionLink.
+//	com.apple.biomed and com.apple.searchd: assetsd looks up biomed and
+//	com.apple.spotlight.IndexAgent. The latter is served by searchd on
+//	24B156. The similarly named IndexAgent job serves spotlight.userfs.
 var phoneDemandLabels = []string{
 	"com.apple.biomed",
+	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
+	"com.apple.rapportd",
 }
 
 var launchdReenabledLabels = slices.Concat(phoneDemandLabels, []string{
@@ -876,7 +877,7 @@ func ownJobs(root string, lds map[string]any) bool {
 	return changed
 }
 
-func jobCmd(args []string) error {
+func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
@@ -913,6 +914,9 @@ func jobCmd(args []string) error {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// The app still boots after unrelated job/cache failures. This independent iOS
+	// repair must run on those returns too, without interrupting the other jobs.
+	defer func() { result = errors.Join(result, quarantineBrokenPosters(*root)) }()
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written. A current stamp alone
@@ -924,8 +928,12 @@ func jobCmd(args []string) error {
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
-	// A staged app failure still defers all cache work.
-	if stageErr != nil {
+	// Old roots used to ignore index errors and still run independent
+	// maintenance. Keep that path, but report the error for migration retry.
+	// Malformed bundles still defer cache work.
+	if errors.Is(stageErr, errLaunchIndex) {
+		defer func() { result = errors.Join(stageErr, result) }()
+	} else if stageErr != nil {
 		if jobErr == nil {
 			jobErr = ensureOwnJobs(*root)
 		}
@@ -958,9 +966,9 @@ func jobCmd(args []string) error {
 			cacheErr = refreshSoftPacga(*root, pacgaByCore)
 		}
 	}
-	if cacheErr == nil && !isWatch(*root) {
-		// Wi-Fi registration can retry next boot. A damaged preferences
-		// file must not prevent DNS registration or the CPU overlay refresh.
+	if !isWatch(*root) {
+		// Android can boot after a failed cache refresh. Keep en0 registration
+		// independent and return the cache error below so the next boot retries.
 		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
@@ -993,7 +1001,6 @@ func jobCmd(args []string) error {
 	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
 	}
-	// The app runs this before every boot.
 	clearSetAside(*root)
 	return nil
 }

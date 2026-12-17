@@ -29,6 +29,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/log.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
@@ -36,7 +37,7 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
-char g_exe_path[1024];  // the test replaces kernel/main.cpp
+char g_exe_path[path::kMax];  // the test replaces kernel/main.cpp
 }
 
 namespace {
@@ -512,7 +513,7 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
       int64_t edata = -1;
       std::memcpy(&eflags, evs + e * 32 + 10, 2);
       std::memcpy(&edata, evs + e * 32 + 16, 8);
-      if (eflags != 0x4000 /* EV_ERROR */ || edata != 0) receipts_ok = false;
+      if (!(eflags & 0x4000) /* EV_ERROR */ || edata != 0) receipts_ok = false;
     }
     if (!receipts_ok) {
       fprintf(stderr, "kevent EV_ADD|EV_RECEIPT failed at iter %d (err=%d n=%llu)\n", i, r.err,

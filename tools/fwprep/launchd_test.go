@@ -163,7 +163,7 @@ func TestDNSJob(t *testing.T) {
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
 // services, and v19 dmd (which ScreenTimeAgent connects to).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -223,7 +223,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
 		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
-		"com.apple.biomed", "com.apple.spotlight.IndexAgent",
+		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.searchd", "com.apple.rapportd",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -260,7 +260,15 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if !fresh {
 		// 旧根目录的缓存已被裁剪，原始固件只保存在 .orig 中。
-		if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}, "AppExtensions": map[string]any{}}); err != nil {
+		previous := map[string]any{}
+		if stamp == "p1-2-v22\n" {
+			// A healthy v22 cache keeps the IndexAgent job but has lost
+			// the searchd and rapportd service owners.
+			const agent = "com.apple.spotlight.IndexAgent"
+			previous[jobKey(agent)] = original[jobKey(agent)]
+			delete(overrides, agent)
+		}
+		if err := writePlist(cache, map[string]any{"LaunchDaemons": previous, "AppExtensions": map[string]any{}}); err != nil {
 			t.Fatal(err)
 		}
 		if stamp != "" {
@@ -473,6 +481,84 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 
 // A root gets its cache's patches of this version once, a phone's where its cache is (the OS
 // cryptex) and a watch's too; a root that has no cache yet is left alone.
+// A cache version bump must not strand network setup on a reused root.
+// The synthetic cache path is a directory until the retry, even under root.
+func TestAppLibraryUpgradeKeepsMediaServices(t *testing.T) {
+	for _, version := range []string{"phone-6\n", phoneCachePatchVersion} {
+		t.Run(strings.TrimSpace(version), func(t *testing.T) {
+			root := t.TempDir()
+			writeJobProduct(t, root, "iPhone OS")
+			live := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			prefs := filepath.Join(root, scPrefsRelPath)
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			main := filepath.Join(root, iosCacheDir, "dyld_shared_cache_arm64e")
+			for _, dir := range []string{filepath.Dir(live), filepath.Dir(prefs), filepath.Dir(stamp), main} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writePlist(prefs, map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}}); err != nil {
+				t.Fatal(err)
+			}
+			jobs := map[string]any{}
+			for _, label := range []string{"com.apple.appstored", "com.apple.jetpackassetd", "com.apple.itunesstored", "com.apple.itunescloudd", "com.apple.spotlight.IndexAgent"} {
+				jobs[label] = map[string]any{"Label": label, "MachServices": map[string]any{"test." + label: true}}
+			}
+			if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
+				t.Fatal(err)
+			}
+			if err := pruneLaunchdCache(root); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stamp, []byte(version), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run := func() error { return jobCmd([]string{"-root", root}) }
+			err := run()
+			if version == phoneCachePatchVersion {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), filepath.Base(main)) {
+				t.Fatalf("missing cache error: %v", err)
+			}
+			if b, err := os.ReadFile(stamp); err != nil || string(b) != version {
+				t.Fatalf("unexpected stamp %q: %v", b, err)
+			}
+			services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
+			if services[wifiServiceID] == nil {
+				t.Error("cache refresh stranded en0 registration")
+			}
+			checkJobs := func() {
+				t.Helper()
+				active := readDict(t, live)["LaunchDaemons"].(map[string]any)
+				for key, want := range jobs {
+					if !reflect.DeepEqual(active[key], want) {
+						t.Errorf("changed on-demand service %s", key)
+					}
+				}
+			}
+			checkJobs()
+			if err := os.Remove(main); err != nil {
+				t.Fatal(err)
+			}
+			// A non-cache fixture tests the stamp and service lifecycle only.
+			if err := os.WriteFile(main, make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
+					t.Fatalf("cache retry stamp %q: %v", b, err)
+				}
+				checkJobs()
+			}
+		})
+	}
+}
+
 func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	mk := func(product string, cache bool) string {
 		root := t.TempDir()
@@ -533,7 +619,7 @@ func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(old), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, previous := range []string{"phone-1\n", "phone-2\n", "phone-3\n", "phone-4\n"} {
+	for _, previous := range []string{"phone-1\n", "phone-2\n", "phone-3\n", "phone-4\n", "phone-5\n", "phone-6\n"} {
 		if err := os.WriteFile(old, []byte(previous), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -2414,13 +2500,20 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 // suppress them even when a phone and watch use the same prune stamp.
 func TestPhoneOnlyDemandJobs(t *testing.T) {
 	for _, watch := range []bool{false, true} {
-		for _, label := range []string{"com.apple.homed", "com.apple.biomed", "com.apple.spotlight.IndexAgent"} {
+		for label, service := range map[string]string{
+			"com.apple.homed":                "com.apple.homed",
+			"com.apple.biomed":               "com.apple.biomed",
+			"com.apple.spotlight.IndexAgent": "com.apple.spotlight.userfs",
+			"com.apple.searchd":              "com.apple.spotlight.IndexAgent",
+			"com.apple.rapportd":             "com.apple.CompanionLink",
+		} {
 			job := map[string]any{
-				"Label":        label,
-				"MachServices": map[string]any{label: true},
-				"RunAtLoad":    true,
-				"KeepAlive":    true,
-				"LaunchEvents": map[string]any{},
+				"Label":              label,
+				"MachServices":       map[string]any{service: true},
+				"EnableTransactions": true,
+				"RunAtLoad":          true,
+				"KeepAlive":          true,
+				"LaunchEvents":       map[string]any{},
 			}
 			jobs := map[string]any{label: job}
 			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
@@ -2431,8 +2524,9 @@ func TestPhoneOnlyDemandJobs(t *testing.T) {
 				continue
 			}
 			if jobs[label] == nil || !reflect.DeepEqual(job, map[string]any{
-				"Label":        label,
-				"MachServices": map[string]any{label: true},
+				"Label":              label,
+				"MachServices":       map[string]any{service: true},
+				"EnableTransactions": true,
 			}) {
 				t.Errorf("expected only an on-demand job for %s: %v", label, jobs)
 			}

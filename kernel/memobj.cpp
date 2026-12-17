@@ -313,11 +313,11 @@ void free_entry(int i) {
   g->used--;
 }
 
-bool scan_mapped_entries(bool (&mapped)[kEntries]) {
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
-  for (int k = 0; k < n && complete; ++k) {
+  for (int k = 0; k < n && complete && remaining; ++k) {
     char p[64];
     snprintf(p, sizeof p, "/proc/%d/maps", pids[k]);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
@@ -326,7 +326,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    complete = mark_mapped_entries(mapped, [fd](char* buf, size_t n) { return read(fd, buf, n); });
+    complete = exclude_mapped_entries(cand, remaining, [fd](char* buf, size_t n) { return read(fd, buf, n); });
     close(fd);
   }
   return complete;
@@ -337,7 +337,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
 void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
   uint32_t cand_gen[kEntries];  // read only for candidates captured under the lock
-  bool have_backing = false;
+  size_t remaining = 0;
   {
     shm::Hold h(g->lock);
     for (int i = 1; i < kEntries; ++i) {
@@ -345,15 +345,13 @@ void collect_unlocked(uint64_t claim_token = 0) {
           __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
         cand[i] = true;
         cand_gen[i] = g->entries[i].gen;
-        have_backing = true;
+        ++remaining;
       }
     }
   }
-  bool mapped[kEntries] = {};
-  // Views pin their backing and have no file of their own. Without a candidate
-  // backing, no maps result could change what this pass can unlink. Still retire
-  // dead views, update the next threshold and release the collection claim.
-  const bool complete = !have_backing || scan_mapped_entries(mapped);
+  // Once every candidate has a mapping, no further scan can change what
+  // this pass can unlink. Views pin their backing and have no file of their own.
+  const bool complete = !remaining || scan_mapped_entries(cand, remaining);
   int freed = 0;
   int used = 0;
   {
@@ -369,7 +367,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
       for (int i = 1; i < kEntries; ++i)
         if (cand[i] && g->entries[i].used && g->entries[i].gen == cand_gen[i] &&
             g->entries[i].backing == 0 &&
-            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 && !mapped[i]) {
+            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
           free_entry(i);
           ++freed;
         }

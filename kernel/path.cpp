@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "bili_snapshot.h"
 #include "darwin.h"
 #include "log.h"
 
@@ -211,6 +212,12 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
     pending[0] = '/';
     prefixed = true;
+  }
+  if (panel::bili_fd >= 0 && !strcmp(pending, panel::kBiliPath)) {
+    if (guest_out) strcpy(guest_out, panel::kBiliPath);
+    strcpy(host_out, panel::bili_host);
+    if (st_out && have_st) *have_st = fstat(panel::bili_fd, st_out) == 0;
+    return 0;
   }
   size_t olen;
   if (guest[0] == '/') {

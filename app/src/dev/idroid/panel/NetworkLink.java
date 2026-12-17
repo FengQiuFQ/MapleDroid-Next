@@ -399,7 +399,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    private static boolean privateDnsActive(LinkProperties properties) {
+    static boolean privateDnsActive(LinkProperties properties) {
         return Build.VERSION.SDK_INT >= 28
                 && (properties.getPrivateDnsServerName() != null || properties.isPrivateDnsActive());
     }

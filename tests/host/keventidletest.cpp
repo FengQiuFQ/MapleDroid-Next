@@ -4,7 +4,9 @@
 // wakeups when no EVFILT_TIMER, active workloop, or NECP route watch is armed,
 // while still firing timers, workloop watchdog recovery, and NECP route ticks.
 #include <dirent.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -44,9 +46,10 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
 }
 
 namespace ipc {
-bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
-void set_ready_hook(uint32_t, ReadyHook, uint64_t, const std::atomic<uint64_t>*) {}
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t) { return false; }
+bool rearm_ready_hook(uint32_t, uint64_t, uint64_t, const std::atomic<uint64_t>&) { return false; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) { return 0; }
+uint64_t set_ready_hook(uint32_t, ReadyHook, uint64_t, const std::atomic<uint64_t>*) { return 1; }
 void set_ready_batch_hook(ReadyBatchHook) {}
 void clear_ready_hook(uint32_t, uint64_t) {}
 }  // namespace ipc
@@ -159,6 +162,60 @@ struct DarwinTimespec {
   int64_t sec;
   int64_t nsec;
 };
+
+// Leave part of a TCP response unread. There is no second send to
+// rescue a reader that loses readiness on an explicit enable.
+void tcp_rearm(uint64_t kq) {
+  using namespace idroid;
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof addr;
+  int peer = -1;
+  auto exercise = [&] {
+    if (client < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), len) ||
+        getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) || listen(listener, 1))
+      return false;
+    kevent::socket_waiting(client);
+    constexpr int16_t read_filter = -1, write_filter = -2;
+    constexpr uint16_t add_clear = 0x21, enable = 0x04;
+    auto step = [&](int16_t filter, uint16_t flags, int16_t expected) {
+      Kevent64 change{}, event{};
+      change.ident = client;
+      change.filter = filter;
+      change.flags = flags;
+      DarwinTimespec timeout{expected ? 1 : 0, expected ? 0 : 30000000};
+      trap::Ctx ctx{};
+      uint64_t args[8] = {kq, reinterpret_cast<uint64_t>(&change), flags ? 1u : 0u,
+                          reinterpret_cast<uint64_t>(&event), 1, 0, reinterpret_cast<uint64_t>(&timeout)};
+      auto r = kevent::kevent(ctx, 369, args);
+      if (r.err || !expected) return !r.err && !r.v0;
+      return r.v0 == 1 && event.ident == change.ident && event.filter == expected &&
+             !(event.flags & 0xc000) && event.data > 0;
+    };
+    if (!step(write_filter, add_clear, 0) || !step(write_filter, enable, 0) ||
+        connect(client, reinterpret_cast<sockaddr*>(&addr), len)) return false;
+    kevent::socket_ready(client);
+    peer = accept(listener, nullptr, nullptr);
+    if (peer < 0 || !step(0, 0, write_filter) || write(peer, "ab", 2) != 2 ||
+        !step(read_filter, add_clear, read_filter)) return false;
+    char byte;
+    if (recv(client, &byte, 1, MSG_DONTWAIT) != 1 || byte != 'a') return false;
+    check(step(read_filter, enable, read_filter), "EV_ENABLE resamples an unread TCP response");
+    check(step(write_filter, add_clear, write_filter), "EV_ADD resamples writable TCP independently");
+    check(step(0, 0, 0), "explicit TCP rearm does not replay the other filter");
+    return recv(client, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'b' && step(read_filter, enable, 0);
+  };
+  check(exercise(), "TCP edges stay quiet before connect and after draining the response");
+  if (client >= 0) {
+    kevent::fd_closed(client);
+    close(client);
+  }
+  if (peer >= 0) close(peer);
+  if (listener >= 0) close(listener);
+}
 
 // Return buffers hold 16 events. The last two watches must survive even
 // when all 18 attempts to create the watcher fail in this batch.
@@ -292,6 +349,37 @@ int main() {
   auto ev_res = kevent::kevent(ctx, 369, args);
   check(ev_res.err == 0 && ev_res.v0 == 1 && out.ident == 42, "one-shot EVFILT_TIMER wakes sleeping timer_main");
 
+  // A failed rearm must leave both the previous registration and its cookie intact.
+  ch.flags = 0x41;  // EV_ADD | EV_RECEIPT
+  ch.fflags = 0x108;  // NOTE_ABSOLUTE | NOTE_MACHTIME
+  ch.data = 1;
+  ch.udata = 42;
+  auto receipt = kevent::kevent(ctx, 369, args);
+  check(!receipt.err && receipt.v0 == 1 && out.flags == 0x4041 && !out.data, "timer receipt retains input flags");
+  ch.flags = 1;
+  ch.udata = 43;
+  ch.fflags = 0x104;  // NOTE_MACHTIME | NOTE_NSECONDS
+  uint64_t timer_only[8] = {kq, reinterpret_cast<uint64_t>(&ch), 1};
+  check(kevent::kevent(ctx, 369, timer_only).err == darwin::EINVAL_, "invalid timer returns EINVAL without a list");
+  Kevent64 batch[] = {ch, ch};
+  batch[0].flags = 0x41;
+  batch[0].filter = -10;  // EVFILT_USER, no trigger
+  batch[0].fflags = 0;
+  uint64_t one_receipt[8] = {kq, reinterpret_cast<uint64_t>(batch), 2, reinterpret_cast<uint64_t>(&out), 1};
+  auto exhausted = kevent::kevent(ctx, 369, one_receipt);
+  check(exhausted.err == darwin::EINVAL_ && out.filter == -10 && out.flags == 0x4041 && !out.data,
+        "invalid timer returns EINVAL after a successful receipt fills the list");
+  uint64_t collect_timer[8] = {kq, 0, 0, reinterpret_cast<uint64_t>(&out), 1, 0, reinterpret_cast<uint64_t>(&to)};
+  auto original = kevent::kevent(ctx, 369, collect_timer);
+  check(!original.err && original.v0 == 1 && out.udata == 42 && out.data == 1 && out.flags == 0x30,
+        "invalid rearm preserves the expired absolute one-shot and its cookie");
+  ch.fflags = 0;
+  ch.flags = 0x11;
+  ch.data = -1;
+  auto due = kevent::kevent(ctx, 369, args);
+  check(!due.err && due.v0 == 1 && out.ident == 42 && (out.flags & 0x4030) == 0x30 && out.data == 1,
+        "negative timer fires once with EV_CLEAR");
+
   // Confirm helper threads return to zero wakeups once the one-shot timer has fired.
   sleep_ms(150);
   const uint64_t vcs2 = total_other_thread_vcs();
@@ -365,6 +453,24 @@ int main() {
   check(silent.err == darwin::EAGAIN_ && helpers == 2,
         "a failed process watch without an output slot returns EAGAIN");
   KeventQos changes[2]{}, results[16]{};
+  changes[0].ident = 84;
+  changes[0].filter = -7;  // EVFILT_TIMER
+  changes[0].flags = 1;
+  changes[0].fflags = 3;   // NOTE_SECONDS | NOTE_USECONDS
+  changes[1] = changes[0];
+  changes[1].ident = 85;
+  uint64_t failed_timers[8] = {48, reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(results), 1};
+  auto exhausted_id = kevent::kevent(ctx, 375, failed_timers);
+  check(exhausted_id.err == darwin::EINVAL_ && results[0].ident == 84 && results[0].data == darwin::EINVAL_,
+        "kevent_id reports invalid timer after an error fills the list");
+  int rejected = kevent::workq_collect(reinterpret_cast<uint64_t>(changes), 2,
+                                       reinterpret_cast<uint64_t>(results), reinterpret_cast<uint64_t>(data_buf),
+                                       sizeof data_buf, &data_left, false);
+  check(rejected == 2 && results[0].ident == 84 && results[1].ident == 85 &&
+            results[0].flags == 0x4001 && results[1].flags == 0x4001 &&
+            results[0].data == darwin::EINVAL_ && results[1].data == darwin::EINVAL_ && data_left == sizeof data_buf,
+        "workqueue reports both invalid timers as EV_ERROR");
+  changes[0] = {};
   changes[0].ident = 102;  // ESRCH takes the only output slot.
   changes[0].filter = -5;
   changes[0].flags = 1;
@@ -386,10 +492,10 @@ int main() {
   watch.flags = 0x41;
   fail_starts = 1;
   auto failed = kevent::kevent(ctx, 369, proc_args);
-  check(!failed.err && failed.v0 == 1 && event.flags == 0x4000 && event.data == darwin::EAGAIN_,
+  check(!failed.err && failed.v0 == 1 && event.flags == (watch.flags | 0x4000) && event.data == darwin::EAGAIN_,
         "watcher startup failure is reported to the caller");
   auto added = kevent::kevent(ctx, 369, proc_args);
-  check(!added.err && added.v0 == 1 && event.flags == 0x4000 && !event.data, "EVFILT_PROC registered");
+  check(!added.err && added.v0 == 1 && event.flags == (watch.flags | 0x4000) && !event.data, "EVFILT_PROC registered");
   // Send immediately: the watcher may not have entered its first scan.
   ++proc::g_execs;
   shm::wake_all(&proc::g_proc_events);
@@ -400,6 +506,7 @@ int main() {
         "first EVFILT_PROC delivers NOTE_EXEC");
   kevent::watch_processes();
   check(helpers == 3, "a child and EVFILT_PROC use one watcher");
+  tcp_rearm(kq);
 
   return failures ? 1 : 0;
 }

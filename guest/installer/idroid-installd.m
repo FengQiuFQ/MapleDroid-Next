@@ -737,6 +737,15 @@ static void watchControls(void) {
   });
 }
 
+// Coordinate optional Android task removal with all install producers, including the
+// PC inbox. Byte 1 identifies a live participant, byte 0 covers all bundle mutations.
+static bool installLock(int fd, off_t byte, short type) {
+  struct flock lock = {.l_start = byte, .l_len = 1, .l_type = type, .l_whence = SEEK_SET};
+  int result;
+  do { result = fcntl(fd, F_SETLKW, &lock); } while (result < 0 && errno == EINTR);
+  return result == 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
@@ -756,17 +765,29 @@ int main(int argc, char **argv) {
     // Read and write: there is always a writer (this), so a read waits instead of ending.
     int fd = open(wake.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
     if (fd < 0) NSLog(@"%@: %s; looking every 10 s", wake, strerror(errno));
+    NSString* path = [kInbox stringByAppendingPathComponent:@".installer-lock"];
+    int gate = open(path.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (gate >= 0 && !installLock(gate, 1, F_WRLCK)) {
+      close(gate);
+      gate = -1;  // Without the live marker Android leaves the session running.
+    }
+    BOOL uninstall = NO;
     while (true) {
+      if (gate >= 0 && !installLock(gate, 0, F_WRLCK)) return 1;
+      if (uninstall) @autoreleasepool {
+        if (!removeHelper(@"dev.idroid.install", @"Install.app"))
+          alert(@"iDroid", @"Could not uninstall the assistant.");
+        uninstall = NO;
+      }
       scan();
+      if (gate >= 0 && !installLock(gate, 0, F_UNLCK)) return 1;
       char buf[64];
       if (fd < 0) sleep(10);
       else {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
-        if (n > 0 && memchr(buf, 'U', n)) @autoreleasepool {
-          if (!removeHelper(@"dev.idroid.install", @"Install.app"))
-            alert(@"iDroid", @"Could not uninstall the assistant.");
-        } else if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
+        if (n > 0 && memchr(buf, 'U', n)) uninstall = YES;
+        else if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
           openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
         }
       }

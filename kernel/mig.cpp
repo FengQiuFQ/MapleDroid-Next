@@ -22,6 +22,7 @@
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
+#include "path.h"
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
@@ -29,8 +30,6 @@
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::mig {
 namespace {
@@ -434,7 +433,10 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   uint64_t limit = total / 2;
   if (limit < (1536ull << 20)) limit = 1536ull << 20;
   uint64_t remaining = limit > rss ? limit - rss : 0;
-  if (proc::memorystatus_level() < 25) {
+  // On a missing counter the guest retains its previous percentage, but
+  // headroom must still consult MemFree or sysinfo if available.
+  const auto pressure = proc::memory_pressure();
+  if (pressure.incomplete || pressure.level < 25) {
     uint64_t host_avail = 0;
     if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
   }

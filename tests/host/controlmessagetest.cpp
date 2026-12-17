@@ -82,7 +82,11 @@ void test() {
 }
 
 void test_control_snapshot() {
-  constexpr uint32_t pad = 1, notice = 2, answer = 3;
+  constexpr uint32_t pad = 1, notice = 2, answer = 3, complete = 5;
+  struct Complete {
+    Header header;
+    uint32_t status, detail;
+  } plain;
   std::vector<uint8_t> bytes, output;
   uint8_t ring[32769];
   for (uint32_t n : {8u, 16u, 24u, 32u, 128u, 136u, 16384u, 32768u}) {
@@ -93,7 +97,7 @@ void test_control_snapshot() {
       std::memcpy(slot, &sent, std::min<size_t>(n, sizeof sent));
       const std::vector<uint8_t> before(slot, slot + n);
       Header h{kind, n, 0};
-      check(idroid::snapshot_control_reply(h, slot, pad, notice, bytes));
+      check(idroid::snapshot_control_reply(h, slot, pad, notice, complete, plain, bytes));
       // The producer can reuse the entire slot as soon as the consumer advances.
       std::fill_n(slot, n, 0x77);
       if (kind != pad && n >= sizeof h) check(h.seqno == sent.seqno);
@@ -111,7 +115,7 @@ void test_control_snapshot() {
     Header prefix{answer, 24, 0}, sent{answer + 1, 24, 47};
     uint8_t slot[24] = {};
     std::memcpy(slot, &sent, sizeof sent);
-    check(idroid::snapshot_control_reply(prefix, slot, pad, notice, bytes));
+    check(idroid::snapshot_control_reply(prefix, slot, pad, notice, complete, plain, bytes));
     check(bytes.size() == sizeof slot);
     Header delivered;
     std::memcpy(&delivered, bytes.data(), sizeof delivered);
@@ -121,8 +125,36 @@ void test_control_snapshot() {
       prefix = {answer, 24, 0};
       sent.size = size;
       std::memcpy(slot, &sent, sizeof sent);
-      check(!idroid::snapshot_control_reply(prefix, slot, pad, notice, bytes));
+      check(!idroid::snapshot_control_reply(prefix, slot, pad, notice, complete, plain, bytes));
     }
+  }
+
+  // A plain COMPLETE survives immediate ring reuse without growing a cold batch slot.
+  {
+    std::vector<uint8_t> cold;
+    Complete sent{{complete, sizeof sent, 47}, 23, 81};
+    uint8_t slot[33] = {};
+    Header h{complete, sizeof sent, 0};
+    std::memcpy(slot + 1, &sent, sizeof sent);
+    check(idroid::snapshot_control_reply(h, slot + 1, pad, notice, complete, plain, cold));
+    std::fill_n(slot, sizeof slot, 0);
+    check(cold.empty() && cold.capacity() == 0 && h.seqno == 47);
+    check(std::memcmp(&plain, &sent, sizeof sent) == 0);
+
+    // Extended addresses stay whole. A changed prefix must never route a stale completion.
+    for (uint32_t kind : {complete, answer}) {
+      sent.header = {kind, kind == complete ? 32u : 24u, 73};
+      std::memcpy(slot, &sent, sizeof sent);
+      slot[31] = 0xbe;
+      h = {complete, sent.header.size, 0};
+      check(idroid::snapshot_control_reply(h, slot, pad, notice, complete, plain, cold));
+      check(h.type == kind && h.seqno == 73 && cold.size() == sent.header.size);
+      check(std::memcmp(cold.data(), slot, cold.size()) == 0);
+    }
+    sent.header = {complete, 32, 88};
+    std::memcpy(slot, &sent, sizeof sent);
+    h = {complete, 24, 0};
+    check(!idroid::snapshot_control_reply(h, slot, pad, notice, complete, plain, cold));
   }
 
   // Alternate two short replies. Once both buffers exist each dispatch can
@@ -137,7 +169,7 @@ void test_control_snapshot() {
     std::vector<uint8_t> pending;
     pending.swap(output);
     auto* previous = bytes.data();
-    check(idroid::snapshot_control_reply(h, slot, pad, notice, bytes));
+    check(idroid::snapshot_control_reply(h, slot, pad, notice, complete, plain, bytes));
     if (seq >= 2) check(bytes.data() == previous);
     pending.swap(bytes);
     output = std::move(pending);

@@ -21,6 +21,7 @@
 #include "../../kernel/iokit.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
@@ -29,7 +30,7 @@
 namespace idroid {
 
 uint32_t g_log_mask = 0;
-char g_exe_path[1024] = "threadinfotest";
+char g_exe_path[path::kMax] = "threadinfotest";
 
 namespace threads {
 Registration g_reg{};
@@ -119,8 +120,15 @@ bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t) { return -1; }
 int task_of_pid(int32_t) { return -1; }
-int32_t memorystatus_level() { return 0; }
-bool host_mem_available_bytes(uint64_t*) { return false; }
+static MemoryPressure pressure{80, false};
+static int host_reads;
+static constexpr uint64_t kFreeBytes = 4096;
+MemoryPressure memory_pressure() { return pressure; }
+bool host_mem_available_bytes(uint64_t* out) {
+  ++host_reads;
+  *out = kFreeBytes;
+  return true;
+}
 int task_suspend_resume(int, bool) { return 0; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
@@ -223,7 +231,7 @@ struct ReplyView {
 };
 
 static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint32_t count,
-                             uint32_t payload_bytes, ReplyView* out) {
+                             uint32_t payload_bytes, ReplyView* out, uint32_t id = kMigThreadInfo) {
   uint8_t body[16] = {};
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(body, kNdr, 8);
@@ -234,7 +242,7 @@ static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint
   rq.size = 24 + 8 + payload_bytes;
   rq.remote = port;
   rq.local = 0x2003;
-  rq.id = kMigThreadInfo;
+  rq.id = id;
   rq.body = body;
   if (!mig::parse(rq)) return false;
 
@@ -304,6 +312,28 @@ static void check_method_replies() {
   check(true, "IOConnect reply and trailer");
 }
 
+// Both os_proc_available_memory and TASK_VM_INFO use the same RSS budget.
+// A missing MemAvailable must not publish zero or skip the host cap.
+static void check_budget(long available, int expected_level, bool capped) {
+  proc::pressure = proc::pressure.sample(10000, available);
+  check(proc::memorystatus_level() == expected_level, "guest pressure reading");
+  proc::host_reads = 0;
+  const uint64_t self = mig::self_limit_bytes_remaining();
+  check(capped ? self == proc::kFreeBytes : self > proc::kFreeBytes, "self memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "self fallback count");
+
+  ReplyView reply{};
+  proc::host_reads = 0;
+  constexpr uint32_t kTaskPort = 0x4003, kTaskInfo = 3405;
+  check(call_thread_info(kTaskPort, mig::Kobj::kTask, 22, 93, 8, &reply, kTaskInfo) &&
+            reply.id == kTaskInfo + 100 && reply.ret == kKernSuccess && reply.count == 93,
+        "TASK_VM_INFO reply");
+  uint64_t remaining = 0;
+  memcpy(&remaining, reply.words + 336 / 4, sizeof remaining);
+  check(capped ? remaining == proc::kFreeBytes : remaining > proc::kFreeBytes, "task memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "task fallback count");
+}
+
 int main() {
   check_method_replies();
   constexpr uint32_t kSelfPort = 0x5003;
@@ -312,6 +342,13 @@ int main() {
   ThreadHost* self = thread_prepare();
   self->tsd = kSelfTsd;
   __atomic_store_n(&self->thread_port, kSelfPort, __ATOMIC_RELEASE);
+
+  check_budget(6000, 60, false);
+  check_budget(-1, 60, true);  // MemTotal only
+  check_budget(-1, 60, true);
+  check_budget(2500, 25, false);
+  check_budget(2499, 24, true);
+  check_budget(7000, 70, false);
 
   // 1. Self THREAD_BASIC_INFO (flavor 3, count 10), including larger input count.
   ReplyView r1{};

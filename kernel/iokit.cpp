@@ -399,7 +399,7 @@ void xml(std::string& o, const Value& v) {
 // A small XML reader for matching dictionaries.
 class XmlParser {
  public:
-  explicit XmlParser(const std::string& s) : s_(s) {}
+  explicit XmlParser(const std::string& s, bool surface) : s_(s), surface_(surface) {}
   bool parse(Value* v) { skip(); return value(v); }
 
  private:
@@ -467,6 +467,16 @@ class XmlParser {
     if (!empty) { std::string n2; bool c2, e2; tag(&n2, &c2, &e2); }
     if (name == "string") { v->t = Value::kString; v->s = t; return true; }
     if (name == "integer") { v->t = Value::kNumber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
+    if (surface_ && name == "real") {
+      char* end;
+      const double number = strtod(t.c_str(), &end);
+      if (end == t.c_str() || t.find_first_not_of(" \t\r\n", end - t.c_str()) != std::string::npos)
+        return false;
+      v->t = Value::kNumber;
+      v->bits = 63;  // same representation as a binary double
+      memcpy(&v->num, &number, sizeof number);
+      return true;
+    }
     if (name == "data") {
       v->t = Value::kData;
       uint32_t acc = 0;
@@ -485,6 +495,7 @@ class XmlParser {
     return true;
   }
   const std::string& s_;
+  const bool surface_;
   size_t p_ = 0;
 };
 
@@ -974,7 +985,7 @@ void size_disk() {
   statfs(hp, &hs);
   const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
   for (auto& n : g_nodes) {
-    if (n.cls != "IOMedia") continue;
+    if (n.cls != "IOMedia" && n.cls != "AppleAPFSVolume") continue;
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
   }
@@ -1247,6 +1258,16 @@ int from_path(const std::string& path) {
   int bit = plane_bit(plane);
   int cur = bit == 2 ? g_dt_root : 0;
   if (cur < 0) return -1;
+  if (bit == 1 && (rest.empty() || rest == "/")) {
+    // On macOS, IORegistryEntryFromPath("IOService:/") resolves to IOPlatformExpertDevice
+    // (the root platform expert holding IOPlatformSerialNumber and serial-number).
+    for (int c : children_in(cur, bit)) {
+      for (const auto& cls : g_nodes[c].chain) {
+        if (cls == "IOPlatformExpertDevice") return c;
+      }
+    }
+    return cur;
+  }
   if (bit == 2 && !rest.empty() && rest[0] != '/') {
     // an alias: /aliases/<name> holds the path
     rest = "/" + rest;
@@ -1440,10 +1461,10 @@ class Reader {
   const uint8_t* end_;
 };
 
-bool parse_matching(const std::string& s, Value* m) {
+bool parse_matching(const std::string& s, Value* m, bool surface = false) {
   if (!s.empty() && (static_cast<uint8_t>(s[0]) == 0xd3 || static_cast<uint8_t>(s[0]) == 0xd4))
     return BinParser(reinterpret_cast<const uint8_t*>(s.data()), s.size()).parse(m);
-  return XmlParser(s).parse(m);
+  return XmlParser(s, surface).parse(m);
 }
 
 std::string describe(const Value& m) {
@@ -1942,7 +1963,9 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
   const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
   const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
   int32_t dst[4] = {};
-  memcpy(dst, inband.data() + 0x11c, sizeof dst);
+  const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
+  if (inband.size() >= 0x11c + delta + sizeof dst)
+    memcpy(dst, inband.data() + 0x11c + delta, sizeof dst);
   if (!sid || dst[2] <= 0 || dst[3] <= 0) {
     hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
     return;
@@ -2626,12 +2649,12 @@ const MotionSensor* motion_sensor_of(int node) {
   return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
 }
 
-// Properties the HID event system sets on a service (io_registry_entry_set_properties or
+// Properties set on a HID or backlight service (io_registry_entry_set_properties or
 // io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
-void motion_properties(int node, const Request& rq) {
+void service_properties(int node, const Request& rq) {
   uint32_t count = 0;
   if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
   if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
@@ -2642,6 +2665,13 @@ void motion_properties(int node, const Request& rq) {
   Value v;
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
+  if (g_nodes[node].cls == "AppleARMBacklight") {
+    // CoreBrightness writes a 16.16 slider position independently of physical nits.
+    const Value* level = v.get("DisplayBrightnessSliderPosition");
+    if (level && level->t == Value::kNumber && !level->is_float() && level->num <= 65536)
+      hostlink::brightness(static_cast<uint32_t>(level->num));
+    return;
+  }
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
@@ -3035,9 +3065,25 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
+// Plane extended-pixel counts are non-negative 32-bit values; reject negative or out-of-range
+// numbers before narrowing so upper bits are never silently truncated.
+bool ext_pixels_of(const Value& d, const char* key, uint32_t* out) {
+  const Value* v = d.get(key);
+  if (!v || v->t != Value::kNumber) return true;
+  if (v->is_float()) {
+    double r = v->real();
+    if (!(r >= 0.0) || r > static_cast<double>(INT32_MAX)) return false;
+    *out = static_cast<uint32_t>(r);
+    return true;
+  }
+  if (v->num > static_cast<uint64_t>(INT32_MAX)) return false;
+  *out = static_cast<uint32_t>(v->num);
+  return true;
+}
+
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
-  if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
+  if (!parse_matching(ser, &d, /*surface=*/true) || d.t != Value::kDict) return false;
   *p = {};
   p->width = num_of(d, "IOSurfaceWidth");
   p->height = num_of(d, "IOSurfaceHeight");
@@ -3059,12 +3105,23 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
         o.base = bv->integer();
         o.has_base = true;
       }
-      o.offset = num_of(pl, "IOSurfacePlaneOffset");
+      if (const Value* ov = pl.get("IOSurfacePlaneOffset"); ov && ov->t == Value::kNumber) {
+        o.offset = ov->integer();
+        o.has_offset = true;
+      }
       o.bytes_per_row = num_of(pl, "IOSurfacePlaneBytesPerRow");
       o.size = num_of(pl, "IOSurfacePlaneSize");
       o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));
       o.element_width = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementWidth"));
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
+      // Compressed borders are discarded when converting to a linear layout.
+      // Leave unrecognized '&' formats to method() for the linear retry signal.
+      if ((p->pixel_format >> 24) == '&') continue;
+      if (!ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnLeft", &o.ext_left) ||
+          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnRight", &o.ext_right) ||
+          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnTop", &o.ext_top) ||
+          !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnBottom", &o.ext_bottom))
+        return false;
     }
   }
   return true;
@@ -3507,7 +3564,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
+        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService")))
+          service_properties(n, rq);
         out.u32(0);  // result
       }
       return true;
@@ -3715,6 +3773,44 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
+        // CPU scaler::transfer does not wait on or signal IOSurfaceSharedEvent ports carried in
+        // IOSurfaceAccelerator requests. Returning success without signaling leaves CARenderServer
+        // (backboardd virtualframebuffer / external displays) deadlocked in
+        // commitAndWaitUntilSubmitted on the unsignaled event while holding the render server
+        // mutex, freezing the display. Refuse calls that reference any GPU shared-event port, or
+        // come from backboardd when Metal is available to it (so it falls back to Metal GPU blit,
+        // while main-display YCbCr composition uses Composer::shown directly and --gpu-not
+        // backboardd retains CPU scaler transfers).
+        const char* exe_base = strrchr(g_exe_path, '/');
+        // Unknown extensions may carry events. Never scan an arbitrary out-of-line body.
+        constexpr size_t kTransferSize = 0x1b0;
+        if (scalars.size() > 16 || (selector == 1 && inband.size() > kTransferSize) ||
+            (strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0 &&
+             !gpu::kept_from_here() && gpu::has_host())) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        bool has_event_port = false;
+        for (uint64_t s : scalars) {
+          if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {
+            has_event_port = true;
+            break;
+          }
+        }
+        if (!has_event_port && selector == 1 && inband.size() == kTransferSize) {
+          for (size_t o = 0x70; o + 4 <= inband.size(); o += 4) {
+            uint32_t w = 0;
+            memcpy(&w, inband.data() + o, 4);
+            if (w && swap_event_name(w)) {
+              has_event_port = true;
+              break;
+            }
+          }
+        }
+        if (has_event_port) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
         out.ret = scaler::method(selector, inband);
         if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
@@ -3800,13 +3896,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // Where it names events (its 5 slots of them: the value to wait for at 0x50 and
           // the value to signal at 0x78, 8 bytes each; the two events' ports at 0x2a8 and
           // 0x2bc, 4 bytes each), the swap is shown once those it waits on are there.
+          // On macOS 27.3 (sz >= 0x830), swap id / layer ids / rects / active_mask / event ports
+          // are shifted by +0x40 relative to 27.2.1 (sz < 0x830).
+          const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
           uint32_t ids[5];
-          memcpy(ids, inband.data() + 0x98, sizeof ids);
+          memcpy(ids, inband.data() + 0x98 + delta, sizeof ids);
           const bool mac = identity::mac();
           constexpr uint32_t kCursorLayer = 1u << 1;
           uint32_t active_mask = 0;
-          if (mac && inband.size() >= 0x150) {
-            memcpy(&active_mask, inband.data() + 0x14c, sizeof active_mask);
+          if (mac && inband.size() >= 0x150 + delta) {
+            memcpy(&active_mask, inband.data() + 0x14c + delta, sizeof active_mask);
           }
           // A cursor-only update can still name the previous desktop surface. Leave it
           // on screen instead of submitting another present for it. Keep the existing
@@ -3835,13 +3934,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           // Each layer's rectangles: the part of its surface shown at 0xac and where on the
           // panel at 0x10c, 16 bytes a layer (x, y, width, height).
-          if (!cursor_only && inband.size() >= 0x14c)
+          if (!cursor_only && inband.size() >= 0x14c + delta)
             for (int l = 0; l < 4; ++l) {
               if (!ids[l + 1]) continue;
               if (mac && l == 1) continue;
               SwapLayer layer{ids[l + 1], {}, {}, nullptr, false};
-              memcpy(layer.src, inband.data() + 0xac + 0x10 * l, 16);
-              memcpy(layer.dst, inband.data() + 0x10c + 0x10 * l, 16);
+              memcpy(layer.src, inband.data() + 0xac + delta + 0x10 * l, 16);
+              memcpy(layer.dst, inband.data() + 0x10c + delta + 0x10 * l, 16);
               iosurface::Props lp;
               void* base;
               const uint32_t id = layer.surface;
@@ -3851,12 +3950,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               swap.layers.push_back(layer);
             }
-          if (inband.size() >= 0x2d0) {
+          if (inband.size() >= 0x2d0 + delta) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];
               uint64_t values[2];
-              memcpy(&ports[0], inband.data() + 0x2a8 + 4 * slot, 4);
-              memcpy(&ports[1], inband.data() + 0x2bc + 4 * slot, 4);
+              memcpy(&ports[0], inband.data() + 0x2a8 + delta + 4 * slot, 4);
+              memcpy(&ports[1], inband.data() + 0x2bc + delta + 4 * slot, 4);
               memcpy(&values[0], inband.data() + 0x50 + 8 * slot, 8);
               memcpy(&values[1], inband.data() + 0x78 + 8 * slot, 8);
               if (uint64_t name = swap_event_name(ports[0])) swap.waits.push_back({name, values[0]});
@@ -3925,6 +4024,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "AppleKeyStore" && selector == 43) {
+        // aks_ref_key_create(handle, params): a key kept in the SEP (CryptoTokenKit's
+        // TKLocalSEPRefKey, a Secure Enclave key). There is no SEP here. Saying "done" with an
+        // empty blob made the guest read key type 0 and throw (TikTok); say it is unsupported.
+        out.ret = kIOReturnUnsupported;
+        return true;
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

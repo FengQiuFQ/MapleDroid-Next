@@ -104,9 +104,19 @@
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "surface_writes.hpp"
+#include "surface_flow.hpp"
 #include "queue_waiters.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+
+struct FlowWire {
+  using Command = RgfxCommandBuffer;
+  using Op = RgfxOpHeader;
+  using Use = RgfxOpSurfaceUse;
+  using Wait = RgfxSurfaceOrderWait;
+  enum { kCommand = RGFX_CMD_COMMAND_BUFFER, kUse = RGFX_OP_SURFACE_USE,
+         kSurface = RGFX_OP_SURFACE_ORDER, kCommit = RGFX_OP_COMMIT_ORDER };
+};
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -224,9 +234,22 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_surface_flow = false;  // numeric declarations only, exclusive of verbose content tracing
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 bool g_early_frame_hint = false;
+
+// Only the numeric diagnostic calls the clock. These are Host boundaries, not Vulkan submits.
+uint64_t flow_now_ns() {
+  if (!g_surface_flow) return 0;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+struct PresentFlow {
+  uint64_t seq = 0, before = 0, posted = 0, done = 0;
+};
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -293,6 +316,7 @@ bool peer_gone(int fd) {
 struct Queue {
   RgfxQueueCreate create;
   uint64_t registration = 0;  // Host-only identity of this watch, not the reusable object ID.
+  bool accepted = false;      // The device has acknowledged this create.
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
@@ -328,7 +352,6 @@ struct Client {
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::vector<Queue> queues;
-  uint64_t next_queue_registration = 1;
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
@@ -575,21 +598,38 @@ class Host {
           uint64_t now = 0;
           const double start = g_verbose ? trace_now_ms() : 0;
           double ready = 0, copied_at = 0;
+          const uint64_t flow_begin = flow_now_ns();
+          uint64_t flow_ready = 0, flow_signal = 0;
+          PresentFlow flow;
           rp.scalars_out = 1;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           const auto result = gpulink::run_swap(
-              [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now, true) == kIOReturnSuccess; },
+              [&] {
+                const bool ok = display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now, true) == kIOReturnSuccess;
+                flow_ready = flow_now_ns();
+                return ok;
+              },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
-                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch) == kIOReturnSuccess;
+                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch,
+                               g_surface_flow ? &flow : nullptr) == kIOReturnSuccess;
               },
               [&] {
                 if (g_verbose) copied_at = trace_now_ms();
+                flow_signal = flow_now_ns();
                 return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
               });
           rp.out[0] = static_cast<uint64_t>(result);
           if (g_verbose && result == gpulink::SwapResult::Released)
             swaps.note(start, ready, copied_at, trace_now_ms());
+          if (g_surface_flow)
+            say("swapflow %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                (unsigned long long)flow_begin, (unsigned long long)rq.in[1], (unsigned long long)rq.in[0],
+                (unsigned long long)rq.in[3], (unsigned long long)rq.in[4],
+                (unsigned long long)rq.in[6], (unsigned long long)rq.in[7],
+                (unsigned long long)flow_ready, (unsigned long long)flow.before, (unsigned long long)flow.posted,
+                (unsigned long long)flow.done, (unsigned long long)flow_signal, (unsigned long long)flow_now_ns(),
+                (unsigned long long)flow.seq, (unsigned long long)result);
           break;
         }
         case gpulink::kPresent:
@@ -963,9 +1003,11 @@ class Host {
           auto& bytes = replies[count];
           volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
           RgfxMsgHeader h = {};
+          RgfxComplete plain;
           memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
           if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data ||
-              !snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied, bytes)) {
+              !snapshot_control_reply(h, const_cast<const uint8_t*>(rec), RGFX_MSG_PAD, kPresentCopied,
+                                      RGFX_EVT_COMPLETE, plain, bytes)) {
             say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
             abort();
           }
@@ -984,7 +1026,14 @@ class Host {
             flush_control();
             continue;
           }
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
+          if (h.type == RGFX_EVT_COMPLETE) {
+            // Return ring space before taking present_lock_. Only waiters need owned bytes.
+            if (present_answered(h.seqno, bytes.empty() ? plain.status : status_of(bytes))) continue;
+            if (bytes.empty()) {
+              const auto* copy = reinterpret_cast<const uint8_t*>(&plain);
+              bytes.assign(copy, copy + sizeof plain);
+            }
+          }
           if (++count == replies.size()) flush_control();
         }
         flush_control();
@@ -999,10 +1048,10 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
+            if (g_verbose || g_surface_flow) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             if (note_completed(*c, q, complete, producer))
-              queue_waiters_.completed(q.create.obj_id, q.completed);
+              queue_waiters_.completed(q.registration, q.completed);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -1360,7 +1409,7 @@ class Host {
       had = c.has_context;
     }
     if (!had) return;
-    surface_let_go_all(c);
+    surface_let_go_all(c, queues);
     for (const Queue& q : queues) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1483,13 +1532,19 @@ class Host {
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
   // queues (the kext's destroyQueueIfTracked).
   bool destroy_queue_if_tracked(Client& c, uint64_t obj_id) {
+    uint64_t watch;
     {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = std::find_if(c.queues.begin(), c.queues.end(),
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
+      watch = it->registration;
       c.queues.erase(it);
       queues_removed(c);
+    }
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      surface_writes_.retire(watch, UINT64_MAX);
     }
     RgfxObjectDestroy destroy = {};
     destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1698,6 +1753,7 @@ class Host {
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
         uint64_t bytes = 0;
+        std::vector<uint64_t> removed;
         {
           std::lock_guard<std::mutex> hold(lock_);
           auto it = c.blocks.find(in[0]);
@@ -1708,12 +1764,18 @@ class Host {
           c.blocks.erase(it);
           auto in_block = [&](uint64_t at) { return at >= in[0] && at - in[0] < bytes; };
           auto rm = std::remove_if(c.queues.begin(), c.queues.end(), [&](const Queue& q) {
-            return in_block(q.create.submit_offset) || in_block(q.create.complete_offset);
+            if (!in_block(q.create.submit_offset) && !in_block(q.create.complete_offset)) return false;
+            removed.push_back(q.registration);
+            return true;
           });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
             queues_removed(c);
           }
+        }
+        if (!removed.empty()) {
+          std::lock_guard<std::mutex> hold(surface_lock_);
+          for (auto watch : removed) surface_writes_.retire(watch, UINT64_MAX);
         }
         // Given out again once the device has answered its release OK.
         RgfxBlockRelease release = {};
@@ -1770,10 +1832,14 @@ class Host {
           // Watched before the device has it, so no completion comes before the watch.
           Queue q;
           q.create = open;
-          q.registration = c.next_queue_registration;
+          // Keep the context prefix for indexed lookup, but never let a new queue
+          // inherit a detached queue's writes, even across client reconnects.
+          constexpr uint64_t limit = uint64_t{1} << RGFX_CONTEXT_OBJ_ID_SHIFT;
+          if (next_watch_ == limit) return kIOReturnNoResources;
+          q.registration = (uint64_t{c.context} << RGFX_CONTEXT_OBJ_ID_SHIFT) | next_watch_++;
           q.last_producer = load64(region_ + open.complete_offset + kProducer);
           if (!queue_owners_.add(c, q)) return kIOReturnNoMemory;
-          registration = c.next_queue_registration++;
+          registration = q.registration;
         }
         std::vector<uint8_t> reply;
         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
@@ -1782,6 +1848,11 @@ class Host {
           std::lock_guard<std::mutex> hold(lock_);
           if (queue_owners_.rejected(c, registration)) queue_waiters_.removed();
         } else {
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            for (auto& q : c.queues)
+              if (q.registration == registration) q.accepted = true;
+          }
           perf_.apply_placement();
         }
         out[0] = status;
@@ -2180,15 +2251,18 @@ class Host {
         uint64_t words[3] = {};
         if (rq.struct_in_size < sizeof words || rq.struct_in_size % 8) return kIOReturnBadArgument;
         memcpy(words, struct_in, sizeof words);
-        if (words[2] > (rq.struct_in_size - sizeof words) / 16) return kIOReturnBadArgument;
+        if (!words[1] || (rq.struct_in_size - sizeof words) % 16 ||
+            words[2] != (rq.struct_in_size - sizeof words) / 16) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(surface_lock_);
+        const auto watch = surface_watch(c, words[0]);
+        if (!watch) return kIOReturnBadArgument;
         for (uint64_t i = 0; i < words[2]; ++i) {
           uint64_t pair[2];
           memcpy(pair, struct_in + sizeof words + i * 16, sizeof pair);
+          if (!pair[1] || pair[1] > UINT32_MAX) continue;
           auto it = surfaces_.find(static_cast<uint32_t>(pair[1]));
-          if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
-          it->second.written = true;
-          surface_writes_.add(it->second.writes, words[0], words[1]);
+          if (it != surfaces_.end())
+            surface_writes_.report(it->second, c.id, pair[0], watch, words[1]);
         }
         return kIOReturnSuccess;
       }
@@ -2197,7 +2271,9 @@ class Host {
         std::lock_guard<std::mutex> hold(surface_lock_);
         // No surface lifetime or sync state changed. Writer waits watch queue
         // completion under lock_, not this bookkeeping under surface_lock_.
-        surface_writes_.retire(in[0], in[1]);
+        const auto watch = surface_watch(c, in[0]);
+        if (!watch) return kIOReturnBadArgument;
+        surface_writes_.retire(watch, in[1]);
         return kIOReturnSuccess;
       }
       default:
@@ -2479,7 +2555,7 @@ class Host {
   void note_posted(Client& c, Queue& q) {
     // Keep the decision outside the op loop. The normal -v scan needs neither
     // the trace's snapshot nor its per-op formatting and texture lookups.
-    if (g_trace) scan_posted<true>(c, q);
+    if (g_trace || g_surface_flow) scan_posted<true>(c, q);
     else scan_posted<false>(c, q);
   }
 
@@ -2517,6 +2593,13 @@ class Host {
         }
       }
       if (bytes) {
+        const uint64_t flow_epoch = g_surface_flow ? surface_flow_.epoch() : 0;
+        if (g_surface_flow && length > SurfaceFlow<FlowWire>::kMaxBytes) {
+          say("flow %llu %llu %zu ?", (unsigned long long)q.create.obj_id,
+              (unsigned long long)seqno, length);
+          at += words[1];
+          continue;
+        }
         // -v only counts tags. Copy each op header once, never its payload. Tracing also
         // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
         std::vector<uint8_t> large_record;
@@ -2529,6 +2612,13 @@ class Host {
             RgfxMsgHeader mh;
             memcpy(&mh, bytes, sizeof mh);
             seqno = mh.seqno;
+          }
+          if (g_surface_flow) {
+            const auto line = surface_flow_.scan(bytes, length, q.create.obj_id, seqno, flow_epoch);
+            say("flow %llu %llu %zu %s", (unsigned long long)q.create.obj_id,
+                (unsigned long long)seqno, length, line.c_str());
+            at += words[1];
+            continue;
           }
         }
         ++c.posted_buffers;
@@ -2797,11 +2887,15 @@ class Host {
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
 
-  // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
-  // is gone.
-  bool still_runs(uint64_t queue, uint64_t seqno) {
-    // QueueCreate admits only IDs in the owning context's range.
-    return queue_owners_.still_runs(queue >> RGFX_CONTEXT_OBJ_ID_SHIFT, queue, seqno);
+  // surface_lock_ before lock_. Never retain a queue pointer after dropping lock_.
+  uint64_t surface_watch(const Client& c, uint64_t queue) {
+    std::lock_guard<std::mutex> hold(lock_);
+    return queue_owners_.watch(c, queue);
+  }
+
+  // Under lock_. A removed watch never matches its replacement.
+  bool still_runs(uint64_t watch, uint64_t seqno) {
+    return queue_owners_.still_runs(watch >> RGFX_CONTEXT_OBJ_ID_SHIFT, watch, seqno);
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
@@ -2950,6 +3044,7 @@ class Host {
     }
     hold.lock();
     b.making = false;
+    if (g_surface_flow) surface_flow_.live(offset, b.serial);
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
     share.header.type = RGFX_CMD_BLOCK_SHARE;
@@ -3027,6 +3122,7 @@ class Host {
       begin_reclaim();
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
+        if (g_surface_flow) surface_flow_.live(offset, 0);
         surface_writes_.forget(surfaces_.at(surface).writes);
         surfaces_.erase(surface);
       }
@@ -3076,8 +3172,10 @@ class Host {
   }
 
   // A client's end: every block it holds, let go.
-  void surface_let_go_all(Client& c) {
+  void surface_let_go_all(Client& c, const std::vector<Queue>& queues) {
     std::unique_lock<std::mutex> hold(surface_lock_);
+    // No retire call will follow. Keep the dirty flag for any remaining holder.
+    for (const Queue& q : queues) surface_writes_.retire(q.registration, UINT64_MAX);
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       SurfaceBlock& b = it->second;
       if (b.making || b.releasing || !b.holds.count(c.id)) {
@@ -3375,7 +3473,8 @@ class Host {
   // how long its frame took from there to the window's picture when it drew, or how long the
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, uint64_t epoch) {
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, uint64_t epoch,
+                  PresentFlow* flow = nullptr) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (!surface) {
@@ -3391,17 +3490,29 @@ class Host {
       present_none("the app shows nothing");
       return kIOReturnUnsupported;
     }
+    // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
+    if (period_ns) {
+      const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),
+                                                      display_out_->display_period_ns());
+      if (clamped > 0) period_ns = static_cast<uint64_t>(clamped);
+    }
     std::unique_lock<std::mutex> hold(present_lock_);
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
+    if (flow) flow->before = flow_now_ns();
     const uint64_t seqno = post_present(surface);
+    if (flow) {
+      flow->seq = seqno;
+      flow->posted = flow_now_ns();
+    }
     auto pending = copies_.try_emplace(seqno).first;
     auto& copy = pending->second;
     copy.changed.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
                           [&] { return copy.state != CopyState::kPending; });
+    if (flow) flow->done = flow_now_ns();
     const CopyState state = copy.state;
     copies_.erase(pending);
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
@@ -3454,6 +3565,7 @@ class Host {
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
+    uint64_t serial = 0;
     shown_block_ = 0;
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
@@ -3462,6 +3574,7 @@ class Host {
         cached = true;
         shown_block_ = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
+        if (g_surface_flow) serial = it->second.serial;
       }
     }
     uint64_t seqno = 0;
@@ -3469,6 +3582,9 @@ class Host {
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
+    if (g_surface_flow)
+      say("presentflow %llu %u %u %llu %llu", (unsigned long long)seqno, message.show.transaction_id,
+          surface, (unsigned long long)serial, (unsigned long long)message.gen.cpu_gen);
     return seqno;
   }
 
@@ -3592,6 +3708,7 @@ class Host {
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   // Every queue owner has a context holding at least one slot unit.
   QueueOwners<Client, kRgfxContextUnits> queue_owners_;
+  uint64_t next_watch_ = 1;  // under lock_, across all clients
   uint64_t client_ids_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
@@ -3616,6 +3733,7 @@ class Host {
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
   SurfaceWrites surface_writes_;
+  SurfaceFlow<FlowWire> surface_flow_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
@@ -3761,6 +3879,8 @@ int main(int argc, char** argv) {
       surface_ram_mib = strtoull(argv[++arg], nullptr, 0);
     } else if (!strcmp(argv[arg], "--trace")) {
       g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--surface-flow")) {
+      g_surface_flow = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--env") && arg + 1 < argc) {
@@ -3790,7 +3910,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws|--surface-flow] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint|--early-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -3801,6 +3921,7 @@ int main(int argc, char** argv) {
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
+            "  --surface-flow   numeric surface/order declarations only; exclusive of -v/--trace/--trace-draws\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
@@ -3812,6 +3933,11 @@ int main(int argc, char** argv) {
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
+  if (g_surface_flow && g_verbose) {
+    fprintf(stderr, "gpu-host: --surface-flow is exclusive of verbose tracing\n");
+    return 2;
+  }
+  if (g_surface_flow) say("flow-session 1 %u %llu", static_cast<unsigned>(getpid()), (unsigned long long)flow_now_ns());
   const char* path = argv[arg];
   if ((driver || adapt) && !use_driver(driver, adapt)) return 1;
   signal(SIGPIPE, SIG_IGN);

@@ -75,6 +75,11 @@ final class Installer {
         return pending.get() > 0;
     }
 
+    /** Run after the imports already queued, without blocking the activity that holds their URI grants. */
+    static void afterPending(Runnable task) {
+        worker.execute(task);
+    }
+
     /** `task` on the worker, between its tasks; returns what it returns, once it has run. */
     static <T> T between(java.util.concurrent.Callable<T> task) throws Exception {
         return worker.submit(task).get();
@@ -299,6 +304,7 @@ final class Installer {
         InstallJobs.Payload entries = new InstallJobs.Payload();
         File payloadRoot = new File(to.getCanonicalFile(), "Payload");
         Map<File, String> pendingSymlinks = new LinkedHashMap<>();
+        final long progressMs = 350;
         long last = android.os.SystemClock.elapsedRealtime();
         byte[] buf = new byte[1 << 16];
         for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
@@ -328,11 +334,18 @@ final class Installer {
             f.getParentFile().mkdirs();
             try (OutputStream out = new FileOutputStream(f)) {
                 for (int n; (n = zip.read(buf)) > 0; ) {
+                    // Deflated entries can return a few hundred bytes per read. Group short
+                    // reads into the same buffer, but still report progress on a slow provider.
+                    while (n < buf.length && android.os.SystemClock.elapsedRealtime() - last < progressMs) {
+                        int more = zip.read(buf, n, buf.length - n);
+                        if (more <= 0) break;
+                        n += more;
+                    }
                     space.beforeWrite(n);
                     out.write(buf, 0, n);
                     job.bytes += n;
                     long now = android.os.SystemClock.elapsedRealtime();
-                    if (now - last >= 350) {
+                    if (now - last >= progressMs) {
                         store.save(job, "unpacking", "");
                         last = now;
                     }

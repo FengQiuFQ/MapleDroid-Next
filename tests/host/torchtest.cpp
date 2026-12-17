@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "../../kernel/battery.h"
 #include "../../kernel/hostlink.h"
@@ -525,8 +526,8 @@ static bool test_lock_scanout(hostlink::Picture* pic) {
 
 static void test_unlock_scanout() { pthread_mutex_unlock(&g_scan_lock); }
 
-// A paused video starts on black. Change only the left 16 pixels, keeping
-// both halves of the vector block identical and the rest of the panel still.
+// A paused video expands from the left block to the whole row and back.
+// Both halves of each 16-pixel vector block are identical.
 static uint32_t g_video[32];
 
 static bool video_scanout(hostlink::Picture* pic) {
@@ -537,10 +538,9 @@ static bool video_scanout(hostlink::Picture* pic) {
 
 static void check_video_frames(int fd) {
   hostlink::set_scanout(video_scanout, test_unlock_scanout);
-  constexpr uint32_t frames[] = {0xff000000u, 0xff112233u, 0xff000000u};
-  for (uint32_t color : frames) {
+  for (int width : {0, 16, 32, 16, 0}) {
     pthread_mutex_lock(&g_scan_lock);
-    for (int i = 0; i < 16; ++i) g_video[i] = color;
+    for (int i = 0; i < 32; ++i) g_video[i] = i < width ? 0xff112233u : 0xff000000u;
     pthread_mutex_unlock(&g_scan_lock);
     hostlink::changed();
     uint32_t hdr[4], pixels[32];
@@ -549,9 +549,9 @@ static void check_video_frames(int fd) {
       check(false, "panel dropped a changed video block");
       break;
     }
-    const uint32_t rgba = color == 0xff000000u ? color : 0xff332211u;
-    check(pixels[0] == rgba && pixels[15] == rgba && pixels[16] == 0xff000000u,
-          "panel sends video pixels and preserves the black border");
+    bool ok = true;
+    for (int i = 0; i < 32; ++i) ok &= pixels[i] == (i < width ? 0xff332211u : 0xff000000u);
+    check(ok, "panel sends the changed video area and restores the border on return");
   }
   hostlink::changed();
   pollfd pfd = {fd, POLLIN, 0};
@@ -579,6 +579,8 @@ static void test_panel_cursor_protocol() {
     uint32_t hdr[4] = {};
     check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u,
           "Client A received IDPW");
+    const uint32_t panel_on = hdr[1], panel_rate = hdr[2];
+    check(hdr[3] == 0, "IDPW brightness initially unavailable for old clients");
     check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x42464449u,
           "Client A received IDFB instead of cursor");
     uint8_t fbuf[4 * 4 * 4] = {};
@@ -587,6 +589,16 @@ static void test_panel_cursor_protocol() {
     pollfd pfd = {fd_a, POLLIN, 0};
     check(poll(&pfd, 1, 60) == 0, "Client A without IDCU never receives IDCB/IDCP");
     check_video_frames(fd_a);
+    for (uint32_t slider : {0u, 32768u, 65536u}) {
+      hostlink::brightness(slider);
+      check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u &&
+                hdr[1] == panel_on && hdr[2] == panel_rate && hdr[3] == slider + 1,
+            "brightness-only IDPW preserves power, rate and fixed-point endpoints");
+    }
+    hostlink::brightness(65536);
+    hostlink::brightness(65537);
+    hostlink::brightness(UINT32_MAX);
+    check(poll(&pfd, 1, 60) == 0, "duplicate or invalid brightness emits no packet");
     close(fd_a);
     hostlink::set_scanout(test_lock_scanout, test_unlock_scanout);
   }
@@ -604,6 +616,7 @@ static void test_panel_cursor_protocol() {
       if (!recv_exact_timeout(fd_b, hdr, sizeof hdr, 1000)) break;
       if (hdr[0] == 0x57504449u) {
         saw_pw = true;
+        check(hdr[3] == 65537, "reconnected client receives current brightness");
       } else if (hdr[0] == 0x42434449u) {
         check(hdr[1] == 2 && hdr[2] == 2, "IDCB 2x2 dimensions");
         uint8_t got_rgba[16] = {};

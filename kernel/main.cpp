@@ -27,6 +27,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "store_net.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -42,7 +43,7 @@
 using namespace idroid;
 
 namespace idroid {
-char g_exe_path[1024];
+char g_exe_path[path::kMax];
 }
 
 namespace {
@@ -62,7 +63,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}};
+      {"frames", Log::kFrames}, {"store-net", Log::kStoreNet}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -189,6 +190,8 @@ int main(int argc, char** argv) {
   rlimit was, files;
   bool have_limits = fileport::raise_open_files(was, files);
   log_init();
+  if (log_on(Log::kStoreNet) && !store_net::regular_log(kLogFd))
+    g_log_mask &= ~static_cast<uint32_t>(Log::kStoreNet);
   if (!have_limits) logf("ikernel: cannot read open-file limit");
   else if (files.rlim_cur != was.rlim_cur || files.rlim_cur <= fileport::kPrivate)
     logf("ikernel: open files per process: %llu, was %llu%s",

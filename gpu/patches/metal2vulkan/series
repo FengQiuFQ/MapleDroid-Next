@@ -68,3 +68,13 @@ Runtime-keep-image-creation-rollback-handles-inline.patch
 Runtime-keep-own-inputs-on-bare-fetch-refusal.patch
 Runtime-skip-the-idle-long-scan-below-the-class-boun.patch
 Cache-order-struct-digest-fields-at-compile-time.patch
+Runtime-skip-partial-units-for-whole-block-requests.patch
+Runtime-share-the-render-pass-format-key-between-pip.patch
+Runtime-return-empty-units-after-racing-placements.patch
+Runtime-trace-driver-feedback-and-primary-render-bin.patch
+Runtime-recheck-texture-availability-before-a-pool-m.patch
+Runtime-keep-the-first-free-span-inline.patch
+Runtime-skip-impossible-whole-allocation-scans.patch
+Runtime-select-the-oldest-idle-allocation-without-so.patch
+air-take-an-inline-constexpr-sampler-as-a-static-sam.patch
+link-pull-vertices-in-the-shader-when-a-binding-s-st.patch

@@ -80,7 +80,7 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   int edge_fd = -1;
-  uint64_t edge_token;
+  uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -522,6 +522,17 @@ bool persistent_edge(uint16_t flags) {
 
 constexpr int kEdgeFdMin = 900;
 uint64_t edge_generation;
+int arm_edge(int i, int fd, int op) {
+  Knote& k = g_knotes[i];
+  epoll_event ev{};
+  ev.events = epoll_events(k) | EPOLLET;
+  ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
+  if (epoll_ctl(g_epoll, op, fd, &ev) < 0) return d::err(errno);
+  k.edge_fd = fd;
+  k.watch_key = ev.data.u64;
+  return 0;
+}
+
 int register_edge(int i, int fd) {
   Knote& k = g_knotes[i];
   mark_tracked_fd(fd);
@@ -530,16 +541,10 @@ int register_edge(int i, int fd) {
   // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
   if (waiting_socket(static_cast<int>(k.kev.ident))) {
     k.edge_fd = fd;
-    k.edge_token = 0;
+    k.watch_key = 0;
     return 0;
   }
-  epoll_event ev{};
-  ev.events = epoll_events(k) | EPOLLET;
-  ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
-  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) return d::err(errno);
-  k.edge_fd = fd;
-  k.edge_token = ev.data.u64;
-  return 0;
+  return arm_edge(i, fd, EPOLL_CTL_ADD);
 }
 
 int watch_edge(int i) {
@@ -554,7 +559,7 @@ void unwatch_edge(Knote& k) {
   epoll_ctl(g_epoll, EPOLL_CTL_DEL, k.edge_fd, nullptr);
   close(k.edge_fd);
   k.edge_fd = -1;
-  k.edge_token = 0;
+  k.watch_key = 0;
 }
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
@@ -580,7 +585,7 @@ void* epoll_main(void*) {
         int j = fd & 0xffff;
         if (j >= g_knote_end) continue;
         Knote& k = g_knotes[j];
-        if (k.edge_token != evs[i].data.u64) continue;
+        if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
         if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
         activate(j);
         continue;
@@ -893,7 +898,11 @@ void epoll_arm(int i) {
 
 void timer_set(Knote& k) {
   uint32_t f = k.kev.fflags;
-  int64_t v = k.kev.data;
+  // A nonpositive delay or a date before the epoch is already due.
+  // Converting a negative value to unsigned first could defer it for years.
+  int64_t v = k.kev.data > 0 ? k.kev.data : 0;
+  k.kev.flags |= EV_CLEAR;
+  if (f & 0x8) k.kev.flags |= EV_ONESHOT;  // NOTE_ABSOLUTE has no interval
   uint64_t ticks;
   if (f & 0x100) ticks = static_cast<uint64_t>(v);                         // NOTE_MACHTIME
   else if (f & 0x4) ticks = ns_to_abs(static_cast<uint64_t>(v));           // NOTE_NSECONDS
@@ -916,6 +925,7 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
+  k.active = false;  // Discard an uncollected expiry of the previous timer.
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
     const uint64_t now_mono = mono_now_ns();
@@ -953,9 +963,11 @@ void drop(int i) {
   if (k.kev.filter == EVFILT_MACHPORT) {
     uint32_t name = static_cast<uint32_t>(k.kev.ident);
     uint64_t cookie = g_mach_cookie[i].exchange(0, std::memory_order_relaxed);
+    const auto epoch = g_queue_epoch;
     temp_unlock();
     ipc::clear_ready_hook(name, cookie);
     g_lock.lock();
+    if (epoch != g_queue_epoch) return;  // exec already retired this slot
   }
   if (k.in_epoll) {
     k.in_epoll = false;
@@ -999,12 +1011,14 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     // A knote being produced by another thread is deleted once that event is out.
     if (g_knotes[i].busy) {
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
+      const auto epoch = g_queue_epoch;
       ++g_busy_waiters;
       while (i >= 0 && g_knotes[i].busy) {
         uint32_t seq = g_busy_seq.load(std::memory_order_acquire);
         temp_unlock();
         futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         g_lock.lock();
+        if (epoch != g_queue_epoch) return d::EBADF_;  // reset retired the waiters
         if (c.filter == EVFILT_MACHPORT) {
           // A new udata-specific watch can now be first for the same port.
           // Check the original slot: drop clears its cookie before unlocking.
@@ -1028,6 +1042,12 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     drop(i);
     return 0;
   }
+  if (c.filter == EVFILT_TIMER && (c.flags & EV_ADD)) {
+    // Darwin sys/event.h: seconds, microseconds, nanoseconds and Mach
+    // ticks are mutually exclusive. Validate before changing a live timer.
+    uint32_t units = c.fflags & (0x1 | 0x2 | 0x4 | 0x100);
+    if (units & (units - 1)) return d::EINVAL_;
+  }
   if (i < 0) {
     if (!(c.flags & EV_ADD)) return d::ENOENT_;
     i = free_knote();
@@ -1043,18 +1063,27 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
         k.busy = true;
         temp_unlock();
         ipc::set_ready_batch_hook(ports_ready);
-        ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
+        uint64_t key = ipc::set_ready_hook(static_cast<uint32_t>(c.ident), port_ready, cookie, &g_mach_cookie[i]);
         g_lock.lock();
-        g_knotes[i].busy = false;
+        // In-place exec can retire and reuse the slot while the hook is installed.
+        if (!k.used || g_mach_cookie[i].load(std::memory_order_relaxed) != cookie) {
+          temp_unlock();
+          ipc::clear_ready_hook(static_cast<uint32_t>(c.ident), cookie);
+          g_lock.lock();
+          return d::EBADF_;
+        }
         if (g_busy_waiters > 0) {
           g_busy_seq.fetch_add(1, std::memory_order_release);
           queue_wake(&g_busy_seq, true);
         }
-        if (g_knotes[i].used && (g_knotes[i].dying || g_kqs[kq].fd == -2)) {
+        if (k.dying || g_kqs[kq].fd == -2) {
+          const bool closed = g_kqs[kq].fd == -2;
           drop(i);
-          return g_kqs[kq].fd == -2 ? d::EBADF_ : 0;
+          return closed ? d::EBADF_ : 0;
         }
-        if (g_knotes[i].used && g_knotes[i].enabled && g_knotes[i].active) activate(i);
+        k.watch_key = key;
+        k.busy = false;
+        if (k.enabled && k.active) activate(i);
         break;
       }
       case EVFILT_TIMER:
@@ -1115,6 +1144,15 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
   }
   // Modify an existing knote.
   Knote& k = g_knotes[i];
+  // XNU samples readiness again on an explicit enable or re-add, even
+  // after EV_CLEAR consumed the last edge. Re-poll only this filter's
+  // duplicate and retire any event already in flight under the old token.
+  // Mach ports also use watch_key, and a pre-connect duplicate has no key.
+  bool recheck = (c.flags & EV_ENABLE) || (k.enabled && (c.flags & EV_ADD));
+  if (recheck && !(c.flags & EV_DISABLE) && k.edge_fd >= 0 && k.watch_key && !k.active &&
+      (!(c.flags & EV_ADD) || persistent_edge(c.flags))) {
+    if (int err = arm_edge(i, k.edge_fd, EPOLL_CTL_MOD)) return err;
+  }
   if (c.flags & EV_ADD) {
     if ((c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) &&
         persistent_edge(c.flags) != persistent_edge(k.kev.flags)) {
@@ -1167,17 +1205,18 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
+  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD) ||
+      (c.filter == EVFILT_MACHPORT && (c.flags & EV_ADD) && k.enabled)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
         (k.kev.filter == EVFILT_SOCK && !k.active && sock_can_arm(k)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
-      uint32_t sz;
       uint64_t cookie = g_mach_cookie[i].load(std::memory_order_relaxed);
       uint32_t port = static_cast<uint32_t>(k.kev.ident);
+      uint64_t key = k.watch_key;
       temp_unlock();
-      bool ready = ipc::peek(port, &sz);
+      bool ready = ipc::rearm_ready_hook(port, key, cookie, g_mach_cookie[i]);
       g_lock.lock();
       if (!g_knotes[i].used || g_knotes[i].dying ||
           g_mach_cookie[i].load(std::memory_order_relaxed) != cookie ||
@@ -1254,6 +1293,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     }
     case EVFILT_MACHPORT: {
       uint32_t name = static_cast<uint32_t>(k.kev.ident);
+      const uint64_t key = k.watch_key;
+      if (!key) {
+        k.active = false;
+        return false;
+      }
       uint32_t size = 0, member = name;
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
       // the knote (port_ready / ports_ready), and what is found here must not undo that:
@@ -1270,7 +1314,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         temp_unlock();
         uint32_t got = 0;
         bool more = false;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more);
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, key);
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
           k.active = (r == 0x10004003) && (k.activations != seen);
@@ -1293,7 +1337,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         k.active = more || k.activations != seen;
       } else {
         temp_unlock();
-        bool ready = ipc::peek(name, &size, &member);
+        bool ready = ipc::peek(name, &size, &member, key);
         if (!ready) {
           g_lock.lock();
           k.active = k.activations != seen;
@@ -2046,7 +2090,7 @@ void fd_replaced(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.edge_fd != fd) continue;
-    k.edge_token = 0;
+    k.watch_key = 0;
     if (int err = register_edge(i, fd))
       ILOG(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
     break;
@@ -2110,6 +2154,10 @@ void reset_after_fork(bool forked) {
   Hold h(g_lock);
   ++g_queue_epoch;
   g_kev_wakes = nullptr;
+  if (!forked && g_busy_waiters) {
+    g_busy_seq.fetch_add(1, std::memory_order_release);
+    queue_wake(&g_busy_seq, true);
+  }
   g_busy_waiters = 0;
   for (auto& w : g_sock_connecting)
     if (w) w = 0;
@@ -2129,6 +2177,8 @@ void reset_after_fork(bool forked) {
       // Never leave a closed descriptor there: its number may be reused.
       const int edge = g_knotes[i].edge_fd;
       if (edge >= 0) close(edge);
+      if (!forked && g_knotes[i].kev.filter == EVFILT_MACHPORT)
+        g_mach_cookie[i].store(0, std::memory_order_relaxed);
       if (!forked || edge >= 0) g_knotes[i] = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
@@ -2270,7 +2320,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   if (which == 375) flags = static_cast<uint32_t>(a[7]);
   if (which == 375) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
-    int out = 0, first_err = 0;
+    int out = 0;
     KevHold h;
     const auto epoch = g_queue_epoch;
     int wkq = find_workloop(a[0], true);
@@ -2289,22 +2339,16 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
           store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
           ++out;
-        } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+        } else {
           return trap::Sys::fail(err);
-        } else if (!first_err) {
-          first_err = err;
         }
       }
-    }
-    if (first_err && !out) {
-      ILOG(kMissing, "kevent_id %#llx flags %#x: errno %d", (unsigned long long)a[0], flags, first_err);
-      return trap::Sys::fail(first_err);
     }
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
   int kq;
   int out = 0;
-  bool watch_failed = false;
+  int change_error = 0;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2328,21 +2372,19 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
       if ((err || (ch.flags & EV_RECEIPT)) && out < nevents) {
         Kev e = ch;
-        e.flags = EV_ERROR;
+        e.flags |= EV_ERROR;
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
-      } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
-        // apply detached the watch. With no event slot, report the failure
-        // after releasing this call's active reference.
-        watch_failed = true;
-        break;
       } else if (err) {
-        ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
+        // Earlier receipts may have consumed the last slot. Release the
+        // active queue reference before reporting the registration error.
+        change_error = err;
+        break;
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
-    done_now = watch_failed || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
+    done_now = change_error || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
       --g_kqs[kq].active_refs;
       try_reclaim_closed_kq(kq);
@@ -2350,7 +2392,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   if (done_now) {
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
-    if (watch_failed) return trap::Sys::fail(d::EAGAIN_);
+    if (change_error) return trap::Sys::fail(change_error);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
 
@@ -2469,7 +2511,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
       *data_left = data_size;
       return 0;
     }
-    if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC && nerr < 16) {
+    if (err && nerr < 16) {
       ch.flags |= EV_ERROR;
       ch.data = err;
       evs[nerr++] = ch;

@@ -33,16 +33,20 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
-    private static boolean shuttingDown;  // terminal for this app process; guarded by Kernel.class
+    private static volatile boolean shuttingDown;  // terminal, also read by the torch worker
     private static final String AVC_DECODER = "--avc-decoder";
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
-    enum State { NO_FIRMWARE, RUNNING, FAILED }
+    enum State { NO_FIRMWARE, RUNNING, FAILED, GPU_REQUIRED }
 
     private Kernel() { }
+
+    static boolean isShuttingDown() {
+        return shuttingDown;
+    }
 
     /** The directory of the device the app is now (Device): files/ for the phone. */
     static File home(Context c) {
@@ -59,13 +63,23 @@ final class Kernel {
         return boot(c, false);
     }
 
-    static synchronized State safeBoot(Context c) throws IOException {
+    static synchronized State safeBoot(Context c, int requestedBoot, boolean cpuConfirmed) throws IOException {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
+        // A restart during the confirmation invalidates this request.
+        if (requestedBoot != generation) return State.FAILED;
+        // Check before stopping a working guest. Safe boot itself skips the GPU.
+        boolean needsCpu = !cpuConfirmed && !Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering();
+        synchronized (bootLock) {
+            // watchEnd can accept a restart during the probe. Claim this boot before going offline.
+            if (requestedBoot != generation) return State.FAILED;
+            if (needsCpu) return State.GPU_REQUIRED;
+            ++generation;
+        }
         offline(c);
         return boot(c, true);
     }
@@ -163,9 +177,18 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
-        cmd.addAll(gpu);
+        Gpu.Host host = safe ? null : Gpu.start(c, home, display, camera);
+        java.util.List<String> gpu = host == null ? java.util.Collections.emptyList() : host.options;
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
+        if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
+                && !BootStats.requestsGpu(withProgram(extra))) {
+            // CPU consent may have been revoked while a services-only host was starting.
+            if (host != null) host.stop();
+            synchronized (boot) { boot.failed = true; }
+            Log.e(TAG, "GPU unavailable for " + device.system + " (files/gpu-host.log)");
+            return State.GPU_REQUIRED;
+        }
+        cmd.addAll(gpu);
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
@@ -208,6 +231,8 @@ final class Kernel {
                     .directory(home)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"));
+            BiliSample.configure(home, cmd, builder.environment(),
+                    !safe && device == Device.PHONE && program.isEmpty() && extra.isEmpty());
             builder.environment().remove("IDROID_BT_SOCKET");
             if (device == Device.PHONE) BluetoothLink.start(c, builder);
             process = builder.start();
@@ -247,6 +272,26 @@ final class Kernel {
             video.close();
             video = null;
         }
+    }
+
+    /** A custom guest program can boot without the system compositor. */
+    static boolean customProgram(File home) {
+        return !lines(new File(home, "ikernel.run")).isEmpty();
+    }
+
+    /** Use the same argument boundaries as a normal boot, including decoder flags. */
+    static boolean externalGpu(File home) {
+        java.util.List<String> extra = lines(new File(home, "ikernel.args"));
+        takeDecoderOptions(extra);
+        return BootStats.requestsGpu(withProgram(extra));
+    }
+
+    /** ikernel.args as requestsGpu reads a command, after the program name. */
+    private static java.util.List<String> withProgram(java.util.List<String> args) {
+        java.util.List<String> command = new java.util.ArrayList<>();
+        command.add("ikernel");
+        command.addAll(args);
+        return command;
     }
 
     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
@@ -367,8 +412,7 @@ final class Kernel {
         Device.select(c, d);
     }
 
-    static synchronized void offline(Context c) throws IOException {
-        synchronized (bootLock) { ++generation; }
+    private static void offline(Context c) throws IOException {
         switchTo(c, Device.PHONE);
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
@@ -592,7 +636,14 @@ final class Kernel {
 
     /** Powers the current device off and waits for its panel link to go away so the next boot starts fresh. */
     static synchronized void restart(Context c) {
-        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        restart(c, () -> true);
+    }
+
+    static synchronized void restart(Context c, java.util.function.BooleanSupplier claim) {
+        synchronized (bootLock) {
+            if (!claim.getAsBoolean()) return;
+            ++generation;  // a watcher's end belongs to this boot, not a failure
+        }
         shutdown();
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
@@ -781,7 +832,7 @@ final class Kernel {
      * take a slow system for a gone one and end it. A listener whose queue is full answers too.
      * Not on the main thread.
      */
-    private static boolean panelAnswers(Context c) {
+    static boolean panelAnswers(Context c) {
         File path = PanelLink.socketPath(c);
         if (!path.exists()) return false;
         // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.

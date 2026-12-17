@@ -17,6 +17,17 @@ class SurfaceWrites {
  public:
   using List = std::vector<std::pair<uint64_t, uint64_t>>;
 
+  // Match the live grant, not just an IOSurface ID and a recyclable block offset.
+  template <class Block>
+  bool report(Block& b, uint64_t client, uint64_t offset, uint64_t watch, uint64_t seqno) {
+    if (!watch || !seqno || b.making || b.releasing || b.offset != offset) return false;
+    auto holder = b.holds.find(client);
+    if (holder == b.holds.end() || holder->second <= 0) return false;
+    b.written = true;
+    add(b.writes, watch, seqno);
+    return true;
+  }
+
   // A reader needs all writes in its snapshot. Queue::completed only advances,
   // so each queue's highest sequence covers its earlier writes. Keep this view
   // separate from the exact pairs downloaded() needs for concurrent submissions.

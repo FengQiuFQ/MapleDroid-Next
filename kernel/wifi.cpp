@@ -34,8 +34,6 @@
 #include "signals.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
-
 namespace idroid::wifi {
 
 bool is_wifid() {
@@ -802,13 +800,28 @@ Sys handle_set_a80211(const A80211Req& req) {
       if (!req.req_data || !trap::copy_in(&power, req.req_data, sizeof power)) return Sys::fail(d::EFAULT_);
       if (power.version != 1 || power.num_radios != 1 || power.state > 1)
         return Sys::fail(d::EINVAL_);
+      const bool off = !power.state;
       Scan fresh;
-      if (power.state && !powered()) fresh.load(true);
+      if (!off) {
+        // Only a visible off -> on transition needs a new scan. Keep the
+        // guest preference even when Android currently masks it.
+        {
+          shm::Hold hold(g_shared->lock);
+          if (!g_shared->guest_off) return Sys::ok();
+          if (g_shared->has_report && !g_shared->report.powered) {
+            g_shared->guest_off = false;
+            return Sys::ok();
+          }
+        }
+        fresh.load(true);
+      }
       {
         shm::Hold hold(g_shared->lock);
-        const bool off = !power.state;
         if (off == g_shared->guest_off) return Sys::ok();
         g_shared->guest_off = off;
+        // Recheck after the unlocked snapshot read. POWER_CHANGED describes
+        // what a POWER query can observe, including the host's radio state.
+        if (g_shared->has_report && !g_shared->report.powered) return Sys::ok();
         g_shared->radio_epoch.fetch_add(1, std::memory_order_release);
         g_shared->scan = fresh;
         g_shared->current_pending = true;
