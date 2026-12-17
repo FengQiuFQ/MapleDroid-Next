@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Camera viewport selector QA
+on:
+  pull_request:
+    paths:
+      - 'gpu/patches/reims-vgpu/**'
+      - 'gpu/patches/metal2vulkan/**'
+      - 'gpu/sources.lock'
+      - 'scripts/gpu-sources.sh'
+      - 'scripts/build-gpu.sh'
+      - 'gpu/env.sh'
+      - '.github/workflows/camera-viewport-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: camera-viewport-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bundle:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exact production source and arm64e bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/camera-viewport-qa
+          git rev-parse HEAD > build/camera-viewport-qa/SOURCE_SHA
+          scripts/gpu-sources.sh reims-vgpu
+          scripts/build-gpu.sh bundle
+          shasum -a 256 build/gpu/bundle/reims-graphics.bundle/reims-graphics \
+            > build/camera-viewport-qa/bundle.sha256
+      - name: Real Objective-C selector, serializer, failure completion and next buffer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-viewport"
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests" "$out/serializer_tests"
+          "$out/serializer_tests" 2>&1 | tee build/camera-viewport-qa/serializer.log
+          "$out/shell_tests" --viewport-transform 2>&1 | tee build/camera-viewport-qa/current.log
+          cp "$bundle/src/RgfxCommandObjects.mm" "$RUNNER_TEMP/camera-viewport.good.mm"
+      - name: Removing the selector must reproduce the actual camera exception
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-viewport"
+          trap 'cp "$RUNNER_TEMP/camera-viewport.good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = p.read_text()
+          start = s.index('- (void)setViewportTransformEnabled:(BOOL)enabled\n{')
+          end = s.index('- (void)setViewport:(MTLViewport)viewport', start)
+          p.write_text(s[:start] + s[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --viewport-transform > build/camera-viewport-qa/missing-selector.log 2>&1; then
+            echo 'missing selector unexpectedly passed'; exit 1
+          fi
+          grep -F 'setViewportTransformEnabled:' build/camera-viewport-qa/missing-selector.log
+          grep -F 'unrecognized selector' build/camera-viewport-qa/missing-selector.log
+      - name: Logging NO and retaining the default transform must fail before any host submission
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-viewport"
+          trap 'cp "$RUNNER_TEMP/camera-viewport.good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = Path(os.environ['RUNNER_TEMP'], 'camera-viewport.good.mm').read_text()
+          mark = '\t\t[(RgfxCmdBuffer *)_commandBufferHold rgfxNoteUnsupportedViewportTransform];'
+          assert s.count(mark) == 1
+          p.write_text(s.replace(mark, ''))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --viewport-transform > build/camera-viewport-qa/silent-disabled.log 2>&1; then
+            echo 'unsupported disabled transform unexpectedly submitted'; exit 1
+          fi
+          grep -F 'f.submit.producer() == before' build/camera-viewport-qa/silent-disabled.log
+      - name: Late local errors must fail the no-present regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-viewport"
+          trap 'cp "$RUNNER_TEMP/camera-viewport.good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = Path(os.environ['RUNNER_TEMP'], 'camera-viewport.good.mm').read_text()
+          early = '\t_cbError = rgfxCommandBufferError(code);'
+          assert s.count(early) == 1
+          p.write_text(s.replace(early, ''))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --viewport-transform > build/camera-viewport-qa/late-error.log 2>&1; then
+            echo 'unrendered failed image unexpectedly presented'; exit 1
+          fi
+          grep -F 'drawable.presents.count == 0' build/camera-viewport-qa/late-error.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: camera-viewport-bundle-${{ github.sha }}
+          path: build/camera-viewport-qa/
+          if-no-files-found: error
+  viewport-pixels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/build/gpu-patches/target-reims-vgpu
+      XDG_RUNTIME_DIR: ${{ runner.temp }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/gpu-patches/target-reims-vgpu
+          key: camera-viewport-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+          restore-keys: |
+            gpu-patches-reims-vgpu-
+      - name: Prepare the exact runtime and a headless Vulkan device
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools libvulkan1
+          echo "VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name '*lvp*' -print -quit)" >> "$GITHUB_ENV"
+          mkdir -p build/camera-viewport-pixels
+          git rev-parse HEAD > build/camera-viewport-pixels/SOURCE_SHA
+      - name: Real normal and inset viewport pixels and the unsupported host boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          vulkaninfo --summary 2>&1 | tee build/camera-viewport-pixels/device.log
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          cargo test -p reims-vgpu-vulkan --lib \
+            rt_platform::render::tests::viewport_transform_default_preserves_the_viewport_and_reports_disabled_on_vulkan \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/pixels.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: camera-viewport-pixels-${{ github.sha }}
+          path: build/camera-viewport-pixels/
+          if-no-files-found: error
