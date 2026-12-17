@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Inline message storage
+on:
+  pull_request:
+    paths:
+      - 'kernel/ipc.cpp'
+      - 'tests/host/msgtest.cpp'
+      - 'tests/host/msginlinetest.cpp'
+      - '.github/workflows/inline-message-storage.yml'
+permissions:
+  contents: read
+jobs:
+  ownership:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Compare real shared-arena operations and cross-process ownership
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
+              -fdata-sections -pthread -Wl,--gc-sections \
+              -Wl,--wrap=_ZN6idroid3shm5allocEm \
+              -Wl,--wrap=_ZN6idroid3shm9alloc_rawEm \
+              -Wl,--wrap=_ZN6idroid3shm4freeEPv -DEXPECT_INLINE="$1" \
+              tests/host/msginlinetest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp \
+              -o "$RUNNER_TEMP/msginlinetest"
+          }
+          cp kernel/ipc.cpp "$RUNNER_TEMP/ipc-candidate.cpp"
+          git fetch --no-tags --depth=1 origin a55d3dcd1b0464c0e428cfa4edeb2554bd51d695
+          git show a55d3dcd1b0464c0e428cfa4edeb2554bd51d695:kernel/ipc.cpp > kernel/ipc.cpp
+          build 0
+          timeout 60 "$RUNNER_TEMP/msginlinetest" | tee "$RUNNER_TEMP/inline-before.log"
+          cp "$RUNNER_TEMP/ipc-candidate.cpp" kernel/ipc.cpp
+          build 1
+          timeout 60 "$RUNNER_TEMP/msginlinetest" | tee "$RUNNER_TEMP/inline-after.log"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/msgtest"
+          timeout 60 "$RUNNER_TEMP/msgtest"
