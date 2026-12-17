@@ -5,6 +5,7 @@ on:
     paths:
       - 'scripts/build-store-components.py'
       - 'tests/host/test_store_components.py'
+      - 'tests/host/fairplayrelaytest.cpp'
       - '.github/workflows/store-components.yml'
   workflow_dispatch:
 permissions:
@@ -16,6 +17,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python3 -m unittest discover -s tests/host -p test_store_components.py -v
+      - uses: actions/checkout@v7
+        with:
+          ref: dc616af243cf63da1f7887db25eb45172f4a6c50
+          path: build/store-relay-reference
+          sparse-checkout: kernel
+          persist-credentials: false
+      - name: Exercise the real Next relay using synthetic error frames
+        run: |
+          c++ -std=c++20 -O2 -pthread -Wall -Wextra \
+            '-DIDROID_RELAY_SOURCE="../../build/store-relay-reference/kernel/fairplay.cpp"' \
+            tests/host/fairplayrelaytest.cpp -o "$RUNNER_TEMP/fairplayrelaytest"
+          timeout 10 "$RUNNER_TEMP/fairplayrelaytest"
   sapd-ios:
     needs: source-contract
     runs-on: macos-15

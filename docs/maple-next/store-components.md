@@ -38,8 +38,8 @@ The runner needs Xcode's iPhoneOS SDK, CMake, Ninja, patch, Rust/Cargo and codes
 The builder rejects modified source, a different revision, a bad archive digest,
 an existing output directory, an incorrect output architecture or an invalid
 signature. Only a completely built and verified output directory is published.
-The manifest records the real executable SHA-256, CodeDirectory hash, arm64 ABI
-and intended `/usr/libexec/sapd-ios` deployment path. No hash is synthesized.
+The manifest records the real executable/dylib SHA-256, CodeDirectory hash, arm64 ABI
+and intended `/usr/libexec` deployment paths. No hash is synthesized.
 
 This workflow never executes `sapd serve`, `sapd assets fetch`, account operations
 or external service requests. There is no APK dispatch or device operation.
@@ -50,7 +50,7 @@ The final APK remains a release-owner action after the remaining dependencies.
 | Component | Public source / mode | Current Next integration boundary |
 | --- | --- | --- |
 | `sapd-ios` | OneiOS `tools/sapd/`; arm64 Rust + static Unicorn | Built and signed by this recipe; HTTP `127.0.0.1:8099`, `POST /sign`, `GET /healthz`, `GET /readyz`. Not a FairPlay socket server. |
-| `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Not built or enabled by this recipe. |
+| `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Built and signed from the real pinned source; not installed or enabled. Its manifest explicitly marks Next Unix compatibility false. |
 | `liboneios-location.dylib` | `tools/sapd/compat/OneiOSLocation.mm`, BSD-2-Clause-Patent | Deliberate locationd signer-init failure behavior, not a catalogue consumer. Not part of this Store kit. |
 | `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent | Account-related shim, not an anonymous catalogue prerequisite established by device evidence. Not built or deployed here. |
 | `liboneios-activation.dylib` | `tools/sapd/compat/OneiOSActivation.mm`, BSD-2-Clause-Patent | Changes activation/fuse answers. Outside the normal-access scope and repository contribution rules; not built or deployed. |
@@ -96,3 +96,15 @@ license data. Transport-only tests would not establish native semantics.
 6. On one final candidate, verify signed-out Today, online Search and Music's
    public catalogue separately. Ordinary DNS/HTTPS and a built component do not
    count as a page acceptance result. No account or purchase operation is needed.
+
+## Production relay contract regression
+
+`tests/host/fairplayrelaytest.cpp` invokes the real
+`try_userspace_relay` implementation, not a duplicate parser, against a local
+Unix listener with synthetic bytes. The cloud fixture pins the #258 source
+`dc616af243cf63da1f7887db25eb45172f4a6c50` until its normal Next integration. It
+checks the exact 12-byte request (no id), 8-byte reply header, unchanged error
+status, output-capacity clamp, disconnect, truncated header/body and silent-peer
+timeout. No identity initialization, signing, account or native service is
+invoked. These transport checks establish Next's ABI, not a working selector
+handler: **neither built binary is a Next Unix relay provider**.

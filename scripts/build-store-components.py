@@ -34,7 +34,7 @@ def signed_record(binary):
     if binary.is_symlink() or not binary.is_file():
         raise ValueError("missing regular component output")
     if run("xcrun", "lipo", "-archs", binary) != "arm64":
-        raise ValueError("sapd-ios must be a thin arm64 iOS executable")
+        raise ValueError("component must be a thin arm64 iOS image")
     run("codesign", "--verify", "--strict", binary)
     info = subprocess.run(["codesign", "-d", "--verbose=4", str(binary)],
                           check=True, text=True, capture_output=True)
@@ -43,7 +43,7 @@ def signed_record(binary):
         raise ValueError("verified output has no CodeDirectory hash")
     return {"file": binary.name, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "cdhash": cdhash.group(1).lower(), "architecture": "arm64",
-            "intended_guest_path": "/usr/libexec/sapd-ios"}
+            "intended_guest_path": "/usr/libexec/" + binary.name}
 
 
 def build(source, archive, output):
@@ -79,7 +79,17 @@ def build(source, archive, output):
         shutil.copy2(work / "target/aarch64-apple-ios/release/sapd", binary)
         run("codesign", "--force", "--sign", "-", "--identifier", "org.mapledroid.sapd",
             "--entitlements", source / "tools/sapd/sapd-ent.plist", binary)
-        record = signed_record(binary)
+        records = [dict(signed_record(binary), transport="sap-http-8099")]
+        companion = kit / "liboneios-fairplay.dylib"
+        run("xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64",
+            "-miphoneos-version-min=16.5", "-O2", "-fblocks", "-dynamiclib",
+            "-framework", "CoreFoundation", "-framework", "IOKit",
+            source / "tools/sapd/fairplay_serve.c", "-install_name",
+            "/usr/libexec/liboneios-fairplay.dylib", "-o", companion)
+        run("codesign", "--force", "--sign", "-", "--identifier",
+            "org.mapledroid.fairplay-companion", companion)
+        records.append(dict(signed_record(companion), transport="oneios-iokit-relay",
+                            next_unix_relay_compatible=False, selector_handler="not-implemented"))
         # The statically linked Unicorn has GPL-2.0 obligations. Keep the exact
         # public source, patches, locked Rust dependencies and build recipe.
         corresponding = work / "corresponding-source"
@@ -100,7 +110,7 @@ def build(source, archive, output):
         shutil.copy2(unicorn / "COPYING", kit / "COPYING.Unicorn")
         (kit / "manifest.json").write_text(json.dumps({
             "schema": 1, "oneios_commit": ONEIOS, "unicorn_archive_sha256": UNICORN_SHA256,
-            "artifacts": [record], "apple_assets_included": False,
+            "artifacts": records, "apple_assets_included": False,
             "runtime_enabled": False, "apk_ready": False,
             "remaining_dependencies": ["catalogue consumer with resolved source license",
                                        "request-triggered bounded service lifecycle",
