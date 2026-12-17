@@ -46,10 +46,16 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
 @interface CTNativeTestDelegate : NSObject
 @property(strong) dispatch_semaphore_t signal;
 @property unsigned changes;
+@property(strong) dispatch_semaphore_t currentSignal;
+@property(strong) NSMutableArray *currentDescriptors;
 @end
 @implementation CTNativeTestDelegate
 - (id)init {
-  if ((self = [super init])) _signal = dispatch_semaphore_create(0);
+  if ((self = [super init])) {
+    _signal = dispatch_semaphore_create(0);
+    _currentSignal = dispatch_semaphore_create(0);
+    _currentDescriptors = [NSMutableArray new];
+  }
   return self;
 }
 - (void)subscriptionInfoDidChange {
@@ -57,6 +63,10 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
   dispatch_semaphore_signal(_signal);
 }
 - (void)activeSubscriptionsDidChange {}
+- (void)currentDataServiceDescriptorChanged:(id)descriptor {
+  @synchronized(self) { [_currentDescriptors addObject:descriptor ?: [NSNull null]]; }
+  dispatch_semaphore_signal(_currentSignal);
+}
 @end
 
 // Selected request metadata only, never descriptions, identifiers or payloads.
@@ -191,6 +201,115 @@ static BOOL unregistered_gap(CTNativeTestService *owner, id proxy) {
   return YES;
 }
 
+// Actual native NSXPC callback delivery, not a local reader or a substitute
+// consumer. The old production code emits none of these typed snapshots.
+static BOOL current_values(CTNativeTestDelegate *delegate, NSArray *expected) {
+  NSUInteger count = 0;
+  do {
+    @synchronized(delegate) { count = delegate.currentDescriptors.count; }
+    if (count >= expected.count) break;
+    CHECK(wait_for(delegate.currentSignal));
+  } while (YES);
+  @synchronized(delegate) { CHECK([delegate.currentDescriptors isEqual:expected]); }
+  return YES;
+}
+
+static BOOL current_data_notifications(void) {
+  struct objc_method_description d = ct_method(
+      NSProtocolFromString(@"CoreTelephonyClientDelegateProxyInterface"),
+      NSSelectorFromString(@"currentDataServiceDescriptorChanged:"));
+  NSMethodSignature *abi = d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : nil;
+  CHECK(abi.numberOfArguments == 3 && !strcmp(abi.methodReturnType, "v") &&
+        !strcmp([abi getArgumentTypeAtIndex:2], "@"));
+  CTNativeTestService *owner = [CTNativeTestService new];
+  struct IDroidSubscription first = source(50, 70);
+  first.expires += 5 * NSEC_PER_SEC;
+  [owner updateSource:&first];
+  CTNativeTestListener *listener = [(id)NSClassFromString(@"NSXPCListener") anonymousListener];
+  listener.delegate = owner;
+  [listener resume];
+  NSMutableArray *peers = [NSMutableArray new], *observers = [NSMutableArray new];
+  id oldDescriptor;
+  NSInteger code = 0;
+  // Two late subscribers each receive one existing snapshot. Registering a
+  // second peer must not replay another snapshot to the first peer.
+  for (unsigned i = 0; i < 2; ++i) {
+    CTNativeTestConnection *peer = [(id)[NSClassFromString(@"NSXPCConnection") alloc]
+        initWithListenerEndpoint:listener.endpoint];
+    peer.remoteObjectInterface = [(id)NSClassFromString(@"NSXPCInterface")
+        interfaceWithProtocol:NSProtocolFromString(@"CTXPCServiceInterface")];
+    peer.exportedInterface = [(id)NSClassFromString(@"NSXPCInterface")
+        interfaceWithProtocol:NSProtocolFromString(@"CoreTelephonyClientDelegateProxyInterface")];
+    CTNativeTestDelegate *delegate = [CTNativeTestDelegate new];
+    peer.exportedObject = delegate;
+    [peer resume];
+    [peers addObject:peer];
+    [observers addObject:delegate];
+    CTNativeTestProxy *proxy = [peer remoteObjectProxyWithErrorHandler:^(NSError *error) {
+      printf("ctpublish current_callback_transport_error=%ld\n", (long)error.code);
+    }];
+    id descriptor = read_value(proxy, 2, nil, &code);
+    CHECK(descriptor && !code);
+    if (!i) oldDescriptor = descriptor;
+    else CHECK([descriptor isEqual:oldDescriptor]);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL registered = NO;
+    [proxy registerForNotifications:@[@"currentDataServiceDescriptorChanged:"] completion:^(NSError *error) {
+      registered = !error; dispatch_semaphore_signal(done);
+    }];
+    CHECK(wait_for(done) && registered);
+    CHECK(current_values(delegate, @[oldDescriptor]));
+  }
+  CTNativeTestProxy *proxy = [peers[0] remoteObjectProxyWithErrorHandler:^(NSError *error) { (void)error; }];
+  // A heartbeat is silent. A changed source must deliver loss before its new
+  // descriptor, on each real peer's ordered callback stream.
+  first.sampled = idroid_line_now();
+  [owner updateSource:&first];
+  struct IDroidSubscription second = source(50, 71);
+  [owner updateSource:&second];
+  id newDescriptor = read_value(proxy, 2, nil, &code);
+  CHECK(newDescriptor && !code && ![newDescriptor isEqual:oldDescriptor]);
+  id nilValue = [NSNull null];
+  for (CTNativeTestDelegate *delegate in observers)
+    CHECK(current_values(delegate, @[oldDescriptor, nilValue, newDescriptor]));
+  [owner updateSource:NULL];
+  [owner updateSource:&second]; // closed-session replay cannot re-publish
+  struct IDroidSubscription restored = source(51, 71);
+  [owner updateSource:&restored];
+  id restoredDescriptor = read_value(proxy, 2, nil, &code);
+  CHECK(restoredDescriptor && !code && ![restoredDescriptor isEqual:newDescriptor]);
+  for (CTNativeTestDelegate *delegate in observers)
+    CHECK(current_values(delegate, @[oldDescriptor, nilValue, newDescriptor, nilValue, restoredDescriptor]));
+  // With no timer/read having run, registration must retire an expired lease,
+  // notify existing peers once and seed only nil to the new subscriber.
+  restored.sampled = idroid_line_now();
+  restored.expires = restored.sampled + 10 * NSEC_PER_MSEC;
+  [owner updateSource:&restored];
+  usleep(20000);
+  CTNativeTestConnection *late = [(id)[NSClassFromString(@"NSXPCConnection") alloc]
+      initWithListenerEndpoint:listener.endpoint];
+  late.remoteObjectInterface = [peers[0] remoteObjectInterface];
+  late.exportedInterface = [peers[0] exportedInterface];
+  CTNativeTestDelegate *lateDelegate = [CTNativeTestDelegate new];
+  late.exportedObject = lateDelegate;
+  [late resume];
+  CTNativeTestProxy *lateProxy = [late remoteObjectProxyWithErrorHandler:^(NSError *error) { (void)error; }];
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  __block BOOL registered = NO;
+  [lateProxy registerForNotifications:@[@"currentDataServiceDescriptorChanged:"] completion:^(NSError *error) {
+    registered = !error; dispatch_semaphore_signal(done);
+  }];
+  CHECK(wait_for(done) && registered && current_values(lateDelegate, @[nilValue]));
+  for (CTNativeTestDelegate *delegate in observers)
+    CHECK(current_values(delegate, @[oldDescriptor, nilValue, newDescriptor, nilValue, restoredDescriptor, nilValue]));
+  CHECK(!read_value(lateProxy, 2, nil, &code) && code == ENODATA);
+  [late invalidate];
+  for (CTNativeTestConnection *peer in peers) [peer invalidate];
+  [listener invalidate];
+  puts("ctpublish current_data_notifications=accepted device_ui=unverified");
+  return YES;
+}
+
 static BOOL exercise(void) {
   CHECK(!idroid_ct_enabled(IDROID_CT_NATIVE_ENABLED));
   CHECK(ctpublish_disabled_native_main(1, NULL) == 0);
@@ -227,6 +346,7 @@ static BOOL exercise(void) {
   CHECK(!read_value(proxy, 0, nil, &code) && code == ENODATA);
 
   struct IDroidSubscription first = source(1, 11);
+  first.expires += 5 * NSEC_PER_SEC; // allow actual asynchronous consumer bootstrap
   [owner updateSource:&first];
   CHECK(wait_for(delegate.signal));
   IDCTModel *container = read_value(proxy, 0, nil, &code);
@@ -269,14 +389,20 @@ static BOOL exercise(void) {
       initWithQueue:dispatch_queue_create("dev.idroid.tests.native-client", NULL)];
   IDCTModel *nativeContainer = read_value(client, 0, nil, &code);
   CHECK(!code && [nativeContainer.descriptors isEqual:container.descriptors]);
-  // Unscoped convenience lookup is separately gated by the native client in
-  // this isolated runtime, even after descriptor discovery succeeds. Require
-  // the exact local ENODEV and prove it did not invoke our context handler.
-  unsigned contextReads;
-  @synchronized(owner) { contextReads = owner.contextReads; }
-  CHECK(!read_value(client, 1, nil, &code) && code == ENODEV);
-  @synchronized(owner) { CHECK(owner.contextReads == contextReads); }
-  puts("ctpublish actual_descriptor_client=accepted unscoped_context=client_no_device");
+  // A native client may cache current-data selection separately from the
+  // descriptor list. Require the real consumer to accept the typed snapshot;
+  // do not force supportsCellular, replace the consumer or invent a device.
+  printf("ctpublish consumer_supports_cellular=%d\n", [client supportsCellular]);
+  NSDate *currentDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+  id selected;
+  do {
+    selected = read_value(client, 2, nil, &code);
+    if (selected || code != ENODEV) break;
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  } while (currentDeadline.timeIntervalSinceNow > 0);
+  CHECK(selected && !code && [selected isEqual:oldDescriptor]);
+  CHECK([read_value(client, 1, nil, &code) isEqual:oldContext] && !code);
+  puts("ctpublish actual_descriptor_client=accepted unscoped_context=accepted");
   CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
   puts("ctpublish actual_context_scoped_radio=accepted");
   // Exercise the native current-data descriptor and public info consumer,
@@ -305,10 +431,9 @@ static BOOL exercise(void) {
     printf("ctpublish native_info_accepted=%d descriptors=%u contexts=%u envelopes=%u\n",
            infoRead, owner.descriptorReads, owner.contextReads, owner.envelopeReads);
   }
-  printf("ctpublish consumer_supports_cellular=%d\n", [client supportsCellular]);
-  CHECK(!currentDescriptor && currentCode == ENODEV);
-  CHECK(!infoRead);
-  puts("ctpublish unscoped_consumer=client_no_device ui_acceptance=unverified");
+  CHECK(currentDescriptor && !currentCode && [currentDescriptor isEqual:oldDescriptor]);
+  CHECK(infoRead);
+  puts("ctpublish unscoped_consumer=accepted device_ui=unverified");
 
   struct IDroidSubscription heartbeat = first;
   heartbeat.sampled = idroid_line_now();
@@ -400,11 +525,14 @@ static BOOL exercise(void) {
   return YES;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   if (ct_begin()) return 70;
   alarm(15);
+  BOOL callbacksOnly = argc == 2 && !strcmp(argv[1], "current-data-notifications");
+  if (argc != 1 && !callbacksOnly) return 64;
   @autoreleasepool {
-    if (!exercise()) return 1;
+    if (![IDroidCTService available]) return 69;
+    if ((!callbacksOnly && !exercise()) || !current_data_notifications()) return 1;
     printf("ctpublish checks=%u device_ui=unverified\n", checks);
     puts("done");
   }
