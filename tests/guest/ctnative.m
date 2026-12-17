@@ -69,7 +69,7 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
   @synchronized(self) { ++self.reads; }
   reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
 }
-- (void)getDescriptorsForDomain:(id)domain completion:(void (^)(id, NSError *))reply {
+- (void)getDescriptorsForDomain:(NSInteger)domain completion:(void (^)(id, NSError *))reply {
   (void)domain;
   // The installed firmware asks this before requesting a data context. Keep
   // the missing mapping explicit instead of manufacturing a descriptor.
@@ -196,6 +196,10 @@ int main(void) {
                              @"slotID", @"uuid", @"accountID"])
       printf("ctnative context_selector=%s present=%d\n", name.UTF8String,
              [context instancesRespondToSelector:NSSelectorFromString(name)]);
+    Class descriptor = NSClassFromString(@"CTServiceDescriptor");
+    for (NSString *name in @[@"telephonyDescriptorWithInstance:", @"defaultServiceDescriptor"])
+      printf("ctnative descriptor_factory=%s present=%d\n", name.UTF8String,
+             [descriptor respondsToSelector:NSSelectorFromString(name)]);
     // The current source has no native subscription identifier, slot or account.
     // Constructor presence alone does not supply a valid mapping for a live line.
     puts("ctnative source_mapping=missing_slot_and_context ui_acceptance=unproven");
