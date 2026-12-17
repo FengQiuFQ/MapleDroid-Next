@@ -122,8 +122,9 @@ void* host_thread_main(void* arg) {
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
   // The creator can resume us as soon as it sees the TSD slot and port.
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
-    futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  // A resume followed by a new suspend can leave the count at one. Acknowledge
+  // it with park's normal handoff, without advertising guest registers yet.
+  if (hold) stop_if_suspended(th, nullptr);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 

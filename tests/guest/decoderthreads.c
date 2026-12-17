@@ -46,9 +46,21 @@ static int suspended(int nested) {
   return pthread_join(t, &result) || result != &phase || atomic_load(&phase) != 2;
 }
 
+// Race startup's first wake with a new hold. Keep the worker alive even
+// when it wins the race and has already entered guest code.
+static int resuspend(void) {
+  pthread_t t;
+  atomic_int stop = 0;
+  if (pthread_create_suspended_np(&t, NULL, worker, &stop)) return 1;
+  thread_t port = pthread_mach_thread_np(t);
+  if (thread_resume(port) || thread_suspend(port) || !held(port, 1)) return 1;
+  atomic_store(&stop, 1);
+  return thread_resume(port) || pthread_join(t, NULL);
+}
+
 int main(void) {
   for (int i = 0; i < 16; ++i) {
-    if (suspended(i & 1)) {
+    if (suspended(i & 1) || resuspend()) {
       printf("suspended start failed at iteration %d\n", i);
       return 1;
     }
