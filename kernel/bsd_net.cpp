@@ -1582,6 +1582,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
+  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    int value = 0;
+    socklen_t size = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    return option_result(a, value);
+  }
   if (get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX) {  // SOL_SOCKET/SO_TYPE
     // A transferred route socket need not have been opened by this process.
     // Copy both results through guest memory, including writable CoW pages.
