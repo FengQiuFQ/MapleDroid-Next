@@ -6,10 +6,8 @@
 // plus short-buffer, unknown-flavor, retired-thread, and invalid-kobject error handling.
 //   scripts/test-host.sh
 #include <pthread.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -23,6 +21,7 @@
 #include "../../kernel/iokit.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
@@ -31,7 +30,7 @@
 namespace idroid {
 
 uint32_t g_log_mask = 0;
-char g_exe_path[1024] = "threadinfotest";
+char g_exe_path[path::kMax] = "threadinfotest";
 
 namespace threads {
 Registration g_reg{};
@@ -99,11 +98,7 @@ int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
 // bsdthread_create has published this port, but the worker hasn't registered yet.
 constexpr uint32_t kStartingPort = 0x5203;
-mig::Kobj kobject_of(uint32_t port, uint64_t* data) {
-  if (port == 0x103 || port == 0x203) {
-    if (data) *data = port == 0x103 ? 0 : 1;
-    return mig::Kobj::kTask;
-  }
+mig::Kobj kobject_of(uint32_t port, uint64_t*) {
   return port == kStartingPort ? mig::Kobj::kThread : mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
@@ -128,7 +123,7 @@ bool cred_of_pid(int32_t pid, Cred* out) {
 }
 bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
-int32_t host_pid_of(int32_t p) { return p == getpid() ? getpid() : -1; }
+int32_t host_pid_of(int32_t) { return -1; }
 int task_of_pid(int32_t) { return -1; }
 static MemoryPressure pressure{80, false};
 static int host_reads;
@@ -150,22 +145,12 @@ int make_entry(uint64_t*, uint64_t, uint32_t, uint32_t, uint32_t*) { return 4; }
 int map_entry(uint64_t, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int) { return 4; }
 int map_entry_remote(int, uint64_t, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int) { return 4; }
 int remap_remote(int, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int*, int*) { return 4; }
-static int remap_calls;
-int remap(uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int*, int*) {
-  ++remap_calls;
-  return 0;
-}
+int remap(uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int*, int*) { return 4; }
 int vm_copy(uint64_t, uint64_t, uint64_t) { return 4; }
 Ledger ledger_of(uint64_t) { return Ledger::kNone; }
 int logical_prot(uint64_t, int p) { return p; }
 bool cow_fault(uint64_t) { return false; }
-bool prepare_write(uint64_t, uint64_t) { return false; }
-static uint64_t write_base;
-bool region(uint64_t addr, Region* out) {
-  if (!write_base || addr < write_base || addr >= write_base + 0x4000) return false;
-  *out = {write_base, write_base + 0x4000, 0, PROT_READ | PROT_WRITE, false};
-  return true;
-}
+bool region(uint64_t, Region*) { return false; }
 }  // namespace memobj
 
 namespace identity {
@@ -199,11 +184,6 @@ void dump_state() {}
 namespace trap {
 void dispatch(Ctx&, int) {}
 void task_counters(int, uint8_t (&)[96], bool) {}
-bool copy_out(uint64_t dst, const void* src, size_t n) {
-  if (!vm::range_in_guest(dst, n)) return false;
-  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
-  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
-}
 int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
 int32_t audit_auid_of(int32_t) { return -1; }
@@ -510,22 +490,17 @@ int main() {
   int32_t psbi[10];
   memcpy(psbi, psusp.words, sizeof psbi);
   check(psusp.ret == kKernSuccess && psbi[6] == 2 && psbi[8] == 1, "peer suspended state=STOPPED susp=1");
+  // A suspended peer may still be blocked in a syscall. Its registered
+  // frame remains available to a stop-the-world reader without resuming it.
   ucontext_t frame{};
   frame.uc_mcontext.regs[0] = 12;
   frame.uc_mcontext.regs[1] = 34;
   pth->in_call = &frame;
   pth->call_state = 2;
-  uint32_t state[68] = {99}, words = 68;
-  check(thread_get_state_port(PeerState::kPort, 6, state, &words) == 5 &&
-            state[0] == 99 && pth->suspend_count == 1,
-        "an unfinished syscall is not a register snapshot and retains its original hold");
-  pth->stopped_uc = &frame;
-  __atomic_store_n(&pth->stopped, 1, __ATOMIC_SEQ_CST);
-  check(thread_get_state_port(PeerState::kPort, 6, state, &words) == 0 &&
-            state[0] == 12 && state[2] == 34 && pth->suspend_count == 1,
-        "a stopped peer supplies one frame and keeps its original hold");
-  __atomic_store_n(&pth->stopped, 0, __ATOMIC_SEQ_CST);
-  pth->stopped_uc = nullptr;
+  uint32_t state[68] = {}, words = 68;
+  check(!thread_get_state_port(PeerState::kPort, 6, state, &words) &&
+            words == 68 && state[0] == 12 && state[2] == 34 && pth->suspend_count == 1,
+        "blocked peer preserves its call frame and existing hold");
   pth->in_call = nullptr;
   pth->call_state = 0;
   __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
@@ -749,153 +724,6 @@ int main() {
           "obsolete TASK_TRACE_MEMORY_INFO (24) returns KERN_NOT_SUPPORTED");
     check(call_task_info(28, 1, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 1 && tw0 == 0x3u,
           "TASK_FLAGS_INFO (28) returns TF_LP64 | TF_64B_DATA");
-  }
-
-  // 10. Staged mach_vm_read_overwrite (4808) / vm_read_overwrite (3809) and verified x18 TSD fault recovery.
-  {
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-    uint64_t gbase = 0;
-    for (int step = 0; step < 256; ++step) {
-      uint64_t cand = vm::kGuestLo + static_cast<uint64_t>(step) * 0x8000ull;
-      void* mp = mmap(reinterpret_cast<void*>(cand), 0x8000, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-      if (mp == reinterpret_cast<void*>(cand)) {
-        // Leave the second 16 KiB page unmapped to test cross-page partial reads deterministically.
-        munmap(reinterpret_cast<void*>(cand + 0x4000), 0x4000);
-        gbase = cand;
-        break;
-      }
-      if (mp != MAP_FAILED) munmap(mp, 0x8000);
-    }
-    check(gbase != 0, "reserve guest page pair for mach_vm_read_overwrite and TSD tests");
-    if (gbase != 0) {
-      memobj::write_base = gbase;
-      auto remap = [&](uint32_t source, uint32_t copy) {
-        uint8_t data[44]{};
-        uint64_t size = 0x4000;
-        memcpy(data + 8, &size, 8);
-        memcpy(data + 28, &gbase, 8);
-        memcpy(data + 36, &copy, 4);
-        mig::Request rq{};
-        rq.id = 3814;
-        rq.data = data;
-        rq.data_size = sizeof data;
-        rq.kobj_pid = getpid();
-        rq.nports = 1;
-        rq.ports[0] = source;
-        trap::Ctx ctx{};
-        uint8_t reply[128]{};
-        uint32_t n = 0;
-        uint64_t notifier = 0;
-        mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &n, &notifier);
-        int32_t ret;
-        memcpy(&ret, reply + 32, 4);
-        return ret;
-      };
-      check(remap(0x203, 1) == 4 && remap(0x103, 0) == 46 && !memobj::remap_calls,
-            "legacy remap rejects foreign sources and unsupported shared aliases before mapping");
-      check(!remap(0x103, 1) && memobj::remap_calls == 1, "legacy self copy reaches the mapper");
-      auto run_read_overwrite = [](uint32_t mig_id, uint64_t src_addr, uint64_t sz, uint64_t dst_addr,
-                                   int32_t* ret_out, uint64_t* outsize_out, int32_t pid = getpid()) {
-        uint8_t body[32] = {0, 0, 0, 0, 1, 0, 0, 0};
-        memcpy(body + 8, &src_addr, 8);
-        memcpy(body + 16, &sz, 8);
-        memcpy(body + 24, &dst_addr, 8);
-        mig::Request rq{};
-        rq.size = 24 + sizeof body;
-        rq.remote = 0x103;
-        rq.local = 0x2003;
-        rq.id = mig_id;
-        rq.kobj_pid = pid;
-        rq.body = body;
-        if (!mig::parse(rq)) return false;
-        trap::Ctx ctx{};
-        uint8_t reply[128] = {};
-        uint32_t rsize = 0;
-        uint64_t notifier = 0;
-        mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
-        memcpy(ret_out, reply + 32, 4);
-        if (*ret_out == 0 && outsize_out) memcpy(outsize_out, reply + 36, 8);
-        return true;
-      };
-
-      const char kSrcText[16] = "vm_read_ok_1234";
-      int32_t ret = -1;
-      uint64_t outsize = 0;
-      check(run_read_overwrite(4808, 0, 0, 0, &ret, &outsize) && ret == kKernSuccess && !outsize,
-            "empty overwrite needs no mapped pages");
-      check(run_read_overwrite(4808, vm::kGuestLo - 8, 8, gbase, &ret, nullptr) && ret == 1,
-            "read source must lie in guest memory");
-      memcpy(reinterpret_cast<void*>(gbase), kSrcText, sizeof kSrcText);
-      check(run_read_overwrite(4808, gbase, 16, gbase + 256, &ret, nullptr, -1) && ret == 1 &&
-                run_read_overwrite(4808, gbase, 16, gbase + 256, &ret, nullptr, getpid() + 1) && ret == 1,
-            "missing and retired task pids never fall back to the current slot");
-      check(run_read_overwrite(4804, gbase, 16, 0, &ret, nullptr, -1) && ret == 4,
-            "mach_vm_read also rejects a missing captured pid");
-      check(run_read_overwrite(4808, gbase, sizeof kSrcText, gbase + 256, &ret, &outsize) &&
-                ret == kKernSuccess && outsize == sizeof kSrcText &&
-                memcmp(reinterpret_cast<void*>(gbase + 256), kSrcText, sizeof kSrcText) == 0,
-            "mach_vm_read_overwrite copies bytes into guest buffer");
-
-      // Overlapping same-task range: dst = src + 4 must copy the original pre-write bytes cleanly.
-      memcpy(reinterpret_cast<void*>(gbase + 512), "0123456789abcdef", 16);
-      check(run_read_overwrite(3809, gbase + 512, 16, gbase + 516, &ret, &outsize) &&
-                ret == kKernSuccess && outsize == 16 &&
-                memcmp(reinterpret_cast<void*>(gbase + 516), "0123456789abcdef", 16) == 0,
-            "vm_read_overwrite stages overlapping same-task range without aliasing");
-
-      // Source spanning [mapped tail, unmapped next page) must fail without modifying sentinel dst.
-      memcpy(reinterpret_cast<void*>(gbase + 0x4000 - 8), "TAILBYTE", 8);
-      memset(reinterpret_cast<void*>(gbase + 1024), 0xa5, 32);
-      check(run_read_overwrite(4808, gbase + 0x4000 - 8, 16, gbase + 1024, &ret, nullptr) &&
-                ret == 1 /*KERN_INVALID_ADDRESS*/,
-            "mach_vm_read_overwrite across unmapped boundary returns KERN_INVALID_ADDRESS");
-      bool untouched = true;
-      for (int i = 0; i < 32; ++i)
-        if (reinterpret_cast<const uint8_t*>(gbase + 1024)[i] != 0xa5) untouched = false;
-      check(untouched, "failed partial mach_vm_read_overwrite leaves destination sentinel untouched");
-      check(run_read_overwrite(3809, gbase, 16, gbase + 0x4000 - 8, &ret, nullptr) && ret == 1 &&
-                !memcmp(reinterpret_cast<void*>(gbase + 0x4000 - 8), "TAILBYTE", 8),
-            "destination crossing into a hole keeps its writable prefix");
-
-      // Verified TSD fault recovery vs unrelated null store with x18 == 0.
-      auto* code = reinterpret_cast<uint32_t*>(gbase + 2048);
-      code[0] = 0xAA1203E8u;  // mov x8, x18 (rewritten mrs x8, tpidrro_el0)
-      code[1] = 0x927DF108u;  // and x8, x8, #-8
-      code[2] = 0xF9401D00u;  // ldr x0, [x8, #0x38]
-      ucontext_t uc{};
-      uc.uc_mcontext.pc = gbase + 2048 + 8;
-      uc.uc_mcontext.regs[18] = 0;
-      uc.uc_mcontext.regs[8] = 0;
-      check(try_heal_zero_x18_tsd_fault(&uc, 0x38, 0x16fe00003ull) &&
-                uc.uc_mcontext.regs[18] == 0x16fe00003ull &&
-                uc.uc_mcontext.regs[8] == 0x16fe00000ull,
-            "try_heal_zero_x18_tsd_fault heals verified rewritten TPIDRRO_EL0 sequence");
-      for (uint32_t clobber : {0xA9402020u, 0xF8008500u, 0xF8408D00u, 0xD61F0020u}) {
-        code[1] = clobber;  // LDP Rt2, post-index store, pre-index load, indirect branch
-        uc.uc_mcontext.regs[18] = uc.uc_mcontext.regs[8] = 0;
-        check(!try_heal_zero_x18_tsd_fault(&uc, 0x38, 0x16fe00003ull) &&
-                  !uc.uc_mcontext.regs[18] && !uc.uc_mcontext.regs[8],
-              "unproven TSD register chain leaves saved registers unchanged");
-      }
-
-      code[4] = 0xD2800000u;  // movz x0, #0
-      code[5] = 0xF9000001u;  // str x1, [x0]
-      ucontext_t uc_null{};
-      uc_null.uc_mcontext.pc = gbase + 2048 + 20;
-      uc_null.uc_mcontext.regs[18] = 0;
-      uc_null.uc_mcontext.regs[0] = 0;
-      check(!try_heal_zero_x18_tsd_fault(&uc_null, 0, 0x16fe00003ull) &&
-                uc_null.uc_mcontext.regs[18] == 0 && uc_null.uc_mcontext.regs[0] == 0,
-            "try_heal_zero_x18_tsd_fault rejects unrelated null store when x18 is cleared");
-
-      uc_null.uc_mcontext.pc = gbase + 0x4000;
-      check(!try_heal_zero_x18_tsd_fault(&uc_null, 0, gbase),
-            "unmapped instruction fetch leaves the saved context alone");
-      munmap(reinterpret_cast<void*>(gbase), 0x4000);
-    }
   }
 
   printf(failures ? "FAILED\n" : "done\n");

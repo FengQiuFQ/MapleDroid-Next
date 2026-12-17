@@ -52,16 +52,105 @@ public final class MainActivity extends Activity {
     private OrientationLockSync orientationLock;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private DisplayManager displayManager;
+    private android.os.PowerManager powerManager;
+    private Object thermalListener;
+    private int lastDisplayRotationState = -1;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
         @Override public void onDisplayRemoved(int displayId) { }
         @Override public void onDisplayChanged(int displayId) {
-            if (panel == null || mac || watch) return;
-            android.view.Display d = panel.getDisplay();
+            if (panel == null) return;
+            android.view.Display d = currentDisplay();
             if (d != null && d.getDisplayId() != displayId) return;
-            panel.syncRotation();
+            syncDisplayRefreshRate(d);
+            if (!mac && !watch) {
+                int state = displayRotationState(d);
+                if (state == -1 || state != lastDisplayRotationState) {
+                    lastDisplayRotationState = state;
+                    panel.syncRotation();
+                }
+            }
         }
     };
+
+    private static int displayRotationState(android.view.Display d) {
+        if (d == null) return -1;
+        int rot = d.getRotation() & 3;
+        android.view.Display.Mode mode = d.getMode();
+        int natLand = (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0)
+                ? (mode.getPhysicalWidth() > mode.getPhysicalHeight() ? 1 : 0)
+                : 2;
+        return (rot << 2) | natLand;
+    }
+
+    @android.annotation.TargetApi(36)
+    private void registerDisplayListenerApi36() {
+        // API 36 moved refresh-rate updates out of EVENT_TYPE_DISPLAY_CHANGED into their own flag.
+        displayManager.registerDisplayListener(
+                getMainExecutor(),
+                DisplayManager.EVENT_TYPE_DISPLAY_CHANGED | DisplayManager.EVENT_TYPE_DISPLAY_REFRESH_RATE,
+                displayListener);
+    }
+
+    @android.annotation.TargetApi(29)
+    private void registerThermalListener() {
+        if (powerManager == null) return;
+        android.os.PowerManager.OnThermalStatusChangedListener l = status -> syncDisplayRefreshRate();
+        powerManager.addThermalStatusListener(getMainExecutor(), l);
+        thermalListener = l;
+    }
+
+    @android.annotation.TargetApi(29)
+    private void unregisterThermalListener() {
+        if (powerManager != null && thermalListener != null) {
+            powerManager.removeThermalStatusListener(
+                    (android.os.PowerManager.OnThermalStatusChangedListener) thermalListener);
+        }
+        thermalListener = null;
+    }
+
+    @android.annotation.TargetApi(29)
+    private boolean isThermallyThrottled() {
+        return powerManager != null
+                && powerManager.getCurrentThermalStatus() >= android.os.PowerManager.THERMAL_STATUS_MODERATE;
+    }
+
+    private boolean isDisplayRateCapped() {
+        if (powerManager == null) return false;
+        return powerManager.isPowerSaveMode()
+                || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
+    }
+
+    @SuppressWarnings("deprecation")
+    private android.view.Display currentDisplay() {
+        if (macExternal != null) {
+            android.view.Display ext = macExternal.activeDisplay();
+            if (ext != null) return ext;
+        }
+        android.view.Display d = panel != null ? panel.getDisplay() : null;
+        if (d != null) return d;
+        if (Build.VERSION.SDK_INT >= 30) d = getDisplay();
+        if (d != null) return d;
+        WindowManager wm = getWindowManager();
+        return wm != null ? wm.getDefaultDisplay() : null;
+    }
+
+    private void syncDisplayRefreshRate() {
+        syncDisplayRefreshRate(currentDisplay());
+    }
+
+    private void syncDisplayRefreshRate(android.view.Display d) {
+        if (d == null) return;
+        // Pass both active mode and live render rate so native code can accept skin-temperature or
+        // vendor thermal caps while ignoring idle LTPO dips when frames are not flowing.
+        android.view.Display.Mode mode = d.getMode();
+        float modeHz = mode != null ? mode.getRefreshRate() : 0f;
+        float liveHz = d.getRefreshRate();
+        if (modeHz > 0f || liveHz > 0f) {
+            DisplayLink.displayRefreshRate(d.getDisplayId(), modeHz, liveHz, isDisplayRateCapped());
+        }
+    }
+
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private BootHelp bootHelp;
     private boolean watch;
@@ -104,6 +193,7 @@ public final class MainActivity extends Activity {
         macExternal = new MacExternalDisplay(this, panel,
                 (available, active, label) -> {
                     if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                    syncDisplayRefreshRate();
                 },
                 event -> macControls != null && macControls.handleKeyEvent(event),
                 this::scheduleKeyRelease);
@@ -177,8 +267,8 @@ public final class MainActivity extends Activity {
             return;
         }
         displayManager = getSystemService(DisplayManager.class);
+        powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -803,9 +893,16 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
+        if (displayManager != null) {
+            if (Build.VERSION.SDK_INT >= 36) registerDisplayListenerApi36();
+            else displayManager.registerDisplayListener(displayListener, volumeHandler);
+        }
+        if (Build.VERSION.SDK_INT >= 29) registerThermalListener();
         if (orientationLock != null) orientationLock.start();
+        android.view.Display startDisplay = currentDisplay();
+        lastDisplayRotationState = displayRotationState(startDisplay);
         if (panel != null && !mac && !watch) panel.syncRotation();
+        syncDisplayRefreshRate(startDisplay);
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
@@ -818,6 +915,7 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
+            TorchLink.start(app);  // normal panel boot only, outside the kernel monitor
             Kernel.State state = Kernel.boot(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
@@ -830,21 +928,26 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
-            if (state != Kernel.State.FAILED) {
+            boolean needsGpu = state == Kernel.State.GPU_REQUIRED;
+            if (state != Kernel.State.FAILED && !needsGpu) {
                 startLink.start(PanelLink.socketPath(app));
                 startSound.start(AudioLink.socketPath(app));
             }
-            if (homeReady != null) {
+            if (homeReady != null && !needsGpu) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
                 synchronized (homeReady) {
                     if (!startLink.stopped()) homeReady.start();
                 }
             }
-            if (state == Kernel.State.FAILED)
+            if (state == Kernel.State.FAILED || needsGpu) {
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        app.getString(R.string.status_failed_detail));
-            else if (first) {
+                        needsGpu ? Device.current(app).words(app.getString(R.string.gpu_required)).toString()
+                                : app.getString(R.string.status_failed_detail));
+                // The guide's GPU step says what the device lacks, and is where CPU rendering
+                // can be chosen: a system installed by a version that drew on the CPU unasked.
+                if (needsGpu) runOnUiThread(() -> showGpuGuide(startLink, current));
+            } else if (first) {
                 panel.clearFailure();  // a first boot on its way is not the failure the last one left
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
             }
@@ -868,6 +971,9 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
+        android.content.IntentFilter powerSave = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSave, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(powerSaveMode, powerSave);
         if (macExternal != null) macExternal.start();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) {
@@ -875,6 +981,19 @@ public final class MainActivity extends Activity {
             WlanLink.start(this);
             SendToAndroid.start(this);
         }
+    }
+
+    private void showGpuGuide(PanelLink startLink, BootStats boot) {
+        if (link != startLink || Kernel.stats != boot || isFinishing() || isDestroyed()) return;
+        // Clearing the task revokes temporary IPA read grants. Another share can arrive while we wait.
+        if (Installer.busy()) {
+            Installer.afterPending(() -> runOnUiThread(() -> showGpuGuide(startLink, boot)));
+            return;
+        }
+        startActivity(new android.content.Intent(this, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        finish();
     }
 
     /**
@@ -885,6 +1004,13 @@ public final class MainActivity extends Activity {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
             link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        }
+    };
+
+    private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent intent) {
+            syncDisplayRefreshRate();
         }
     };
 
@@ -931,6 +1057,7 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             panel.sampleFrames();
+            syncDisplayRefreshRate();
             if (bootHelp != null && resumed && !isInPictureInPictureMode()) bootHelp.update();
             float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
@@ -1059,6 +1186,8 @@ public final class MainActivity extends Activity {
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        if (Build.VERSION.SDK_INT >= 29) unregisterThermalListener();
+        lastDisplayRotationState = -1;
         if (orientationLock != null) orientationLock.stop();
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
@@ -1067,6 +1196,7 @@ public final class MainActivity extends Activity {
         panel.sampleFrames();
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
+        unregisterReceiver(powerSaveMode);
         if (volume != null) volume.stop();
         if (sound != null) {
             if (isFinishing() || isChangingConfigurations() || mac || watch

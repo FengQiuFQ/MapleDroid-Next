@@ -61,6 +61,7 @@ struct ThreadHost {
   uint32_t fast_fpcr;
   // Published only during a location wait. Never changes the fix generation.
   std::atomic<uint32_t>* location_wait;
+  bool start_pending;  // protected by RetiredHold until first guest entry or exec
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -82,6 +83,9 @@ static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
 ThreadHost* thread_prepare();
+// Establish a hold only for a registered thread. A cancelled start must retire.
+bool thread_hold_start(ThreadHost* th);
+bool thread_wait_start(ThreadHost* th);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
@@ -116,7 +120,6 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
-bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 

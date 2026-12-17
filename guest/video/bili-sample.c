@@ -20,6 +20,11 @@ extern const char *method_getTypeEncoding(Method);
 extern IMP method_setImplementation(Method, IMP);
 
 typedef struct objc_object *Object;
+extern void *malloc(__SIZE_TYPE__);
+extern void free(void *);
+extern Object objc_getAssociatedObject(Object, const void *);
+extern void objc_setAssociatedObject(Object, const void *, Object, unsigned long);
+enum { kRetainAtomic = 01401 }; // OBJC_ASSOCIATION_RETAIN in objc/runtime.h
 typedef unsigned long Renderer;
 typedef _Bool (*Switch)(Object, SEL, Renderer);
 extern Object send_object(Object, SEL) __asm__("_objc_msgSend");
@@ -58,28 +63,58 @@ static _Bool enable_hw_codec(Object config, SEL selector) {
   return 0;
 }
 
+// The view owns just the current marker, never the request that retains the view.
+// A later switch replaces the marker, even when the renderer kind is unchanged.
+static char restore_key;
+struct Restore {
+  Object view, marker;
+  unsigned retries;
+};
+
+static _Bool current_request(const struct Restore *request) {
+  return objc_getAssociatedObject(request->view, &restore_key) == request->marker;
+}
+
 // The player requests the current renderer again on both PiP transitions.
 // On return the original layer still reports "rendering" but its pictures
 // stay in the PiP host. Let the transition settle, then ask the player to
 // recreate its own layer. Avoid changing background or detached players.
 static void restore_display(void *context) {
-  Object view = context;
-  Object app = send_object((Object)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
-  if (app && send_number(app, sel_registerName("applicationState")) == 0 &&
-      send_object(view, sel_registerName("window")) &&
-      send_number(view, sel_registerName("getCurrentRenderer")) == kSampleBuffer) {
-    switch_renderer(view, switch_selector, kOffscreen);
-    switch_renderer(view, switch_selector, kSampleBuffer);
+  struct Restore *request = context;
+  Object view = request->view;
+  if (current_request(request)) {
+    Object app = send_object((Object)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+    if (app && (send_number(app, sel_registerName("applicationState")) != 0 ||
+                !send_object(view, sel_registerName("window")))) {
+      // A short foreground or window transition can straddle the first check.
+      if (request->retries) {
+        --request->retries;
+        dispatch_after_f(dispatch_time(0, 250000000LL), &_dispatch_main_q, request, restore_display);
+        return;
+      }
+    } else if (app && send_number(view, sel_registerName("getCurrentRenderer")) == kSampleBuffer &&
+               current_request(request)) {
+      switch_renderer(view, switch_selector, kOffscreen);
+      // The player can synchronously request another renderer during the switch.
+      if (current_request(request)) switch_renderer(view, switch_selector, kSampleBuffer);
+    }
   }
+  send_void(request->marker, sel_registerName("release"));
   send_void(view, sel_registerName("release"));
+  free(request);
 }
 
 static _Bool select_renderer(Object view, SEL sel, Renderer kind) {
-  _Bool changed = switch_renderer(view, sel, kind);
-  if (kind == kSampleBuffer) {
-    dispatch_after_f(dispatch_time(0, 950000000LL), &_dispatch_main_q,
-                     send_object(view, sel_registerName("retain")), restore_display);
+  struct Restore *request = kind == kSampleBuffer ? malloc(sizeof *request) : 0;
+  Object marker = request ? send_object((Object)objc_getClass("NSObject"), sel_registerName("new")) : 0;
+  objc_setAssociatedObject(view, &restore_key, marker, kRetainAtomic);
+  if (!marker) {
+    free(request);
+    return switch_renderer(view, sel, kind);
   }
+  *request = (struct Restore){send_object(view, sel_registerName("retain")), marker, 4};
+  _Bool changed = switch_renderer(view, sel, kind);
+  dispatch_after_f(dispatch_time(0, 950000000LL), &_dispatch_main_q, request, restore_display);
   return changed;
 }
 

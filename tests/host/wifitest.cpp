@@ -30,6 +30,7 @@
 #include "../../kernel/battery.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/hostlink.h"
+#include "../../kernel/path.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/torch.h"
 #include "../../kernel/trap.h"
@@ -38,7 +39,7 @@
 
 namespace idroid {
 
-char g_exe_path[1024]{};
+char g_exe_path[path::kMax]{};
 namespace path {
 static std::string test_root;
 const char* root() { return test_root.c_str(); }

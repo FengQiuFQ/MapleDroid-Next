@@ -204,8 +204,49 @@ int main() {
   };
   register_paths();
   idroid::ThreadHost self{}, peer{};
+  // No published port can wake a new suspended thread outside the full table.
+  for (auto& slot : idroid::g_live) slot.store(&self);
+  idroid::live_add(&peer);
+  assert(!idroid::thread_hold_start(&peer) && !peer.suspend_count);
+  idroid::g_live[idroid::kMaxLive - 1] = nullptr;
+  idroid::live_add(&peer);
+  assert(idroid::thread_hold_start(&peer));
+  peer.thread_port = 42;
+  // Pause resume before lookup, and reuse the same block for a different port.
+  idroid::g_retired_lock = 2;
+  std::atomic<int> stale{-1};
+  std::thread resume([&] { stale = idroid::thread_resume_port(42); });
+  while (idroid::g_retired_lock.load() == 2 && stale.load() == -1) std::this_thread::yield();
+  assert(stale.load() == -1);
+  peer.thread_port = 43;
+  idroid::g_retired_lock = 0;
+  resume.join();
+  assert(stale == 4 && peer.suspend_count == 1);
+  assert(!idroid::thread_resume_port(43) && idroid::thread_wait_start(&peer));
+  idroid::live_remove(&peer);
+  assert(!idroid::thread_hold_start(&peer));
+  for (auto& slot : idroid::g_live) slot.store(nullptr);
+  puts("suspended start registration: full table, last slot and retirement ok");
   idroid::g_tls_th = &self;
   idroid::g_live[1] = &self;
+  self.host_tid = gettid();
+  for (bool setexec : {false, true}) {
+    idroid::live_add(&peer);
+    assert(idroid::thread_hold_start(&peer));
+    assert(!idroid::thread_suspend_port(43));
+    bool entered = true;
+    std::thread start([&] { entered = idroid::thread_wait_start(&peer); });
+    while (!idroid::load(&peer.stopped)) std::this_thread::yield();
+    uint32_t regs[68], count = 68;
+    assert(idroid::thread_get_state_port(43, 6, regs, &count) == 5);
+    if (setexec) idroid::drop_starts_on_exec(false);
+    else idroid::threads_retired_reset();
+    start.join();
+    assert(!entered && !peer.suspend_count && !idroid::live_has(&peer));
+    assert(idroid::g_live[1] == &self);
+  }
+  puts("suspended start: stale resume, pre-entry registers and exec cancellation ok");
+  self.host_tid = 0;
   protect_tables(PROT_READ);
   reset_sync(true);
   idroid::threads_retired_reset();

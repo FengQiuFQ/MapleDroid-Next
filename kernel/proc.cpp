@@ -42,14 +42,11 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "sensors.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
-
-namespace idroid {
-extern char g_exe_path[1024];
-}
 
 namespace idroid::proc {
 const char* g_guest_env[16];
@@ -121,7 +118,7 @@ struct Proc {
   std::atomic<uint32_t> suspend_seq;
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  char path[512];
+  char path[path::kMax];
   ExecImage image;                // the file the executable was mapped from (see proc.h)
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
@@ -190,30 +187,10 @@ bool may_fork() {
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
+// Replaced on every exec, even when the new program has the same path.
+std::atomic<int> g_location_reader{-1};
+uint64_t g_image_generation;  // process-local, under g->lock
 const char* g_bili_profile = nullptr;
-
-// At exec: holds the executable at guest path `gpath` open and records which file it is,
-// for csops to read its signature from that file for as long as the process runs.
-void hold_image(const char* gpath) {
-  ExecImage img = {};
-  img.host_pid = getpid();
-  img.fd = -1;
-  char hp[path::kMax];
-  int fd = path::resolve(gpath, true, hp) == 0 ? open(hp, O_RDONLY | O_CLOEXEC) : -1;
-  struct stat st;
-  if (fd >= 0 && fstat(fd, &st) == 0) {
-    img.dev = st.st_dev;
-    img.ino = st.st_ino;
-    img.size = static_cast<uint64_t>(st.st_size);
-    img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  }
-  if (fd >= 0) close(fd);
-  if (g_image_fd >= 0) close(g_image_fd);
-  g_image_fd = img.fd;
-  shm::Hold h(g->lock);
-  self().image = img;
-}
 
 // Under the process lock, claim the task once. The IPC slot and the process
 // table entry have independent lifetimes. Destroy the task after unlocking.
@@ -275,7 +252,6 @@ Proc* by_host_pid(int32_t hp) {
   return nullptr;
 }
 
-// Copies a NULL-terminated guest string array into the host heap.
 // True when --only names this program (or is not given).
 bool only_matches(const char* gpath) {
   if (!g_log_only[0]) return true;
@@ -336,18 +312,19 @@ int guest_env(const char* gpath, const char** out) {
   return n;
 }
 
-// `extra`: strings appended to the copy (--guest-env, for every program's environment).
-char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
+// Leave space for guest_env without copying the snapshot a second time.
+constexpr size_t kExtraEnv = 18;
+char** copy_strings(uint64_t arr, char*** append = nullptr) {
   const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
   size_t n = 0;
   while (v && v[n]) ++n;
-  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
+  char** r = static_cast<char**>(calloc(n + (append ? kExtraEnv : 0) + 1, sizeof(char*)));
   size_t used = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (extra && panel::bili_inherited(v[i])) continue;  // only envp, never argv
+    if (append && panel::bili_inherited(v[i])) continue;  // only envp, never argv
     r[used++] = strdup(reinterpret_cast<const char*>(v[i]));
   }
-  for (int i = 0; i < nextra; ++i) r[used++] = strdup(extra[i]);
+  if (append) *append = r + used;
   return r;
 }
 
@@ -440,35 +417,112 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-void exec_image(const char* path_in, const char* const* argv, const char* const* envp) {
-  // Only the path may still point into the old guest image. Both guest
-  // callers already snapshot argv and envp with copy_strings before exec.
-  char path_buf[1024];
-  snprintf(path_buf, sizeof path_buf, "%s", path_in);
+bool location_reader() {
+  for (;;) {
+    const int cached = g_location_reader.load(std::memory_order_acquire);
+    if (cached >= 0) return cached != 0;
+    char executable[path::kMax];
+    uint64_t generation;
+    {
+      shm::Hold h(g->lock);
+      generation = g_image_generation;
+      snprintf(executable, sizeof executable, "%s", self().path);
+    }
+    // entitlement() takes the process lock itself. An exec can replace the
+    // image during this lookup, even with another file at the same path.
+    char value[8];
+    const bool allowed = trap::entitlement(executable, sensors::kReaderEntitlement, value, sizeof value);
+    shm::Hold h(g->lock);
+    if (generation != g_image_generation) continue;
+    g_location_reader.store(allowed, std::memory_order_release);
+    return allowed;
+  }
+}
+
+int record_exec_image(const char* gpath, char* host_out) {
+  ExecImage img = {};
+  img.host_pid = getpid();
+  img.fd = -1;
+  int error = path::resolve(gpath, true, host_out, g_exe_path);
+  // Match XNU's vn_getpath(p_textvp) so PROC_PIDPATHINFO and dyld executable_path agree
+  // (e.g. both report /private/var/... instead of /var/...).
+  if (error) snprintf(g_exe_path, sizeof g_exe_path, "%s", gpath);
+  int fd = -1;
+  if (!error) {
+    const int flags = path::has_nofollow_prefix(gpath) ? O_NOFOLLOW : 0;
+    fd = open(host_out, O_RDONLY | O_CLOEXEC | flags);
+    if (fd < 0) error = d::err(errno);
+  }
+  struct stat st;
+  if (fd >= 0 && fstat(fd, &st) == 0) {
+    img.dev = st.st_dev;
+    img.ino = st.st_ino;
+    img.size = static_cast<uint64_t>(st.st_size);
+    img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  }
+  if (g_image_fd >= 0) close(g_image_fd);
+  g_image_fd = img.fd;
+  {
+    shm::Hold h(g->lock);
+    snprintf(self().path, sizeof self().path, "%s", g_exe_path);
+    set_comm(self(), g_exe_path);
+    self().image = img;
+    ++g_image_generation;
+    g_location_reader.store(-1, std::memory_order_release);
+  }
+  return error ? -error : fd;
+}
+
+const char* spawn_home(const char* explicit_path, const char* const* envp) {
+  if (explicit_path[0]) return explicit_path;
+  auto container = [](std::string_view v) {
+    return v.starts_with("/private/var/mobile/Containers/Data/") ||
+           v.starts_with("/var/mobile/Containers/Data/") ||
+           v.starts_with("/private/var/containers/Data/");
+  };
+  const char* home = nullptr;
+  for (auto p = envp; p && *p; ++p) {
+    if (!strncmp(*p, "CFFIXED_USER_HOME=", 18) && container(*p + 18)) return *p + 18;
+    if (!home && !strncmp(*p, "HOME=", 5) && container(*p + 5)) home = *p + 5;
+  }
+  return home;
+}
+
+void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
+                char** append, const char* spawn_container) {
+  char host[path::kMax];
+  const int fd = record_exec_image(path_in, host);
+  const char* resolved = g_exe_path;
+  if (append) {
+    const char* added[kExtraEnv];
+    const int n = guest_env(resolved, added);
+    for (int i = 0; i < n; ++i) append[i] = strdup(added[i]);
+    if (n && spawn_container && !spawn_container[0]) {
+      if (const char* home = spawn_home(spawn_container, envp)) set_container(0, home);
+    }
+  }
   int argc = 0;
   while (argv && argv[argc]) ++argc;
 
-  snprintf(g_exe_path, 1024, "%s", path_buf);
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
-  set_comm(self(), path_buf);
-  hold_image(path_buf);
+  ipc::set_reclaim_buffer(0, 0);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
-    const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* base = strrchr(resolved, '/');
+    prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
+    log_program(base ? base + 1 : resolved);
   }
 
-  ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
-  const bool video = g_bili_profile && identity::phone() && std::string_view(path_buf).ends_with(".app/bili-universal");
-  if (int e = loader::map_executable(path_buf, &exe, video)) {
-    logf("ikernel: cannot load %s: errno %d", path_buf, e);
+  const bool video = g_bili_profile && identity::phone() && std::string_view(resolved).ends_with(".app/bili-universal");
+  if (int e = fd < 0 ? -fd : loader::map_executable(fd, host, resolved, &exe, video)) {
+    logf("ikernel: cannot load %s: errno %d", resolved, e);
     on_exit(127 << 8);
     _exit(127);
   }
@@ -478,13 +532,13 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(path_buf, kAppsDir) != nullptr;
+  bool profile = strstr(resolved, kAppsDir) != nullptr;
   char value[128];
   for (const char* key : kProfileKeys)
-    if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
-  if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+    if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
+  if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
-  probes_enable(only_matches(path_buf));
+  probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
@@ -508,9 +562,9 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     std::vector<const char*> filtered;
     const char* const* active = envp;
     if (g_bili_profile)
-      active = panel::bili_profile(g_bili_profile, path::root(), path_buf, envp, identity::phone(),
+      active = panel::bili_profile(g_bili_profile, path::root(), resolved, envp, identity::phone(),
                                    g_image_fd, exe, filtered);
-    sp = loader::build_stack(exe, path_buf, argc, argv, active, &lo, &hi, th->thread_port);
+    sp = loader::build_stack(exe, resolved, argc, argv, active, &lo, &hi, th->thread_port);
   }
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
@@ -527,7 +581,7 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     shm::wait(&self().suspend_seq, seq, -1);
   }
 
-  ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,
+  ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
   threads::GuestRegs r{};
   r.pc = dyld.entry;
@@ -851,9 +905,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
     if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
   }
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
@@ -960,27 +1014,27 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  const char* added[18];
-  const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[4], added, nadded);
-  if (!spawn_container[0] && envp) {
-    // Fallback when launchd/runningboardd passes the app's Data container via
-    // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
-    auto is_container_home = [](const char* v) {
-      return strncmp(v, "/private/var/mobile/Containers/Data/", 36) == 0 ||
-             strncmp(v, "/var/mobile/Containers/Data/", 28) == 0 ||
-             strncmp(v, "/private/var/containers/Data/", 29) == 0;
-    };
-    const char* found = nullptr;
-    for (char** s = envp; *s; ++s) {
-      if (strncmp(*s, "CFFIXED_USER_HOME=", 18) == 0 && is_container_home(*s + 18)) {
-        found = *s + 18;
+  // A relative spawn with a CHDIR/FCHDIR file action resolves in the child's new cwd at
+  // exec_image, so keep the caller path here instead of using the parent cwd's resolution.
+  bool spawn_has_chdir = false;
+  if (fa && gpath[0] != '/') {
+    int count = 0;
+    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
+    for (int i = 0; i < count && i < 256; ++i) {
+      int type = 0;
+      memcpy(&type, reinterpret_cast<uint8_t*>(fa) + 8 + i * 1040, 4);
+      if (type == 5 || type == 6) {
+        spawn_has_chdir = true;
         break;
       }
-      if (!found && strncmp(*s, "HOME=", 5) == 0 && is_container_home(*s + 5)) found = *s + 5;
     }
-    if (found) snprintf(spawn_container, sizeof spawn_container, "%s", found);
   }
+  const char* spawn_path = spawn_has_chdir ? gpath : canonical;
+  char** append;
+  char** envp = copy_strings(a[4], &append);
+  // Publish the caller's fallback while the child is starting. The configured
+  // environment is selected only after file actions, so it may refine this.
+  const char* initial_container = spawn_home(spawn_container, envp);
 
   int32_t pid;
   int slot;   // the child's task
@@ -994,9 +1048,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
-    if (spawn_container[0]) {
+    if (initial_container) {
       shm::Hold h(g->lock);
-      snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      snprintf(self().container, sizeof self().container, "%s", initial_container);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -1023,13 +1077,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
-    if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
+    if (initial_container) snprintf(p.container, sizeof p.container, "%s", initial_container);
     else memcpy(p.container, self().container, sizeof p.container);
     if (have_persona) adopt_persona(p, persona);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
-    snprintf(p.path, sizeof p.path, "%s", gpath);
-    set_comm(p, gpath);
+    snprintf(p.path, sizeof p.path, "%s", spawn_path);
+    set_comm(p, spawn_path);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
@@ -1208,7 +1262,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp);
+  exec_image(gpath, argv, envp, append, spawn_container);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1289,16 +1343,15 @@ trap::Sys fork() {
 
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[0]);
+  char hpath[path::kMax], gpath[path::kMax];
+  const char* input = reinterpret_cast<const char*>(a[0]);
+  if (snprintf(gpath, sizeof gpath, "%s", input) >= static_cast<int>(sizeof gpath))
+    return trap::Sys::fail(d::ENAMETOOLONG_);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  char path_copy[1024];
-  snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[18];
-  const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[2], added, nadded);
+  char** append;
+  char** envp = copy_strings(a[2], &append);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
@@ -1310,7 +1363,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync(/*forked=*/false);
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(path_copy, argv, envp);
+  exec_image(gpath, argv, envp, append);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose

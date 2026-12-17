@@ -12,8 +12,10 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -42,11 +44,13 @@
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
+static bool limited_probe, lazy_epoll;
+static int probe_epoll = -1;
 static uint64_t mock_time = 1000;
 static std::string store_rows;
 
 namespace idroid {
-char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
+char g_exe_path[path::kMax] = "/data/local/tmp/idroid/socktest";
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -85,6 +89,7 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
 bool watch_network(int fd) {
+  if (lazy_epoll && probe_epoll < 0) probe_epoll = epoll_create1(EPOLL_CLOEXEC);
   route_source = fd;
   return true;
 }
@@ -146,7 +151,14 @@ namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
-uint32_t net_ipv4_source() { return route_addr; }
+uint32_t net_ipv4_source() {
+  if (limited_probe) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    close(fd);
+  }
+  return route_addr;
+}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   memcpy(dst, reinterpret_cast<void*>(src), n);
@@ -550,6 +562,68 @@ static void necp_monitor() {
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
   unlink((std::string(dir) + "/network-v4").c_str());
+
+  // NetworkLink withdraws a failed publication and writes an empty DNS policy.
+  // A new client can drain its offline result before the next route rename.
+  std::string dns = std::string(dir) + "/network-dns";
+  int policy = open(dns.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  check("NECP empty panel policy", policy >= 0 && close(policy) == 0);
+  auto retry = call(B_necp_open, {});
+  int waiting = int(retry.v0);
+  check("NECP subscriber starts offline after withdrawal", !retry.err && add(waiting) &&
+        consume(waiting, false) && !readable(waiting));
+  // Even without a panel rename, a direct read still samples the live route.
+  route_addr = htonl(ip);
+  check("NECP pending snapshot keeps interface polling", details(waiting, 0, 0x1400) &&
+        readable(waiting) && consume(waiting, true));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP pending snapshot keeps result polling", consume(waiting, false) && !readable(waiting));
+  check("NECP restored snapshot wakes idle subscriber before timer tick",
+        publish_route(true, ip, mobile) && readable(waiting));
+  check("NECP restored snapshot delivers the default route", consume(waiting, true) &&
+        details(waiting, 5, 0x1401) && !readable(waiting));
+  trap::necp_route_tick();
+  check("NECP timer does not redeliver the restored route", !readable(waiting));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP second withdrawal reaches the subscriber",
+        unlink((std::string(dir) + "/network-v4").c_str()) == 0 && readable(route_source, 1000));
+  trap::necp_route_event();
+  check("NECP second withdrawal drains offline", readable(waiting) && consume(waiting, false));
+  route_addr = htonl(ip);
+  check("NECP read sees recovery ahead of a second publication", consume(waiting, true) &&
+        details(waiting, 0, 0x1400) && !readable(waiting));
+  trap::net_fd_closed(waiting);
+  close(waiting);
+  // Give the synthetic route probe a real socket cost. With three slots
+  // epoll, the watch and the probe fit until a second descriptor opens.
+  auto limited = [&](int slots) {
+    pid_t child = fork();
+    if (child == 0) {
+      limited_probe = true;
+      lazy_epoll = slots > 1;
+      auto sub = call(B_necp_open, {});
+      int fd = int(sub.v0), spare[3];
+      rlimit limit{};
+      if (sub.err || getrlimit(RLIMIT_NOFILE, &limit)) _exit(1);
+      for (int i = 0; i < slots; ++i)
+        if ((spare[i] = dup(fd)) < 0) _exit(2);
+      limit.rlim_cur = spare[slots - 1] + 1;
+      for (int i = 0; i < slots; ++i) close(spare[i]);
+      if (setrlimit(RLIMIT_NOFILE, &limit) || !add(fd) || !consume(fd, true)) _exit(3);
+      if (lazy_epoll && probe_epoll != spare[0]) _exit(4);
+      if (slots < 3) _exit(route_source < 0 ? 0 : 5);
+      if (route_source < 0 || call(B_necp_open, {}).err) _exit(6);
+      route_addr = htonl(ip + 1);
+      _exit(consume(fd, true) && fcntl(route_source, F_GETFD) < 0 && errno == EBADF ? 0 : 7);
+    }
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  };
+  check("NECP retry watch leaves the final socket slot for polling", limited(1));
+  check("NECP lazy epoll takes priority over the retry watch", limited(2));
+  check("NECP retry watch yields to a later probe under pressure", limited(3));
+  unlink(dns.c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
   test_root = "/";

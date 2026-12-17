@@ -14,8 +14,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <memory>
-#include <new>
 #include <vector>
 
 #include "identity.h"
@@ -24,6 +22,7 @@
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
+#include "path.h"
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
@@ -31,8 +30,6 @@
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::mig {
 namespace {
@@ -1002,7 +999,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_task_resume:
       n = r.simple(proc::task_suspend_resume(static_cast<int>(rq.kobj_data), rq.id == gen::MIG_task_suspend));
       return 0;
-    case gen::MIG_mach_make_memory_entry:
     case gen::MIG__mach_make_memory_entry:
     case gen::MIG_mach_make_memory_entry_64: {
       // [parent port] size, offset, permission -> object_handle, size
@@ -1131,14 +1127,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, out, sizeof out);
       return 0;
     }
-    case gen::MIG_vm_inherit:
-    case gen::MIG_vm_behavior_set:
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
       return 0;
-    case gen::MIG_vm_map:
-    case gen::MIG_vm_map_64:
     case gen::MIG_mach_vm_map: {
       // [object port] address, size, mask, flags, offset, copy, cur, max, inheritance
       uint64_t addr = arg<uint64_t>(rq, 0);
@@ -1180,7 +1172,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }
-    case gen::MIG_vm_remap:
     case gen::MIG_mach_vm_remap: {
       // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
       // -> target_address, cur_protection, max_protection
@@ -1190,22 +1181,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       bool copy = arg<int32_t>(rq, 36) != 0;
       int cur = 0, max = 0;
       int target_task = static_cast<int>(rq.kobj_data);
-      if (rq.id == gen::MIG_vm_remap) {
-        uint64_t source = 0;
-        if (kind != Kobj::kTask || rq.data_size < 44 || rq.nports != 1 ||
-            target_task != ipc::current_task() || rq.kobj_pid != proc::self_pid() ||
-            ipc::kobject_of(rq.ports[0], &source) != Kobj::kTask || source != rq.kobj_data ||
-            !size || !vm::range_in_guest(src, size)) {
-          n = r.simple(KERN_INVALID_ARGUMENT);
-          return 0;
-        }
-        // remap may fall back to a private copy. Do not offer that fallback
-        // as a shared mapping through the new legacy interface.
-        if (!copy) {
-          n = r.simple(KERN_NOT_SUPPORTED);
-          return 0;
-        }
-      }
       int kr = (target_task != ipc::current_task())
                    ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
                    : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
@@ -1349,7 +1324,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
-    case gen::MIG_vm_copy:
     case gen::MIG_mach_vm_copy: {
       // (source_address, size, dest_address), in the caller's own address space
       uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
@@ -1396,68 +1370,11 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.ports(&name, &disp, 1);
       return 0;
     }
-    case gen::MIG_mach_vm_read_overwrite:
-    case gen::MIG_vm_read_overwrite: {
-      // (address, size, data) -> outsize: safely copy from target_task into caller's buffer.
-      if (kind != Kobj::kTask || rq.data_size < 24) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      uint64_t addr = arg<uint64_t>(rq, 0);
-      uint64_t size = arg<uint64_t>(rq, 8);
-      uint64_t dst = arg<uint64_t>(rq, 16);
-      const int32_t hp = rq.kobj_pid > 0 ? proc::host_pid_of(rq.kobj_pid) : -1;
-      if (hp <= 0 || (size && (!vm::range_in_guest(addr, size) || !vm::range_in_guest(dst, size)))) {
-        n = r.simple(1);  // KERN_INVALID_ADDRESS
-        return 0;
-      }
-      if (size == 0) {
-        uint64_t outsize = 0;
-        n = r.simple(KERN_SUCCESS, &outsize, sizeof outsize);
-        return 0;
-      }
-      if (size > (64u << 20)) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      // A short process_vm_writev can already have changed the prefix. Check
-      // all destination regions first, including logically writable CoW pages.
-      for (uint64_t pos = dst; pos < dst + size;) {
-        memobj::Region region{};
-        if (!memobj::region(pos, &region) || region.lo > pos || region.hi <= pos ||
-            !(memobj::logical_prot(pos, region.prot) & PROT_WRITE)) {
-          n = r.simple(1);
-          return 0;
-        }
-        pos = region.hi;
-      }
-      // Stage the entire source read before touching `dst`, so a short read across an
-      // unmapped page leaves `dst` unmodified and overlapping same-task ranges do not alias.
-      // A large request must not keep a full scratch buffer on every worker.
-      std::unique_ptr<uint8_t[]> stage(new (std::nothrow) uint8_t[size]);
-      if (!stage) {
-        n = r.simple(6);  // KERN_RESOURCE_SHORTAGE
-        return 0;
-      }
-      struct iovec l{stage.get(), static_cast<size_t>(size)};
-      struct iovec rm{reinterpret_cast<void*>(addr), static_cast<size_t>(size)};
-      ssize_t got = process_vm_readv(hp, &l, 1, &rm, 1, 0);
-      if (got < 0 || static_cast<uint64_t>(got) != size || !trap::copy_out(dst, stage.get(), static_cast<size_t>(size))) {
-        n = r.simple(1);  // KERN_INVALID_ADDRESS
-        return 0;
-      }
-      uint64_t outsize = size;
-      n = r.simple(KERN_SUCCESS, &outsize, sizeof outsize);
-      return 0;
-    }
     case gen::MIG_mach_vm_read: {
       // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
-      const int32_t hp = rq.kobj_pid > 0 ? proc::host_pid_of(rq.kobj_pid) : -1;
-      if (kind != Kobj::kTask || hp <= 0 || !size || size > (64u << 20) || !vm::range_in_guest(addr, size)) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
+      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      if (hp < 0 || !size || size > (64u << 20)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
       static thread_local std::vector<uint8_t> buf;
       buf.assign(size, 0);
       struct iovec l{buf.data(), size}, rm{reinterpret_cast<void*>(addr), size};
@@ -1577,10 +1494,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
     case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
-    case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
-    case gen::MIG_thread_wire:
-    case gen::MIG_thread_depress_abort_from_user:
     case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;

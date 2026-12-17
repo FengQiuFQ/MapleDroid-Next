@@ -29,6 +29,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/log.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
@@ -36,7 +37,7 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
-char g_exe_path[1024];  // the test replaces kernel/main.cpp
+char g_exe_path[path::kMax];  // the test replaces kernel/main.cpp
 }
 
 namespace {

@@ -37,6 +37,7 @@
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "proc.h"
 #include "threads.h"
 #include "trap.h"
@@ -110,7 +111,6 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kSuspendSignal);
   pthread_sigmask(how, &set, nullptr);
 }
-extern char g_exe_path[1024];
 
 namespace {
 
@@ -162,6 +162,12 @@ void live_remove(ThreadHost* th) {
     ThreadHost* was = th;
     if (slot.compare_exchange_strong(was, nullptr)) return;
   }
+}
+
+bool live_has(const ThreadHost* th) {
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_acquire) == th) return true;
+  return false;
 }
 
 ThreadHost* live_find(uint32_t port) {
@@ -536,33 +542,40 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
 }
 
+static int resume_port(uint32_t port, ThreadHost* expected);
+
 int thread_suspend_port(uint32_t port) {
-  ThreadHost* th = live_find(port);
-  if (!th) {
-    logf("ikernel: thread_suspend: no thread of port %#x", port);
-    return 4;  // KERN_INVALID_ARGUMENT
+  ThreadHost* th;
+  {
+    RetiredHold h;
+    th = live_find(port);
+    if (!th || th == g_tls_th) return 4;
+    if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
   }
-  if (th == g_tls_th) return 4;  // suspending oneself: nothing would resume it here
-  if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
   for (int tries = 0; tries < 500; ++tries) {
-    if (load(&th->stopped)) return 0;
-    int32_t in = 1;
-    if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
-        in == 2)
-      return 0;
-    if (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    {
+      RetiredHold h;
+      if (live_find(port) != th) return 4;
+      if (load(&th->stopped)) return 0;
+      int32_t in = 1;
+      if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
+          in == 2)
+        return 0;
+      if (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    }
     struct timespec ts = {0, 2 * 1000 * 1000};
     futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
   }
-  logf("ikernel: thread_suspend: thread %d did not stop in a second", th->host_tid);
-  __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-  futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  logf("ikernel: thread_suspend: port %#x did not stop in a second", port);
+  resume_port(port, th);
   return 5;  // KERN_FAILURE
 }
 
-int thread_resume_port(uint32_t port) {
+static int resume_port(uint32_t port, ThreadHost* expected) {
+  // Retirement and reuse cannot pass a lookup until its count update is done.
+  RetiredHold h;
   ThreadHost* th = live_find(port);
-  if (!th) return 4;
+  if (!th || (expected && th != expected)) return 4;
   for (int32_t c = load(&th->suspend_count);;) {
     if (c <= 0) return 5;  // KERN_FAILURE: not suspended
     if (__atomic_compare_exchange_n(&th->suspend_count, &c, c - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
@@ -571,6 +584,8 @@ int thread_resume_port(uint32_t port) {
     }
   }
 }
+
+int thread_resume_port(uint32_t port) { return resume_port(port, nullptr); }
 
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
@@ -590,23 +605,16 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     *count = kExcWords;
     return 0;
   }
-  // Each reader takes its own hold. A concurrent reader may release its
-  // hold while we are still copying the frame.
-  struct Resume {
-    uint32_t port = 0;
-    ~Resume() { if (port) thread_resume_port(port); }
-  } resume;
-  if (th != g_tls_th) {
-    if (thread_suspend_port(port) != 0) return 5;
-    resume.port = port;
-    // call_state == 2 is a promise to park at call_leave, not a snapshot.
-    // A blocking syscall may itself depend on this reader, so bound the wait.
-    struct timespec ts = {0, 2 * 1000 * 1000};
-    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  ucontext_t* uc = nullptr;
+  if (th == g_tls_th) {
+    uc = th->in_call;
+  } else {
+    if (load(&th->suspend_count) <= 0) {
+      logf("ikernel: thread_get_state of thread %d, which is not suspended", th->host_tid);
+      return 5;
+    }
+    uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
-  RetiredHold lock;
-  if (live_find(port) != th) return 4;
-  ucontext_t* uc = th == g_tls_th ? th->in_call : load(&th->stopped) ? th->stopped_uc : nullptr;
   if (!uc) return 5;
   auto& m = uc->uc_mcontext;
   if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
@@ -854,7 +862,24 @@ void thread_retire() {
   if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
 }
 
+// Only pre-entry pthreads can be discarded here. Their host stack is still
+// active and their normal return path will retire the block after the wake.
+static void drop_starts_on_exec(bool drop_others) {
+  RetiredHold h;
+  for (auto& slot : g_live) {
+    auto* th = slot.load();
+    if (!th || th == g_tls_th || (!drop_others && !th->start_pending)) continue;
+    if (!slot.compare_exchange_strong(th, nullptr) || !th->start_pending) continue;
+    th->start_pending = false;
+    __atomic_store_n(&th->suspend_count, 0, __ATOMIC_SEQ_CST);
+    futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  }
+}
+
 void threads_retired_reset() {
+  // execve shares the reset path but still has the original host tid. A fork
+  // child updates its inherited host_tid only after this reset.
+  if (g_tls_th && g_tls_th->host_tid == gettid()) return drop_starts_on_exec(true);
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   g_retired_lock.store(0);
@@ -862,6 +887,24 @@ void threads_retired_reset() {
   // otherwise shared pages of the live table after fork.
   for (auto& slot : g_live)
     if (auto* th = slot.load(); th && th != g_tls_th) slot.store(nullptr);
+}
+
+bool thread_hold_start(ThreadHost* th) {
+  RetiredHold h;
+  if (!live_has(th)) return false;
+  th->start_pending = true;
+  __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  return true;
+}
+
+bool thread_wait_start(ThreadHost* th) {
+  // A resume followed by a new suspend can leave the count at one. Use
+  // park's normal handoff without advertising registers before guest entry.
+  stop_if_suspended(th, nullptr);
+  RetiredHold h;
+  if (!th->start_pending) return false;
+  th->start_pending = false;
+  return true;
 }
 
 ThreadHost* thread_prepare() {
@@ -903,6 +946,7 @@ ThreadHost* thread_prepare() {
   th->can_restart = 0;
   th->thread_port_key = 0;
   th->location_wait = nullptr;
+  th->start_pending = false;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1219,53 +1263,6 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_leave(th, uc);
 }
 
-bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
-  if (!uc || !tsd || uc->uc_mcontext.regs[18] != 0 || faddr >= 0x1000) return false;
-  const uint64_t pc = uc->uc_mcontext.pc;
-  if ((pc & 3) || !vm::range_in_guest(pc, 4)) return false;
-  uint32_t insn = 0;
-  if (!read_guest(pc, &insn, sizeof insn)) return false;
-  // Accept only an integer LDR/STR with an unsigned immediate and the
-  // reported effective address. Pair, literal and writeback forms differ.
-  if ((insn & 0x3f800000u) != 0x39000000u) return false;
-  const uint32_t rn = (insn >> 5) & 31;
-  if (rn == 31 || rn == 18) return false;
-  const uint64_t offset = static_cast<uint64_t>((insn >> 10) & 0xfff) << (insn >> 30);
-  if (offset > faddr || uc->uc_mcontext.regs[rn] != faddr - offset) return false;
-  uint32_t cur_reg = rn;
-  uint64_t expected_val = 0;
-  bool masked_low3 = false;
-  for (uint32_t k = 1; k <= 6; ++k) {
-    if (pc < vm::kGuestLo + 4ull * k || !vm::range_in_guest(pc - 4ull * k, 4)) break;
-    uint32_t prev = 0;
-    if (!read_guest(pc - 4ull * k, &prev, sizeof prev)) break;
-    if (prev == (0xAA1203E0u | cur_reg)) {  // mov x<cur_reg>, x18 (rewritten mrs tpidrro_el0)
-      if (uc->uc_mcontext.regs[rn] != expected_val) return false;
-      uc->uc_mcontext.regs[18] = tsd;
-      uc->uc_mcontext.regs[rn] = (masked_low3 ? (tsd & ~7ull) : tsd) + expected_val;
-      return true;
-    }
-    if ((prev & 0xFFFFFC00u) == 0x927DF000u && (prev & 31) == cur_reg) {  // and xD, xS, #-8
-      if (expected_val != 0) break;
-      masked_low3 = true;
-      cur_reg = (prev >> 5) & 31;
-      if (cur_reg == 31 || cur_reg == 18) break;
-      continue;
-    }
-    if ((prev & 0xFF800000u) == 0x91000000u && (prev & 31) == cur_reg) {  // add xD, xS, #imm12
-      uint32_t sh = ((prev >> 22) & 1) ? 12u : 0u;
-      expected_val += static_cast<uint64_t>((prev >> 10) & 0xfffu) << sh;
-      cur_reg = (prev >> 5) & 31;
-      if (cur_reg == 31 || cur_reg == 18 || masked_low3) break;
-      continue;
-    }
-    // Only follow an unbroken chain. Unknown instructions may write Rt2
-    // or a writeback base even when the low register field differs.
-    break;
-  }
-  return false;
-}
-
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
@@ -1398,19 +1395,6 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
-    case SIGSEGV: {
-      // Guest coroutines / fibers (e.g. boost::context / libco) may zero x18 on context switch
-      // since Apple ARM64 uses hardware TPIDRRO_EL0 instead of x18. Heal x18 and the base
-      // register only when the faulting load/store provably derives from a rewritten
-      // TPIDRRO_EL0 read (`mov xN, x18`).
-      ThreadHost* th = current_thread();
-      if (si->si_code == SEGV_MAPERR && th &&
-          try_heal_zero_x18_tsd_fault(uc, reinterpret_cast<uint64_t>(si->si_addr), th->tsd)) {
-        return;
-      }
-      crash_report(sig, si, uc, "fault");
-      break;
-    }
     default:
       crash_report(sig, si, uc, "fault");
       break;
@@ -1788,6 +1772,8 @@ void guest_signals_on_fork(ThreadHost* th) {
 
 void guest_signals_on_exec(ThreadHost* th) {
   set_dispatchqueue_offset(0);
+  // POSIX_SPAWN_SETEXEC skips threads_retired_reset.
+  drop_starts_on_exec(false);
   {
     SigActHold h;
     for (int dsig = 1; dsig <= 31; ++dsig) {

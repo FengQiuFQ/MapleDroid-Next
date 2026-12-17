@@ -22,13 +22,13 @@
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "proc.h"
 #include "sensors.h"
 #include "sysctl_reply.h"
 #include "trap.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
@@ -368,19 +368,6 @@ Sys motion_value(const uint64_t* a) {
 constexpr char kLocationName[] = "net.idroid.location";
 constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 
-// Whether this process's program may read net.idroid.location: its signature carries
-// sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
-bool location_reader() {
-  static char checked[sizeof g_exe_path];
-  static bool allowed;
-  if (strcmp(checked, g_exe_path) != 0) {
-    char value[8];
-    allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
-    std::snprintf(checked, sizeof checked, "%s", g_exe_path);
-  }
-  return allowed;
-}
-
 // net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
 // read only, and only by a program entitled to it (EPERM for any other: an app gets where
 // it is from locationd, as the user lets it). The value: u32 count of fixes, u32 0, i64 age
@@ -392,7 +379,7 @@ Sys location_value(const uint64_t* a, ThreadHost* th, bool blocking_wait) {
     sensors::Fix fix;
   } v{};
   static_assert(sizeof v == 52);
-  if (!location_reader()) return Sys::fail(d::EPERM_);
+  if (!proc::location_reader()) return Sys::fail(d::EPERM_);
   if (!blocking_wait && a[4]) return Sys::fail(d::EPERM_);
   uint32_t seen_gen = 0;
   int32_t timeout_ms = -1;
@@ -533,8 +520,8 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   if (pid <= 0 || !proc::info_of_pid(pid, &info) || info.exited) return Sys::fail(d::EINVAL_);
   const proc::Cred& caller = proc::cred();
   if (caller.euid != 0 && info.cred.euid != caller.euid) return Sys::fail(d::EINVAL_);
-  char data[4 + 512 * 2 + 1] = {};
-  if (!proc::path_of(pid, data + 4, 512)) return Sys::fail(d::EINVAL_);
+  char data[4 + path::kMax * 2 + 1] = {};
+  if (!proc::path_of(pid, data + 4, path::kMax)) return Sys::fail(d::EINVAL_);
   int32_t argc = 1;
   memcpy(data, &argc, sizeof argc);
   size_t len = strlen(data + 4) + 1;
