@@ -419,7 +419,12 @@ static void necp_monitor() {
         !readable(first) && !readable(second));
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
   check("NECP host index alone changes", change(0x082d, true));
-  check("NECP flags without default do not satisfy", change(0x082c, false) && details(first, 5, 0));
+  check("NECP nondefault publication keeps effective route reachability",
+        change(0x082c, true) && details(first, 5, 0x1400));
+  // The selected VPN can cover the probe while excluding reserved destinations.
+  // Its real publisher replay emits 0x0864 (known/metered VPN, no full default).
+  check("NECP selected VPN with route exclusions stays satisfied",
+        change(0x0864, true) && details(first, 0, 0x1401));
   // 0x0825 is the real publisher's four-/2 VPN replay result, including default.
   check("NECP four-prefix VPN remains satisfied", change(0x0825, true) && details(first, 0, 0x1400));
   check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));

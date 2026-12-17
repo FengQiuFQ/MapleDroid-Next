@@ -148,6 +148,12 @@ public class TransportReplay {
         if (!new String(Files.readAllBytes(home.resolve("network-dns")),"UTF-8").equals("198.51.100.53\n"))
             throw new AssertionError("VPN DNS precedence");
         vpn.metered=true; cm.vpn.onCapabilitiesChanged(v,vpn); expect(0x0865,0x0727);
+        // Android may select a VPN with intentional reserved-space exclusions.
+        // It is still published as defaultNetwork even without complete /0 coverage.
+        vp.routes=java.util.Arrays.asList(new RouteInfo("0.0.0.0",1),new RouteInfo("128.0.0.0",2),
+                new RouteInfo("192.0.0.0",3));
+        cm.active=v; cm.primary.onAvailable(v); expect(0x0864);
+        cm.active=a; cm.primary.onAvailable(a); expect(0x0727);
         cm.vpn.onLost(v); expect(0x0727);
         // Leave genuinely different callback capabilities cached for a before
         // selecting another default. Reselecting a must query its new Wi-Fi value.

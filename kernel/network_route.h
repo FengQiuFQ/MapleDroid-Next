@@ -12,9 +12,10 @@ struct NetworkRoute {
   bool published = false;
   bool operator==(const NetworkRoute&) const = default;
 
-  // Without a matching panel record (e.g. CLAT), keep using the live UDP
-  // route probe for NECP. A saved record alone can never bring the path up.
-  bool routed() const { return addr && (!published || (flags & 1)); }
+  // NECP follows the effective UDP route, not full IPv4 prefix coverage.
+  // A working default VPN may deliberately exclude multicast/reserved ranges.
+  // Saved metadata alone can never bring the path up.
+  bool routed() const { return addr != 0; }
   bool expensive() const { return (flags & 0x60) == 0x60; }  // cost known and metered
   // Keep the Wi-Fi control plane while cellular carries the data path.
   int32_t media(bool wifi_bridge) const {
