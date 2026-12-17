@@ -15,6 +15,7 @@ import tempfile
 ONEIOS = "8e4f942efdbedd21ca0b25b6224dae0656f706f8"
 UNICORN_SHA256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4"
 HTTP_PATCH = Path(__file__).resolve().parent / "store-components/sapd-reject-incomplete-body.patch"
+COMPONENT_NOTICES = ("LICENSE.BSD-2-Clause-Patent", "NOTICE.AppleID")
 
 
 def run(*args, **kwargs):
@@ -64,6 +65,38 @@ def signed_record(binary, architecture="arm64"):
     return {"file": binary.name, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "cdhash": cdhash.group(1).lower(), "architecture": architecture,
             "intended_guest_path": "/usr/libexec/" + binary.name}
+
+
+def build_appleid(source, output):
+    """Build the pinned, licensed consumer rather than renaming another shim."""
+    binary = output / "liboneios-appleid.dylib"
+    run("xcrun", "--sdk", "iphoneos", "clang++", "-arch", "arm64e",
+        "-miphoneos-version-min=16.5", "-std=c++17", "-O2", "-fobjc-arc", "-fblocks",
+        "-dynamiclib", "-framework", "Foundation", "-framework", "CoreFoundation",
+        "-framework", "Security", "-lz", source / "tools/sapd/compat/OneiOSAppleID.mm",
+        "-install_name", "/usr/libexec/liboneios-appleid.dylib", "-o", binary)
+    # Keep the constructor: it registers for the real framework image loads.
+    commands = run("xcrun", "otool", "-l", binary)
+    initializer = None
+    for section in commands.split("Section"):
+        name = re.search(r"sectname\s+(__mod_init_func|__init_offsets)\b", section)
+        size = re.search(r"\bsize\s+(0x[0-9a-fA-F]+)", section)
+        if name and size and int(size.group(1), 16) > 0:
+            initializer = name.group(1)
+            break
+    if not initializer:
+        sections = re.findall(r"sectname\s+(\S+)", commands)
+        raise ValueError("Apple ID consumer has no load constructor: " + ", ".join(sections))
+    exports = run("xcrun", "nm", "-gU", binary)
+    for name in ("oneios_appleid_roles_for_process", "oneios_appleid_activate_store_signing"):
+        if name not in exports:
+            raise ValueError(f"Apple ID consumer is missing {name}")
+    run("codesign", "--force", "--sign", "-", "--identifier",
+        "org.mapledroid.appleid-compat", binary)
+    return dict(signed_record(binary, "arm64e"), transport="sap-http-8099",
+                next_unix_relay_compatible=False, account_login_verified=False,
+                catalogue_verified=False, initializer_section=initializer,
+                source="tools/sapd/compat/OneiOSAppleID.mm")
 
 
 def build(source, archive, output):
@@ -117,6 +150,7 @@ def build(source, archive, output):
             "org.mapledroid.fairplay-companion", companion)
         records.append(dict(signed_record(companion, "arm64e"), transport="oneios-iokit-relay",
                             next_unix_relay_compatible=False, selector_handler="not-implemented"))
+        records.append(build_appleid(source_snapshot, kit))
         # The statically linked Unicorn has GPL-2.0 obligations. Keep the exact
         # public source, patches, locked Rust dependencies and build recipe.
         corresponding = work / "corresponding-source"
@@ -127,6 +161,9 @@ def build(source, archive, output):
         shutil.copy2(Path(__file__), corresponding / "build-store-components.py")
         (corresponding / "store-components").mkdir()
         shutil.copy2(http_patch, corresponding / "store-components" / http_patch.name)
+        for name in COMPONENT_NOTICES:
+            shutil.copy2(HTTP_PATCH.parent / name, corresponding / "store-components" / name)
+            shutil.copy2(HTTP_PATCH.parent / name, kit / name)
         vendor_config = run("cargo", "vendor", "--locked", "--manifest-path", manifest,
                             corresponding / "vendor")
         (corresponding / "vendor-config.toml").write_text(
@@ -141,7 +178,7 @@ def build(source, archive, output):
                                 "sha256": hashlib.sha256(http_patch.read_bytes()).hexdigest()}],
             "artifacts": records, "apple_assets_included": False,
             "runtime_enabled": False, "apk_ready": False,
-            "remaining_dependencies": ["catalogue consumer with resolved source license",
+            "remaining_dependencies": ["guest validation of the built Apple ID consumer",
                                        "request-triggered bounded service lifecycle",
                                        "native FairPlay selector handler and transport adapter"],
         }, indent=2) + "\n")
