@@ -320,8 +320,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
-	if jobs[jobKey(fairplay)] != nil {
-		t.Error("fairplayd.A2 still holds its Mach services")
+	if jobs[jobKey(fairplay)] == nil {
+		t.Error("phone Apple Services job missing")
 	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
@@ -339,8 +339,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Errorf("%s still in disabled.plist", label)
 		}
 	}
-	if disabled[fairplay] != true {
-		t.Error("fairplayd.A2 not in disabled.plist")
+	if disabled[fairplay] == true {
+		t.Error("phone Apple Services job disabled again")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -1837,7 +1837,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 				"Label":            "com.apple.mDNSResponder.reloaded",
 				"ProgramArguments": []any{"/usr/sbin/mDNSResponder"},
 				"MachServices": map[string]any{
-					"com.apple.dnssd.service":        true,
+					"com.apple.dnssd.service":         true,
 					"com.apple.mDNSResponder.control": true,
 				},
 			},

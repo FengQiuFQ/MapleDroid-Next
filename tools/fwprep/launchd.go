@@ -18,7 +18,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v23\n"
+const launchdPruneVersion = "p1-2-v25\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -31,13 +31,7 @@ const launchdPruneVersion = "p1-2-v23\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
-	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
-	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
-	// answer that never comes; locationd makes one on a queue its listener waits on, and
-	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
-	"com.apple.fairplayd.H2",
-	"com.apple.fairplayd.A2",
+	// IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -160,10 +154,7 @@ var launchdDisabledLabels = []string{
 
 	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
 	"com.apple.backupd",
-	"com.apple.ind",
 	"com.apple.ndoagent",
-	"com.apple.devicecheckd",
-	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -314,12 +305,33 @@ var accountServiceLabels = []string{
 //	com.apple.biomed and com.apple.searchd: assetsd looks up biomed and
 //	com.apple.spotlight.IndexAgent. The latter is served by searchd on
 //	24B156. The similarly named IndexAgent job serves spotlight.userfs.
-var phoneDemandLabels = []string{
+var phoneDemandLabels = slices.Concat([]string{
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.rapportd",
+}, appleServiceLabels)
+
+// The app's AppleServicesEnabler restores these same native definitions, but
+// fwprep alone owns override migration. Only a missing live job backed by the
+// original is evidence of a previous prune; an existing job keeps its user deny.
+// Keep this list in sync with AppleServicesEnabler.ENABLE_LABELS (Java QA checks it).
+var appleServiceLabels = []string{
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
+	"com.apple.adid",
+	"com.apple.akd",
+	"com.apple.appleaccountd",
+	"com.apple.appleidsetupd",
+	"com.apple.cdpd",
+	"com.apple.apsd",
+	"com.apple.cloudd",
+	"com.apple.amsengagementd",
+	"com.apple.devicecheckd",
+	"com.apple.ind",
+	"com.apple.syncdefaultsd",
+	"com.apple.followupd",
 }
 
 var launchdReenabledLabels = slices.Concat(phoneDemandLabels, []string{

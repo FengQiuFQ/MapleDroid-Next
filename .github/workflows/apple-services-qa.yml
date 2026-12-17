@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - app/src/dev/idroid/panel/AppleServicesEnabler.java
+      - tools/fwprep/**
       - tests/host/AppleServicesEnablerTest.java
       - tests/host/test_apple_services.py
       - .github/workflows/apple-services-qa.yml
@@ -34,6 +35,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Build production fwprep and check override ownership
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh test -run 'Test(AppleServiceOverrideOwnership|DemandJobMigrationRetry|PhoneOnlyDemandJobs|JobRepruneOldRoot|Account)' ./...
+          mkdir -p "$GITHUB_WORKSPACE/build/apple-services-qa"
+          ./with-apfs.sh build -o "$GITHUB_WORKSPACE/build/apple-services-qa/fwprep" .
       - uses: actions/checkout@v7
         if: github.event_name == 'workflow_dispatch' && inputs.upstream_control
         with:
@@ -49,6 +60,18 @@ jobs:
           git rev-parse HEAD | tee build/apple-services-qa/CANDIDATE_SHA
           sha256sum app/src/dev/idroid/panel/AppleServicesEnabler.java \
             > build/apple-services-qa/SOURCE_SHA256SUMS
+      - name: Selected control suites only expect their own known failures
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          spec = importlib.util.spec_from_file_location('qa', 'tests/host/test_apple_services.py')
+          qa = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(qa)
+          for selected in [qa.TESTS, set(qa.TESTS) - qa.OBSERVATIONS, qa.OBSERVATIONS, ['repeat']]:
+              assert qa.expected_control_gaps(selected) == {t for t in selected if t in qa.KNOWN_GAPS}
+          assert not qa.expected_control_gaps(['repeat'])
+          print('PASS all/lifecycle/observation/single-case control failure sets')
+          PY
       - name: Reproduce the original regression set
         if: github.event_name == 'workflow_dispatch' && inputs.upstream_control
         run: |
@@ -59,6 +82,30 @@ jobs:
       - name: Check the exact candidate (strict)
         if: '!cancelled()'
         run: python3 -B tests/host/test_apple_services.py --suite lifecycle --output build/apple-services-qa/candidate
+      - name: Production fwprep job followed by Java on repeated boots
+        if: '!cancelled()'
+        run: |
+          python3 -B tests/host/test_apple_services.py --suite boot \
+            --fwprep build/apple-services-qa/fwprep --output build/apple-services-qa/boot
+      - name: Reused output keeps stale stamps in a separate staging directory
+        if: '!cancelled()'
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          out = Path('build/apple-services-qa/reused')
+          command = [sys.executable, '-B', 'tests/host/test_apple_services.py', '--case', 'missing_original', '--output', str(out)]
+          subprocess.run(command, check=True)
+          before = json.loads((out / 'result.json').read_text())
+          stale = Path(before['staging']) / 'fixtures/missing_original/root/System/Library/xpc/.appleservices.enabled'
+          stale.write_text('stale stamp from another build\n')
+          subprocess.run(command, check=True)
+          after = json.loads((out / 'result.json').read_text())
+          assert before['staging'] != after['staging']
+          assert stale.exists(), 'old evidence was overwritten or removed'
+          assert not after['failed'], after
+          print('PASS reused output has independent fixture roots; stale evidence retained')
+          PY
       - name: Record unresolved policy and malformed-input probes (not acceptance)
         if: '!cancelled()'
         run: python3 -B tests/host/test_apple_services.py --suite observations --report-only --output build/apple-services-qa/observations
@@ -70,7 +117,7 @@ jobs:
           from pathlib import Path
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
               out.write('File/JVM regression only: no guest service, provider, credentials or device was used.\n\n')
-              for name in ['upstream', 'candidate', 'observations']:
+              for name in ['upstream', 'candidate', 'boot', 'reused', 'observations']:
                   file = Path('build/apple-services-qa') / name / 'result.json'
                   if not file.exists():
                       out.write(f'{name}: no complete report\n\n')

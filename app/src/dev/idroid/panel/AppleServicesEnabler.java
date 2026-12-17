@@ -24,7 +24,7 @@ import java.util.Set;
 
 final class AppleServicesEnabler {
     private static final String TAG = "iDroidAppleSvc";
-    private static final String STAMP_VERSION = "as-v4-sapd\n";
+    private static final String STAMP_VERSION = "as-v5-fwprep-owned\n";
 
     static final Set<String> ENABLE_LABELS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "com.apple.fairplayd.H2",
@@ -55,10 +55,11 @@ final class AppleServicesEnabler {
             String state = stampFor(cacheFile);
             if (stampFile.exists() && state.equals(readString(stampFile))) return;
             int restored = restoreLaunchdPlist(origFile, cacheFile);
-            int cleared = clearDisabledPlist(new File(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"));
+            // fwprep job owns migration of its old denies from the preserved
+            // original/live tables. Java cannot distinguish those from user choices.
             writeAtomic(stampFile, stampFor(cacheFile).getBytes(StandardCharsets.UTF_8));
-            Log.i(TAG, "Apple Services enabled: restored=" + restored + " clearedDisabled=" + cleared);
-            appendJobLog(root, "apple-services: restored " + restored + " daemons in launchd.plist, cleared " + cleared + " in disabled.plist\n");
+            Log.i(TAG, "Apple Services jobs restored=" + restored);
+            appendJobLog(root, "apple-services: restored " + restored + " daemons; overrides owned by fwprep\n");
         } catch (Throwable t) {
             Log.w(TAG, "Failed to enable Apple Services daemons", t);
             appendJobLog(root, "apple-services: error: " + t + "\n");
@@ -166,42 +167,6 @@ final class AppleServicesEnabler {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    static int clearDisabledPlist(File disabledFile) throws IOException {
-        if (!disabledFile.exists()) return 0;
-        byte[] raw = readBytes(disabledFile);
-        if (raw.length >= 8 && raw[0] == 'b' && raw[1] == 'p' && raw[2] == 'l' && raw[3] == 'i'
-                && raw[4] == 's' && raw[5] == 't' && raw[6] == '0' && raw[7] == '0') {
-            Object obj = Bplist.read(raw);
-            if (!(obj instanceof Map)) return 0;
-            Map<Object, Object> map = (Map<Object, Object>) obj;
-            int removed = 0;
-            for (String label : ENABLE_LABELS) {
-                if (map.remove(label) != null) removed++;
-            }
-            if (removed > 0) {
-                writeAtomic(disabledFile, Bplist.write(map));
-            }
-            return removed;
-        }
-
-        String xml = new String(raw, StandardCharsets.UTF_8);
-        String out = xml;
-        int removed = 0;
-        for (String label : ENABLE_LABELS) {
-            String pat = "(?s)<key>\\Q" + label + "\\E</key>\\s*<(?:true|false)\\s*/>\\s*";
-            String next = out.replaceAll(pat, "");
-            if (!next.equals(out)) {
-                out = next;
-                removed++;
-            }
-        }
-        if (removed > 0) {
-            writeAtomic(disabledFile, out.getBytes(StandardCharsets.UTF_8));
-        }
-        return removed;
-    }
-
     private static byte[] readBytes(File f) throws IOException {
         byte[] buf = new byte[(int) f.length()];
         try (FileInputStream in = new FileInputStream(f)) {
@@ -235,6 +200,11 @@ final class AppleServicesEnabler {
     static final class RawBytes {
         final byte[] data;
         RawBytes(byte[] data) { this.data = data; }
+    }
+
+    static final class Integer128 {
+        final byte[] bytes;
+        Integer128(byte[] bytes) { this.bytes = bytes; }
     }
 
     static final class UidVal {
@@ -295,7 +265,10 @@ final class AppleServicesEnabler {
                 case 0x1: {
                     int sz = 1 << info;
                     if (sz == 8) val = readSInt64(data, off + 1);
-                    else if (sz == 16) val = readSInt64(data, off + 9);
+                    else if (sz == 16) {
+                        if (off > data.length - 17) throw new IOException("truncated 16-byte integer");
+                        val = new Integer128(Arrays.copyOfRange(data, off + 1, off + 17));
+                    }
                     else val = readUInt(data, off + 1, sz);
                     break;
                 }
@@ -518,6 +491,9 @@ final class AppleServicesEnabler {
                     out.write(0x13);
                     writeUInt(out, v, 8);
                 }
+            } else if (obj instanceof Integer128) {
+                out.write(0x14);
+                out.write(((Integer128) obj).bytes);
             } else if (obj instanceof Float) {
                 out.write(0x22);
                 writeUInt(out, Float.floatToRawIntBits((Float) obj) & 0xFFFFFFFFL, 4);
