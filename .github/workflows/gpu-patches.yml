@@ -1,55 +1,45 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU reviewed Host follow-ups
+name: DeliveryGPU same-roster reporter regression
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  reviewed:
+  frame-reporter:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kind: surface-peer
-            head: dd8a60339d9f11fcdd9c38c7cf1957a38c600a66
-          - kind: display-runner
-            head: 3d388499a9e3f0d3bc7f61cfd65091ac35037ac3
-          - kind: reply-storage
-            head: 7c4d6b3bb4670dec39fe7ec4d94210c12157fa9a
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.head }}
+          ref: b47e961c57820138c7498209347b7b8898d3131d
           fetch-depth: 1
-      - name: Exact product source and targeted regression
+      - name: Carried frame policy and refusal fixture
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
-          ulimit -c 0
+          test "$(git rev-parse HEAD)" = b47e961c57820138c7498209347b7b8898d3131d
           mkdir -p build/gpu-host-qa
-          if [ '${{ matrix.kind }}' = surface-peer ]; then
-            python3 -B tests/host/test_gpu_surface_peer.py
-          elif [ '${{ matrix.kind }}' = reply-storage ]; then
-            CONTROL_REPLY_SANITIZERS=1 python3 -B tests/host/test_gpu_control_reply_storage.py
-          else
-            bash -n scripts/test-host.sh
-            python3 -m unittest discover -s scripts -p 'test_host_wrapper.py' -v
-            c++ -std=gnu++20 -O1 -g -UNDEBUG -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/displayeventstest.cpp -o build/gpu-host-qa/displayevents
-            build/gpu-host-qa/displayevents
-          fi
-      - name: Android ARM64 affected object
+          c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/framehint
+          build/gpu-host-qa/framehint
+      - name: Original source symptom negative control
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('gpu/host/frame_hint.hpp');s=p.read_text();a='    if (all == all_) {';assert s.count(a)==1;s=s.replace(a, '    if (all == all_) return;\n'+a, 1);p.write_text(s)
+          PY
+          c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/before
+          if build/gpu-host-qa/before > build/gpu-host-qa/before.log 2>&1; then
+            echo 'negative control unexpectedly passed' >&2; exit 1
+          fi
+          grep -F 'FAIL a different reporter joins the capped set' build/gpu-host-qa/before.log
+          git checkout -- gpu/host/frame_hint.hpp
+      - name: Android ARM64 real Host object
+        run: |
+          set -euo pipefail
+          scripts/gpu-sources.sh reims-vgpu
           NDK="$ANDROID_HOME/ndk/29.0.14206865"
           [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
           export ANDROID_NDK="$NDK"
-          if [ '${{ matrix.kind }}' != display-runner ]; then
-            scripts/gpu-sources.sh reims-vgpu
-            . gpu/env.sh
-            "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/affected.o
-          else
-            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang++" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -c tests/host/displayeventstest.cpp -o build/gpu-host-qa/affected.o
-          fi
-          sha256sum build/gpu-host-qa/affected.o
+          . gpu/env.sh
+          "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/host.o
+          sha256sum build/gpu-host-qa/host.o
