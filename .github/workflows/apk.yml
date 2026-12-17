@@ -61,6 +61,11 @@ env:
   XCODE_VERSION: "27.2"
 
 jobs:
+  store-components:
+    uses: ./.github/workflows/store-components.yml
+    with:
+      package_for_apk: true
+
   ios-kept:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -140,10 +145,11 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: [ios-kept, ios]
+    needs: [ios-kept, ios, store-components]
     # ios skipped is the kept parts found; without this a skipped need skips this.
     if: >-
       !cancelled() && needs.ios-kept.result == 'success'
+      && needs.store-components.result == 'success'
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -283,6 +289,11 @@ jobs:
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: store-public-source-kit
+          path: build/store-source-kit
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'

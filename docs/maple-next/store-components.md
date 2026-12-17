@@ -1,9 +1,10 @@
 # Public-source Store components
 
-This is a source-built **component kit**, not an APK and not a claim that Today,
-Search or Music has loaded. Refs #10. The kit has no firmware, Apple assets,
-account data, keys, certificates, activation state or fabricated signatures.
-It is deliberately not copied to the guest or enabled at boot by this change.
+The source-built **component kit** supplies the APK's SAP HTTP service and its
+Apple ID compatibility consumer. Refs #10. The kit has no firmware, Apple
+assets, account data, keys, certificates, activation state or fabricated
+signatures. Component installation is separate from successful Today, Search,
+Music or account requests.
 
 ## Fixed inputs and source ownership
 
@@ -41,12 +42,41 @@ signature. Only a completely built and verified output directory is published.
 Compilation and corresponding-source packaging use the same private export of
 the pinned OneiOS commit and the same copied, digest-verified Unicorn archive;
 later checkout or input-archive edits do not change either snapshot.
-The manifest records the real executable/dylib SHA-256, CodeDirectory hash, component ABI (arm64 service / arm64e companion)
+The manifest records the real executable/dylib SHA-256, CodeDirectory hash, component ABI (arm64 service / arm64e companions)
 and intended `/usr/libexec` deployment paths. No hash is synthesized.
 
+The kit also compiles the pinned `OneiOSAppleID.mm` with its original
+`OneiOSAppleID.h`, `OneiOSCompatLogic.h` and `AbsintheBag.h` into the actual
+`liboneios-appleid.dylib`. Foundation, CoreFoundation, Security and zlib are
+linked; the build checks its load constructor, store-signing entry point,
+architecture and signature. The complete original source and its
+BSD-2-Clause-Patent / MIT attribution are in the corresponding-source archive.
+Its SAP consumer uses HTTP `/sign`; it does not become a Next Unix selector
+provider. Its account/keychain and optional download hooks are unchanged from
+the pinned source. Building it does not establish guest compatibility or
+enable it in any process.
+
 This workflow never executes `sapd serve`, `sapd assets fetch`, account operations
-or external service requests. There is no APK dispatch or device operation.
-The final APK remains a release-owner action after the remaining dependencies.
+or external service requests. The APK workflow calls it to obtain the kit from
+the same revision; standalone PR checks do not duplicate that iOS build. A
+cache is keyed by the pinned build recipe and every applied source patch.
+
+`scripts/build-apk.sh` packages `sapd-ios` and `liboneios-appleid.dylib` under
+`assets/store-runtime/usr/libexec/`, together with a separate source/notice
+directory, including the BSD-2-Clause-Patent terms and original attribution.
+Packaging requires the kit at `build/store-source-kit`; an SDK-only developer
+build without it prints a warning and omits these components. The APK workflow
+requires the kit-producing job to succeed before it packages the application.
+Before reconciling launchd jobs, `GuestFiles` installs those two
+files into an iPhone or iPad guest's `/usr/libexec`. macOS and watchOS guests
+retain their existing path. The existing Apple Services installer registers
+the service only when its executable and writable home are ready. The HTTP
+service needs the request-triggered initialization delta (#277) before this
+candidate is shipped; keep that dependency in the same integrated revision.
+The public implementation validates its external runtime inputs by size and
+SHA-256 and obtains missing inputs only at runtime, outside the APK/repository.
+Service readiness, actual constructor loading, a completed native request and
+the resulting page must still be checked on that integrated revision.
 
 ## HTTP request integrity delta
 
@@ -69,10 +99,10 @@ account login has worked, and does not map the missing Unix selector provider.
 
 | Component | Public source / mode | Current Next integration boundary |
 | --- | --- | --- |
-| `sapd-ios` | OneiOS `tools/sapd/`; arm64 Rust + static Unicorn | Built and signed by this recipe; HTTP `127.0.0.1:8099`, `POST /sign`, `GET /healthz`, `GET /readyz`. Not a FairPlay socket server. |
+| `sapd-ios` | OneiOS `tools/sapd/`; arm64 Rust + static Unicorn | Built, signed and packaged; installed for iPhone and iPad guests. HTTP `127.0.0.1:8099`, `POST /sign`, `GET /healthz`, `GET /readyz`. Not a FairPlay socket server. |
 | `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Built as arm64e and signed from the real pinned source; not installed or enabled. Its manifest explicitly marks Next Unix compatibility false. |
 | `liboneios-location.dylib` | `tools/sapd/compat/OneiOSLocation.mm`, BSD-2-Clause-Patent | Deliberate locationd signer-init failure behavior, not a catalogue consumer. Not part of this Store kit. |
-| `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent | Account-related shim, not an anonymous catalogue prerequisite established by device evidence. Not built or deployed here. |
+| `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent, with attributed MIT store hooks | Actual arm64e compatibility consumer, built and signed with its constructor. Installed at the existing per-process injection path for iOS guests. Uses SAP HTTP for supported store processes; it is not a Next Unix selector provider. Actual loading, account login and catalogue results remain unverified. |
 | `liboneios-activation.dylib` | `tools/sapd/compat/OneiOSActivation.mm`, BSD-2-Clause-Patent | Changes activation/fuse answers. Outside the normal-access scope and repository contribution rules; not built or deployed. |
 | `libhakios-mescal.dylib`, `libhakios-store.dylib` | HakiOS injection source plus ASoftware patches | Resolve the README/NOTICE license discrepancy and isolate the catalogue-only consumer before porting; do not silently enable account-filter or acquisition behavior. No binary substitution. |
 
@@ -104,14 +134,15 @@ license data. Transport-only tests would not establish native semantics.
 ## Remaining delivery gates
 
 1. Build the genuine source kit and inspect its signature/source artifact.
-2. Resolve the catalogue consumer's source license and preserve its real error
-   propagation, asynchronous completion and public-request-only scope.
+2. Verify the built consumer on the guest, preserving its real error
+   propagation and asynchronous completion. Account and acquisition paths
+   require their own acceptance; the build does not imply they succeed.
 3. Add request-triggered bounded startup/teardown; do not ship the current
    background warm-up loop as a default AlwaysOn service. ASoftware issue 976 is
    an author report of idle CPU load, not a measurement on V2505A.
 4. Keep external Apple CoreFP / CommerceKit / CommerceCore / CoreFP.icxs inputs
-   outside the repository, source kit and APK. A user-provided input or the
-   reference's user-invoked fetch mechanism remains a runtime prerequisite.
+   outside the repository, source kit and APK. Check the reference's runtime
+   input validation/fetch and real request completion independently on-device.
 5. Establish the actual FairPlay selector semantics before enabling that relay.
 6. On one final candidate, verify signed-out Today, online Search and Music's
    public catalogue separately. Ordinary DNS/HTTPS and a built component do not

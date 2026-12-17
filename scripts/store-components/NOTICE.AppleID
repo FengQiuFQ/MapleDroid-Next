@@ -1,0 +1,21 @@
+liboneios-appleid.dylib source and attribution
+
+The binary is built from tools/sapd/compat/OneiOSAppleID.mm and its original
+headers in akshaynexus/OneiOS, commit
+8e4f942efdbedd21ca0b25b6224dae0656f706f8.
+
+The original files declare SPDX-License-Identifier: BSD-2-Clause-Patent.
+Their original origin and attribution notices are preserved in the bundled
+corresponding-source.tar.gz archive, including the port from
+brunostjohn/ios-on-switch-lmao, drivers/SwitchAppleID/SwitchAppleID.mm,
+commit 9f681c3358 (merged in 90764160f4).
+
+Store sign-in and download hooks are attributed in those source files to
+DenialOfGravity/ios-redfin, phone/store/sapd/libmescal.m:
+MIT License, Copyright (c) 2026 dipa-studio.
+The MIT license terms are included in LICENSE.OneiOS. The BSD license terms
+are included separately in LICENSE.BSD-2-Clause-Patent.
+
+The BSD-2-Clause-Patent terms are copied from spdx/license-list-data,
+text/BSD-2-Clause-Patent.txt, git blob
+31de6e498e5c2b2837ebd3296710127a41969dfd.
