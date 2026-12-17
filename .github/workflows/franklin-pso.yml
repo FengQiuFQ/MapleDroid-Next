@@ -13,20 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 97960efd5b6c3080296113084ecfb2327edab161
+          ref: dc0a59266034b9b197ce1fb6e7ebc2fd1ab841f2
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 7c37cc17980a0dd76ae880dcc5b7fb4a10b7eea9
+          ref: bf1d704f0fa6a1b00a28f082ffaba3304d4f0363
           fetch-depth: 12
           path: candidate
           persist-credentials: false
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "97960efd5b6c3080296113084ecfb2327edab161"
-          test "$(git -C candidate rev-parse HEAD)" = "7c37cc17980a0dd76ae880dcc5b7fb4a10b7eea9"
+          test "$(git rev-parse HEAD)" = "dc0a59266034b9b197ce1fb6e7ebc2fd1ab841f2"
+          test "$(git -C candidate rev-parse HEAD)" = "bf1d704f0fa6a1b00a28f082ffaba3304d4f0363"
           git -C candidate diff --binary bea520ab843ca85a6c92871d0815dff020253c25 HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
           git apply --3way --index "$RUNNER_TEMP/mode.patch"
@@ -35,7 +35,7 @@ jobs:
           git write-tree
           git rev-parse :app/src/dev/idroid/panel/MainActivity.java
           python3 -B tests/android/test_screen_audio.py
-          echo 'Next 97960efd5b6c3080296113084ecfb2327edab161 + topic 7c37cc17980a0dd76ae880dcc5b7fb4a10b7eea9'
+          echo 'Next dc0a59266034b9b197ce1fb6e7ebc2fd1ab841f2 + topic bf1d704f0fa6a1b00a28f082ffaba3304d4f0363'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -215,7 +215,7 @@ jobs:
           subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
           subprocess.run(["java","-ea","-cp","/tmp","Recovery"],check=True)
 
-          external=method("Kernel","static boolean externalGpu")
+          external=method("Kernel","static boolean externalGpu")+method("Kernel","static boolean customProgram")
           args=method("Kernel","private static java.util.List<String> withProgram")
           decoders=method("Kernel","private static java.util.List<String> takeDecoderOptions")
           read=method("Kernel","static java.util.List<String> lines")
@@ -233,6 +233,14 @@ jobs:
               public static void main(String[] args) throws Exception {
                   File home=Files.createTempDirectory("gpu-guide").toFile();
                   assert !externalGpu(home);
+                  Path run=new File(home,"ikernel.run").toPath();
+                  assert !customProgram(home);
+                  Files.write(run,Arrays.asList("  ",""));
+                  assert !customProgram(home);
+                  Files.write(run,Arrays.asList(""," /bin/example ","--gpu","@guest"));
+                  assert customProgram(home);
+                  assert !externalGpu(home);
+                  System.out.println("PASS missing and blank ikernel.run keep GPU gate; nonempty selects alternate program");
                   for(String cmd: new String[]{"--gpu @external","--avc-decoder --gpu @external","--hevc-decoder --no-qos-nice --gpu @external"}){
                       Files.write(new File(home,"ikernel.args").toPath(),Arrays.asList(cmd.split(" ")));
                       assert externalGpu(home):cmd;
