@@ -573,10 +573,18 @@ static void necp_monitor() {
         details(waiting, 5, 0x1401) && !readable(waiting));
   trap::necp_route_tick();
   check("NECP timer does not redeliver the restored route", !readable(waiting));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP second withdrawal reaches the subscriber",
+        unlink((std::string(dir) + "/network-v4").c_str()) == 0 && readable(route_source, 1000));
+  trap::necp_route_event();
+  check("NECP second withdrawal drains offline", readable(waiting) && consume(waiting, false));
+  route_addr = htonl(ip);
+  check("NECP read sees recovery ahead of a second publication", consume(waiting, true) &&
+        details(waiting, 0, 0x1400) && !readable(waiting));
   trap::net_fd_closed(waiting);
   close(waiting);
   unlink(dns.c_str());
-  unlink((std::string(dir) + "/network-v4").c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
   test_root = "/";
