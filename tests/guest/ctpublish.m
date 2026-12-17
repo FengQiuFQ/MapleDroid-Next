@@ -59,6 +59,8 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
 // Selected request metadata only, never descriptions, identifiers or payloads.
 @interface CTNativeTestService : IDroidCTService
 @property unsigned contextReads;
+@property unsigned descriptorReads;
+@property unsigned envelopeReads;
 @end
 @implementation CTNativeTestService
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
@@ -66,7 +68,13 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
   puts("ctpublish handler=getCurrentDataSubscriptionContext:");
   [super getCurrentDataSubscriptionContext:reply];
 }
+- (void)getCurrentDataServiceDescriptor:(void (^)(id, NSError *))reply {
+  @synchronized(self) { ++_descriptorReads; }
+  puts("ctpublish handler=getCurrentDataServiceDescriptor:");
+  [super getCurrentDataServiceDescriptor:reply];
+}
 - (void)sendRequest:(id)request completionHandler:(void (^)(id, NSError *))reply {
+  @synchronized(self) { ++_envelopeReads; }
   printf("ctpublish request_class=%s\n", class_getName([request class]));
   [super sendRequest:request completionHandler:reply];
 }
@@ -246,6 +254,34 @@ static BOOL exercise(void) {
   puts("ctpublish actual_descriptor_client=accepted unscoped_context=client_no_device");
   CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
   puts("ctpublish actual_context_scoped_radio=accepted");
+  // Exercise the native current-data descriptor and public info consumer,
+  // not just a manually context-scoped request. Never print routing keys.
+  NSInteger currentCode = 0;
+  id currentDescriptor = read_value(client, 2, nil, &currentCode);
+  printf("ctpublish current_descriptor_present=%d current_descriptor_error=%ld\n",
+         currentDescriptor != nil, (long)currentCode);
+  for (NSString *name in @[@"supportsCellular", @"getCurrentDataServiceDescriptor:",
+                           @"getCurrentDataSubscriptionContext:"]) {
+    Method getter = class_getInstanceMethod([client class], NSSelectorFromString(name));
+    printf("ctpublish consumer_selector=%s encoding=%s\n", name.UTF8String,
+           getter ? method_getTypeEncoding(getter) : "absent");
+  }
+  CTTelephonyNetworkInfo *info = [CTTelephonyNetworkInfo new];
+  NSDate *infoDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+  BOOL infoRead = NO;
+  while (infoDeadline.timeIntervalSinceNow > 0) {
+    NSString *key = info.dataServiceIdentifier;
+    NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
+    infoRead = key.length && [rats[key] isEqual:CTRadioAccessTechnologyLTE];
+    if (infoRead) break;
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  @synchronized(owner) {
+    printf("ctpublish native_info_accepted=%d descriptors=%u contexts=%u envelopes=%u\n",
+           infoRead, owner.descriptorReads, owner.contextReads, owner.envelopeReads);
+  }
+  CHECK(currentDescriptor && !currentCode && [currentDescriptor isEqual:oldDescriptor]);
+  CHECK(infoRead);
 
   struct IDroidSubscription heartbeat = first;
   heartbeat.sampled = idroid_line_now();
