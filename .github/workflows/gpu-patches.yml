@@ -15,6 +15,7 @@ jobs:
       - name: Negative control keeps new assertions but restores original scaler behavior
         run: |
           set -euo pipefail
+          mkdir -p build/jason-c016
           git fetch --no-tags --depth=1 origin 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
           git show 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2:kernel/iokit.cpp > build/jason-c016/base-iokit.cpp
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel tests/host/iokittest.cpp build/jason-c016/base-iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/jason-c016/base-iokittest
