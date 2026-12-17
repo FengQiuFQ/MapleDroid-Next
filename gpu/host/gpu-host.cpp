@@ -3107,6 +3107,7 @@ class Host {
     hold.lock();
     b.making = false;
     if (g_surface_flow) surface_flow_.live(offset, b.serial);
+    surfaces_by_offset_.emplace(offset, &b);
     b.holds[c.id] = 1;
     RgfxBlockGrant share = {};
     share.header.type = RGFX_CMD_BLOCK_SHARE;
@@ -3126,11 +3127,9 @@ class Host {
   // The kext's selector 8: the client lets go of one ask of the block at `offset`.
   int32_t surface_let_go(Client& c, uint64_t offset) {
     std::unique_lock<std::mutex> hold(surface_lock_);
-    auto it = std::find_if(surfaces_.begin(), surfaces_.end(), [&](const auto& e) {
-      return e.second.offset == offset && !e.second.making && !e.second.releasing;
-    });
-    if (it == surfaces_.end()) return kIOReturnBadArgument;
-    SurfaceBlock& b = it->second;
+    auto it = surfaces_by_offset_.find(offset);
+    if (it == surfaces_by_offset_.end() || it->second->releasing) return kIOReturnBadArgument;
+    SurfaceBlock& b = *it->second;
     auto mine = b.holds.find(c.id);
     if (mine == b.holds.end()) return kIOReturnBadArgument;
     if (--mine->second == 0) surface_drop(c, b, hold);
@@ -3186,6 +3185,7 @@ class Host {
         std::lock_guard<std::mutex> hold(surface_lock_);
         if (g_surface_flow) surface_flow_.live(offset, 0);
         surface_writes_.forget(surfaces_.at(surface).writes);
+        surfaces_by_offset_.erase(offset);
         surfaces_.erase(surface);
       }
       surface_changed_.notify_all();
@@ -3796,6 +3796,9 @@ class Host {
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
   SurfaceWrites surface_writes_;
   SurfaceFlow<FlowWire> surface_flow_;
+  // Selector 8 only knows the offset. Map nodes stay put from successful creation
+  // through any refused releases, until the device accepts the release.
+  std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;

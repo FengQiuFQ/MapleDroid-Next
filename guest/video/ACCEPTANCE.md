@@ -29,6 +29,14 @@ check fails, both overrides stay off. A missing or incompatible decoder
 getter can still leave the renderer selected in C. Record any unobserved
 backend as unknown.
 
+For a candidate containing upstream #2340, default mode A also permits
+EAGL to discover Apple's Metal renderer through the accelerator's
+`IOGLESBundleName`, `IOGLESMetalBundleName` and boolean
+`IOGLESDefaultUseMetal`. This does not select Bilibili's player backend.
+Record renderer discovery, context creation and video-layer submission
+separately from decoding and visible motion. A published property alone
+is not a passing video result. Preserve A before trying optional B or C.
+
 ## Pair the files
 
 1. Use the APK run's full commit and the corresponding **Bilibili playback

@@ -68,6 +68,194 @@ public class GpuDriverTest {
         checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
+
+        // Reuse only the bundled driver's known refusal; never bypass an
+        // independently updated system driver or another driver's better mode.
+        List<Gpu.Attempt> panvkSmall = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
+        Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
+        checkAttempt(panvkSmall.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkSmall.get(1), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkSmall.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(panvkSmall.get(3), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkSmall.get(4), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
+        Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
+        checkAttempt(systemAdapt.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+
+        // Stale stamps or an explicit/preferred driver ahead of the saved one are not overridden.
+        List<Gpu.Attempt> stale = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
+        Gpu.promoteRemembered(stale, Arrays.asList("panvk", "old", "small"), "current");
+        checkAttempt(stale.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> overridden = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, false);
+        Gpu.promoteRemembered(overridden, Arrays.asList("panvk", "current", "small"), "current");
+        checkAttempt(overridden.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+
+        // A timeout cannot lock a bundled GPU into the reduced mode on the next boot.
+        Gpu.Attempt smallAttempt = panvkSmall.get(3);
+        if (!Gpu.formatRecord(smallAttempt, "current", true).equals("panvk\ncurrent\nsmall\n"))
+            throw new AssertionError("expected persisted PanVK small mode");
+        String afterTimeout = Gpu.formatRecord(smallAttempt, "current", false);
+        if (!afterTimeout.equals("panvk\ncurrent\n"))
+            throw new AssertionError("timeout must not persist reduced mode: " + afterTimeout);
+        List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
+        Gpu.promoteRemembered(recovered, Arrays.asList(afterTimeout.trim().split("\n")), "current");
+        checkAttempt(recovered.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        if (!Gpu.formatRecord(new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
+                "current", true).equals("system\ncurrent\n"))
+            throw new AssertionError("system driver mode cached without implementation identity");
+
+    }
+
+    private static void checkAttemptIdentity() {
+        String current = Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
+                Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false);
+        List<String> changed = Arrays.asList(
+                Gpu.attemptStamp("install", "system", "soc-b|board-a", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("replacement", "system", "soc-a|board-a", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "OTA", "soc-a|board-a", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PAD,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
+                        Gpu.DriverMode.SYSTEM, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.UBWC, false),
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, true));
+        for (String stamp : changed) {
+            List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
+                    Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
+            Gpu.promoteRemembered(order, Arrays.asList("panvk", current, "small"), stamp);
+            checkAttempt(order.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        }
+        List<Gpu.Attempt> valid = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
+        Gpu.promoteRemembered(valid, Arrays.asList("panvk", current, "small"), current);
+        checkAttempt(valid.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(valid.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(valid.get(2), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(valid.get(3), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        List<Gpu.Attempt> isolated = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK), false, false);
+        Gpu.promoteRemembered(isolated, Arrays.asList("panvk", current, "small"), current);
+        checkAttempt(isolated.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(isolated.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        if (!Gpu.attemptStamp(null, "system", "soc-a|board-a", Device.PHONE,
+                Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty()
+                || !Gpu.attemptStamp("install", "unknown", "soc-a|board-a", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty())
+            throw new AssertionError("unknown identity accepted");
+        for (List<String> record : Arrays.asList(
+                Arrays.asList("panvk", current),
+                Arrays.asList("panvk", current, "unknown"),
+                Arrays.asList("panvk", current, "small", "extra"),
+                Arrays.asList("turnip", current, "small"),
+                Arrays.asList("panvk", "", "small"))) {
+            List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
+                    Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
+            List<Gpu.Attempt> before = new java.util.ArrayList<>(order);
+            Gpu.promoteRemembered(order, record, current);
+            if (!order.equals(before)) throw new AssertionError("invalid record changed fallback");
+        }
+        List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.SYSTEM), true, false);
+        List<Gpu.Attempt> before = new java.util.ArrayList<>(order);
+        Gpu.promoteRemembered(order, Arrays.asList("system", current, "small"), current);
+        if (!order.equals(before)) throw new AssertionError("services-only mode bypassed app-capable attempts");
+        if (!Gpu.formatRecord(order.get(order.size() - 1), current, true).equals("system\n" + current + "\n"))
+            throw new AssertionError("CPU-only mode persisted");
+        Gpu.promoteRemembered(order, Arrays.asList("system", "", "adapt"), "");
+        if (!order.equals(before)) throw new AssertionError("empty identity reused");
+    }
+
+    private static final class Child extends Process {
+        final boolean alive;
+        final int code;
+        Child(boolean alive, int code) { this.alive = alive; this.code = code; }
+        public java.io.InputStream getInputStream() { return null; }
+        public java.io.InputStream getErrorStream() { return null; }
+        public java.io.OutputStream getOutputStream() { return null; }
+        public int waitFor() { return exitValue(); }
+        public int exitValue() {
+            if (alive) throw new IllegalThreadStateException("still running");
+            return code;
+        }
+        public boolean isAlive() { return alive; }
+        public void destroy() { throw new AssertionError("classification killed child"); }
+    }
+
+    private static void checkCapabilityRefusal(File home) throws Exception {
+        File log = new File(home, "refusal");
+        String floor = "reims-vgpu: Test GPU: the device is below the runtime's floor: it lacks feature\n"
+                + "gpu-host: no graphics device (status 1)\n";
+        try {
+            Files.write(log.toPath(), floor.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!Gpu.capabilityRefused(new Child(false, 1), log, 0))
+                throw new AssertionError("reported capability refusal not recognized");
+            for (Process p : Arrays.asList(new Child(true, 1), new Child(false, 0),
+                    new Child(false, 139), new Child(false, 143)))
+                if (Gpu.capabilityRefused(p, log, 0))
+                    throw new AssertionError("timeout or crash persisted a reduced mode");
+            long from = log.length();
+            Files.write(log.toPath(), "loader failed\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.APPEND);
+            if (Gpu.capabilityRefused(new Child(false, 1), log, from))
+                throw new AssertionError("previous attempt's log used");
+            for (String reason : Arrays.asList("allocation failed", "driver refused", "cannot listen",
+                    "log: " + floor, floor + "gpu-host: listening on @test\n")) {
+                Files.write(log.toPath(), reason.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if (Gpu.capabilityRefused(new Child(false, 1), log, 0))
+                    throw new AssertionError("transient startup failure persisted a reduced mode");
+            }
+            Files.delete(log.toPath());
+            if (Gpu.capabilityRefused(new Child(false, 1), log, 0))
+                throw new AssertionError("missing log accepted");
+        } finally {
+            Files.deleteIfExists(log.toPath());
+        }
+    }
+
+    private static void checkFailedRecord(File home) throws Exception {
+        File file = new File(home, "gpu-driver");
+        Gpu.Attempt normal = new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        Gpu.Attempt small = new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        String saved = Gpu.formatRecord(small, "current", true);
+        for (Gpu.Attempt a : Arrays.asList(normal,
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES))) {
+            Files.write(file.toPath(), saved.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Gpu.forgetFailed(home, a, "current");
+            if (!new String(Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8).equals(saved))
+                throw new AssertionError("failed preflight erased another successful mode");
+        }
+        Gpu.forgetFailed(home, small, "other");
+        if (!file.exists()) throw new AssertionError("failed preflight erased another identity");
+        Gpu.forgetFailed(home, small, "current");
+        if (file.exists()) throw new AssertionError("failed remembered mode still reused");
+        if (!Gpu.formatRecord(small, "", true).equals("panvk\n"))
+            throw new AssertionError("driver-only identity missing or reusable mode persisted");
+        java.lang.reflect.Method remember = Gpu.class.getDeclaredMethod("remember",
+                File.class, Gpu.Attempt.class, String.class, boolean.class);
+        remember.setAccessible(true);
+        remember.invoke(null, home, small, "", true);
+        if (!Files.readAllLines(file.toPath()).equals(Arrays.asList("panvk")))
+            throw new AssertionError("unidentified success did not update overlay driver");
+        File args = new File(home, "gpu-host.args");
+        Files.write(args.toPath(), Arrays.asList("-v"));
+        remember.invoke(null, home, small, "current", true);
+        if (!Files.readAllLines(file.toPath()).equals(Arrays.asList("panvk", "current")))
+            throw new AssertionError("custom arguments retained a reduced mode");
+        Files.delete(args.toPath());
+        Files.write(file.toPath(), Arrays.asList("panvk"));
+        Gpu.forgetFailed(home, small, "");
+        if (file.exists()) throw new AssertionError("failed driver-only record kept");
     }
 
     private static void checkCacheReset(File home) throws Exception {
@@ -108,6 +296,7 @@ public class GpuDriverTest {
                 || Gpu.RefreshMode.HZ120.cap(0) != 0 || Gpu.RefreshMode.HZ60.cap(120) != 60
                 || Gpu.RefreshMode.HZ30.cap(60) != 30) throw new AssertionError("guest refresh cap");
         checkAttempts();
+        checkAttemptIdentity();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
@@ -118,6 +307,8 @@ public class GpuDriverTest {
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
             checkCacheReset(home);
+            checkCapabilityRefusal(home);
+            checkFailedRecord(home);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
@@ -146,6 +337,31 @@ public class GpuDriverTest {
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("phone");
             Files.write(driver.toPath(), Arrays.asList("turnip", "current"));
             if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered");
+            Files.write(driver.toPath(), Arrays.asList("turnip", "current", "small"));
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered small");
+            Files.write(driver.toPath(), Arrays.asList("system", "current", "adapt"));
+            if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost adapted GPU");
+            String stack = Gpu.attemptStamp("install", "system", "soc|board", Device.MAC,
+                    Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false);
+            Files.write(driver.toPath(), Arrays.asList("system", stack));
+            for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+                String next = Gpu.attemptStamp("install", "system", "soc|board", Device.MAC,
+                        Gpu.DriverMode.AUTO, mode, false);
+                if (!Gpu.preferTurnip(home, next, Device.MAC, false))
+                    throw new AssertionError("unused next-boot Turnip policy discarded system loss");
+            }
+            for (String next : Arrays.asList(
+                    Gpu.attemptStamp("new-install", "system", "soc|board", Device.MAC,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                    Gpu.attemptStamp("install", "new-system", "soc|board", Device.MAC,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                    Gpu.attemptStamp("install", "system", "new-soc|board", Device.MAC,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                    Gpu.attemptStamp("install", "system", "soc|board", Device.PHONE,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false), "")) {
+                if (Gpu.preferTurnip(home, next, Device.MAC, false))
+                    throw new AssertionError("device loss reused across another actual stack");
+            }
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
         } finally {

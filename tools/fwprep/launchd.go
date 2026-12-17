@@ -18,7 +18,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v23\n"
+const launchdPruneVersion = "p1-2-v24\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -36,8 +36,13 @@ var launchdDisabledLabels = []string{
 	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
 	// answer that never comes; locationd makes one on a queue its listener waits on, and
 	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
+	// lskdd (FairPlay Live Streaming Key Delivery Daemon, gated on device-supports-gf2) hits
+	// the same lack of SEP/FairPlay: it exits 92 in a 1s crash loop while launchd keeps
+	// com.apple.lskdd.xpc registered, stalling mediaplaybackd on HLS setup until CoreMedia's
+	// 100s XPC watchdog kills it.
 	"com.apple.fairplayd.H2",
 	"com.apple.fairplayd.A2",
+	"com.apple.lskdd",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -522,7 +527,7 @@ func syncLaunchdOverrides(root string) error {
 // when the live jobs must be left alone. "data" still reports the failure.
 type launchdSourceError struct {
 	error
-	stagingDir         string // set only after reconciling a current dictionary
+	stagingDir         string // set only for a dictionary with current registrations
 	registrationFailed bool   // failed to write our jobs to the current table
 }
 
@@ -922,14 +927,39 @@ func jobCmd(args []string) (result error) {
 		return errors.Join(stageErr, jobErr)
 	}
 	source, recoverable := jobErr.(launchdSourceError)
+	product := productName(*root)
+	legacyTableReady := false
+	if jobErr != nil && (product == "iPhone OS" || product == "Watch OS") {
+		// A v23 phone or watch already has a usable launchd table. Whether
+		// overrides or pruning failed, check it on a decoded copy.
+		// Never promote it to the original or advance the prune stamp.
+		xpc := filepath.Join(*root, "System/Library/xpc")
+		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == "p1-2-v23\n" {
+			live := filepath.Join(xpc, "launchd.plist")
+			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
+				// Preserve the old registration handoff without treating the
+				// live table as firmware or advancing the migration stamp.
+				// A failed registration still permits independent cache work.
+				legacyTableReady = true
+				recoverable = true
+				jobErr = errors.Join(jobErr, ensureOwnJobs(*root))
+			}
+		}
+	}
+	// Android can boot after a failed launchd override or cache write.
+	// On a new early-error path, require a known phone before repairing en0.
+	if product == "iPhone OS" || (product != "Watch OS" && (jobErr == nil || recoverable)) {
+		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
+		}
+	}
 	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	// Only a reconciled current table can resume in-place work after a
-	// source error. An older live table permits just preferences and the
-	// independent overlay check, neither of which writes the dyld cache.
-	inPlace := jobErr == nil
-	if source.stagingDir != "" {
+	// A verified v23 table needs no staging. Other source errors keep the
+	// existing staging requirement before allowing in-place cache work.
+	inPlace := jobErr == nil || legacyTableReady
+	if !legacyTableReady && source.stagingDir != "" {
 		// An already correct installer makes ensureOwnJobs a no-op. Check
 		// staging for both missing and invalid originals without replacing either.
 		tmp, err := os.CreateTemp(source.stagingDir, "launchd.plist.orig.tmp-*")
@@ -946,13 +976,6 @@ func jobCmd(args []string) (result error) {
 		cacheErr = refreshCachePatches(*root)
 		if cacheErr == nil {
 			cacheErr = refreshSoftPacga(*root, pacgaByCore)
-		}
-	}
-	if !isWatch(*root) {
-		// Android can boot after a failed cache refresh. Keep en0 registration
-		// independent and return the cache error below so the next boot retries.
-		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
 	}
 	cryptex := filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)
