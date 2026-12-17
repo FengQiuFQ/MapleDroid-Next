@@ -318,6 +318,9 @@ func seedCameraPreference(root, file, key string, value any) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
+	if key == "robustPano.enable" {
+		return writeCameraPreference(path, out)
+	}
 	return writeFileAtomic(path, out)
 }
 
