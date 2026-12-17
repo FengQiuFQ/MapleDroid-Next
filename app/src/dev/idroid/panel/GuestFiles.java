@@ -12,6 +12,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -47,8 +48,7 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        daemonJobs(c, root);
-        AppleServicesEnabler.ensureEnabled(root);
+        if (daemonJobs(c, root)) AppleServicesEnabler.ensureEnabled(root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
@@ -190,14 +190,14 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static void daemonJobs(Context c, File root) {
+    private static boolean daemonJobs(Context c, File root) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
-                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
+                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return false;
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
-                return;
+                return false;
             }
             ProcessBuilder job = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath());
             if (Device.current(c) == Device.PHONE && BluetoothLink.enabled(c) && BluetoothLink.allowed(c))
@@ -206,12 +206,45 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            return awaitDaemonJob(p, 30, 2000);
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        }
+        return false;
+    }
+
+    // A confirmed exit, not success: a failed job still has its diagnostics and
+    // can leave a usable cache. Java must never edit that cache beside a writer.
+    static boolean awaitDaemonJob(Process p, int seconds, int stopMillis) {
+        boolean interrupted = false;
+        try {
+            try {
+                if (BootWait.exited(p, seconds)) {
+                    if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+                    return true;
+                }
+                Log.w(TAG, "fwprep job timed out (files/fwprep-job.log)");
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(stopMillis);
+            if (p.isAlive()) p.destroyForcibly();
+            while (p.isAlive()) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    Log.w(TAG, "fwprep still running: skipping Apple Services cache recovery");
+                    return false;
+                }
+                try {
+                    p.waitFor(left, TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true; // cleanup keeps its original deadline
+                }
+            }
+            if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            return true;
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
