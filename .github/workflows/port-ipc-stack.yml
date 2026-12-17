@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream IPC stack comparison
+on:
+  push:
+    branches: [qa/port-ipc-stack-1217]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Check actual release diff and run native ARM64 message regression or NDK frame comparison
+        run: |
+          set -euo pipefail
+          base=e8f8d3c0f891f1e9f5610ba3733294df0a3aa63c
+          head=72e5dfc9c9aaadf72fb6e5188582b2be2a8024a7
+          test "$(git rev-parse "$head^")" = "$base"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/port-ipc-stack.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          if [[ "$(uname -m)" != aarch64 ]]; then
+            ndk="$ANDROID_HOME/ndk/29.0.14206865"
+            [ -d "$ndk" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+            clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang++"
+            "$clang" --version
+          fi
+          for pair in base:"$base" port:"$head"; do
+            label=${pair%%:*}
+            git show "${pair#*:}:kernel/ipc.cpp" > kernel/ipc.cpp
+            if [[ "$(uname -m)" == aarch64 ]]; then
+              c++ --version
+              c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/msgtest"
+              TMPDIR=/dev/shm timeout 120 "$RUNNER_TEMP/msgtest" > "$label.log"
+              echo "$label checks: $(grep -c '^ok ' "$label.log")"
+              grep -E 'kobject parse error precedes receive|full kobject reply survives handler return|msgtest: all ok' "$label.log"
+              grep -qx 'ok full kobject reply survives handler return' "$label.log"
+              grep -qx 'ok kobject parse error precedes receive' "$label.log"
+              grep -qx 'msgtest: all ok' "$label.log"
+            else
+              "$clang" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fstack-usage -c kernel/ipc.cpp -o "$label.o"
+              c++filt < "$label.su" | grep -E '::(mach_msg|enqueue|serve_kobject_message|log_message_strings)\(' | tee "$label.frames"
+            fi
+          done
+          if [[ "$(uname -m)" != aarch64 ]]; then
+            python3 - <<'PY'
+          import re
+          def sizes(name):
+              lines=open(name+'.frames').read().splitlines()
+              return {re.search('::(mach_msg|enqueue|serve_kobject_message|log_message_strings)\\(',l)[1]:int(l.split('\t')[1]) for l in lines}
+          base, port = map(sizes, ['base','port'])
+          for key in ('mach_msg','enqueue'):
+              print(key, base[key], '->', port[key])
+              assert base[key] > 4096 and port[key] < 2048
+          assert port['serve_kobject_message'] >= 4608 and port['log_message_strings'] >= 4200
+          PY
+          fi
