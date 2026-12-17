@@ -571,13 +571,33 @@ static uint64_t service_node(const char* name) {
 
 static void test_method_fallbacks() {
   constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  FILE* trace = tmpfile();
+  if (!trace) {
+    expect("open scaler diagnostics capture", 0, 1);
+    return;
+  }
+  const int old_log = dup(kLogFd);
+  if (dup2(fileno(trace), kLogFd) < 0) {
+    if (old_log >= 0) close(old_log);
+    fclose(trace);
+    expect("redirect scaler diagnostics", 0, 1);
+    return;
+  }
+  const uint32_t old_mask = g_log_mask;
+  g_log_mask = static_cast<uint32_t>(Log::kMissing);
   auto open = [](const char* name) {
     return ask_port(2862, mig::Kobj::kIoObject, service_node(name), std::string(4, 0));
   };
   const auto driver = open("AppleM2ScalerCSCDriver");
   const auto store = open("AppleKeyStore");
   expect("open scaler and key store", driver != ~0ull && store != ~0ull, 1);
-  if (driver == ~0ull || store == ~0ull) return;
+  if (driver == ~0ull || store == ~0ull) {
+    g_log_mask = old_mask;
+    if (old_log >= 0) { dup2(old_log, kLogFd); close(old_log); }
+    else close(kLogFd);
+    fclose(trace);
+    return;
+  }
   auto call = [](uint32_t conn, uint32_t selector, uint64_t scalar, const std::string& bytes,
                  std::string* reply = nullptr, uint32_t count = 1) {
     std::string req;
@@ -615,6 +635,17 @@ static void test_method_fallbacks() {
   memcpy(transfer.data() + 0x1ac, &ipc::kTestEvent, 4);
   expect("last in-band GPU event", call(driver, 1, 0, transfer), unsupported);
   expect("unsupported transfers never reached CPU scaler", scaler::transfers, 5);
+  g_log_mask = old_mask;
+  if (old_log >= 0) { dup2(old_log, kLogFd); close(old_log); }
+  else close(kLogFd);
+  rewind(trace);
+  char logged[8192]{};
+  const size_t logged_size = fread(logged, 1, sizeof logged - 1, trace);
+  fclose(trace);
+  const std::string diagnostics(logged, logged_size);
+  for (const char* reason : {"backboardd-metal field 0", "request-layout field 0", "scalar-event field 15",
+                             "inband-event field 428"})
+    expect((std::string("scaler gate reports ") + reason).c_str(), diagnostics.find(reason) != std::string::npos, 1);
   gpu::hosted = false;
   gpu::available = false;
   g_exe_path[0] = 0;
