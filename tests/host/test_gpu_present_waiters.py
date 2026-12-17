@@ -29,6 +29,7 @@ def program(source):
     state = between(source, '  enum class CopyState : uint8_t', '  uint32_t present_ids_')
     state = state.replace('std::condition_variable', 'CountedCv')
     wait = between(source, '    auto pending = copies_.try_emplace(seqno).first;', '    if (frame) {')
+    wait = wait.replace('    auto& copy = pending->second;', '    auto& copy = pending->second;\n    copy.changed.sequence = seqno;')
     notice = between(source, '          if (h.type == kPresentCopied) {', '\n          if (h.type == RGFX_EVT_COMPLETE)')
     notice = notice.replace('            continue;', '            return;')
     refused = function(source, '  bool present_answered(')
@@ -48,11 +49,13 @@ PREAMBLE = r"""
 #include <vector>
 using namespace std::chrono_literals;
 static std::atomic<unsigned> notifications{0}, entered{0};
+static std::vector<uint64_t> notified;
 static std::condition_variable ready;
 struct CountedCv {
   std::condition_variable cv;
-  void notify_one() { ++notifications; cv.notify_one(); }
-  void notify_all() { ++notifications; cv.notify_all(); }
+  uint64_t sequence=0;
+  void notify_one() { ++notifications; notified.push_back(sequence); cv.notify_one(); }
+  void notify_all() { ++notifications; notified.push_back(sequence); cv.notify_all(); }
   template<class Predicate> void wait_for(std::unique_lock<std::mutex>& hold,
       std::chrono::milliseconds timeout, Predicate predicate) {
     ++entered; ready.notify_all();
@@ -101,9 +104,18 @@ int main() {
   assert(notifications==0 && h.flushed==0);
   h.notice(2);
   assert(notifications==1 && h.flushed==1 && "one copied sequence must notify only its own waiter");
+  assert(notified==std::vector<uint64_t>({2}) && "a copied notice must signal its exact sequence");
   h.presents_[3]=44;
   assert(h.present_answered(3,9));
   assert(notifications==2 && h.refused_surface_==44);
+  assert(notified==std::vector<uint64_t>({2,3}) && "a refusal must signal its exact sequence");
+  h.presents_[4]=7;
+  assert(h.present_answered(4,RGFX_STATUS_OK));
+  {
+    std::lock_guard<std::mutex> hold(h.present_lock_);
+    assert(h.copies_.at(4).state==Host::CopyState::kPending && notifications==2 &&
+           "successful COMPLETE must leave a registered copy waiter pending");
+  }
   for(unsigned i=1;i<=8;++i) if(i!=2 && i!=3) h.notice(i);
   for(auto& thread:waiters) thread.join();
   assert(h.copies_.empty() && notifications==8);
@@ -124,7 +136,7 @@ int main() {
 
 
 class PresentWaiters(unittest.TestCase):
-    def run_fixture(self, source, negative=False):
+    def run_fixture(self, source, negative=False, assertion=None):
         with tempfile.TemporaryDirectory() as temporary:
             binary = str(Path(temporary) / 'present-waiters')
             subprocess.run([os.environ.get('CXX', 'c++'), '-x', 'c++', '-std=c++17',
@@ -135,13 +147,27 @@ class PresentWaiters(unittest.TestCase):
                                     stderr=subprocess.STDOUT, timeout=15)
             if negative:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn('one copied sequence must notify only its own waiter', result.stdout)
+                self.assertIn(assertion or 'one copied sequence must notify only its own waiter', result.stdout)
             else:
                 self.assertEqual(result.returncode, 0, result.stdout)
                 print(result.stdout.strip())
 
     def test_real_wait_notice_refusal_and_retirement(self):
         self.run_fixture(SOURCE)
+
+    def test_wrong_sequence_notification_is_detected(self):
+        needle = '                pending->second.changed.notify_one();'
+        self.assertEqual(SOURCE.count(needle), 1)
+        self.run_fixture(SOURCE.replace(needle,
+            '                copies_.begin()->second.changed.notify_one();', 1),
+            negative=True, assertion='a copied notice must signal its exact sequence')
+
+    def test_successful_complete_is_not_a_copy_notice(self):
+        needle = '    if (status == RGFX_STATUS_OK) {'
+        self.assertEqual(SOURCE.count(needle), 1)
+        wrong = needle + '\n      if (auto p = copies_.find(seqno); p != copies_.end()) { p->second.state = CopyState::kDrawn; p->second.changed.notify_one(); }'
+        self.run_fixture(SOURCE.replace(needle, wrong, 1), negative=True,
+                         assertion='successful COMPLETE must leave a registered copy waiter pending')
 
     def test_broadcast_regression_is_detected(self):
         needle = '                pending->second.changed.notify_one();'
