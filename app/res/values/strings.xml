@@ -209,6 +209,8 @@
     <string name="location_access">Android location permission</string>
     <string name="location_allowed">Allowed. Each app also needs permission in the guest.</string>
     <string name="location_denied">Off. To use your location in Maps, open Permissions → Location and allow access while using iDroid.</string>
+    <string name="settings_audio_effects">System audio effects</string>
+    <string name="settings_audio_effects_detail">Allow supported devices to apply effects to new audio tracks. Leave off for low latency if sound and vibration are out of sync.</string>
     <string name="settings_camera">iPhone camera</string>
     <string name="settings_camera_detail">Turn off to reduce memory and GPU use when you don’t need the camera. Takes effect the next time iOS starts.</string>
     <string name="camera_permission_off">Allow camera access in iDroid’s Android app settings.</string>
