@@ -224,11 +224,12 @@ int main(int argc, char** argv) {
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
     // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
-    // dropped when the display differs from the last boot's, recorded beside the root.
+    // dropped when the display or its refresh capability differs from the last boot's,
+    // recorded beside the root. A rate-only change must not retain old display answers.
     const auto& phone = identity::get();
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
-             identity::display_scale());
+    snprintf(mode, sizeof mode, "%ux%u@%u/%d\n", phone.panel_width, phone.panel_height,
+             identity::display_scale(), hostlink::g_refresh_hz);
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');
