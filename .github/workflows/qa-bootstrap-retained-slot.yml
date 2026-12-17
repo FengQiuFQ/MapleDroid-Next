@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Bootstrap retained slot review
+on:
+  push:
+    branches: [qa/bootstrap-retained-slot-review-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact retained-collision and independent lifecycle controls
+        env:
+          FIX: 423c69c0b0d2413fd572995627868defb92adf70
+          PARENT: 93495a17bc4c913fc3324e55b802aba933492cd6
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-bootstrap-retained-slot.yml
+          test "$(git diff --name-only "$PARENT" "$FIX")" = tests/host/msgtest.cpp
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/fixed"
+          TMPDIR=/dev/shm timeout 120 "$RUNNER_TEMP/fixed" > "$RUNNER_TEMP/fixed.log" 2>&1
+          tail -15 "$RUNNER_TEMP/fixed.log"
+          echo "full message checks: $(grep -c '^ok ' "$RUNNER_TEMP/fixed.log")"
+          for mode in spawn replacement teardown; do
+            export MODE="$mode"
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          s = subprocess.check_output(['git', 'show', os.environ['FIX'] + ':kernel/ipc.cpp'], text=True)
+          mode = os.environ['MODE']
+          replacements = {
+            'spawn': ('    if (uint32_t id = port_for_key(key)) {', '    if (uint32_t id = static_cast<uint32_t>(key)) {'),
+            'replacement': ('drop_send(port_for_key(g->tasks[t].special[which]));', 'drop_send(static_cast<uint32_t>(g->tasks[t].special[which]));'),
+            'teardown': ('drop_send(port_for_key(tk.special[i]));', 'drop_send(static_cast<uint32_t>(tk.special[i]));'),
+          }
+          before, after = replacements[mode]
+          assert s.count(before) == 1
+          pathlib.Path('kernel/ipc.cpp').write_text(s.replace(before, after, 1))
+          PY
+            c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/$mode"
+            set +e
+            TMPDIR=/dev/shm timeout 30 "$RUNNER_TEMP/$mode" --bootstrap-lifecycle-only > "$RUNNER_TEMP/$mode.log" 2>&1
+            status=$?
+            set -e
+            cat "$RUNNER_TEMP/$mode.log"
+            test "$status" = 1
+            case "$mode" in
+              spawn) grep -F 'FAIL spawn skips an expired bootstrap' "$RUNNER_TEMP/$mode.log" ;;
+              replacement) grep -F 'FAIL explicit bootstrap replacement holds a send right' "$RUNNER_TEMP/$mode.log" ;;
+              teardown) grep -F 'FAIL old client exit leaves the replacement intact' "$RUNNER_TEMP/$mode.log" ;;
+            esac
+          done
+          echo 'All three isolated lifecycle generation-check removals are rejected while lookup remains fixed.'
