@@ -63,6 +63,8 @@ jobs:
           persist-credentials: false
       - name: Reproduce truncated requests and verify the actual patched HTTP handler
         run: |
+          patch --batch --fuzz=0 --dry-run -d build/store-http-source -p1 \
+            -i "$GITHUB_WORKSPACE/scripts/store-components/sapd-next-native-dns.patch"
           python3 scripts/test-sapd-http.py --oneios build/store-http-source --work "$RUNNER_TEMP/sapd-http"
       - uses: actions/upload-artifact@v7
         if: always()
