@@ -21,7 +21,11 @@ jobs:
           scripts/gpu-sources.sh reims-vgpu
           mkdir -p build/turn-library-qa
           cp work/src/reims-vgpu/guest/bundle/src/RgfxRotatedSurface.mm build/turn-library-qa/
-          git -C work/src/reims-vgpu show HEAD^:guest/bundle/src/RgfxRotatedSurface.mm > build/turn-library-qa/before.mm
+          TURN=$(git -C work/src/reims-vgpu log refs/idroid/base..HEAD --format=%H --fixed-strings \
+            --grep='bundle: use a built-in surface turn library when available')
+          test "$(printf '%s\n' "$TURN" | wc -l | tr -d ' ')" = 1
+          test -n "$TURN"
+          git -C work/src/reims-vgpu show "$TURN^:guest/bundle/src/RgfxRotatedSurface.mm" > build/turn-library-qa/before.mm
           git rev-parse HEAD > build/turn-library-qa/head.txt
           git hash-object gpu/patches/reims-vgpu/bundle-a-texture-over-a-surface-turned-for-a-landsca.patch > build/turn-library-qa/rotation-patch.txt
       - name: Real build block with optional compiler, exact source and failures
