@@ -51,6 +51,7 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
 @property(strong) Protocol *serviceProtocol;
 @property(strong) NSMutableArray *peers;
 @property unsigned reads;
+@property unsigned descriptorRequests;
 @property unsigned notificationRequests;
 @property unsigned unsupported;
 @end
@@ -66,6 +67,13 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
 }
 - (void)contextUnavailable:(void (^)(id, NSError *))reply {
   @synchronized(self) { ++self.reads; }
+  reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
+}
+- (void)getDescriptorsForDomain:(id)domain completion:(void (^)(id, NSError *))reply {
+  (void)domain;
+  // The installed firmware asks this before requesting a data context. Keep
+  // the missing mapping explicit instead of manufacturing a descriptor.
+  @synchronized(self) { ++self.descriptorRequests; }
   reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
 }
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
@@ -129,9 +137,10 @@ static BOOL native_context_boundary(Protocol *protocol) {
   }
   BOOL reached = NO;
   @synchronized(owner) {
-    printf("ctnative actual_consumer_redirects=%u context_requests=%u notification_requests=%u empty=%d unsupported=%u\n",
-           redirects, owner.reads, owner.notificationRequests, empty, owner.unsupported);
-    reached = redirects && owner.reads && empty && !owner.unsupported;
+    printf("ctnative actual_consumer_redirects=%u descriptor_requests=%u context_requests=%u notification_requests=%u empty=%d unsupported=%u\n",
+           redirects, owner.descriptorRequests, owner.reads, owner.notificationRequests, empty,
+           owner.unsupported);
+    reached = redirects && owner.descriptorRequests && empty && !owner.unsupported;
   }
   local_endpoint = nil;
   return reached;
@@ -153,6 +162,7 @@ static BOOL reply_method(Protocol *protocol, const char *name, NSUInteger count)
   NSMethodSignature *sig = d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : nil;
   BOOL valid = sig && sig.numberOfArguments == count && !strcmp(sig.methodReturnType, "v") &&
                !strcmp([sig getArgumentTypeAtIndex:count - 1], "@?");
+  printf("ctnative selector=%s encoding=%s\n", name, d.types ? d.types : "absent");
   printf("ctnative selector=%s block_reply=%d\n", name, valid);
   return valid;
 }
@@ -172,7 +182,8 @@ int main(void) {
       return 0;
 #endif
     }
-    BOOL valid = reply_method(protocol, "getCurrentDataSubscriptionContext:", 3);
+    BOOL valid = reply_method(protocol, "getDescriptorsForDomain:completion:", 4);
+    valid &= reply_method(protocol, "getCurrentDataSubscriptionContext:", 3);
     valid &= reply_method(protocol, "getActiveContexts:", 3);
     valid &= reply_method(protocol, "registerForNotifications:completion:", 4);
     Class client = NSClassFromString(@"CoreTelephonyClient");
