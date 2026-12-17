@@ -367,7 +367,8 @@ final class Gpu {
         if (order.isEmpty() || currentStamp.isEmpty() || record.size() != 3
                 || !currentStamp.equals(record.get(1))) return;
         String savedDriver = record.get(0), savedMode = record.get(2);
-        if (savedMode.isEmpty() || !order.get(0).driver.id.equals(savedDriver)) return;
+        if (savedMode.isEmpty() || "system".equals(savedDriver)
+                || !order.get(0).driver.id.equals(savedDriver)) return;
         for (int i = 1; i < order.size(); i++) {
             Attempt a = order.get(i);
             if (a.driver.id.equals(savedDriver) && a.mode().equals(savedMode) && !a.probe.cpuRendering()) {
@@ -490,7 +491,7 @@ final class Gpu {
     }
 
     static String formatRecord(Attempt a, String stamp, boolean persistMode) {
-        String mode = persistMode && !a.probe.cpuRendering() ? a.mode() : "";
+        String mode = persistMode && a.driver != Driver.SYSTEM && !a.probe.cpuRendering() ? a.mode() : "";
         return a.driver.id + "\n" + stamp + "\n" + (mode.isEmpty() ? "" : mode + "\n");
     }
 

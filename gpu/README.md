@@ -110,10 +110,12 @@ the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-tu
 `files/gpu-driver` keeps which driver the last host took a device with. An optional
 third line records `adapt` or `small` only after preceding attempts reported that their
 devices were below the runtime's capability floor. On the same APK installation,
-system build, guest and driver policy, that successful attempt goes first on the next
+system build and hardware, guest and driver policy, that successful attempt goes first on the next
 boot. A timeout, crash, loader error or allocation failure does not justify saving a
-reduced mode; the next boot retries the normal floor. A failed remembered attempt
-drops the record and falls through to the original attempts.
+reduced mode; the next boot retries the normal floor. Only bundled Mesa modes are saved:
+their implementation belongs to the APK installation. This key does not identify the
+platform driver's version, so its adapter mode always retries the normal floor. A failed
+remembered attempt drops the record and falls through to the original attempts.
 
 Changing the installation, system, guest, driver preference, Turnip mode or
 `gpu-apps-only` invalidates the record. Unknown identity, explicit driver selection,
