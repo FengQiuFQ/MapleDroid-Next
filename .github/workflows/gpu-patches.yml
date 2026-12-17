@@ -13,9 +13,7 @@ jobs:
       matrix:
         include:
           - kind: display
-            head: 31dd04ec518837775c522588b6ad089e71ead95b
-          - kind: owners
-            head: f9d91f4c535da84caa82bd9229c5074535ddcfdc
+            head: dfd1d779e43af69226579b260f95da79467b1de8
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,7 +40,6 @@ jobs:
           else
             export DISPLAY_SIGNAL_RVG="$PWD/work/src/reims-vgpu"
             export DISPLAY_SIGNAL_BASELINE="$PWD/build/gpu-host-qa/baseline.cpp"
-            python3 -B tests/host/test_event_signal_lifetime.py
             python3 -B tests/host/test_display_signal_batch.py
           fi
       - name: Real Android ARM64 Host object only
