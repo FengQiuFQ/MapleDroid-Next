@@ -14,17 +14,20 @@ jobs:
           fetch-depth: 2
       - name: Build production GPU object and run actual IOKit dispatcher regression
         run: |
+          set -euo pipefail
           mkdir -p build/jason-c016
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -c kernel/gpu.cpp -o build/jason-c016/gpu.o
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/jason-c016/iokittest
           timeout 60s build/jason-c016/iokittest | tee build/jason-c016/iokittest.log
       - name: Exercise unchanged actual liveness function and pidfd-placement code with real processes
         run: |
+          set -euo pipefail
           python3 qa-jason-peer-fixture.py
-          c++ -std=gnu++20 -O2 -pthread -Wall -Wextra -Werror -Ikernel build/jason-c016/peer-life.cpp -o build/jason-c016/peer-life
+          c++ -std=gnu++20 -O2 -pthread -Wall -Wextra -Werror -Wno-unused-parameter -Ikernel build/jason-c016/peer-life.cpp -o build/jason-c016/peer-life
           timeout 20s build/jason-c016/peer-life
       - name: Negative control keeps new assertions but restores original scaler behavior
         run: |
+          set -euo pipefail
           git show 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2:kernel/iokit.cpp > build/jason-c016/base-iokit.cpp
           c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel tests/host/iokittest.cpp build/jason-c016/base-iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/jason-c016/base-iokittest
           set +e
