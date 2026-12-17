@@ -240,7 +240,7 @@ gpulink::SwapResult swap(Host& h, PeerWatcher::Watch& peer, uint64_t name,
                         uint64_t target, std::string& calls) {
   return gpulink::run_swap(
       [&] { uint64_t now = 0;
-        return h.display_wait(-1, &peer, name, target, 1500, &now, true) == kIOReturnSuccess; },
+        return h.display_wait(-1, &peer, name, target, 1500, &now) == kIOReturnSuccess; },
       [&](uint64_t* copied) { calls += 'p'; *copied = 1; return true; },
       [&] { calls += 'r'; return true; });
 }
