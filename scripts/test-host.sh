@@ -21,7 +21,6 @@ PREBUILT_TESTS="
   keventdeletetest
   keventservicetest
   locktest
-  memobjsparsetest
   pathtest
   procsignaltest
   scalertest

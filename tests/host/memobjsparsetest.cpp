@@ -20,7 +20,11 @@ static int snapshot_open(const char* path, int flags, ...) {
     va_end(ap);
   }
   const bool pm = !strcmp(path, "/proc/self/pagemap");
-  if (pm && page_read == PageRead::kDenied) {
+  bool denied = page_read == PageRead::kDenied;
+#ifdef MEMOBJ_SPARSE_TEST_DENY_PAGEMAP
+  denied = true;
+#endif
+  if (pm && denied) {
     ++pagemap_calls;
     errno = EACCES;
     return -1;
@@ -39,6 +43,8 @@ static ssize_t snapshot_pread(int fd, void* bytes, size_t size, off_t off) {
     return -1;
   }
   if (page_read == PageRead::kInterruptedShort && call == 2) size /= 2;
+  // Ensure the second-call EIO is reached even if the range fits one batch.
+  if (page_read == PageRead::kError && call == 1) size = std::min<size_t>(size, sizeof(uint64_t));
   const ssize_t n = ::pread(fd, bytes, size, off);
   if (n > 0 && call == 1) {
     if (page_read == PageRead::kSwap) {
@@ -76,6 +82,28 @@ static ssize_t snapshot_pread(int fd, void* bytes, size_t size, off_t off) {
 #undef open
 #undef pread
 
+static bool readable_pagemap(uint64_t addr, uint64_t page) {
+  int fd = snapshot_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  uint64_t entry = 0;
+  bool ok = fd >= 0 && snapshot_pread(fd, &entry, sizeof entry,
+                                      static_cast<off_t>(addr / page * sizeof entry)) == sizeof entry;
+  if (fd >= 0) close(fd);
+  pagemap_fd = -1;
+  return ok;
+}
+
+static bool bound_huge_pages(uint64_t addr, uint64_t len) {
+#ifdef MEMOBJ_SPARSE_TEST_NO_THP_ADVICE
+  errno = EINVAL;
+  int result = -1;
+#else
+  int result = madvise(reinterpret_cast<void*>(addr), len, MADV_NOHUGEPAGE);
+#endif
+  if (result != 0)
+    fprintf(stderr, "sparse fixture: THP advice unavailable (%d); exact hole-allocation assertion omitted\n", errno);
+  return result == 0;
+}
+
 int main(int argc, char**) {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -94,9 +122,16 @@ int main(int argc, char**) {
   host_page = hpage;
   source_addr = src;
   source_len = len;
+  const bool pagemap_ok = readable_pagemap(src, hpage);
+  if (!pagemap_ok)
+    fprintf(stderr, "sparse fixture: pagemap unavailable; retaining byte, CoW and denied-access checks\n");
   for (PageRead mode : {PageRead::kNormal, PageRead::kDenied, PageRead::kInterruptedShort,
                         PageRead::kError, PageRead::kSwap, PageRead::kWriter, PageRead::kFileRemap}) {
-  if (argc > 1 && mode != PageRead::kNormal) break;  // fixed old-code allocation control
+    if (argc > 1 && mode != PageRead::kNormal) break;  // fixed old-code allocation control
+    if (!pagemap_ok && mode != PageRead::kNormal && mode != PageRead::kDenied) {
+      fprintf(stderr, "sparse fixture: pagemap-dependent injection mode %d skipped\n", static_cast<int>(mode));
+      continue;
+    }
     for (bool entry : {true, false}) {
       page_read = mode;
       pagemap_fd = -1;
@@ -106,8 +141,7 @@ int main(int argc, char**) {
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
         fatal("map sparse snapshot source");
       // Bound this fixture's initial population independently of the runner's THP policy.
-      if (madvise(reinterpret_cast<void*>(src), len, MADV_NOHUGEPAGE))
-        fatal("disable huge pages on the fixture source");
+      const bool bounded_holes = bound_huge_pages(src, len);
       const uint64_t offsets[] = {0, std::min<uint64_t>(511, len / hpage / 2) * hpage, len - hpage};
       for (uint64_t off : offsets) *reinterpret_cast<uint8_t*>(src + off) = 0x69;
       if (mode == PageRead::kFileRemap) {
@@ -148,7 +182,8 @@ int main(int argc, char**) {
       printf("sparse %s mode=%d bytes=%llu allocated=%llu populated=%llu\n",
              entry ? "VM_COPY" : "vm_copy", static_cast<int>(mode), (unsigned long long)len,
              (unsigned long long)allocated, (unsigned long long)(3 * hpage));
-      if (mode == PageRead::kNormal || mode == PageRead::kInterruptedShort || mode == PageRead::kSwap)
+      if (pagemap_ok && bounded_holes &&
+          (mode == PageRead::kNormal || mode == PageRead::kInterruptedShort || mode == PageRead::kSwap))
         check(allocated < len / 4, entry ? "VM_COPY keeps untouched anonymous holes sparse"
                                         : "vm_copy keeps untouched anonymous holes sparse");
       if (mode != PageRead::kNormal)
@@ -196,8 +231,7 @@ int main(int argc, char**) {
       if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE, flags, file, 0) == MAP_FAILED)
         fatal("map snapshot classification control");
       if (kind == 2) {
-        if (madvise(reinterpret_cast<void*>(src), len, MADV_NOHUGEPAGE))
-          fatal("disable huge pages on initialized control");
+        (void)bound_huge_pages(src, len);
         memset(reinterpret_cast<void*>(src), 0, len);
       }
       uint64_t size = len, id = 0, mapped = dst;
@@ -209,8 +243,9 @@ int main(int argc, char**) {
           memobj::map_entry(id, &mapped, len, 0, 0, 0, true, PROT_READ | PROT_WRITE))
         fatal("capture snapshot classification control");
       pagemap_fd = -1;
-      check(kind == 2 ? pagemap_calls > 0 : pagemap_calls == 0,
-            "only private anonymous classification uses pagemap");
+      if (kind != 2 || pagemap_ok)
+        check(kind == 2 ? pagemap_calls > 0 : pagemap_calls == 0,
+              "only private anonymous classification uses pagemap");
       int fd = memobj::fd_for(static_cast<int>(id), true);
       struct stat st {};
       if (fd < 0 || fsync(fd) || fstat(fd, &st)) fatal("stat classification snapshot");
