@@ -39,7 +39,13 @@ class ActivityManager {
     }
     final java.util.List<AppTask> list=new java.util.ArrayList<>();
     boolean fail;
-    java.util.List<AppTask> getAppTasks(){if(fail)throw new SecurityException();return list;}
+    Runnable afterSnapshot;
+    java.util.List<AppTask> getAppTasks(){
+        if(fail)throw new SecurityException();
+        java.util.List<AppTask> snapshot=new java.util.ArrayList<>(list);
+        if(afterSnapshot!=null)afterSnapshot.run();
+        return snapshot;
+    }
 }
 enum Device {
     PHONE, OTHER;
@@ -295,6 +301,10 @@ class Test {
         s.tasks.fail=true;s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.fail=false;
         s.tasks.list.add(new ActivityManager.AppTask(main));
         s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.list.clear();
+        // Reopen after the task snapshot, before the new boot can take Kernel.class.
+        s.tasks.afterSnapshot=()->{check(Thread.holdsLock(Kernel.class));a.enter();};
+        s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.afterSnapshot=null;
+        check(a.sound!=null && Kernel.stops==0);a.hide();
         File home=Device.PHONE.home(s);
         InstallJobs jobs=new InstallJobs(home);
         File source=new File(jobs.inbox,InstallJobs.newId());

@@ -43,6 +43,7 @@ public final class BackgroundService extends Service {
     private Playback playback;
     private AudioLink.Interruption interrupted;
     private volatile boolean stopping;
+    private volatile int panelStarts;  // written only by MainActivity.onStart
 
     static void start(Context c) {
         try {
@@ -81,6 +82,8 @@ public final class BackgroundService extends Service {
 
     static AudioLink takeSpeaker(Context c) {
         BackgroundService s = running;
+        // Invalidate a deferred swipe even if the boot thread is waiting for Kernel.class.
+        if (s != null) ++s.panelStarts;
         Playback p = s != null ? s.playback : null;
         if (p != null) {
             if (p.audio.getMode() != AudioManager.MODE_NORMAL) {
@@ -256,27 +259,33 @@ public final class BackgroundService extends Service {
         if (playback != null) playback.stop();
         if (!stopOnRemoval()) return;
         int removed = Kernel.generation();
+        int starts = panelStarts;
         Context app = getApplicationContext();
         Installer.afterPending(() -> {
             synchronized (Kernel.class) {
                 if (Kernel.generation() != removed || !stopOnRemoval()) return;
                 // A reattached guest has no BootStats. Verify its live panel under the boot lock.
                 if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
-                // The callback can arrive after the user already reopened the panel.
-                try {
-                    ActivityManager am = app.getSystemService(ActivityManager.class);
-                    for (ActivityManager.AppTask task : am.getAppTasks()) {
-                        Intent base = task.getTaskInfo().baseIntent;
-                        if (base == null || base.getComponent() == null || panel.equals(base.getComponent())) return;
-                    }
-                } catch (RuntimeException e) {
-                    return;  // Cannot verify that the panel is gone.
-                }
                 new InstallJobs(Device.PHONE.home(app)).whileGuestIdle(() -> {
-                    if (stopOnRemoval()) Kernel.restart(app);  // the next launch boots
+                    // Check tasks after the inbox and transaction scans. A new task may
+                    // exist before onStart, or start while the task snapshot is in flight.
+                    if (stopOnRemoval() && panelGone(app, panel) && starts == panelStarts) Kernel.restart(app);
                 });
             }
         });
+    }
+
+    private static boolean panelGone(Context app, ComponentName panel) {
+        try {
+            ActivityManager am = app.getSystemService(ActivityManager.class);
+            for (ActivityManager.AppTask task : am.getAppTasks()) {
+                Intent base = task.getTaskInfo().baseIntent;
+                if (base == null || base.getComponent() == null || panel.equals(base.getComponent())) return false;
+            }
+            return true;
+        } catch (RuntimeException e) {
+            return false;  // Cannot verify that the panel is gone.
+        }
     }
 
     private boolean stopOnRemoval() {
