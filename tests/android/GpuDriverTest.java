@@ -239,7 +239,7 @@ public class GpuDriverTest {
         if (!file.exists()) throw new AssertionError("failed preflight erased another identity");
         Gpu.forgetFailed(home, small, "current");
         if (file.exists()) throw new AssertionError("failed remembered mode still reused");
-        if (!Gpu.formatRecord(small, "", true).equals("panvk\\n"))
+        if (!Gpu.formatRecord(small, "", true).equals("panvk\n"))
             throw new AssertionError("driver-only identity missing or reusable mode persisted");
         java.lang.reflect.Method remember = Gpu.class.getDeclaredMethod("remember",
                 File.class, Gpu.Attempt.class, String.class, boolean.class);
