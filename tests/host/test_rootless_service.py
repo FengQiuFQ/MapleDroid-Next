@@ -174,7 +174,7 @@ static void kill_userspace_as_root(void) { ++resprings; }
                  '-Wno-unused-variable', '-I', str(repo), str(path), '-framework', 'Foundation',
                  '-o', str(executable)], output / (control + '-compile.log'))
             run([str(executable)], output / (control + '.log'), failures.get(control))
-    print('real package service and six precise compiling behavior controls passed')
+    print(f'real package service and {len(failures)} precise compiling behavior controls passed')
 
 
 if __name__ == '__main__':

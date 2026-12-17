@@ -13,9 +13,11 @@ is bundled in the APK; the user explicitly downloads SHA-256/size-pinned inputs.
 - `GuestFiles` installs `idroid-pkgclient` from APK assets; `SileoBootstrap`
   extracts under guest `private/var/jb`, retains an interrupted-install marker,
   refreshes managed helpers, and preserves repositories/unmanaged applications.
-- `fwprep job -packages` updates the actual launchd binary cache. Turning the
-  feature off or using safe boot removes package jobs and daemon filters first.
-  If strict disabled cleanup fails, Kernel stops before starting the guest.
+- `fwprep job -packages` updates the actual launchd binary cache. The strict
+  post-install `sileo enable` step rejects cache/inventory failures before boot.
+  Turning the feature off or using safe boot revokes package jobs first;
+  revocation failure stops boot. Dormant filter cleanup errors are reported.
+  `sileo tweaks` is an independent strict step only for the plugin opt-in.
 - `Kernel` supplies `--sileo` only for the installed opt-in phone runtime, and
   `--tweaks` only for the additional opt-in. `proc::exec_image` expands scripts,
   chooses the injector once, and publishes the mapped image and injection state.
@@ -50,8 +52,9 @@ behalf. With a consenting test root and no personal repositories or plugins:
    actual dyld-loaded image plus its observable test effect in SpringBoard and a
    test app. Exercise a daemon filter separately. Do not infer loading from envp.
 5. Disable plugins and restart, then disable Sileo and restart. Check cached
-   package jobs/filter removal and absence of managed loaded libraries. Package
-   files remain. A failed preflight must show a retryable boot failure.
+   package-job removal, no `--tweaks` and no managed loaded libraries. Report a
+   dormant-filter cleanup error separately; it cannot enable injection. Package
+   files remain. Failed required activation/revocation is a retryable boot error.
 6. On the test root, exercise safe mode and the crash recovery notice. Restore
    both choices to off, remove only this test's profile/package as requested,
    then repeat the ordinary boot checks. Record observed vs unknown separately.
@@ -62,10 +65,19 @@ manual APK dispatch was performed while developing this integration.
 ## Review boundary follow-ups
 
 Package activation has a distinct `fwprep sileo enable ROOT` preflight after
-system/Apple-services migration and extraction. It requires both the real
-package cache and current daemon filters; failure keeps this opt-in boot
-retryable before ikernel starts. Ordinary disabled roots keep their existing
+system/Apple-services migration and extraction. It requires the real package
+cache and a successfully read package-job inventory; it preserves the previous
+cache on discovery I/O failure. Plugin filters are required only when the
+separate tweak preference is on. Ordinary disabled roots retain their existing
 independent migration behavior.
+
+Guest reboot requests carry the current boot's UUID. Android retains a claimed
+request across observer replacement and checks the same UUID immediately before
+shutdown. Queued imports and the guest installer's real activity lease delay the
+restart; a request accepted during activity remains pending. An acceptance reply
+acknowledges publication, not completion of a replacement boot. The Actions
+matrix uses actual disk files, a second JVM's byte-range lease, a delayed stale
+worker, and exact session/claim/lease negative controls.
 
 The container-app spawn exception authorizes an executable rootless script
 and its declared executable interpreter, preserving the caller credentials.

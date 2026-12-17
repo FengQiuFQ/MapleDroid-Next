@@ -1309,6 +1309,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (count < 0 || count > 256) return trap::Sys::fail(d::EINVAL_);
       owned_actions.resize(8 + static_cast<size_t>(count) * 1040);
       memcpy(owned_actions.data(), reinterpret_cast<const void*>(file_actions), owned_actions.size());
+      // The copied header cannot enlarge the extent we validated above.
+      memcpy(owned_actions.data() + 4, &count, sizeof count);
       file_actions = reinterpret_cast<uint64_t>(owned_actions.data());
     }
   }
