@@ -18,7 +18,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v24\n"
+const launchdPruneVersion = "p1-2-v25\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -31,18 +31,9 @@ const launchdPruneVersion = "p1-2-v24\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
-	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
-	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
-	// answer that never comes; locationd makes one on a queue its listener waits on, and
-	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
-	// lskdd (FairPlay Live Streaming Key Delivery Daemon, gated on device-supports-gf2) hits
-	// the same lack of SEP/FairPlay: it exits 92 in a 1s crash loop while launchd keeps
-	// com.apple.lskdd.xpc registered, stalling mediaplaybackd on HLS setup until CoreMedia's
-	// 100s XPC watchdog kills it.
-	"com.apple.fairplayd.H2",
-	"com.apple.fairplayd.A2",
+	// lskdd exits without its hardware support and blocks ordinary HLS clients.
 	"com.apple.lskdd",
+	// IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -165,10 +156,7 @@ var launchdDisabledLabels = []string{
 
 	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
 	"com.apple.backupd",
-	"com.apple.ind",
 	"com.apple.ndoagent",
-	"com.apple.devicecheckd",
-	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -325,6 +313,32 @@ var phoneDemandLabels = []string{
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.rapportd",
+	"com.apple.amsengagementd",
+	"com.apple.devicecheckd",
+	"com.apple.ind",
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
+}
+
+// The app's AppleServicesEnabler restores these same native definitions, but
+// fwprep alone owns override migration. Only a missing live job backed by the
+// original is evidence of a previous prune; an existing job keeps its user deny.
+// Keep this list in sync with AppleServicesEnabler.ENABLE_LABELS (Java QA checks it).
+var appleServiceLabels = []string{
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
+	"com.apple.adid",
+	"com.apple.akd",
+	"com.apple.appleaccountd",
+	"com.apple.appleidsetupd",
+	"com.apple.cdpd",
+	"com.apple.apsd",
+	"com.apple.cloudd",
+	"com.apple.amsengagementd",
+	"com.apple.devicecheckd",
+	"com.apple.ind",
+	"com.apple.syncdefaultsd",
+	"com.apple.followupd",
 }
 
 var launchdReenabledLabels = slices.Concat(phoneDemandLabels, []string{
