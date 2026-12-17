@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Thu, 17 Dec 2026 03:53:45 +0000
+Subject: [PATCH] Runtime: stop a missed take before reserving a fresh
+ allocation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Recheck the stop flag under the lock reacquired after the first fit misses. A concurrent quiesce or block-maker exit otherwise bypasses the initial stop check and can issue another foreground make. Preserve live first-fit, returned-block, spill and retirement behavior. Add deterministic cross-thread coverage for empty and newly returned 16 MiB and 24,248,320-byte blocks in both classes. Verification follows on GitHub Actions; no device timing claim.
+
+Refs #5, #4
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 54 ++++++++++++++++++++---
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c2a9abd08da3aa3ccd3f278e7dfe30e7583b98f7..bd81c43d9fe4510fcae4c668386af743c0ec5ffe 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1052,6 +1052,51 @@ fn texture_take_rechecks_stock_and_rejects_unavailable_blocks() {
+     assert_eq!(pool.counters.metrics().private_long_reuses, previous);
+ }
+ 
++/// A stop in the unlocked miss window must not reserve a new allocation or reuse
++/// a block returned after the stop.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn a_pool_stop_in_the_miss_window_prevents_a_foreground_make() {
++    for class in MemoryClass::ALL {
++        for len in [ALLOCATION_LEN, 24_248_320] {
++            let sites: &[Site] = match class {
++                MemoryClass::Shared => &[Site::SharedTake],
++                MemoryClass::Private => &[Site::PrivateTake, Site::TextureBlock],
++            };
++            for &site in sites {
++                for returned in [false, true] {
++                    let pool = Pool::new(None, Counters::new(), 1, 16);
++                    let held = returned.then(|| {
++                        pool.stock_sized_for_test(class, 1, len);
++                        pool.land_for_test(class, len).unwrap()
++                    });
++                    let next = pool.lock().next_allocation;
++                    let (_, align) = pool.shape(len, u64::MAX).unwrap();
++                    let result = pool.land(class, len, align, site, crate::host_time(), || {
++                        std::thread::scope(|scope| {
++                            scope.spawn(|| {
++                                pool.stop();
++                                if let Some(memory) = held {
++                                    pool.give_back(memory);
++                                }
++                            });
++                        });
++                    });
++                    assert!(matches!(result, Err(Error::Quiesced)));
++                    let state = pool.lock();
++                    assert_eq!(state.next_allocation, next);
++                    assert_eq!(
++                        state.shares[class.index()].idle,
++                        if returned { len } else { 0 }
++                    );
++                    assert_eq!(state.shares[class.index()].in_use, 0);
++                    assert_eq!(pool.counters.metrics().take_makes.count, 0);
++                }
++            }
++        }
++    }
++}
++
+ /// What one allocation adds to its class's gauges ([`Pool::settle`]): its bytes where it is idle;
+ /// one where it holds a block; its bytes where it is a long allocation a later take reused; where
+ /// it holds a block and no texture block, its bytes, its blocks' bytes, and its bytes and one
+@@ -2537,11 +2582,10 @@ impl Pool {
+             // that emptied an allocation advanced wakes. The maker can also have stocked a
+             // unit without a wake. Reuse only what the ordinary first fit accepts now.
+             state = self.lock();
+-            if texture
+-                && !state.stop
+-                && !state.unmapped
+-                && (len == ALLOCATION_LEN || state.wakes != wakes)
+-            {
++            if state.stop {
++                return Err(Error::Quiesced);
++            }
++            if texture && !state.unmapped && (len == ALLOCATION_LEN || state.wakes != wakes) {
+                 fit = state.fit(class, len, align, texture);
+             }
+         }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The retiring speaker listener can still own the port when audiomxd opens
 // its replacement. Use real record and loopback sockets, no guest or audio device.
-// Build with kernel/hostlink.cpp and -ffunction-sections -fdata-sections -Wl,--gc-sections.
+// Build with kernel/hostlink.cpp and -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=setpriority.
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -16,6 +17,16 @@
 #include <string>
 
 #include "../../kernel/hostlink.h"
+
+// Read only after joining the speaker worker. Denial must not interrupt PCM.
+static int priority_count;
+
+extern "C" int __wrap_setpriority(int which, id_t who, int priority) {
+  if (which != PRIO_PROCESS || who != 0 || priority != -8) std::abort();
+  ++priority_count;
+  errno = EACCES;
+  return -1;
+}
 
 namespace idroid {
 void logf(const char*, ...) {}
@@ -104,6 +115,18 @@ int main() {
   check_record(speaker, local, 2);
   close(local);
   close_speaker(speaker);
+  check(priority_count == 0, "mixed listener keeps inherited priority even during TCP retries");
+
+  g_port = 0;
+  speaker = open_speaker();
+  local = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(local >= 0 && connect(local, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0, "private-only connect");
+  check_format(local);
+  check_record(speaker, local, 5);
+  close(local);
+  close_speaker(speaker);
+  check(priority_count == 1, "private-only relay requests priority once");
+  g_port = ntohs(sa.sin_port) - 1;
   g_audio_socket = nullptr;
   check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
 
@@ -127,5 +150,6 @@ int main() {
     close(client);
   }
   close_speaker(speaker);
+  check(priority_count == 1, "TCP reconnect never raises relay priority");
   puts("speaker handoff and reconnect: ok");
 }
