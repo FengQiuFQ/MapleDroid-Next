@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Hooke upstream resolver port
+on:
+  push:
+    branches: [qa/hooke-resolver-stream-1217]
+permissions:
+  contents: read
+jobs:
+  resolver:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact source, DCO and real stream regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_head=64826805a63ddd06284ff999fca3f5a6a8b3fceb
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          test "$(git rev-parse "$source_head^")" = "$base"
+          test "$(git diff --name-only "$source_head" HEAD)" = .github/workflows/hooke-resolver-port.yml
+          git diff --check "$base" "$source_head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$source_head"
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+              -DIDROID_RESOLVER_TIMEOUT_MS="$2" \
+              -Wl,--wrap=unlink,--wrap=connect,--wrap=send,--wrap=recv,--wrap=__recv_chk \
+              tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp \
+              kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/$1"
+          }
+          git show "$base:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build socktest-base 20
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-base" > "$RUNNER_TEMP/base.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          for check in \
+            'dnsproxyd retries an interrupted request' \
+            'dnsproxyd completes a short request' \
+            'dnsproxyd yields an interrupted status to a guest signal' \
+            'dnsproxyd yields an interrupted answer to a guest signal' \
+            'dnsproxyd yields a short answer to a guest signal' \
+            'dnsproxyd keeps one deadline across a short answer' \
+            'dnsproxyd keeps one deadline across answer fields' \
+            'dnsproxyd keeps one deadline across a short status'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/base.log"
+          done
+          git show "$source_head:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          for budget in 5000 20; do
+            build "socktest-$budget" "$budget"
+            timeout 90 "$RUNNER_TEMP/socktest-$budget" > "$RUNNER_TEMP/head-$budget.log" 2>&1
+            grep -E '^dnsproxyd |^socktest: all ok$' "$RUNNER_TEMP/head-$budget.log"
+            grep -Fx 'socktest: all ok' "$RUNNER_TEMP/head-$budget.log"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hooke-resolver-verdicts
+          path: |
+            ${{ runner.temp }}/base.log
+            ${{ runner.temp }}/head-*.log
+          if-no-files-found: ignore
