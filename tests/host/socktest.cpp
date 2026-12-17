@@ -542,6 +542,24 @@ static void necp_monitor() {
         publish_route(true, ip, registered, 0, false) && !readable(first) &&
         consume(second, true, &after) && details(first, 5, 0x1401, after));
   check("NECP live source restores PS across descriptors after fork", change(registered, true));
+  check("NECP withdraw before child recovery", publish_route(false) &&
+        consume(first, true) && consume(first, true) && consume(second, true));
+  trap::necp_before_fork();
+  pid_t recovering = fork();
+  trap::necp_after_fork();
+  if (recovering == 0) {
+    trap::necp_reset(trap::NecpReset::Fork);
+    _exit(publish_route(true, ip, registered) && consume(alias, true) && consume(alias, true) &&
+          !readable(alias) ? 0 : 1);
+  }
+  check("NECP child drains live PS recovery", recovering > 0 &&
+        waitpid(recovering, &switched, 0) == recovering && WIFEXITED(switched) && WEXITSTATUS(switched) == 0);
+  trap::necp_route_event();
+  check("NECP stale parent preserves child recovery during grace",
+        !readable(first) && consume(second, true, &after) && details(first, 5, 0x1401, after));
+  route_addr = htonl(ip);
+  trap::necp_route_tick();
+  check("NECP parent live probe agrees with child recovery", !readable(first) && !readable(second));
   // A stale panel source must not lend the live route its transport or gateway.
   route_addr = htonl(ip + 1);
   trap::necp_route_tick();
