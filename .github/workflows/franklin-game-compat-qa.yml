@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Franklin game compatibility boundary
+on:
+  push:
+    branches: ['qa/franklin-game-compat-91bbdf2f']
+permissions:
+  contents: read
+jobs:
+  replies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reconstruct the fixed daily candidate's production source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de
+          IDROID_GPU_PATCH_REPOS=reims-vgpu scripts/test-gpu-patches.sh series
+          mkdir -p build/game-compat-qa
+          git rev-parse HEAD > build/game-compat-qa/QA_SHA
+          git rev-parse HEAD^ > build/game-compat-qa/SOURCE_SHA
+          git -C build/gpu-patches/reims-vgpu rev-parse HEAD > build/game-compat-qa/REIMS_SHA
+      - name: Actual shared and deferred reply unit tests with sanitizers
+        run: |
+          set -euo pipefail
+          source=build/gpu-patches/reims-vgpu
+          for test in shared_pipelines deferred_answers; do
+            clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+              -fno-sanitize-recover=all -fno-omit-frame-pointer \
+              -I"$source/guest/kext/src" -I"$source/crates/reims-vgpu-graphics/include" \
+              "$source/guest/kext/tests/${test}_test.cpp" -o "build/game-compat-qa/$test"
+            "build/game-compat-qa/$test" | tee "build/game-compat-qa/$test.log"
+          done
+      - name: Differential valid traffic and a deliberately broken ordering control
+        run: |
+          set -euo pipefail
+          python3 -B gpu/tests/game_reply_compat.py build/gpu-patches/reims-vgpu build/game-compat-qa 2>&1 | tee build/game-compat-qa/differential.log
+      - name: Existing guest crash triage controls
+        run: sh tests/host/triagelogtest.sh | tee build/game-compat-qa/triage.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: franklin-game-compat-91bbdf2f
+          path: |
+            build/game-compat-qa/*.log
+            build/game-compat-qa/*SHA
+            build/game-compat-qa/*.cpp
+            build/game-compat-qa/*.hpp
+          if-no-files-found: error
