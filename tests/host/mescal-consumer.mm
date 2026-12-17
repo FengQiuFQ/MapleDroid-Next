@@ -4,6 +4,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <atomic>
+#include <climits>
+#include <initializer_list>
 #define ONEIOS_APPLEID_TEST 1
 #include ONEIOS_APPLEID_SOURCE
 
@@ -155,7 +157,7 @@ int main(int argc, char **argv) {
             require(method_getImplementation(m) == ([scenario isEqual:@"bad-session-abi"] ? (IMP)nativeSession : (IMP)nativeClass), "incompatible method replaced");
         } else require(activated, "valid activation failed");
         if ([scenario isEqual:@"invalid-input"]) {
-            for (id value in @[[NSNull null], @"not-data", [NSData data], [NSData dataWithLength:(1 << 20) + 1]]) {
+            for (id value in @[[NSNull null], @"not-data", [NSData data], [NSMutableData dataWithLength:(1 << 20) + 1]]) {
                 require(callSession(value) == nativeReply && callClass(value, 1) == nativeReply, "invalid input was not forwarded");
             }
             require(callSession(nil) == nativeReply && callClass(nil, 1) == nativeReply, "nil input was not forwarded");
