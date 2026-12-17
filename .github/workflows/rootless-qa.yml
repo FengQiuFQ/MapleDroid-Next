@@ -11,6 +11,8 @@ on:
       - 'tests/host/execinjecttest.cpp'
       - 'tests/host/rootlessexectest.cpp'
       - 'app/src/dev/idroid/panel/Sileo*.java'
+      - 'app/src/dev/idroid/panel/SafeModeNotice.java'
+      - 'tests/android/test_safe_mode_notice.py'
       - 'tools/fwprep/pkgjobs*.go'
       - 'tools/fwprep/sileo*.go'
       - 'tests/host/SileoDisableTest.java'
@@ -225,3 +227,18 @@ jobs:
         with:
           name: rootless-metadata-evidence
           path: ${{ runner.temp }}/rootless-metadata*.log
+
+  notice:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Exact old notice source
+        run: git fetch --no-tags --depth=1 origin 6dd92ebac6878d9c8e14bd0d325df637e8490551
+      - name: Queued, destroyed, denied, replaced and new-boot notice delivery
+        run: python3 -B tests/android/test_safe_mode_notice.py --output "$RUNNER_TEMP/rootless-notice"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-notice-evidence
+          path: ${{ runner.temp }}/rootless-notice/*.log
