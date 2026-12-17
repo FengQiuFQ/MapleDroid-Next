@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -1267,6 +1268,18 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_READ:
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
+      // A sibling reader may have drained a shared resolver socket since
+      // epoll activated it. Keep EOF, pending errors and empty datagrams
+      // deliverable. A failed poll says nothing about readiness.
+      pollfd pf{fd, static_cast<short>(k.kev.filter == EVFILT_READ ? (POLLIN | POLLRDHUP) : POLLOUT), 0};
+      int polled;
+      do polled = poll(&pf, 1, 0);
+      while (polled < 0 && errno == EINTR);
+      if (polled == 0) {
+        k.active = false;
+        epoll_arm(i);
+        return false;
+      }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
         // A listening socket: the data is its queue's length in XNU, which Linux does not
@@ -1420,32 +1433,39 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
   };
   constexpr int kCandidates = 128;
   int cands[kCandidates];
-  int nc = 0;
-  for (uint16_t cur = q.knote_head; cur && nc < kCandidates; cur = g_knotes[cur - 1].kq_next) {
-    int i = cur - 1;
-    if (eligible(g_knotes[i])) cands[nc++] = i;
-  }
-  int n = 0;
-  for (int ci = 0; ci < nc && n < max; ++ci) {
-    int i = cands[ci];
-    Knote& k = g_knotes[i];
-    if (!k.used || k.kq != kq || !eligible(k)) continue;
-    // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-    // must not be delivered twice or deleted under it.
-    k.busy = true;
-    bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
-    if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
-    g_knotes[i].busy = false;
-    if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
-    if (g_knotes[i].used && g_knotes[i].dying) {
-      drop(i);
-      try_reclaim_closed_kq(kq);
+  int n = 0, nc;
+  bool progress;
+  // An entire batch can turn out stale. Look beyond it in this call
+  // only if we retired candidates. A busy port alone must not spin.
+  do {
+    nc = 0;
+    progress = false;
+    for (uint16_t cur = q.knote_head; cur && nc < kCandidates; cur = g_knotes[cur - 1].kq_next) {
+      int i = cur - 1;
+      if (eligible(g_knotes[i])) cands[nc++] = i;
     }
-    if (g_busy_waiters > 0) {
-      g_busy_seq.fetch_add(1, std::memory_order_release);
-      queue_wake(&g_busy_seq, true);
+    for (int ci = 0; ci < nc && n < max; ++ci) {
+      int i = cands[ci];
+      Knote& k = g_knotes[i];
+      if (!k.used || k.kq != kq || !eligible(k)) continue;
+      // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+      // must not be delivered twice or deleted under it.
+      k.busy = true;
+      bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+      if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
+      g_knotes[i].busy = false;
+      if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
+      else if (!k.used || k.dying || !k.enabled || !k.active) progress = true;
+      if (g_knotes[i].used && g_knotes[i].dying) {
+        drop(i);
+        try_reclaim_closed_kq(kq);
+      }
+      if (g_busy_waiters > 0) {
+        g_busy_seq.fetch_add(1, std::memory_order_release);
+        queue_wake(&g_busy_seq, true);
+      }
     }
-  }
+  } while (!n && nc == kCandidates && progress);
   // All candidates were visited if they fit in one delivery and the list
   // was not truncated. Even a full batch can have emptied the workqueue.
   if (drained) *drained = kq == g_workq_kq && nc <= max && nc < kCandidates && revision == g_workq_revision;
