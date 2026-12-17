@@ -19,7 +19,7 @@ enum { kSampleBuffer = 0, kOffscreen = 3 };
 
 struct test_method { SEL selector, encoding; IMP imp; };
 struct test_class { Class super; Method own[2]; int count; };
-struct test_object { Object window; Renderer renderer; int retains, releases; };
+struct test_object { Object window, marker; Renderer renderer; int retains, releases; };
 struct timer_call {
   int calls; unsigned long long when; void *queue, *context; void (*work)(void *);
 };
@@ -37,7 +37,9 @@ static Renderer switch_kinds[4];
 static int config_present;
 static struct test_class player, view_class, config_class, parent, simple_class;
 static struct test_method policy, switcher, current, getter;
-static struct test_object view, window, config;
+static struct test_object view, other, window, config, markers[16];
+static int marker_count, reenter;
+static const void *marker_key;
 
 static void expect(int ok, const char *what) {
   if (!ok) { fprintf(stderr, "FAIL: %s\n", what); failures++; }
@@ -46,9 +48,14 @@ static void expect(int ok, const char *what) {
 static void inert_method(void) {}
 
 static _Bool original_switch(Object object, SEL selector, Renderer kind) {
-  expect(object == &view && !strcmp(selector, "switchRenderer:"), "original switch arguments");
+  expect((object == &view || object == &other) && !strcmp(selector, "switchRenderer:"),
+         "original switch arguments");
   if (switch_count < 4) switch_kinds[switch_count] = kind;
   switch_count++;
+  if (reenter && kind == kOffscreen) {
+    reenter = 0;
+    ((SwitchFn)switcher.imp)(object, selector, 2);
+  }
   return kind == kSampleBuffer;
 }
 
@@ -59,6 +66,12 @@ static _Bool original_getter(Object object, SEL selector) {
 
 uintptr_t host_msg_send(void *object, SEL selector) __asm__("_objc_msgSend");
 uintptr_t host_msg_send(void *object, SEL selector) {
+  if (!strcmp(selector, "new")) {
+    if (!object || marker_count >= 16) return 0;
+    Object marker = &markers[marker_count++];
+    *marker = (struct test_object){.retains = 1};
+    return (uintptr_t)marker;
+  }
   if (!strcmp(selector, "sharedApplication")) return (uintptr_t)&simple_class;
   if (!strcmp(selector, "applicationState")) return app_state;
   struct test_object *obj = object;
@@ -70,6 +83,18 @@ uintptr_t host_msg_send(void *object, SEL selector) {
   return 0;
 }
 
+Object objc_getAssociatedObject(Object object, const void *key) {
+  expect(key == marker_key, "read the same association");
+  return object->marker;
+}
+void objc_setAssociatedObject(Object object, const void *key, Object marker, unsigned long policy) {
+  expect(key && policy == 01401, "view retains its marker atomically");
+  marker_key = key;
+  if (marker) marker->retains++;
+  if (object->marker) object->marker->releases++;
+  object->marker = marker;
+}
+
 const char *getprogname(void) { return program_name; }
 char *bili_test_getenv(const char *name) {
   expect(!strcmp(name, "IDROID_BILI_VIDEO"), "only the playback mode is read");
@@ -79,6 +104,7 @@ char *bili_test_getenv(const char *name) {
 Class objc_getClass(const char *name) {
   class_lookups++;
   if (missing_class && !strcmp(name, missing_class)) return NULL;
+  if (!strcmp(name, "NSObject")) return &simple_class;
   if (!strcmp(name, "BFCPlayerControllerV2")) return &player;
   if (!strcmp(name, "IJKVideoRenderer")) return &view_class;
   if (!strcmp(name, "IJKMediaConfigParams")) {
@@ -118,6 +144,7 @@ void dispatch_after_f(unsigned long long when, void *queue, void *context,
 }
 
 static void reset(const char *name) {
+  marker_count = reenter = 0;
   program_name = name; class_lookups = 0; switch_count = 0; app_state = 0;
   video_mode = "sample"; config_lookups = 0; missing_class = NULL;
   config_present = 1; timer = (struct timer_call){0}; view = (struct test_object){0};
@@ -221,7 +248,13 @@ static void expect_skipped(const char *what, unsigned long state, Object window_
   clear_calls();
   expect(switch_to(&view, kSampleBuffer) && timer.calls == 1 && timer.work && view.retains == 1,
          "guard case schedules a retained restore");
-  if (timer.work) timer.work(timer.context);
+  int budget = (state || !window_ptr) ? 4 : 0;
+  for (int i = 0; i <= budget; ++i) {
+    if (!timer.work || timer.calls != i + 1) break;
+    if (i) expect(timer.when == 250000000ULL, "retry after 250 ms");
+    timer.work(timer.context);
+  }
+  expect(timer.calls == budget + 1, "retry only a temporarily unavailable view, at most four times");
   expect(switch_count == 1 && view.retains == 1 && view.releases == 1, what);
 }
 
@@ -243,7 +276,7 @@ static void test_success_and_callbacks(void) {
   clear_calls();
   expect(switch_to(&view, kSampleBuffer) && switch_count == 1 && switch_kinds[0] == kSampleBuffer &&
              timer.calls == 1 && timer.when == 950000000ULL &&
-             timer.queue == &_dispatch_main_q && timer.context == &view && timer.work &&
+             timer.queue == &_dispatch_main_q && timer.context && timer.work &&
              view.retains == 1 && view.releases == 0,
          "sample-buffer switch returns original result and defers a retained restore");
   if (timer.work) timer.work(timer.context);
@@ -256,8 +289,71 @@ static void test_success_and_callbacks(void) {
   expect_skipped("non-sample renderer restore does not switch", 0, &window, kOffscreen);
 }
 
+static void test_transition_overlap(void) {
+  reset("bili-universal"); configure();
+  view.window = other.window = &window;
+  switch_to(&view, kSampleBuffer);
+  struct timer_call stale = timer;
+  switch_to(&other, kSampleBuffer);
+  struct timer_call independent = timer;
+  switch_to(&view, kSampleBuffer);
+  struct timer_call latest = timer;
+  clear_calls();
+  stale.work(stale.context);
+  expect(!switch_count && !timer.calls && view.releases == 1,
+         "a rapid second request supersedes the first even for the same renderer");
+  independent.work(independent.context);
+  expect(switch_count == 2 && other.releases == 1, "another view restores independently");
+  latest.work(latest.context);
+  expect(switch_count == 4 && view.retains == 2 && view.releases == 2,
+         "only the last request restores this view");
+
+  clear_calls();
+  switch_to(&view, kSampleBuffer);
+  app_state = 2;
+  timer.work(timer.context);
+  expect(timer.calls == 2 && switch_count == 1, "inactive at 950 ms waits for the foreground");
+  app_state = 0;
+  view.window = NULL;
+  if (timer.calls == 2) timer.work(timer.context);
+  expect(timer.calls == 3 && switch_count == 1, "foreground with detached window still waits");
+  view.window = &window;
+  if (timer.calls == 3) timer.work(timer.context);
+  expect(timer.calls == 3 && switch_count == 3 && view.retains == view.releases,
+         "attachment restores once without another renderer request");
+
+  clear_calls();
+  switch_to(&view, kSampleBuffer);
+  app_state = 1;
+  timer.work(timer.context);
+  app_state = 0;
+  switch_to(&view, kOffscreen);
+  if (timer.calls == 2) timer.work(timer.context);
+  expect(switch_count == 2 && view.retains == view.releases,
+         "a different renderer request cancels pending retries even if the old kind is reported");
+
+  clear_calls();
+  switch_to(&view, kSampleBuffer);
+  reenter = 1;
+  timer.work(timer.context);
+  expect(switch_count == 3 && switch_kinds[2] == 2 && view.retains == view.releases,
+         "a renderer selected inside the offscreen switch takes precedence");
+  clear_calls();
+  switch_to(&view, kSampleBuffer);
+  missing_class = "NSObject";
+  expect(switch_to(&view, kSampleBuffer) && timer.calls == 1,
+         "marker allocation failure preserves the switch without another callback");
+  timer.work(timer.context);
+  expect(switch_count == 2 && view.retains == view.releases,
+         "marker failure also invalidates an older request");
+  switch_to(&other, kOffscreen);
+  for (int i = 0; i < marker_count; ++i)
+    expect(markers[i].retains == markers[i].releases, "superseded marker released");
+}
+
 int main(void) {
   test_constructor(); test_rejections(); test_decoder_compatibility(); test_success_and_callbacks();
+  test_transition_overlap();
   if (failures) { fprintf(stderr, "bili-sample-test: %d failure(s)\n", failures); return 1; }
   puts("bili-sample-test: passed");
   return 0;

@@ -66,11 +66,14 @@ backend as unknown.
 | Inline | Observe moving test pattern for 10 s. Check motion independently of controls, clock and audio. |
 | Full screen | Enter and observe for 10 s. Check aspect, color and sustained motion. |
 | Inline return | Exit full screen. Time to moving picture. Observe the first second and another 10 s for a later freeze. |
-| PiP and return | Check motion in PiP and after restoring the player. Repeat with a rapid second transition within 950 ms and with the app inactive across that interval. Check for a stale layer switch or a missed refresh on return. |
+| PiP and return | Check motion in PiP and after restoring the player. Repeat with a second transition within 950 ms. Check that only the latest request refreshes the view. Return from the background just after the first check and again after the retry window. Record any late flash or missed refresh. |
 | Playback | Pause, resume, seek in the test clip. Check motion, sync cue and stability after each change. |
 | Camera and Photos | Use a test card in a controlled scene. Check preview, short test recording and playback of that test asset only. Do not export media or open personal items. |
 
 A pass requires correct visible motion, color, controls and return behavior.
+The optional adapter checks after 950 ms. While inactive or detached it
+allows four more checks at 250 ms intervals on the main queue. A suspended
+guest can deliver callbacks later. Record actual return time separately.
 Record a transient black flash separately even if playback recovers. Any
 missing evidence stays unknown. Separate requested mode, mapped library,
 observed renderer, actual decoder, video layer and visible motion. A mode
