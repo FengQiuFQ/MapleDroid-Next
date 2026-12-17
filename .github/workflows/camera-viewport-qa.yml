@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Exact production source and arm64e bundle
         shell: bash
         run: |
@@ -34,8 +35,14 @@ jobs:
           git rev-parse HEAD > build/camera-viewport-qa/SOURCE_SHA
           scripts/gpu-sources.sh reims-vgpu
           scripts/build-gpu.sh bundle
-          shasum -a 256 build/gpu/bundle/reims-graphics.bundle/reims-graphics \
-            > build/camera-viewport-qa/bundle.sha256
+          cp -R build/gpu/bundle/reims-graphics.bundle build/camera-viewport-qa/
+          cp gpu/sources.lock build/camera-viewport-qa/sources.lock
+          shasum -a 256 gpu/patches/reims-vgpu/series gpu/patches/reims-vgpu/*.patch \
+            > build/camera-viewport-qa/series.sha256
+          (cd build/camera-viewport-qa && shasum -a 256 reims-graphics.bundle/reims-graphics \
+            > SHA256SUMS)
+          xcrun lipo -info build/camera-viewport-qa/reims-graphics.bundle/reims-graphics \
+            > build/camera-viewport-qa/ABI.txt
       - name: Real Objective-C selector, serializer, failure completion and next buffer
         shell: bash
         run: |
@@ -129,6 +136,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/cache/restore@v6
         with:
           path: |
