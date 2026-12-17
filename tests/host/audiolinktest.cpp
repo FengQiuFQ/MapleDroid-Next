@@ -6,12 +6,14 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "../../kernel/hostlink.h"
 
@@ -53,6 +55,19 @@ static void close_speaker(int speaker) {
   check(pthread_join(idroid::link_thread, nullptr) == 0, "speaker shutdown");
 }
 
+static void check_format(int client) {
+  uint32_t header[4];
+  check(recv(client, header, sizeof header, MSG_WAITALL) == sizeof header && !memcmp(header, format, sizeof format),
+        "format on connect");
+}
+
+static void check_record(int speaker, int client, uint32_t tag) {
+  uint32_t samples[1024] = {tag}, received[1024];
+  check(write(speaker, samples, sizeof samples) == sizeof samples, "guest write");
+  check(recv(client, received, sizeof received, MSG_WAITALL) == sizeof received &&
+            !memcmp(received, samples, sizeof samples), "PCM");
+}
+
 int main() {
   using namespace idroid::hostlink;
   alarm(8);
@@ -69,7 +84,30 @@ int main() {
   close_speaker(open_speaker());
   g_port = ntohs(sa.sin_port) - 1;
   close_speaker(open_speaker());  // EOF during a pending retry must still end the link.
+
+  // The app's private connection must stay usable across TCP retries.
+  std::string dir = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  dir += "/audiolink-XXXXXX";
+  check(mkdtemp(dir.data()) != nullptr, "private directory");
+  const std::string path = dir + "/audio.sock";
+  g_audio_socket = path.c_str();
   int speaker = open_speaker();
+  sockaddr_un un{};
+  un.sun_family = AF_UNIX;
+  check(path.size() < sizeof un.sun_path, "private socket path");
+  strcpy(un.sun_path, path.c_str());
+  int local = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(local >= 0 && connect(local, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0, "private connect");
+  check_format(local);
+  check_record(speaker, local, 1);
+  usleep(600000);  // Keep the old port occupied through one more attempt.
+  check_record(speaker, local, 2);
+  close(local);
+  close_speaker(speaker);
+  g_audio_socket = nullptr;
+  check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
+
+  speaker = open_speaker();
   close(old);
 
   for (int round = 0; round < 2; ++round) {
@@ -84,13 +122,8 @@ int main() {
       usleep(10000);
     }
     check(client >= 0, "speaker did not recover after the old listener closed");
-    uint32_t header[4];
-    check(recv(client, header, sizeof header, MSG_WAITALL) == sizeof header && !memcmp(header, format, sizeof format),
-          "format on connect");
-    uint32_t samples[1024] = {uint32_t(round + 1)}, received[1024];
-    check(write(speaker, samples, sizeof samples) == sizeof samples, "guest write");
-    check(recv(client, received, sizeof received, MSG_WAITALL) == sizeof received &&
-              !memcmp(received, samples, sizeof samples), "PCM");
+    check_format(client);
+    check_record(speaker, client, round + 3);
     close(client);
   }
   close_speaker(speaker);
