@@ -13,6 +13,31 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestPanoramaPreferencePreservesOtherKeys(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const file = "com.apple.act.plist"
+	path := filepath.Join(dir, file)
+	if err := writePlist(path, map[string]any{"other": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCameraPreference(root, file, "robustPano.enable", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prefs map[string]any
+	if _, err := plist.Unmarshal(raw, &prefs); err != nil || len(prefs) != 2 ||
+		prefs["other"] != true || prefs["robustPano.enable"] != false {
+		t.Fatalf("panorama preference merge = %v, error %v", prefs, err)
+	}
+}
+
 func TestCameraInstallAndUpgrade(t *testing.T) {
 	root := t.TempDir()
 	profilePath := filepath.Join(root, cameraProfile)
@@ -70,9 +95,36 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	original := read(profilePath)
 	rear := `{"Back Camera":{"width":4096,"height":3072}}`
 	both := `{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3264,"height":2448}}`
+	act := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.act.plist")
+	if err := os.MkdirAll(filepath.Dir(act), 0755); err != nil {
+		t.Fatal(err)
+	}
+	broken := []byte("incomplete plist")
+	if err := os.WriteFile(act, broken, 0644); err != nil {
+		t.Fatal(err)
+	}
 	run("first", rear)
 	registry := filepath.Join(root, registryDir, registryFile)
 	first := read(registry)
+	if !bytes.Equal(read(act), broken) {
+		t.Fatal("malformed panorama preference was overwritten")
+	}
+	if err := os.Remove(act); err != nil {
+		t.Fatal(err)
+	}
+	// A required registry failure must stop before seeding the optional default.
+	if err := os.Remove(registry); err != nil {
+		t.Fatal(err)
+	}
+	if err := cameraCmd([]string{root, module, caps}); err == nil {
+		t.Fatal("missing registry accepted")
+	}
+	if _, err := os.Stat(act); !os.IsNotExist(err) {
+		t.Fatalf("panorama preferences touched before publication: %v", err)
+	}
+	if err := os.WriteFile(registry, first, 0644); err != nil {
+		t.Fatal(err)
+	}
 	run("first", rear)
 	if !bytes.Equal(first, read(registry)) {
 		t.Fatal("second boot changed service IDs or duplicated services")
@@ -89,7 +141,18 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	chosen := read(pref)
+	var panorama map[string]any
+	if _, err := plist.Unmarshal(read(act), &panorama); err != nil || panorama["robustPano.enable"] != false {
+		t.Fatalf("panorama preferences = %v, error %v", panorama, err)
+	}
+	if err := writePlist(act, map[string]any{"robustPano.enable": true, "other": true}); err != nil {
+		t.Fatal(err)
+	}
+	explicit := read(act)
 	run("updated", both)
+	if !bytes.Equal(explicit, read(act)) {
+		t.Fatal("upgrade replaced panorama preferences")
+	}
 	if !bytes.Equal(chosen, read(pref)) {
 		t.Fatal("upgrade replaced user preferences")
 	}
@@ -244,6 +307,9 @@ func TestCameraPadProfile(t *testing.T) {
 		want, err := os.ReadFile(pad)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.act.plist")); !os.IsNotExist(err) {
+			t.Fatal("phone panorama default applied to iPad")
 		}
 		got, err := os.ReadFile(filepath.Join(root, cameraProfile))
 		if err != nil || !bytes.Equal(got, want) {

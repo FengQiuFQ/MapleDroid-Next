@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Panorama pipe correctness
+on:
+  pull_request:
+    paths:
+      - kernel/bsd.cpp
+      - tests/host/test_pipe_sigpipe.py
+      - .github/workflows/panorama-pipe.yml
+permissions:
+  contents: read
+jobs:
+  signal-interleavings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B tests/host/test_pipe_sigpipe.py

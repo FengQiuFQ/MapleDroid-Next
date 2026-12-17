@@ -4,7 +4,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <linux/magic.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <string>
 #include <string_view>
@@ -13,6 +15,7 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
@@ -49,6 +52,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "shm.h"
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -636,11 +640,78 @@ Sys duplicated(int from, int to, bool clofork = false) {
   return host(to);
 }
 
+// All three read-modify-write paths (F_SETFL, F_SETNOSIGPIPE and FIONBIO)
+// share this lock across fork and descriptor passing. Never hold it over a write.
+shm::Lock* g_status_lock;
+
+// F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
+// is no file access time to maintain, so a Linux flag hidden from Darwin keeps
+// the bit across dup, fork and descriptor passing, and drops it on last close.
+bool anonymous_pipe(int fd) {
+  struct statfs fs;
+  return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
+}
+
+bool pipe_nosigpipe(int fd) {
+  int flags = fcntl(fd, F_GETFL);
+  return flags >= 0 && (flags & O_NOATIME) && anonymous_pipe(fd);
+}
+
+// A signal interrupting a blocking write can also produce a short count.
+// If a reader is still present, SIGPIPE did not come from this write.
+bool pipe_reader_gone(int fd) {
+  pollfd p{fd, 0, 0};
+  int r;
+  do {
+    r = poll(&p, 1, 0);
+  } while (r < 0 && errno == EINTR);
+  return r > 0 && (p.revents & POLLERR);
+}
+
+// A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
+// consume only a newly pending signal before restoring the thread's mask.
+template <typename Write, typename ShortWrite>
+ssize_t pipe_write(int fd, bool suppress, Write op, ShortWrite short_write) {
+  if (!suppress) return op();
+  sigset_t set, old, pending;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  int error = pthread_sigmask(SIG_BLOCK, &set, &old);
+  if (error) {
+    errno = error;
+    return -1;
+  }
+  bool had = sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE);
+  ssize_t result = op();
+  int saved = errno;
+  // Linux can signal after copying some bytes when the reader closes during
+  // a blocking write. In that case the syscall returns progress, not EPIPE.
+  // A full write cannot generate SIGPIPE: leave any external signal pending.
+  if (!had && ((result < 0 && saved == EPIPE) ||
+               (result > 0 && !sigpending(&pending) && sigismember(&pending, SIGPIPE) &&
+                short_write(static_cast<size_t>(result)) && pipe_reader_gone(fd)))) {
+    timespec zero{};
+    while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
+  }
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  errno = saved;
+  return result;
+}
+
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
+    case 73:  // F_SETNOSIGPIPE (Darwin sys/fcntl.h)
+    case 74: {  // F_GETNOSIGPIPE
+      shm::Hold hold(*g_status_lock);
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return host(flags);
+      if (!anonymous_pipe(fd)) return Sys::fail(d::EINVAL_);
+      if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
+      return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
+    }
     case 0: case 67: {
       kevent::FdChange change(fd, -1);
       return duplicated(fd, fcntl(fd, cmd == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, static_cast<int>(arg)));
@@ -659,9 +730,11 @@ Sys do_fcntl(const uint64_t* a) {
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
     case 4: {
+      shm::Hold hold(*g_status_lock);
       int cur = fcntl(fd, F_GETFL);
       if (cur < 0) return host(cur);
       int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
+      next |= cur & O_NOATIME;  // Keep the pipe's F_SETNOSIGPIPE bit.
       // Preserve Linux's O_DIRECT packet-mode flag on pipes (e.g. /dev/idroid-torch one-way opens).
       if (cur & O_DIRECT) {
         struct stat st;
@@ -1287,6 +1360,8 @@ void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_re
 
 }  // namespace
 
+void init_status_lock() { g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock(); }
+
 void reset_sync(bool forked) {
   bsd_aio::reset();
   if (forked) memobj::reset_lock_after_fork();
@@ -1522,7 +1597,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = write(fd, buf, len);
+      long r = pipe_write(fd, pipe_nosigpipe(fd), [&] { return write(fd, buf, len); },
+                          [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
@@ -1582,6 +1658,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // EMSGSIZE for too many. Keep writev's count check before either.
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
+      const bool suppress = !dgram && pipe_nosigpipe(fd);
+      // A blocking write may outlive the guest's vector. Only opted-in pipes
+      // need the lengths after writev, and small vectors need no heap storage.
+      iovec small[8];
+      std::vector<iovec> large;
+      if (suppress) {
+        if (count > 8) large.resize(count);
+        v = count > 8 ? large.data() : small;
+        if (!copy_in(v, args[0], count * sizeof(*v))) return Sys::fail(d::EFAULT_);
+      }
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
@@ -1593,7 +1679,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
-      return transfer(fd, true, host(writev(fd, v, count)));
+      auto short_write = [&](size_t written) {
+        for (int i = 0; i < count; ++i) {
+          if (v[i].iov_len > written) return true;
+          written -= v[i].iov_len;
+        }
+        return false;
+      };
+      return transfer(fd, true, host(pipe_write(fd, suppress, [&] { return writev(fd, v, count); }, short_write)));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
@@ -1886,6 +1979,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
+          shm::Hold hold(*g_status_lock);
           int fl = fcntl(fd, F_GETFL);
           if (fl < 0) return Sys::fail(d::err(errno));
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
