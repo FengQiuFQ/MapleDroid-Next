@@ -373,8 +373,11 @@ final class Gpu {
         for (int i = 1; i < order.size(); i++) {
             Attempt a = order.get(i);
             if (a.driver.id.equals(savedDriver) && a.mode().equals(savedMode) && !a.probe.cpuRendering()) {
-                order.remove(i);
-                order.add(0, a);
+                // Only the bundled driver's own normal-floor refusal is still
+                // known. Other drivers may update independently of the APK: keep
+                // their full-floor and adapter attempts ahead of this small mode.
+                Attempt normal = order.remove(0);
+                order.add(i, normal);
                 return;
             }
         }

@@ -69,12 +69,16 @@ public class GpuDriverTest {
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
 
-        // Remembered small/adapt attempts jump ahead of full-floor probes on the next boot.
+        // Reuse only the bundled driver's known refusal; never bypass an
+        // independently updated system driver or another driver's better mode.
         List<Gpu.Attempt> panvkSmall = Gpu.attempts(Device.PHONE,
                 Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
         Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
-        checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
-        checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkSmall.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkSmall.get(1), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkSmall.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(panvkSmall.get(3), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkSmall.get(4), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
 
         List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
@@ -92,14 +96,12 @@ public class GpuDriverTest {
         checkAttempt(overridden.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
 
         // A timeout cannot lock a bundled GPU into the reduced mode on the next boot.
-        Gpu.Attempt smallAttempt = panvkSmall.get(0);
+        Gpu.Attempt smallAttempt = panvkSmall.get(3);
         if (!Gpu.formatRecord(smallAttempt, "current", true).equals("panvk\ncurrent\nsmall\n"))
             throw new AssertionError("expected persisted PanVK small mode");
         String afterTimeout = Gpu.formatRecord(smallAttempt, "current", false);
         if (!afterTimeout.equals("panvk\ncurrent\n"))
             throw new AssertionError("timeout must not persist reduced mode: " + afterTimeout);
-        if (!Gpu.formatRecord(smallAttempt, "current", false).equals("panvk\ncurrent\n"))
-            throw new AssertionError("failed cached mode must retain only driver ordering");
         List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE,
                 Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
         Gpu.promoteRemembered(recovered, Arrays.asList(afterTimeout.trim().split("\n")), "current");
@@ -107,8 +109,6 @@ public class GpuDriverTest {
         if (!Gpu.formatRecord(new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
                 "current", true).equals("system\ncurrent\n"))
             throw new AssertionError("system driver mode cached without implementation identity");
-        if (!Gpu.formatRecord(smallAttempt, "current", false).equals("panvk\ncurrent\n"))
-            throw new AssertionError("failed startup must clear the reduced mode");
 
     }
 
@@ -139,7 +139,15 @@ public class GpuDriverTest {
         List<Gpu.Attempt> valid = Gpu.attempts(Device.PHONE,
                 Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
         Gpu.promoteRemembered(valid, Arrays.asList("panvk", current, "small"), current);
-        checkAttempt(valid.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(valid.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(valid.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(valid.get(2), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(valid.get(3), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        List<Gpu.Attempt> isolated = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK), false, false);
+        Gpu.promoteRemembered(isolated, Arrays.asList("panvk", current, "small"), current);
+        checkAttempt(isolated.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(isolated.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
         if (!Gpu.attemptStamp(null, "system", "soc-a|board-a", Device.PHONE,
                 Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty()
                 || !Gpu.attemptStamp("install", "unknown", "soc-a|board-a", Device.PHONE,
