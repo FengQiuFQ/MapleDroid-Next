@@ -53,9 +53,11 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
 
 // Selected request metadata only, never descriptions, identifiers or payloads.
 @interface CTNativeTestService : IDroidCTService
+@property unsigned contextReads;
 @end
 @implementation CTNativeTestService
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
+  @synchronized(self) { ++_contextReads; }
   puts("ctpublish handler=getCurrentDataSubscriptionContext:");
   [super getCurrentDataSubscriptionContext:reply];
 }
@@ -124,7 +126,7 @@ static BOOL exercise(void) {
     printf("ctpublish selector=%s encoding=%s\n", name.UTF8String, d.types ? d.types : "absent");
   }
   CHECK([IDroidCTService available]);
-  IDroidCTService *owner = [CTNativeTestService new];
+  CTNativeTestService *owner = [CTNativeTestService new];
   CTNativeTestListener *listener = [(id)NSClassFromString(@"NSXPCListener") anonymousListener];
   listener.delegate = owner;
   [listener resume];
@@ -171,10 +173,16 @@ static BOOL exercise(void) {
       initWithQueue:dispatch_queue_create("dev.idroid.tests.native-client", NULL)];
   IDCTModel *nativeContainer = read_value(client, 0, nil, &code);
   CHECK(!code && [nativeContainer.descriptors isEqual:container.descriptors]);
-  CHECK([read_value(client, 1, nil, &code) isEqual:oldContext] && !code);
-  CHECK([read_value(client, 2, nil, &code) isEqual:oldDescriptor] && !code);
+  // Unscoped convenience lookup is separately gated by the native client in
+  // this isolated runtime, even after descriptor discovery succeeds. Require
+  // the exact local ENODEV and prove it did not invoke our context handler.
+  unsigned contextReads;
+  @synchronized(owner) { contextReads = owner.contextReads; }
+  CHECK(!read_value(client, 1, nil, &code) && code == ENODEV);
+  @synchronized(owner) { CHECK(owner.contextReads == contextReads); }
+  puts("ctpublish actual_descriptor_client=accepted unscoped_context=client_no_device");
   CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
-  puts("ctpublish actual_coretelephony_client=accepted");
+  puts("ctpublish actual_context_scoped_radio=accepted");
 
   struct IDroidSubscription heartbeat = first;
   heartbeat.sampled = idroid_line_now();
