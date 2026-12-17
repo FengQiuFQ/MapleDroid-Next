@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the production install/wait methods and enabler with one fake child.
+"""Exercise production install/wait and migration order with fake and real children.
 
-Only unrelated install helpers and the child's OS APIs are fixtures. Extracted
+Unrelated install helpers are fixtures; lifecycle cases use a fake child and
+migration cases execute production fwprep on synthetic old roots. Extracted
 methods are unchanged; the separate Android compile checks the complete class.
 """
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -21,6 +24,83 @@ CASES = (
     "interrupt-deadline",
 )
 SYMPTOM = "cache stamped while fwprep still alive"
+MIGRATION_SYMPTOM = "Java restored Apple jobs before fwprep migration succeeded"
+BOOT_CASES = ("legacy-then-repair", "explicit-deny-then-repair")
+
+
+def migration(java, staging, fwprep, selected, negative):
+    native = staging / "native"
+    native.mkdir()
+    helper = native / "libfwprep.so"
+    shutil.copyfile(fwprep, helper)
+    helper.chmod(0o755)
+    results = []
+    label = "com.apple.fairplayd.A2"
+    for name in selected:
+        root = staging / "fixtures" / name / "root"
+        xpc = root / "System/Library/xpc"
+        xpc.mkdir(parents=True)
+        original, cache = xpc / "launchd.plist.orig", xpc / "launchd.plist"
+        flags = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+        flags.parent.mkdir(parents=True)
+        stamp, java_stamp = xpc / ".launchd.pruned", xpc / ".appleservices.enabled"
+        job = {"Label": label, "MachServices": {"test.native.endpoint": True},
+               "RunAtLoad": True, "KeepAlive": True}
+        prior = {"native": {"Label": "com.apple.chronod"}}
+        if name == "explicit-deny-then-repair":
+            prior[label] = job
+
+        def dump(path, doc):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY, sort_keys=False))
+
+        dump(original, {"LaunchDaemons": {**prior, label: job}})
+        dump(cache, {"LaunchDaemons": prior})
+        dump(flags, {label: True, "test.keep": True})
+        stamp.write_text("p1-2-v24\n", encoding="utf-8")
+        before = {path: path.read_bytes() for path in (original, cache, flags, stamp)}
+        log = []
+
+        def install():
+            proc = subprocess.run([*java, "install", str(native), str(root)],
+                                  capture_output=True, text=True, timeout=45)
+            text = proc.stdout + proc.stderr
+            child_log = (root.parent / "fwprep-job.log").read_text()
+            log.append(text + child_log)
+            assert proc.returncode == 0, text
+            return text, child_log
+
+        try:
+            for _ in range(2):
+                text, child_log = install()
+                assert "restore SystemVersion.plist" in child_log, child_log
+                assert "fwprep job failed" in text, text
+                if java_stamp.exists() or cache.read_bytes() != before[cache]:
+                    raise AssertionError(MIGRATION_SYMPTOM)
+                assert all(path.read_bytes() == data for path, data in before.items()), \
+                    "failed migration changed its source/deny/stamp evidence"
+            dump(root / "System/Library/CoreServices/SystemVersion.plist", {"ProductName": "iPhone OS"})
+            for _ in range(2):
+                text, _ = install()
+                assert "fwprep job failed" not in text and java_stamp.exists(), "repaired migration did not succeed"
+                assert original.read_bytes() == before[original], "original was changed"
+                jobs = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
+                restored = [j for j in jobs.values() if isinstance(j, dict) and j.get("Label") == label]
+                assert len(restored) == 1, "repaired boot did not restore the job"
+                assert not {"RunAtLoad", "KeepAlive", "LaunchEvents"}.intersection(restored[0]), "job became eager"
+                overrides = plistlib.loads(flags.read_bytes())
+                expected = True if name == "explicit-deny-then-repair" else None
+                assert overrides.get(label) == expected, "legacy deny stuck or explicit deny cleared"
+                assert overrides["test.keep"] is True, "unrelated user choice lost"
+            accepted, detail = not negative, ""
+        except AssertionError as error:
+            detail = str(error)
+            log.append("AssertionError: " + detail)
+            accepted = negative and detail == MIGRATION_SYMPTOM
+        (staging / (name + ".log")).write_text("\n".join(log), encoding="utf-8")
+        results.append({"case": name, "accepted": accepted, "detail": detail})
+        print(("PASS " if accepted else "FAIL ") + name + (": " + detail if detail else ""))
+    return results
 
 
 def method(source, signature):
@@ -32,11 +112,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=PANEL / "GuestFiles.java")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--case", choices=CASES)
+    parser.add_argument("--suite", choices=("lifecycle", "migration"), default="lifecycle")
+    parser.add_argument("--fwprep", type=Path)
+    parser.add_argument("--case", choices=CASES + BOOT_CASES)
     parser.add_argument("--negative-control", action="store_true")
     args = parser.parse_args()
-    if args.negative_control and args.case != "interrupted-install":
-        parser.error("the pinned negative control is interrupted-install only")
+    if args.suite == "migration" and not args.fwprep:
+        parser.error("migration cases require the built production --fwprep")
+    available = CASES if args.suite == "lifecycle" else BOOT_CASES
+    if args.case and args.case not in available:
+        parser.error("case is outside the selected suite")
+    control_case = "interrupted-install" if args.suite == "lifecycle" else "legacy-then-repair"
+    if args.negative_control and args.case != control_case:
+        parser.error("the pinned negative control requires --case " + control_case)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="staging-", dir=out))
@@ -114,17 +202,19 @@ import java.util.Arrays;
 import java.util.List;
 final class ProcessBuilder {
     private final List<String> arguments;
+    private File output;
     ProcessBuilder(String... command) { arguments = new ArrayList<>(Arrays.asList(command)); }
     List<String> command() { return arguments; }
     ProcessBuilder redirectErrorStream(boolean merge) { return this; }
-    ProcessBuilder redirectOutput(File file) { return this; }
+    ProcessBuilder redirectOutput(File file) { output = file; return this; }
     Process start() throws IOException {
         GuestJobsLifecycleTest.starts++;
         if (arguments.size() != 4 || !arguments.get(0).endsWith("libfwprep.so")
                 || !arguments.get(1).equals("job") || !arguments.get(2).equals("-root"))
             throw new AssertionError("unexpected child command: " + arguments);
         if (GuestJobsLifecycleTest.startFailure) throw new IOException("fixture spawn failure");
-        if (GuestJobsLifecycleTest.next == null) throw new AssertionError("no expected child");
+        if (GuestJobsLifecycleTest.next == null)
+            return new java.lang.ProcessBuilder(arguments).redirectErrorStream(true).redirectOutput(output).start();
         return GuestJobsLifecycleTest.next;
     }
 }
@@ -146,8 +236,19 @@ final class ProcessBuilder {
     (staging / "compile.log").write_text(compile_result.stdout + compile_result.stderr, encoding="utf-8")
     if compile_result.returncode:
         raise AssertionError("strict javac failed:\n" + compile_result.stdout + compile_result.stderr)
-    command = ["java", "-ea", "-cp", str(classes), "dev.idroid.panel.GuestJobsLifecycleTest",
-               str(staging / "fixtures")]
+    command = ["java", "-ea", "-cp", str(classes), "dev.idroid.panel.GuestJobsLifecycleTest"]
+    if args.suite == "migration":
+        selected = [args.case] if args.case else list(BOOT_CASES)
+        results = migration(command, staging, args.fwprep.resolve(), selected, args.negative_control)
+        report = {"mode": "negative-control" if args.negative_control else "strict",
+                  "suite": args.suite, "staging": str(staging), "results": results,
+                  "sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                             for path in [args.source, *production, args.fwprep.resolve()]}}
+        (out / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if not all(row["accepted"] for row in results):
+            raise SystemExit("migration contract did not match the selected control")
+        return
+    command.append(str(staging / "fixtures"))
     if args.case:
         command.append(args.case)
     result = subprocess.run(command, capture_output=True, text=True, timeout=20)
