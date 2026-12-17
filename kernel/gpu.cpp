@@ -31,8 +31,6 @@
 #include "shm.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
-
 namespace idroid::gpu {
 namespace {
 

@@ -50,7 +50,7 @@ static uint64_t mock_time = 1000;
 static std::string store_rows;
 
 namespace idroid {
-char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
+char g_exe_path[path::kMax] = "/data/local/tmp/idroid/socktest";
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;

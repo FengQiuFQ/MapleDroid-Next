@@ -78,7 +78,7 @@ final class GuestFiles {
                     new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
                     .redirectErrorStream(true)
                     .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            if (!BootWait.exited(p, 30)) {
                 p.destroyForcibly();
                 Log.w(TAG, "Camera preparation timed out");
             } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
@@ -145,7 +145,7 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
@@ -205,7 +205,7 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);

@@ -21,6 +21,7 @@
 #include "../../kernel/iokit.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
@@ -29,7 +30,7 @@
 namespace idroid {
 
 uint32_t g_log_mask = 0;
-char g_exe_path[1024] = "threadinfotest";
+char g_exe_path[path::kMax] = "threadinfotest";
 
 namespace threads {
 Registration g_reg{};

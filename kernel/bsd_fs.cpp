@@ -38,7 +38,6 @@
 #include "threads.h"
 #include "gen/trap_names.inc"
 
-namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 namespace {
 

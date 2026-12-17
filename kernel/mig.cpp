@@ -22,6 +22,7 @@
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
+#include "path.h"
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
@@ -29,8 +30,6 @@
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::mig {
 namespace {
