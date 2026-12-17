@@ -179,19 +179,21 @@ ROUTE_INTERFACE_DRIVER = r"""// Synthetic route records; exercise the real produ
 #include <cstdio>
 #include <cstring>
 #include "kernel/network_route.h"
+#include "kernel/proc.h"
 #include "kernel/trap.h"
 namespace idroid::wifi {
 bool enabled() { return false; }
 bool powered() { return false; }
 bool associated() { return false; }
 }
-namespace idroid::proc { int32_t self_pid() { return 1; } }
+namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
 namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
 uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
 uint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }
+bool net_loopback(const sockaddr_storage&) { return false; }
 bool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }
 bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
