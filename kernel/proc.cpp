@@ -499,7 +499,8 @@ bool location_reader() {
   }
 }
 
-int record_exec_image(const char* gpath, char* host_out, std::string* inject_libs) {
+int record_exec_image(const char* gpath, char* host_out, std::string* inject_libs,
+                      bool managed_tweak, uint8_t tweak_daemon_id) {
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
@@ -533,7 +534,10 @@ int record_exec_image(const char* gpath, char* host_out, std::string* inject_lib
     snprintf(g_exe_path, sizeof g_exe_path, "%s", resolved);
     snprintf(self().path, sizeof self().path, "%s", resolved);
     set_comm(self(), g_exe_path);
+    img.managed_tweak_inject = !error && managed_tweak;
     self().image = img;
+    self().tweak_injected = img.managed_tweak_inject;
+    self().tweak_daemon = img.managed_tweak_inject ? tweak_daemon_id : 0;
     ++g_image_generation;
     g_location_reader.store(-1, std::memory_order_release);
   }
@@ -576,20 +580,14 @@ const char* spawn_home(const char* explicit_path, const char* const* envp) {
 
 void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
                 char** append, const char* spawn_container) {
-  char host[path::kMax];
-  std::string inject_libs;
-  const int fd = record_exec_image(path_in, host, &inject_libs);
-  const char* resolved = g_exe_path;
-  if (append) {
-    const char* added[kExtraEnv];
-    const int n = guest_env(resolved, added);
-    for (int i = 0; i < n; ++i) append[i] = strdup(added[i]);
-    if (n && spawn_container && !spawn_container[0]) {
-      if (const char* home = spawn_home(spawn_container, envp)) set_container(0, home);
-    }
-  }
+  char path_buf[path::kMax];
+  snprintf(path_buf, sizeof path_buf, "%s", path_in);
   int argc = 0;
   while (argv && argv[argc]) ++argc;
+  // Ordinary exec retains the already-owned argument snapshot. Only a script
+  // needs a replacement vector, before the old image is unmapped.
+  std::vector<std::string> script_args;
+  std::vector<const char*> script_argv;
 
   // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
   for (int depth = 0; g_sileo_enabled && depth < 4; ++depth) {
@@ -633,36 +631,41 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
         resolved_interp = "/var/jb/usr/bin/env";
       }
     }
-    int extra = opt ? 2 : 1;
-    int tail = argc > 1 ? argc - 1 : 0;
-    int new_argc = extra + 1 + tail;
-    char** new_argv = static_cast<char**>(calloc(static_cast<size_t>(new_argc + 1), sizeof(char*)));
-    if (!new_argv) break;
-    int idx = 0;
-    new_argv[idx++] = strdup(resolved_interp);
-    if (opt) new_argv[idx++] = strdup(opt);
-    new_argv[idx++] = strdup(path_buf);
-    for (int i = 1; i < argc; ++i) new_argv[idx++] = argv[i];
-    if (argc > 0) free(argv[0]);
-    free(argv);
-    argv = new_argv;
-    argc = new_argc;
+    std::vector<std::string> expanded;
+    expanded.emplace_back(resolved_interp);
+    if (opt) expanded.emplace_back(opt);
+    expanded.emplace_back(path_buf);
+    for (int i = 1; i < argc; ++i) expanded.emplace_back(argv[i]);
+    script_args = std::move(expanded);
+    script_argv.clear();
+    for (const auto& value : script_args) script_argv.push_back(value.c_str());
+    script_argv.push_back(nullptr);
+    argv = script_argv.data();
+    argc = static_cast<int>(script_args.size());
     snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
   }
 
-  ipc::set_reclaim_buffer(0, 0);
+  if (append) {
+    char host_path[path::kMax], canonical[path::kMax];
+    const char* target = path::resolve(path_buf, true, host_path, canonical) ? path_buf : canonical;
+    const char* added[kExtraEnv];
+    const int n = guest_env(target, added);
+    for (int i = 0; i < n; ++i) append[i] = strdup(added[i]);
+    if (n && spawn_container && !spawn_container[0]) {
+      if (const char* home = spawn_home(spawn_container, envp)) set_container(0, home);
+    }
+  }
+  int nenv = 0;
+  while (envp && envp[nenv]) ++nenv;
+  const char* tweak_lib = nullptr;
+  uint8_t injected_daemon = 0;
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
   {
-    self().tweak_injected = false;
-    self().tweak_daemon = 0;
     bool safe_mode_env = false;
-    int insert_idx = -1;
     for (int i = 0; i < nenv; ++i) {
-      if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
-        insert_idx = i;
-      } else if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
+      if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
         safe_mode_env = true;
       }
     }
@@ -751,42 +754,34 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
         injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
       if (injector && (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
                        dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"))) {
-        bool injected = false;
-        if (insert_idx >= 0) {
-          if (strstr(envp[insert_idx] + 22, injector) != nullptr) {
-            injected = true;
-          } else {
-            size_t need = strlen(envp[insert_idx]) + 1 + strlen(injector) + 1;
-            char* updated = static_cast<char*>(malloc(need));
-            if (updated) {
-              snprintf(updated, need, "%s:%s", envp[insert_idx], injector);
-              free(envp[insert_idx]);
-              envp[insert_idx] = updated;
-              injected = true;
-            }
-          }
-        } else {
-          char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
-          if (new_envp) {
-            envp = new_envp;
-            size_t need = 22 + strlen(injector) + 1;
-            char* entry = static_cast<char*>(malloc(need));
-            if (entry) {
-              snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", injector);
-              envp[nenv++] = entry;
-              envp[nenv] = nullptr;
-              injected = true;
-            }
-          }
-        }
-        if (injected) {
-          self().tweak_injected = true;
-          // Its crashes count for the name it was found under, which a link's target does not have.
-          if (daemon_target) self().tweak_daemon = daemon;
-        }
+        tweak_lib = injector;
+        if (daemon_target) injected_daemon = daemon;
       }
     }
   }
+  char host[path::kMax];
+  std::string inject_libs;
+  const int fd = record_exec_image(path_buf, host, &inject_libs, tweak_lib != nullptr, injected_daemon);
+  const char* resolved = g_exe_path;
+  if (tweak_lib) {
+    bool inherited = false;
+    for (int i = 0; i < nenv; ++i) {
+      std::string_view entry(envp[i]);
+      if (!entry.starts_with("DYLD_INSERT_LIBRARIES=")) continue;
+      entry.remove_prefix(22);
+      while (!entry.empty()) {
+        const size_t split = entry.find(':');
+        if (entry.substr(0, split) == tweak_lib) inherited = true;
+        if (split == std::string_view::npos) break;
+        entry.remove_prefix(split + 1);
+      }
+    }
+    if (!inherited) {
+      if (!inject_libs.empty()) inject_libs += ':';
+      inject_libs += tweak_lib;
+    }
+  }
+  ipc::set_reclaim_buffer(0, 0);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(resolved, '/');
@@ -1686,6 +1681,8 @@ trap::Sys fork() {
     snprintf(p.path, sizeof p.path, "%s", self().path);
     p.dyld = self().dyld;
     p.image = self().image;  // the same image, and the descriptor on it is inherited
+    p.tweak_injected = self().tweak_injected;
+    p.tweak_daemon = self().tweak_daemon;
     memcpy(p.comm, self().comm, sizeof p.comm);
   }
   pid_t host = fork_guest();

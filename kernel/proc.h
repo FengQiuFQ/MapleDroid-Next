@@ -34,7 +34,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // On failure return a negative Darwin errno and retain the path for diagnostics.
 // When requested, select the automatic libraries once and publish that
 // decision with the image; the caller uses the same list for its stack.
-int record_exec_image(const char* guest_path, char* host_out, std::string* inject_libs = nullptr);
+int record_exec_image(const char* guest_path, char* host_out, std::string* inject_libs = nullptr,
+                      bool managed_tweak = false, uint8_t tweak_daemon_id = 0);
 
 // The location reader entitlement is cached only for this image.
 bool location_reader();
@@ -75,6 +76,7 @@ struct ExecImage {
   int32_t host_pid;
   int32_t fd;
   bool auto_dyld_inject;  // selected for this image, not the current files at its path
+  bool managed_tweak_inject;  // the opt-in injector selected for this same image
 };
 // The guest path and the image of a process's executable (false: no such process).
 bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);
