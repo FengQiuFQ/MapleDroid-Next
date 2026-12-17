@@ -157,7 +157,7 @@ public final class BackgroundService extends Service {
         void modeChanged(int mode) {
             // A call can start while the same transient focus loss is already
             // active, without Android delivering another focus callback.
-            if (playback == this && focus != null && mode != AudioManager.MODE_NORMAL)
+            if (focus != null && mode != AudioManager.MODE_NORMAL)
                 interrupt();
         }
 
@@ -221,9 +221,9 @@ public final class BackgroundService extends Service {
                 // state is not an unlock and must not filter this gain.
                 if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
                 else {
-                    transientLoss = false;
                     main.removeCallbacks(modeCheck);
-                    link.setFocusVolume(1f);
+                    transientLoss = false;
+                    link.restoreFocusVolume();
                 }
             } else if (change < 0) {
                 interrupt();

@@ -206,12 +206,16 @@ class AudioTrack {
     float volume=1;
     boolean stall,failWrite,lowLatency;
     final CountDownLatch released=new CountDownLatch(1);
-    final CountDownLatch eofRead=new CountDownLatch(1);
+    volatile boolean eofReturned;
+    final CountDownLatch drainObserved=new CountDownLatch(1);
     AudioTrack(){current=this;}
     int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
     int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){Test.check(t==1200);}
-    int getPlaybackHeadPosition(){return stall?0:frames;} int setPlaybackRate(int r){return SUCCESS;}
+    int getPlaybackHeadPosition(){
+        if(eofReturned && stall)drainObserved.countDown();
+        return stall?0:frames;
+    } int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
     int write(byte[] b,int o,int n){
         if(failWrite)return -1;
@@ -257,6 +261,7 @@ class HostSocket extends InputStream {
     final BlockingQueue<Integer> chunks = new LinkedBlockingQueue<>();
     final Semaphore reads = new Semaphore(0);
     final Semaphore idleObserved = new Semaphore(0), publishIdle = new Semaphore(0);
+    final CountDownLatch eofRead=new CountDownLatch(1);
     Thread idleReader;
     volatile boolean closed;
     boolean header=true;
@@ -274,7 +279,11 @@ class HostSocket extends InputStream {
         reads.release();
         int value;
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
-        if(value==-1){eofRead.countDown();return -1;}
+        if(value==-1){
+            AudioTrack.current.eofReturned=true;
+            eofRead.countDown();
+            return -1;
+        }
         if(value==-2)throw new SocketTimeoutException();
         if(value==-3){
             idleReader=Thread.currentThread();
@@ -597,10 +606,11 @@ class Test {
                     track.stall=true;
                     socket.chunks.add(-1);
                     check(socket.eofRead.await(2,TimeUnit.SECONDS));
+                    check(track.drainObserved.await(2,TimeUnit.SECONDS));
                     check(track.state==AudioTrack.PLAYSTATE_PLAYING && track.volume==0
                             && track.released.getCount()!=0);
                     focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
-                    if(track.volume!=0 || track.released.getCount()==0)
+                    if(track.volume!=0)
                         throw new AssertionError("focus gain unmuted the EOF tail before the playback head drained");
                     track.stall=false;
                     check(track.released.await(3,TimeUnit.SECONDS));

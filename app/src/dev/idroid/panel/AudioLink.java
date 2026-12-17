@@ -64,6 +64,7 @@ final class AudioLink {
     private AudioTrack active;
     private AudioTrack output;
     private float focusVolume = 1f;
+    private boolean eofDraining;
     private long lastSound, lastWrite;
     private Runnable onData, onEnd;
     private Interruption interrupted;
@@ -131,6 +132,15 @@ final class AudioLink {
     synchronized void setFocusVolume(float volume) {
         focusVolume = volume;
         if (output != null) output.setVolume(volume);
+    }
+
+    // EOF may leave a muted AudioTrack playing its already queued tail. Do not
+    // make that tail audible when a later GAIN arrives.
+    synchronized boolean restoreFocusVolume() {
+        if (!running || eofDraining || returnLoss != null || boot != Kernel.generation()) return false;
+        focusVolume = 1f;
+        if (output != null) output.setVolume(1f);
+        return true;
     }
 
     synchronized boolean hold(Runnable data, Runnable ended) {
@@ -329,6 +339,7 @@ final class AudioLink {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 track = builder.build();
                 synchronized (this) {
+                    eofDraining = false;
                     output = track;
                     track.setVolume(focusVolume);
                 }
@@ -454,6 +465,7 @@ final class AudioLink {
                     // A clean speaker close can follow the final PCM write immediately.
                     // Drain on EOF too, before release discards the queued frames.
                     if (n <= 0) {
+                        if (n < 0) synchronized (this) { eofDraining = true; }
                         if (trackActive && running) {
                             synchronized (this) { active = null; }  // already draining
                             // Older releases wait for a full buffer before starting. Finish
