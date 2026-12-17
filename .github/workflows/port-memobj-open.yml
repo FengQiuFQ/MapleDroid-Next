@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream memory-entry directory comparison
+on:
+  push:
+    branches: [qa/port-memobj-open-1217]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify upstream diff, run memobjtest, compare mkdir counts
+        run: |
+          set -euo pipefail
+          base=e8f8d3c0f891f1e9f5610ba3733294df0a3aa63c
+          port=ff325844bce8910819aba226e3e03e673b107566
+          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git rev-parse "$port^")" = "$base"
+          test "$(git diff --name-only "$port" HEAD)" = .github/workflows/port-memobj-open.yml
+          git diff --check "$base" "$port"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$port"
+          test "$(uname -m)" = aarch64
+          c++ --version | head -1
+          opts=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          export TMPDIR=/dev/shm
+          for file in kernel/shm.cpp kernel/counter.cpp kernel/memobj.cpp; do
+            c++ "${opts[@]}" -c "$file" -o "$RUNNER_TEMP/$(basename "$file").o"
+          done
+          common=("$RUNNER_TEMP/shm.cpp.o" "$RUNNER_TEMP/counter.cpp.o")
+          c++ "${opts[@]}" tests/host/memobjtest.cpp "$RUNNER_TEMP/memobj.cpp.o" "${common[@]}" -o "$RUNNER_TEMP/memobjtest"
+          timeout 120 "$RUNNER_TEMP/memobjtest" > "$RUNNER_TEMP/memobjtest.log"
+          grep -E '(create missing backing directory|recreate removed backing directory|^memobjtest:)' "$RUNNER_TEMP/memobjtest.log"
+          grep -Eq '^memobjtest: [0-9]+ passed, 0 failed$' "$RUNNER_TEMP/memobjtest.log"
+          cat > "$RUNNER_TEMP/count.cpp" <<'EOF'
+          // SPDX-License-Identifier: GPL-3.0-or-later
+          #define main original_memobjtest
+          #include "tests/host/memobjtest.cpp"
+          #undef main
+          static unsigned calls;
+          extern "C" int __real_mkdir(const char*, mode_t);
+          extern "C" int __wrap_mkdir(const char* p, mode_t m) {
+            if (!strcmp(p, path::shm_dir())) ++calls;
+            return __real_mkdir(p, m);
+          }
+          int main() {
+            char dir[] = "/dev/shm/backing.XXXXXX";
+            if (!mkdtemp(dir)) return 10;
+            snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s", dir);
+            shm::init();
+            memobj::init();
+            calls = 0;
+            for (int i = 0; i < 256; ++i) {
+              uint64_t len = vm::kPage;
+              uint32_t port = 0;
+              if (memobj::make_entry(&len, 0, 0x020000, 0, &port) || !port) return 11;
+              ipc::port_deallocate(port);
+            }
+            cleanup_dir(dir);
+            printf("allocations=256 mkdir=%u\n", calls);
+          }
+          EOF
+          c++ "${opts[@]}" -I. -c "$RUNNER_TEMP/count.cpp" -o "$RUNNER_TEMP/count.o"
+          git show "$base:kernel/memobj.cpp" > "$RUNNER_TEMP/base.cpp"
+          c++ "${opts[@]}" -iquote kernel -c "$RUNNER_TEMP/base.cpp" -o "$RUNNER_TEMP/base.o"
+          for pair in base:256 memobj.cpp:0; do
+            name=${pair%:*}
+            c++ "${opts[@]}" "$RUNNER_TEMP/count.o" "$RUNNER_TEMP/$name.o" "${common[@]}" -Wl,--wrap=mkdir -o "$RUNNER_TEMP/count"
+            result=$(timeout 60 "$RUNNER_TEMP/count")
+            echo "$name: $result"
+            test "$result" = "allocations=256 mkdir=${pair#*:}"
+          done
