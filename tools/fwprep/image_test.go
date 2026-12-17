@@ -106,7 +106,7 @@ func TestInstallSubcache(t *testing.T) {
 	old := activePatches
 	patchesByCache[id] = []codePatch{{addr: 0x10040, words: []uint32{0x22222222}}}
 	defer func() { delete(patchesByCache, id); activePatches = old }()
-	if err := os.WriteFile(filepath.Join(dir, main), make([]byte, 0x100), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, main), make([]byte, 0x200), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := patchCache(dir); err != nil {
