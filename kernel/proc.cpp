@@ -1191,17 +1191,33 @@ static void publish_child(int pslot, int32_t pid, pid_t host) {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  char hpath[path::kMax], canonical[path::kMax];
+  const char* gpath = reinterpret_cast<const char*>(a[1]);
+  bool resolved = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
     // (psa_flags, as below) no process is made.
     const uint64_t attr = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[1] : 0;
     short psa_flags = 0;
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
-    if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
+    if (!(psa_flags & 0x40)) {
+      // With Sileo support enabled, a container app such as a terminal may
+      // posix_spawn a jailbreak binary under /var/jb (NewTerm's shell lives
+      // there, and without this it surfaces as "Exec format error").
+      // fork() itself stays denied for container apps, as apps probe for
+      // that failure.
+      bool jb_spawn = false;
+      if (g_sileo_enabled && path::resolve(gpath, true, hpath, canonical) == 0) {
+        resolved = true;
+        jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
+                   !strncmp(canonical, "/private/var/jb/", 16);
+      }
+      if (!jb_spawn) return trap::Sys::fail(d::EPERM_);
+    }
   }
-  char hpath[path::kMax], canonical[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  if (!resolved) {
+    if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
