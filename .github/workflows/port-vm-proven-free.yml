@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream proven-free allocator port
+on:
+  push:
+    branches: [qa/port-vm-proven-free-1217]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact port and run original shareabletest
+        env:
+          PORT: 479feb4a91b81865fadbe31c82d92b6d3a10d5d8
+        run: |
+          set -euo pipefail
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          test "$(git rev-parse HEAD^)" = "$PORT"
+          test "$(git rev-parse "$PORT^")" = "$base"
+          test "$(git diff --name-only "$PORT" HEAD)" = .github/workflows/port-vm-proven-free.yml
+          git diff --check "$base" "$PORT"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$PORT"
+          test "$(uname -m)" = aarch64
+          c++ --version | head -1
+          opts=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${opts[@]}" tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/shareabletest"
+          timeout 120 "$RUNNER_TEMP/shareabletest" | tee "$RUNNER_TEMP/shareabletest.log"
+          grep -q '^shareabletest: all ok$' "$RUNNER_TEMP/shareabletest.log"
