@@ -108,9 +108,19 @@ int main(int argc, char**) {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char root[4096];
-  snprintf(root, sizeof root, "%s/memobj-sparse.XXXXXX", tmp);
+  int count = snprintf(root, sizeof root, "%s/memobj-sparse.XXXXXX", tmp);
+  if (count < 0 || static_cast<size_t>(count) >= sizeof root)
+    fatal("sparse temporary root path too long");
   if (!mkdtemp(root)) fatal("make sparse snapshot directory");
-  snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/shm", root);
+  count = snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/shm", root);
+  if (count < 0 || static_cast<size_t>(count) >= sizeof path::g_shm_dir) {
+    rmdir(root);
+    fatal("sparse shared-memory path too long");
+  }
+  if (mkdir(path::g_shm_dir, 0700) != 0) {
+    rmdir(root);
+    fatal("make sparse shared-memory directory");
+  }
   shm::init();
   memobj::init();
   struct sigaction sa {};
