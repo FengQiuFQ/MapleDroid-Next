@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner pool publication
+on:
+  push:
+    branches: ['qa/meitner-publish-515367f7']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 515367f74e3bdf23d0c5a08eba4d0d00b7fe94b8
+          persist-credentials: false
+      - name: Replay and verify the exact runtime tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 515367f74e3bdf23d0c5a08eba4d0d00b7fe94b8
+          IDROID_GPU_PATCH_REPOS=metal2vulkan scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse 'HEAD^{tree}')" = b79bff01f9c6d1e190c98f1269b8ce8ed4ad4ab3
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = a4e9896081f013acfa72b137819d5b8ead84c618
+          rustup toolchain install
+      - name: Exercise the unmodified candidate then compare publication of mapped allocations
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          test_runtime() { cargo test -p metal2vulkan-runtime --lib -- --exact "$@"; }
+          test_runtime \
+            memory::whole_takes_need_enough_idle_bytes_in_their_class \
+            places::whole_ranges_need_no_heap_slots \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '14 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact memory::texture_take_rechecks_before_a_foreground_make memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks > "$RUNNER_TEMP/race.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 texture return and reserve tests passed'
+          git diff --exit-code HEAD
+          file=crates/metal2vulkan-runtime/src/memory.rs
+          test "$(git rev-parse HEAD^:"$file")" = 42edf6d5b20ece8de392f387324ccd74a0e5ebf9
+          git show HEAD^:"$file" > "$RUNNER_TEMP/prior.rs"
+          python3 - "$file" "$RUNNER_TEMP/prior.rs" <<'PY'
+          import sys,pathlib
+          path,before=map(pathlib.Path,sys.argv[1:])
+          new=path.read_text()
+          append=""
+          for label,code,expected in [('old',before.read_text(),2),('new',new,1)]:
+              start=code.index('        let base = allocation.free.take(len, align)',code.index('    fn own(\n'))
+              own=code[start:code.index('\n    }',start)]
+              start=code.index('\n',code.index('        let memory = self.own(core, class, len, align, make, site)?;'))
+              take=code[start:code.index('\n    }',start)]
+              assert (take+own).count('self.lock()')==expected
+              print(label,'publication lock sites',expected)
+              append+='''
+          #[cfg(test)]
+          impl Pool {
+              fn own_@(&self, class: MemoryClass, mut allocation: Allocation, len: u64,
+                       align: u64, make: Make, site: Site) -> Result<Memory,Error> {
+          '''.replace('@',label)+own+'''
+              }
+              #[inline(never)]
+              fn take_@(&self, allocation: Allocation, len:u64) -> Result<Memory,Error> {
+                  let started = crate::host_time();
+                  let class = allocation.class;
+                  let make = Make { block:BlockId(allocation.id.0), allocation:allocation.id, freed_at:0, started };
+                  let memory = self.own_@(class,allocation,len,BASE_ALIGN,make,Site::TextureBlock)?;
+          '''.replace('@',label)+take+'''
+              }
+          }
+          '''
+          path.write_text(new+append)
+          PY
+          cat >> "$file" <<'RS'
+          #[test]
+          fn publication_cost() {
+              use std::hint::black_box;
+              const COUNT: u64 = 4096;
+              let class=MemoryClass::Private;
+              for len in [ALLOCATION_LEN,24_248_320] {
+                  let run = |prior:bool| {
+                      let seed=Pool::new(None,Counters::new(),1,16);
+                      seed.stock_sized_for_test(class,COUNT,len);
+                      let batch=std::mem::take(&mut seed.lock().allocations[class.index()]);
+                      let pool=Pool::new(None,Counters::new(),1,16);
+                      pool.lock().allocations[class.index()].reserve(COUNT as usize);
+                      let wakes=pool.lock().wakes;
+                      let mut out=Vec::with_capacity(COUNT as usize);
+                      let call=if prior {Pool::take_old} else {Pool::take_new};
+                      let t=Instant::now();
+                      for allocation in batch {
+                          out.push(black_box(call(&pool,allocation,len).unwrap()));
+                      }
+                      let ns=t.elapsed().as_nanos() as f64 / COUNT as f64;
+                      assert_eq!(pool.lock().wakes-wakes,COUNT);
+                      assert_eq!(pool.counters.metrics().takes.count,COUNT);
+                      let g=pool.counters.gauges();
+                      assert_eq!(g.private_placed_bytes,COUNT*len);
+                      assert_eq!(g.allocations_in_use,COUNT);
+                      assert_eq!(g.private_idle_bytes,0);
+                      let first=out[0];
+                      pool.give_back(first);
+                      let next=pool.land_for_test(class,len).unwrap();
+                      assert_eq!(first.allocation,next.allocation);
+                      assert_eq!(next.base(),0);
+                      pool.give_back(next);
+                      ns
+                  };
+                  run(true); run(false);
+                  let mut pairs=Vec::new();
+                  for i in 0..32 {
+                      let (a,b)=if i%2==0 { (run(true),run(false)) }
+                                else { let b=run(false); (run(true),b) };
+                      pairs.push((a,b));
+                  }
+                  let median=|mut v: Vec<f64>| {
+                      v.sort_by(f64::total_cmp);
+                      (v[15]+v[16])/2.
+                  };
+                  let wins=pairs.iter().filter(|(a,b)| b<a).count();
+                  let a=median(pairs.iter().map(|p| p.0).collect());
+                  let b=median(pairs.iter().map(|p| p.1).collect());
+                  let delta=median(pairs.iter().map(|p| p.0-p.1).collect());
+                  println!("publish len={len} count={COUNT} pairs=32 old_ns={a:.2} new_ns={b:.2} paired_delta_ns={delta:.2} wins={wins}");
+              }
+          }
+          RS
+          cargo --config 'profile.test.package.metal2vulkan-runtime.opt-level=2' test -p metal2vulkan-runtime --lib -- --exact memory::publication_cost --nocapture | tee "$RUNNER_TEMP/cost.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/cost.txt"
