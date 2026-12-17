@@ -8,6 +8,7 @@ Keep intentional preparation bypasses, but return nil to ordinary and parallel e
 
 Exercise allocation/Load refusal through both actual encoder entry points, failed depth/stencil Store/Resolve, and the final 4x stencil resolve write to its client texture. Follow-up to tiann/iDroid#1658; retain the original authored patch separately.
 
+Upstream-Status: Pending
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
  guest/bundle/src/RgfxCommandObjects.mm       |   4 +
