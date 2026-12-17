@@ -64,6 +64,21 @@ jobs:
           cat "$RUNNER_TEMP/write-before.log"
           grep -q -- 'independent cache maintenance native=true' "$RUNNER_TEMP/write-before.log"
           grep -q -- 'FAIL: TestAlertStartupCacheWriteFailureMaintenance' "$RUNNER_TEMP/write-before.log"
+      - name: Final marker failure must reproduce the skipped maintenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin c9b75318a012c3e8a907c266d00a8879513f37b0
+          git worktree add --detach "$RUNNER_TEMP/marker-before" c9b75318a012c3e8a907c266d00a8879513f37b0
+          cp tools/fwprep/alert_publication_test.go "$RUNNER_TEMP/marker-before/tools/fwprep/"
+          if (cd "$RUNNER_TEMP/marker-before/tools/fwprep" && ./with-apfs.sh test -count=1 -v -run '^TestAlertStartupMarkerFailureMaintenance$' .) > "$RUNNER_TEMP/marker-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/marker-before.log"
+            echo 'The old marker writer unexpectedly completed independent maintenance'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/marker-before.log"
+          grep -q -- 'marker failure skipped independent cache maintenance' "$RUNNER_TEMP/marker-before.log"
+          grep -q -- 'FAIL: TestAlertStartupMarkerFailureMaintenance' "$RUNNER_TEMP/marker-before.log"
       - name: Prepared roots retain independent repairs without publishing a new policy
         shell: bash
         run: |
@@ -77,4 +92,5 @@ jobs:
             ${{ runner.temp }}/alert-before.log
             ${{ runner.temp }}/stamp-before.log
             ${{ runner.temp }}/write-before.log
+            ${{ runner.temp }}/marker-before.log
             ${{ runner.temp }}/alert-after.log

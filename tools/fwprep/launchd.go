@@ -567,12 +567,12 @@ type launchdSourceError struct {
 
 func (e launchdSourceError) Unwrap() error { return e.error }
 
-// A failed atomic replacement can leave a usable native table even after its
-// old policy marker has been retired. Preserve the write error separately from
+// A failed cache or marker write can leave a usable native table even after
+// the old policy marker has been retired. Preserve the write error separately from
 // source failures; jobCmd must verify the live table before independent work.
-type launchdCacheWriteError struct{ error }
+type launchdWriteError struct{ error }
 
-func (e launchdCacheWriteError) Unwrap() error { return e.error }
+func (e launchdWriteError) Unwrap() error { return e.error }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
@@ -705,9 +705,12 @@ func pruneLaunchdCache(root string) error {
 		}
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
-		return launchdCacheWriteError{fmt.Errorf("write launchd.plist: %w", err)}
+		return launchdWriteError{fmt.Errorf("write launchd.plist: %w", err)}
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	if err := writeFileAtomic(stampPath, []byte(launchdPruneVersion)); err != nil {
+		return launchdWriteError{err}
+	}
+	return nil
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -990,8 +993,8 @@ func jobCmd(args []string) (result error) {
 		// table in either case, without restoring the marker or promoting it.
 		xpc := filepath.Join(*root, "System/Library/xpc")
 		stamp, stampErr := os.ReadFile(filepath.Join(xpc, ".launchd.pruned"))
-		_, cacheWriteFailed := jobErr.(launchdCacheWriteError)
-		if cacheWriteFailed || (stampErr == nil && legacyLaunchdStamp(stamp)) {
+		_, publicationFailed := jobErr.(launchdWriteError)
+		if publicationFailed || (stampErr == nil && legacyLaunchdStamp(stamp)) {
 			live := filepath.Join(xpc, "launchd.plist")
 			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
 				// Preserve the old registration handoff without treating the
