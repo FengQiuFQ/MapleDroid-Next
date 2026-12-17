@@ -138,10 +138,10 @@ index a879a65..d3487cb 100644
          // SAFETY: the call wrote the memory.
          let memory = unsafe { *memory };
 diff --git a/crates/metal2vulkan-runtime/src/tests/spill.rs b/crates/metal2vulkan-runtime/src/tests/spill.rs
-index 266c27c..db74d71 100644
+index 266c27c..07cee58 100644
 --- a/crates/metal2vulkan-runtime/src/tests/spill.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/spill.rs
-@@ -118,4 +118,159 @@ mod on_device {
+@@ -118,4 +118,163 @@ mod on_device {
                  .unwrap_or_else(|error| panic!("{name}: {error}"));
          });
      }
@@ -209,6 +209,7 @@ index 266c27c..db74d71 100644
 +            let unit = MemoryClass::Private.block_len();
 +            let reserve = device.take_block(MemoryClass::Private, unit).unwrap();
 +            let first = core.memory_type(MemoryClass::Private);
++            let mut held_places = Vec::new();
 +            for bytes in [16_777_216, 24_248_320] {
 +                for retry in [false, true] {
 +                    assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
@@ -218,7 +219,9 @@ index 266c27c..db74d71 100644
 +                    let calls = allocation_probe_done(device.raw().device.handle());
 +                    assert_eq!(calls.len(), if retry { 2 } else { 1 });
 +                    assert!(calls.iter().all(|&(index, _, _)| index == first));
-+                    core.places.release(core, place);
++                    // Keep successful places live so the next case must allocate, not reuse
++                    // this newly returned unit as the reserve.
++                    held_places.push(place);
 +                    println!("texture block recovery: {name}: bytes={bytes} retry={retry} first_calls={}", calls.len());
 +                }
 +                assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
@@ -256,6 +259,7 @@ index 266c27c..db74d71 100644
 +                core.allocation_cap.store(0, Relaxed);
 +                println!("texture block controls: {name}: bytes={bytes} ordinary_spill=1 dedicated_spill=1 device_lost=preserved cap=preserved");
 +            }
++            for place in held_places { core.places.release(core, place); }
 +            device.release_block(reserve).unwrap();
 +        });
 +    }
