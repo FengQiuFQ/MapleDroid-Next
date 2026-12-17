@@ -931,7 +931,7 @@ public final class MainActivity extends Activity {
             boolean needsGpu = state == Kernel.State.GPU_REQUIRED;
             if (state != Kernel.State.FAILED && !needsGpu) {
                 startLink.start(PanelLink.socketPath(app));
-                startSound.start(AudioLink.socketPath(app));
+                startSound.start(app, AudioLink.socketPath(app));
             }
             if (homeReady != null && !needsGpu) {
                 // A new boot has now removed the previous marker. onStop retires the link
