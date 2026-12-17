@@ -15,7 +15,6 @@ Private Depth32Float_Stencil8 attachment on render passes with separate
 views. Fixed-point depth formats such as Depth16Unorm are left untouched
 so depth comparisons never lose fixed-point precision across passes.
 
-Upstream-Status: Pending
 Signed-off-by: iamr0s <41138521+iamr0s@users.noreply.github.com>
 
 Required allocation or Load failures return no encoder. Requested Store
@@ -25,6 +24,7 @@ ordinary and parallel wrappers check the transfer result. Exercise real
 wrappers, completed handlers, a following valid buffer, and the stencil
 resolve output's source buffer.
 
+Upstream-Status: Pending
 iDroid: b63d0329ae020b0240e703c5a1d5565fdd044944 (tiann/iDroid#1658)
 iDroid: 6e7719b5088172b8726642206788ff8093b5eced (FengQiuFQ/MapleDroid-Next#263)
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
