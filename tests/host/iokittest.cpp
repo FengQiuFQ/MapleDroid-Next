@@ -47,6 +47,12 @@ extern "C" ssize_t recv(int fd, void* buffer, size_t size, int flags) {
   if (relay_receives) ++*relay_receives;
   return recvfrom(fd, buffer, size, flags, nullptr, nullptr);
 }
+// glibc can route fixed-size header receives through its checked entry point.
+// Preserve that bounds check and count the same production read exactly once.
+extern "C" ssize_t __recv_chk(int fd, void* buffer, size_t size, size_t room, int flags) {
+  if (size > room) abort();
+  return recv(fd, buffer, size, flags);
+}
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
