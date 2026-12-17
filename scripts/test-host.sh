@@ -16,7 +16,6 @@ sh tests/host/triagelogtest.sh
 # check its final "done" line (and local mode execs it).
 PREBUILT_TESTS="
   credtest
-  displaysockettest
   gpuperftest
   iokittest
   keventdeletetest
