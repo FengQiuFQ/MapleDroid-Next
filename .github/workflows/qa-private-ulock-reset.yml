@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Private ulock reset review
+on:
+  push:
+    branches: [qa/private-ulock-reset-1217-exec-guard]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Real reset ownership, waiter removal and parent negative control
+        env:
+          FIX: 1ef397b5b35ca01e91576e9f26358e8aa2329d47
+          PARENT: 707adbb97a334a3875061654a07975a81c9a0a75
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-private-ulock-reset.yml
+          test "$(git ls-tree "$FIX" scripts/test-host.sh | awk '{print $1}')" = 100755
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=syscall)
+          c++ "${flags[@]}" tests/host/ulockresettest.cpp -o "$RUNNER_TEMP/fixed"
+          timeout 15 "$RUNNER_TEMP/fixed"
+          bash -n scripts/test-host.sh
+          CXX_HOST=/bin/false python3 scripts/test_host_wrapper.py
+          git show "$PARENT:kernel/bsd.cpp" > kernel/bsd.cpp
+          c++ "${flags[@]}" tests/host/ulockresettest.cpp -o "$RUNNER_TEMP/prior"
+          set +e
+          timeout 15 "$RUNNER_TEMP/prior" > "$RUNNER_TEMP/prior.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/prior.log"
+          test "$status" = 1
+          grep -F 'FAIL same-process reset serializes with active waiter removal' "$RUNNER_TEMP/prior.log"
