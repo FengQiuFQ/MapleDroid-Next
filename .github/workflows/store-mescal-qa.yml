@@ -3,7 +3,7 @@ name: Mescal native consumer QA
 on:
   pull_request:
     paths:
-      - scripts/store-components/oneios-mescal-consumer.patch
+      - scripts/store-components/sapd-reject-incomplete-body.patch
       - scripts/test-mescal-consumer.py
       - tests/host/mescal-consumer.mm
       - .github/workflows/store-mescal-qa.yml
@@ -23,7 +23,7 @@ jobs:
           repository: akshaynexus/OneiOS
           ref: 8e4f942efdbedd21ca0b25b6224dae0656f706f8
           path: build/mescal-source
-          sparse-checkout: tools/sapd/compat
+          sparse-checkout: tools/sapd
           persist-credentials: false
       - name: Real source, precise red controls and asynchronous candidate regressions
         run: python3 scripts/test-mescal-consumer.py --oneios build/mescal-source --work "$RUNNER_TEMP/mescal-qa"
@@ -37,7 +37,7 @@ jobs:
           codesign --force --sign - --identifier org.mapledroid.mescal-consumer "$IMAGE"
           codesign --verify --strict "$IMAGE"
           test "$(xcrun lipo -archs "$IMAGE")" = arm64e
-          shasum -a 256 "$IMAGE" scripts/store-components/oneios-mescal-consumer.patch
+          shasum -a 256 "$IMAGE" scripts/store-components/sapd-reject-incomplete-body.patch
       - uses: actions/upload-artifact@v7
         if: always()
         with:

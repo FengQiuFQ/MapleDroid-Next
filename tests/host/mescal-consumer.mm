@@ -17,6 +17,8 @@ static dispatch_semaphore_t started, releaseReply;
 static NSString *scenario;
 static NSObject *nativeReply;
 static NSError *transportError;
+static id expectedNativeData;
+static NSInteger expectedNativeType;
 static NSData *input(void) { return [@"synthetic-request" dataUsingEncoding:NSUTF8StringEncoding]; }
 static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8StringEncoding]; }
 
@@ -75,10 +77,12 @@ static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8Str
 @end
 
 static id nativeSession(id self, SEL selector, id data, id bag) {
-    (void)self; (void)selector; (void)data; (void)bag; nativeCalls++; return nativeReply;
+    require(self != nil && selector == sel_registerName("signData:bag:") && data == expectedNativeData && bag == nativeReply, "native session arguments changed");
+    nativeCalls++; return nativeReply;
 }
 static id nativeClass(id self, SEL selector, id data, NSInteger type, id bag) {
-    (void)self; (void)selector; (void)data; (void)type; (void)bag; nativeCalls++; return nativeReply;
+    require(self != nil && selector == sel_registerName("signaturePromiseFromData:type:bag:") && data == expectedNativeData && type == expectedNativeType && bag == nativeReply, "native class arguments changed");
+    nativeCalls++; return nativeReply;
 }
 static void wrongFinish(id self, SEL selector, id value) { (void)self; (void)selector; (void)value; }
 static Class sessionClass, mescalClass;
@@ -100,10 +104,12 @@ static void registerClasses(void) {
     objc_registerClassPair(mescalClass);
 }
 static id callSession(id data) {
+    expectedNativeData = data;
     id session = [[sessionClass alloc] init];
     return ((id (*)(id, SEL, id, id))objc_msgSend)(session, sel_registerName("signData:bag:"), data, nativeReply);
 }
 static id callClass(id data, NSInteger type) {
+    expectedNativeData = data; expectedNativeType = type;
     return ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)((id)mescalClass,
         sel_registerName("signaturePromiseFromData:type:bag:"), data, type, nativeReply);
 }

@@ -31,8 +31,8 @@ def main():
     args.work.mkdir(parents=True, exist_ok=False)
     original = args.oneios.resolve() / "tools/sapd/compat"
     candidate = args.work / "source/tools/sapd/compat"
-    shutil.copytree(original, candidate)
-    patch = ROOT / "scripts/store-components/oneios-mescal-consumer.patch"
+    shutil.copytree(args.oneios.resolve() / "tools/sapd", candidate.parent)
+    patch = ROOT / "scripts/store-components/sapd-reject-incomplete-body.patch"
     if patch.exists():
         run("patch", "--batch", "--fuzz=0", "-p1", "-d", candidate.parents[2], "-i", patch)
     else:
