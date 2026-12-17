@@ -264,6 +264,7 @@ class HostSocket extends InputStream {
     final CountDownLatch eofRead=new CountDownLatch(1);
     Thread idleReader;
     volatile boolean closed;
+    volatile boolean eof;
     boolean header=true;
     int nextLength;
     static HostSocket connect(File path){connections++;return current;}
@@ -277,9 +278,11 @@ class HostSocket extends InputStream {
             return 16;
         }
         reads.release();
+        if(eof)return -1;
         int value;
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
         if(value==-1){
+            eof=true;
             AudioTrack.current.eofReturned=true;
             eofRead.countDown();
             return -1;
@@ -612,9 +615,8 @@ class Test {
                     focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
                     if(track.volume!=0)
                         throw new AssertionError("focus gain unmuted the EOF tail before the playback head drained");
+                    check(socket.closed && s.audio.held==null);
                     track.stall=false;
-                    check(track.released.await(3,TimeUnit.SECONDS));
-                    Runnable eofCleanup=event();eofCleanup.run();
                     break;
                 }
                 stopped(socket);

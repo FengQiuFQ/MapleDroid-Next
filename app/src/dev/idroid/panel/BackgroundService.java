@@ -222,8 +222,8 @@ public final class BackgroundService extends Service {
                 if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
                 else {
                     main.removeCallbacks(modeCheck);
-                    transientLoss = false;
-                    link.restoreFocusVolume();
+                    if (link.restoreFocusVolume()) transientLoss = false;
+                    else interrupt();
                 }
             } else if (change < 0) {
                 interrupt();
