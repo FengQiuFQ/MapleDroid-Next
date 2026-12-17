@@ -3448,7 +3448,7 @@ class Host {
   }
 
   int32_t display_wait(int fd, const PeerWatcher::Watch* peer, uint64_t name, uint64_t value,
-                       uint64_t timeout_ms, uint64_t* now, bool swap = false) {
+                       uint64_t timeout_ms, uint64_t* now) {
     // An unrelated import can hold display_lock_ across a control-ring reply.
     // Once imported, both the value and the port's lifetime are covered by lock_.
     std::unique_lock<std::mutex> hold(lock_);
@@ -3460,7 +3460,6 @@ class Host {
     constexpr auto kEventPeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kEventPeerCheck;
     if (!hold.owns_lock()) hold.lock();
-    bool hint_checked = false;
     for (;;) {
       auto it = events_.find(name);
       if (it == events_.end()) return kIOReturnAborted;
@@ -3469,16 +3468,6 @@ class Host {
       *now = it->second.value;
       if (*now >= value) return kIOReturnSuccess;
       if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
-      // Only a validated combined swap with an imported, pending event is
-      // eligible. Standalone socket waits and rejected imports spend no hint.
-      // Do not hold the service lock across a performance-service call.
-      if (!hint_checked && swap && g_early_frame_hint && g_frame_hint && display_out_) {
-        hint_checked = true;
-        hold.unlock();
-        frame_hint_.before_wait([this] { return display_out_->showing(/*try_only=*/true); });
-        hold.lock();
-        continue;  // recheck cancellation, event completion and the original deadline
-      }
       if (use_watch) {
         events_changed_.wait_until(hold, deadline);
       } else {
