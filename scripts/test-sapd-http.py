@@ -39,7 +39,7 @@ def main():
     kit.run("cargo", "build", "--locked", "--manifest-path", work / "Cargo.toml", "--bin", "sapd-lifecycle")
     probe = work / "target/debug/sapd-lifecycle"
     for case, failure in (("idle", "idle service entered the signer"),
-                          ("missing-assets", "signer entered before POST /sign")):
+                          ("original-missing-assets", "signer entered before POST /sign")):
         observed = subprocess.run([str(probe), case], text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=12)
         (work / f"lifecycle-before-{case}.log").write_text(observed.stdout)

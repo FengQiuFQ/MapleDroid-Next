@@ -39,6 +39,17 @@ fn main() {
             assert_eq!(starts(), 0, "idle service entered the signer");
             assert!(ready().starts_with("HTTP/1.1 503 "));
         }
+        "original-missing-assets" => {
+            // The listener can become reachable before the old warm-up thread runs.
+            // Wait for unsolicited entry before asserting the original-source defect;
+            // patched missing-assets keeps its immediate zero-count checks below.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while starts() == 0 {
+                assert!(Instant::now() < deadline, "original source did not enter the signer while idle");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(starts(), 0, "signer entered before POST /sign");
+        }
         "missing-assets" => {
             // No request can be silently replaced by an eager initialisation.
             assert_eq!(starts(), 0, "signer entered before POST /sign");
