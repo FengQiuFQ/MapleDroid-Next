@@ -21,6 +21,8 @@ static bool g_intercept = false;
 static bool g_intercepted = false;
 static bool g_split = false;
 static int g_replacement = 0;
+static pthread_t g_observer;
+static bool g_observer_pending = false;
 
 static void check_shared(bool ok, const char* message) {
   char label[160];
@@ -28,22 +30,7 @@ static void check_shared(bool ok, const char* message) {
   check(ok, label);
 }
 
-static void* shared_handoff_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
-  void* result = mmap(addr, len, prot, flags, fd, off);
-  if (!g_intercept || result == MAP_FAILED || reinterpret_cast<uint64_t>(addr) != kSource ||
-      len != kLength || (flags & (MAP_SHARED | MAP_FIXED)) != (MAP_SHARED | MAP_FIXED))
-    return result;
-  g_intercept = false;
-  g_intercepted = true;
-  // The original file is no longer mapped. Force collect/reuse before the
-  // extraction caller can replace its LocalMaps, then use both public APIs.
-  memobj::collect_unlocked();
-  int replacement_fd = memobj::new_backing(kLength, &g_replacement, true);
-  void* replacement = mmap(nullptr, kLength, PROT_READ | PROT_WRITE, MAP_SHARED, replacement_fd, 0);
-  if (replacement_fd < 0 || replacement == MAP_FAILED) fatal("create shared handoff replacement");
-  memset(replacement, 0xa7, kLength);
-  munmap(replacement, kLength);
-  close(replacement_fd);
+static void* observe_shared(void*) {
   {
     memobj::SnapshotBacking snap;
     check_shared(!memobj::find_local_snapshot(kSource, kLength, &snap), "rejects stale snapshot records");
@@ -69,6 +56,32 @@ static void* shared_handoff_mmap(void* addr, size_t len, int prot, int flags, in
                "VM_COPY entry returns the current source bytes");
   if (mapped) vm::release(kView, kLength);
   if (port) ipc::port_deallocate(port);
+  return nullptr;
+}
+
+static void* shared_handoff_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+  void* result = mmap(addr, len, prot, flags, fd, off);
+  if (!g_intercept || result == MAP_FAILED || reinterpret_cast<uint64_t>(addr) != kSource ||
+      len != kLength || (flags & (MAP_SHARED | MAP_FIXED)) != (MAP_SHARED | MAP_FIXED))
+    return result;
+  g_intercept = false;
+  g_intercepted = true;
+  // The original file is no longer mapped. Force collect/reuse before the
+  // extraction caller can replace its LocalMaps, then use both public APIs.
+  memobj::collect_unlocked();
+  int replacement_fd = memobj::new_backing(kLength, &g_replacement, true);
+  void* replacement = mmap(nullptr, kLength, PROT_READ | PROT_WRITE, MAP_SHARED, replacement_fd, 0);
+  if (replacement_fd < 0 || replacement == MAP_FAILED) fatal("create shared handoff replacement");
+  memset(replacement, 0xa7, kLength);
+  munmap(replacement, kLength);
+  close(replacement_fd);
+  if (pthread_create(&g_observer, nullptr, observe_shared, nullptr))
+    fatal("start shared handoff observer");
+  // The old implementation leaves lookup unlocked here: finish the observer
+  // before returning. A serialized replacement holds LocalGuard, so join only
+  // after make_entry has published its records and released that guard.
+  if (memobj::g_local_lock.test(std::memory_order_acquire)) g_observer_pending = true;
+  else pthread_join(g_observer, nullptr);
   return result;
 }
 
@@ -99,6 +112,10 @@ int main() {
     uint32_t shared_port = 0;
     const int shared_result = memobj::make_entry(&size, kSource, PROT_READ | 0x400000u, 0, &shared_port);
     g_intercept = false;
+    if (g_observer_pending) {
+      pthread_join(g_observer, nullptr);
+      g_observer_pending = false;
+    }
     check_shared(shared_result == 0 && g_intercepted, "exercises the real replacement boundary");
     check_shared(*reinterpret_cast<const uint8_t*>(kSource) == 0x69 &&
                      *reinterpret_cast<const uint8_t*>(kSource + kLength - 1) == 0x69,
