@@ -122,6 +122,90 @@ public final class AppleServicesEnablerTest {
                 "an existing explicit true/false override was deleted");
     }
 
+    private void staleSapdWithoutOriginal(String test) throws IOException {
+        enable();
+        check(jobs().containsKey(SAPD), "present sapd fixture was not registered");
+        byte[] source = Files.readAllBytes(original);
+        byte[] choice = Files.readAllBytes(disabled);
+        byte[] previousStamp = Files.readAllBytes(stamp);
+        Map<Object, Object> previous = jobs();
+        previous.remove(SAPD);
+        byte[] nativeJobs = AppleServicesEnabler.Bplist.write(previous);
+        Files.delete(root.resolve("usr/libexec/sapd-ios"));
+        Files.delete(original);
+        if (test.equals("stale_sapd_bad_original")) Files.write(original, new byte[]{0});
+        if (test.equals("stale_sapd_unreadable_original")) Files.createDirectory(original);
+        enable();
+        noSapd();
+        check(Arrays.equals(nativeJobs, AppleServicesEnabler.Bplist.write(jobs())),
+                "source failure changed a native or unrelated job");
+        check(Arrays.equals(previousStamp, Files.readAllBytes(stamp)), "incomplete native restore was stamped");
+        check(Arrays.equals(choice, Files.readAllBytes(disabled)), "sapd cleanup changed user choice");
+        if (Files.exists(original)) Files.delete(original);
+        Files.write(original, source);
+        enable();
+        restored();
+        noSapd();
+    }
+
+    // Host-only, deterministic fault injection at the real cache FileOutputStream.
+    // It flips the separately supplied file after the job decision, before stamping.
+    private final class SapdChange extends SecurityManager {
+        final boolean remove;
+        boolean changed;
+        SapdChange(boolean remove) { this.remove = remove; }
+        @Override public void checkPermission(java.security.Permission permission) {}
+        @Override public void checkWrite(String path) {
+            if (changed || !path.equals(cache.toString() + ".as.tmp")) return;
+            changed = true;
+            Path sapd = root.resolve("usr/libexec/sapd-ios");
+            try {
+                if (remove) Files.delete(sapd);
+                else {
+                    Files.createDirectories(sapd.getParent());
+                    Files.write(sapd, new byte[]{0});
+                    check(sapd.toFile().setExecutable(true), "fixture executable bit");
+                }
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+    }
+
+    private void sapdChangesDuringWrite(boolean initiallyPresent) throws IOException {
+        SapdChange change = new SapdChange(initiallyPresent);
+        SecurityManager previous = System.getSecurityManager();
+        try {
+            System.setSecurityManager(change);
+            enable();
+        } finally {
+            System.setSecurityManager(previous);
+        }
+        check(change.changed, "fault did not run at the actual cache write");
+        check(jobs().containsKey(SAPD) == initiallyPresent, "job did not use the sampled availability");
+        String state = new String(Files.readAllBytes(stamp), StandardCharsets.UTF_8);
+        check(state.contains(initiallyPresent ? "\nsapd\n" : "\nno-sapd\n"),
+                "stamp resampled sapd after the cache decision");
+        enable();
+        check(jobs().containsKey(SAPD) != initiallyPresent, "next boot missed the changed sapd availability");
+        restored();
+    }
+
+    private void sapdHome(String test) throws IOException {
+        Path home = root.resolve("private/var/tmp/sapd-home");
+        enable();
+        noSapd();
+        restored();
+        String log = new String(Files.readAllBytes(root.getParent().resolve("fwprep-job.log")), StandardCharsets.UTF_8);
+        check(log.contains("sapd home unavailable"), "sapd home failure was hidden");
+        if (test.equals("sapd_home_parent_file")) Files.delete(home.getParent());
+        else Files.delete(home);
+        Files.createDirectories(home);
+        enable();
+        check(jobs().containsKey(SAPD), "sapd home repair was not retried");
+        restored();
+    }
+
     private void run(String test) throws IOException {
         switch (test) {
             case "codec": codec(); break;
@@ -189,6 +273,14 @@ public final class AppleServicesEnablerTest {
                         "sapd environment changed");
                 break;
             }
+            case "stale_sapd_missing_original":
+            case "stale_sapd_bad_original":
+            case "stale_sapd_unreadable_original": staleSapdWithoutOriginal(test); break;
+            case "sapd_removed_during_write": sapdChangesDuringWrite(true); break;
+            case "sapd_added_during_write": sapdChangesDuringWrite(false); break;
+            case "sapd_home_file":
+            case "sapd_home_symlink":
+            case "sapd_home_parent_file": sapdHome(test); break;
             case "explicit_binary":
             case "explicit_xml": explicitDisabled(); break;
             case "unowned_override":

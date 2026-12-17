@@ -10,6 +10,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -24,7 +26,8 @@ import java.util.Set;
 
 final class AppleServicesEnabler {
     private static final String TAG = "iDroidAppleSvc";
-    private static final String STAMP_VERSION = "as-v5-fwprep-owned\n";
+    private static final String STAMP_VERSION = "as-v6-fwprep-owned\n";
+    private static final String SAPD_KEY = "/System/Library/LaunchDaemons/org.idroid.sapd.plist";
 
     static final Set<String> ENABLE_LABELS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "com.apple.fairplayd.H2",
@@ -44,20 +47,35 @@ final class AppleServicesEnabler {
     )));
 
     static void ensureEnabled(File root) {
-        ensureSapdHome(root);
+        ensureEnabled(root, true);
+    }
+
+    static void ensureEnabled(File root, boolean migrationSucceeded) {
         File xpcDir = new File(root, "System/Library/xpc");
         File cacheFile = new File(xpcDir, "launchd.plist");
         File origFile = new File(xpcDir, "launchd.plist.orig");
         File stampFile = new File(xpcDir, ".appleservices.enabled");
-        if (!cacheFile.exists() || !origFile.exists()) return;
+        if (!cacheFile.exists()) return;
         try {
+            File sapd = sapdFile(cacheFile);
+            boolean sapdReady = sapd.isFile() && sapd.canExecute() && ensureSapdHome(root);
+            if (!migrationSucceeded || !origFile.exists()) {
+                if (!sapdReady) removeSapdJob(cacheFile);
+                return; // native restoration remains incomplete and retryable
+            }
             // fwprep may have rebuilt the live cache since the last successful run.
-            String state = stampFor(cacheFile);
+            String state = stampFor(cacheFile, sapdReady);
             if (stampFile.exists() && state.equals(readString(stampFile))) return;
-            int restored = restoreLaunchdPlist(origFile, cacheFile);
+            int restored;
+            try {
+                restored = restoreLaunchdPlist(origFile, cacheFile, sapdReady);
+            } catch (IOException | RuntimeException e) {
+                if (!sapdReady) removeSapdJob(cacheFile);
+                throw e;
+            }
             // fwprep job owns migration of its old denies from the preserved
             // original/live tables. Java cannot distinguish those from user choices.
-            writeAtomic(stampFile, stampFor(cacheFile).getBytes(StandardCharsets.UTF_8));
+            writeAtomic(stampFile, stampFor(cacheFile, sapdReady).getBytes(StandardCharsets.UTF_8));
             Log.i(TAG, "Apple Services jobs restored=" + restored);
             appendJobLog(root, "apple-services: restored " + restored + " daemons; overrides owned by fwprep\n");
         } catch (Throwable t) {
@@ -70,10 +88,9 @@ final class AppleServicesEnabler {
         return new File(cacheFile.getParentFile(), "../../../usr/libexec/sapd-ios");
     }
 
-    private static String stampFor(File cacheFile) throws IOException {
-        File sapd = sapdFile(cacheFile);
+    private static String stampFor(File cacheFile, boolean sapdReady) throws IOException {
         StringBuilder state = new StringBuilder(STAMP_VERSION);
-        state.append(sapd.isFile() && sapd.canExecute() ? "sapd\n" : "no-sapd\n");
+        state.append(sapdReady ? "sapd\n" : "no-sapd\n");
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(readBytes(cacheFile));
             for (byte b : digest) {
@@ -97,7 +114,7 @@ final class AppleServicesEnabler {
     }
 
     @SuppressWarnings("unchecked")
-    static int restoreLaunchdPlist(File origFile, File cacheFile) throws IOException {
+    static int restoreLaunchdPlist(File origFile, File cacheFile, boolean sapdReady) throws IOException {
         Object origObj = Bplist.read(readBytes(origFile));
         Object curObj = Bplist.read(readBytes(cacheFile));
         if (!(origObj instanceof Map) || !(curObj instanceof Map)) {
@@ -141,14 +158,12 @@ final class AppleServicesEnabler {
         sapdJob.put("ThrottleInterval", Long.valueOf(15));
         sapdJob.put("StandardOutPath", "/private/var/tmp/sapd.log");
         sapdJob.put("StandardErrorPath", "/private/var/tmp/sapd.log");
-        File sapd = sapdFile(cacheFile);
-        String sapdKey = "/System/Library/LaunchDaemons/org.idroid.sapd.plist";
-        if (sapd.isFile() && sapd.canExecute()) {
-            curLds.put(sapdKey, sapdJob);
+        if (sapdReady) {
+            curLds.put(SAPD_KEY, sapdJob);
             restored++;
         } else {
             // An old stamp may survive removal of the separately supplied file.
-            curLds.remove(sapdKey);
+            curLds.remove(SAPD_KEY);
         }
 
         byte[] encoded = Bplist.write(curDoc);
@@ -158,12 +173,32 @@ final class AppleServicesEnabler {
         return restored;
     }
 
-    private static void ensureSapdHome(File root) {
+    @SuppressWarnings("unchecked")
+    private static void removeSapdJob(File cacheFile) throws IOException {
+        Object value = Bplist.read(readBytes(cacheFile));
+        if (!(value instanceof Map)) throw new IOException("launchd.plist root is not a dict");
+        Map<Object, Object> doc = (Map<Object, Object>) value;
+        Object jobs = doc.get("LaunchDaemons");
+        if (!(jobs instanceof Map)) throw new IOException("LaunchDaemons dict missing");
+        Map<Object, Object> table = (Map<Object, Object>) jobs;
+        if (table.containsKey(SAPD_KEY)) {
+            table.remove(SAPD_KEY);
+            writeAtomic(cacheFile, Bplist.write(doc));
+        }
+    }
+
+    private static boolean ensureSapdHome(File root) {
         try {
             File dir = new File(root, "private/var/tmp/sapd-home");
-            dir.mkdirs();
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create sapd home: " + dir);
+            if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("sapd home is not a directory: " + dir);
             GuestFiles.chmod(dir, 0777);
-        } catch (Throwable ignored) {
+            return true;
+        } catch (IOException | SecurityException e) {
+            Log.w(TAG, "Cannot prepare sapd home", e);
+            appendJobLog(root, "apple-services: sapd home unavailable: " + e + "\n");
+            return false;
         }
     }
 

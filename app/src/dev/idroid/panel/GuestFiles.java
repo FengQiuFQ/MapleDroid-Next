@@ -206,7 +206,10 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            return awaitDaemonJob(p, 30, 2000);
+            boolean migrated = awaitDaemonJob(p, 30, 2000);
+            // A confirmed failure may only remove our stale sapd job, not restore native jobs.
+            if (!migrated && !p.isAlive()) AppleServicesEnabler.ensureEnabled(root, false);
+            return migrated;
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         }

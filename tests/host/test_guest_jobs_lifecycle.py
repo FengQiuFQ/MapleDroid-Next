@@ -25,7 +25,7 @@ CASES = (
 )
 SYMPTOM = "cache stamped while fwprep still alive"
 MIGRATION_SYMPTOM = "Java restored Apple jobs before fwprep migration succeeded"
-BOOT_CASES = ("legacy-then-repair", "explicit-deny-then-repair")
+BOOT_CASES = ("legacy-then-repair", "explicit-deny-then-repair", "stale-sapd-then-repair")
 
 
 def migration(java, staging, fwprep, selected, negative):
@@ -49,13 +49,18 @@ def migration(java, staging, fwprep, selected, negative):
         prior = {"native": {"Label": "com.apple.chronod"}}
         if name == "explicit-deny-then-repair":
             prior[label] = job
+        stale = name == "stale-sapd-then-repair"
+        sapd_key = "/System/Library/LaunchDaemons/org.idroid.sapd.plist"
 
         def dump(path, doc):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY, sort_keys=False))
 
         dump(original, {"LaunchDaemons": {**prior, label: job}})
-        dump(cache, {"LaunchDaemons": prior})
+        live = {**prior}
+        if stale:
+            live[sapd_key] = {"Label": "org.idroid.sapd", "RunAtLoad": True, "KeepAlive": True}
+        dump(cache, {"LaunchDaemons": live})
         dump(flags, {label: True, "test.keep": True})
         stamp.write_text("p1-2-v24\n", encoding="utf-8")
         before = {path: path.read_bytes() for path in (original, cache, flags, stamp)}
@@ -75,9 +80,10 @@ def migration(java, staging, fwprep, selected, negative):
                 text, child_log = install()
                 assert "restore SystemVersion.plist" in child_log, child_log
                 assert "fwprep job failed" in text, text
-                if java_stamp.exists() or cache.read_bytes() != before[cache]:
+                current = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
+                if java_stamp.exists() or (current != prior if stale else cache.read_bytes() != before[cache]):
                     raise AssertionError(MIGRATION_SYMPTOM)
-                assert all(path.read_bytes() == data for path, data in before.items()), \
+                assert all(path.read_bytes() == data for path, data in before.items() if path != cache), \
                     "failed migration changed its source/deny/stamp evidence"
             dump(root / "System/Library/CoreServices/SystemVersion.plist", {"ProductName": "iPhone OS"})
             for _ in range(2):
