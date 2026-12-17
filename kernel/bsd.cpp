@@ -66,6 +66,7 @@
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
+#include "ulock_waiters.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
 
@@ -1814,15 +1815,7 @@ Sys psynch_rw_unlock(const uint64_t* a) {
   return Sys::ok(bits);
 }
 
-// Waiters per unfair-lock address in this process. XNU returns how many waiters remain
-// after this one leaves: libplatform keeps the lock's "waiters" bit from it (its unlock
-// then wakes the next one), and pthread_dependency_wait_np accepts only 0.
-struct UlockWaiters {
-  uint64_t addr;
-  int32_t n;
-};
-constexpr int kUlockSlots = 512;
-UlockWaiters g_ulock_waiters[kUlockSlots];
+UlockWaiters g_ulock_waiters;
 Lock g_ulock_waiters_lock;
 
 }  // namespace
@@ -1924,7 +1917,7 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
+  g_ulock_waiters.clear();
   new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
@@ -1973,27 +1966,13 @@ Sys psynch_mutexdrop(uint64_t m) {
 
 void ulock_waiter_enter(uint64_t addr) {
   Hold h(g_ulock_waiters_lock);
-  int free_slot = -1;
-  for (int i = 0; i < kUlockSlots; ++i) {
-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
-      ++g_ulock_waiters[i].n;
-      return;
-    }
-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
-  }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
+  g_ulock_waiters.enter(addr);
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
   Hold h(g_ulock_waiters_lock);
-  int left = 0;
-  for (auto& w : g_ulock_waiters)
-    if (w.n > 0 && w.addr == addr) {
-      left = --w.n;
-      break;
-    }
-  return left;
+  return g_ulock_waiters.leave(addr);
 }
 
 Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
