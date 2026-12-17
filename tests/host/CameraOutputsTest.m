@@ -300,59 +300,109 @@ static void test_shutter_ownership(void) {
   stream_dispose(stream);
 }
 
-static void test_missing_shutter_response(void) {
-  init_stream();
-  CFTypeRef stream = CFSTR("missing-shutter-response");
-  int control[2];
-  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
-  const int commandFD = control[1];
-  __block int photos = 0;
-  FrameHandler replacement = ^(CVPixelBufferRef image, CMTime pts) {
-    assert(!"still recipient must remain session-scoped without correlated replies");
-  };
-  FrameHandler photo = ^(CVPixelBufferRef image, CMTime pts) {
-    assert(CVPixelBufferGetWidth(image) == 16);
-    if (++photos == 1) {
-      assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
-      uint8_t command = 0;
-      assert(read(commandFD, &command, 1) == 1 && command == 1);
-    }
-  };
-  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"StillImage": @YES});
-  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
-      @"StillImage": @{@"PixelBufferHandler": [[photo copy] autorelease]}});
-  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
-      @"StillImage": configuration(16, 16)});
+static FILE *still_frame(void) {
   FILE *input = tmpfile();
   assert(input);
   struct FrameSize sizes[] = {{16, 16}, {16, 16}};
   assert(fwrite(sizes, sizeof sizes, 1, input) == 1);
   uint8_t pixels[16 * 16 * 3 / 2];
   memset(pixels, 42, sizeof pixels);
-  const uint8_t tags[] = {1, 1};
-  for (unsigned i = 0; i < sizeof tags; ++i) {
-    int64_t ts = 1000000000LL + i * 33333333LL;
-    assert(fwrite(&tags[i], 1, 1, input) == 1);
-    assert(fwrite(&ts, sizeof ts, 1, input) == 1);
-    assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
-  }
+  const uint8_t tag = 1;
+  const int64_t ts = 1000000000LL;
+  assert(fwrite(&tag, 1, 1, input) == 1);
+  assert(fwrite(&ts, sizeof ts, 1, input) == 1);
+  assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
+  return input;
+}
+
+static void test_missing_shutter_response(bool handlerFirst) {
+  init_stream();
+  CFTypeRef stream = CFSTR("missing-shutter-response");
+  int control[2];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+  __block int oldPhotos = 0, newPhotos = 0;
+  FrameHandler replacement = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(CVPixelBufferGetWidth(image) == 8 && CVPixelBufferGetHeight(image) == 8);
+    newPhotos++;
+  };
+  FrameHandler photo = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(CVPixelBufferGetWidth(image) == 16 && CVPixelBufferGetHeight(image) == 16);
+    oldPhotos++;
+  };
+  NSDictionary *oldHandlers = @{@"StillImage": @{@"PixelBufferHandler": [[photo copy] autorelease]}};
+  NSDictionary *oldConfigs = @{@"StillImage": configuration(16, 16)};
+  NSDictionary *newHandlers = @{@"StillImage": @{@"PixelBufferHandler": [[replacement copy] autorelease]}};
+  NSDictionary *newConfigs = @{@"StillImage": configuration(8, 8)};
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"StillImage": @YES});
+  if (handlerFirst)
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)oldHandlers);
+  else
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)oldConfigs);
+  // A stream must not start with just one half of its initial StillImage pair.
+  assert(start_stream(stream) == -12780);
+  assert(!state.control && !state.pumping && !queuedPump);
+  if (handlerFirst)
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)oldConfigs);
+  else
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)oldHandlers);
+
+  FILE *input = still_frame();
   start_input(stream, input);
   close(state.control - 1);
   state.control = control[0] + 1;
   assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
   uint8_t command = 0;
-  assert(read(commandFD, &command, 1) == 1 && command == 1);
+  assert(read(control[1], &command, 1) == 1 && command == 1);
   // Android can drop this first request while session==null without closing
-  // the socket. Its missing reply must not shift any later frame's recipient.
-  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
-      @"StillImage": @{@"PixelBufferHandler": [[replacement copy] autorelease]}});
-  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
-      @"StillImage": configuration(8, 8)});
+  // the socket. A second A request still uses the complete startup pair while
+  // one half of B is pending, before the first queued pump instruction.
+  if (handlerFirst)
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
+  else
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
   assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
-  assert(read(commandFD, &command, 1) == 1 && command == 1);
+  assert(read(control[1], &command, 1) == 1 && command == 1);
+  if (handlerFirst)
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
+  else
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
+  assert(set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == -12780 &&
+         "a changed still recipient requires restart");
+  // A replacement of either identity alone must also reject a new shutter.
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)oldHandlers);
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
+  assert(set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == -12780 &&
+         "a changed still pool requires restart");
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)oldConfigs);
+  assert(set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == -12780 &&
+         "a changed still handler requires restart");
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
+  ssize_t n;
+  do {
+    n = recv(control[1], &command, 1, MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  assert(n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+         "a rejected shutter must not send a command");
+  // Only the accepted second A request has a tagged response. Completing B
+  // must not redirect this old frame or manufacture a response to the lost A.
   finish_input(input);
   close(control[1]);
-  assert(photos == 2);
+  assert(oldPhotos == 1 && newPhotos == 0);
+  assert(!stop_stream(stream));
+
+  // Restart on the same stream activates the committed B handler and pool.
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+  input = still_frame();
+  start_input(stream, input);
+  close(state.control - 1);
+  state.control = control[0] + 1;
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
+  assert(read(control[1], &command, 1) == 1 && command == 1);
+  finish_input(input);
+  close(control[1]);
+  assert(oldPhotos == 1 && newPhotos == 1);
   stream_dispose(stream);
 }
 
@@ -407,8 +457,9 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--still-session")) {
-      test_missing_shutter_response();
-      puts("camera still session: missing response does not shift recipients: OK");
+      test_missing_shutter_response(true);
+      test_missing_shutter_response(false);
+      puts("camera still admission: partial pair, rejection, old frame, restart: OK");
       return 0;
     }
     test_dynamic_outputs();
@@ -420,8 +471,9 @@ int main(int argc, char **argv) {
     test_startup_pair(false);
     puts("camera startup pair: both publication orders: OK");
     test_shutter_ownership();
-    test_missing_shutter_response();
-    puts("camera still session: missing response does not shift recipients: OK");
+    test_missing_shutter_response(true);
+    test_missing_shutter_response(false);
+    puts("camera still admission: partial pair, rejection, old frame, restart: OK");
     test_callback_stop();
     test_non_nv12_pool();
     puts("camera outputs: dynamic enable/disable, restart, reconfigure, stop, format: OK");

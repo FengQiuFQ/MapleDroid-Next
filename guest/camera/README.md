@@ -39,10 +39,14 @@ not mistaken for a complete replacement. Restarting takes the latest configured
 pair.
 
 StillImage keeps its startup handler and pool for the whole session, as before;
-live still-recipient replacement requires a restart. The current bridge has no
-shutter request IDs or failure replies, so it does not infer a recipient FIFO
-from uncorrelated tagged frames. A missing shutter response therefore creates
-no stale recipient for a later capture. Disabling StillImage prevents a new
-shutter immediately without losing a previously accepted frame. Every consumer
-of one incoming frame receives one shared PTS, including an initial zero camera
-timestamp.
+live still-recipient replacement requires a restart. While only one half of a
+replacement has arrived, the previous complete pair remains active. Once the
+complete handler/pool pair differs from the active StillImage pair, a new
+StillImageCaptureNow returns -12780 without sending a shutter command. Frames
+already accepted by the old session still use its original handler and pool;
+stop/start activates the new pair. The current bridge has no shutter request IDs
+or failure replies, so it does not infer a recipient FIFO from uncorrelated
+tagged frames. A missing shutter response therefore creates no stale recipient
+for a later capture. Disabling StillImage prevents a new shutter immediately
+without losing a previously accepted frame. Every consumer of one incoming
+frame receives one shared PTS, including an initial zero camera timestamp.

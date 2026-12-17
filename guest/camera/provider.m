@@ -411,8 +411,15 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
     id enabled = state->properties[@"VideoOutputsEnabled"][@"StillImage"];
+    id outputHandler = state->outputHandlers[@"StillImage"];
+    id outputConfig = state->outputConfigurations[@"StillImage"];
+    id handler = [outputHandler isKindOfClass:[NSDictionary class]] ? outputHandler[@"PixelBufferHandler"] : nil;
+    id pool = [outputConfig isKindOfClass:[NSDictionary class]] ? outputConfig[@"BufferPool"] : nil;
+    // A complete replacement requires restart. Never accept a new shutter for
+    // a handler or pool other than the one retained by the active session.
     if (state->control && [enabled respondsToSelector:@selector(boolValue)] && [enabled boolValue] &&
-        state->stillOutput) {
+        state->stillOutput && handler == state->stillOutput[@"PixelBufferHandler"] &&
+        pool == state->stillOutput[@"BufferPool"]) {
       const uint8_t shutter = 1;
       ssize_t n;
       do {
