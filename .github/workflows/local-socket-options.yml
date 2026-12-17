@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Local socket options
+on:
+  pull_request:
+    paths:
+      - 'kernel/bsd_net.cpp'
+      - 'tests/host/socktest.cpp'
+      - '.github/workflows/local-socket-options.yml'
+permissions:
+  contents: read
+jobs:
+  local-io:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Real local sockets must expose their deadlines and readable bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+              -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp \
+              kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"
+          }
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
+          git fetch --no-tags --depth=1 origin df6fb013fb5ed8598ffee8fac6843d1c2e19c5fe
+          git show df6fb013fb5ed8598ffee8fac6843d1c2e19c5fe:kernel/bsd_net.cpp > kernel/bsd_net.cpp
+          build
+          if timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-before.log" 2>&1; then
+            echo 'Baseline unexpectedly honored local options'
+            exit 1
+          fi
+          grep 'local .*FAILED' "$RUNNER_TEMP/local-before.log"
+          grep -q 'local stream receive timeout survives dup: FAILED' "$RUNNER_TEMP/local-before.log"
+          grep -q 'local stream SO_NREAD before read: FAILED' "$RUNNER_TEMP/local-before.log"
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          build
+          timeout 90 "$RUNNER_TEMP/socktest"

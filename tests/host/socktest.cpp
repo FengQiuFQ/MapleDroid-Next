@@ -632,6 +632,71 @@ static void necp_monitor() {
 // Connect to a port held but not listening. Each attempt leaves one real
 // ECONNREFUSED for Darwin SO_ERROR, even if the caller asks for only a byte.
 // Check Darwin's truncated SO_TYPE result and the byte after the output.
+// Local sockets must reach the same timeval/FIONREAD conversions as Internet sockets.
+static void local_options() {
+  struct DarwinTimeval { int64_t sec; int32_t usec, pad; };
+  static_assert(sizeof(DarwinTimeval) == 16);
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    const char* kind = type == SOCK_STREAM ? "stream" : "datagram";
+    auto report = [&](const char* what, bool ok) {
+      std::string name = std::string("local ") + kind + " " + what;
+      check(name.c_str(), ok);
+    };
+    int pair[2];
+    if (socketpair(AF_UNIX, type, 0, pair)) { report("setup", false); continue; }
+    int alias = dup(pair[0]);
+    report("dup", alias >= 0);
+    for (int opt : {0x1005, 0x1006}) {
+      *P<DarwinTimeval>(kData) = {1, 500000, 0};
+      auto set = call(B_setsockopt, {uint64_t(pair[0]), 0xffff, uint64_t(opt), G(kData), 16});
+      memset(gmem + kData, 0xa5, 17);
+      *P<uint32_t>(kLen) = 16;
+      auto get = call(B_getsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), G(kLen)});
+      auto value = *P<DarwinTimeval>(kData);
+      report(opt == 0x1005 ? "send timeout survives dup" : "receive timeout survives dup",
+             !set.err && !get.err && *P<uint32_t>(kLen) == 16 && value.sec == 1 &&
+             value.usec == 500000 && value.pad == 0 && gmem[kData + 16] == 0xa5);
+      report("timeout set rejects short timeval",
+             call(B_setsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), 15}).err == darwin::EINVAL_);
+      *P<uint32_t>(kLen) = 15;
+      report("timeout get rejects short timeval",
+             call(B_getsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), G(kLen)}).err == darwin::EINVAL_);
+      report("timeout set rejects invalid guest pointer",
+             call(B_setsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), 0, 16}).err == darwin::EFAULT_);
+      *P<DarwinTimeval>(kData) = {0, 0, 0};
+      set = call(B_setsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), 16});
+      *P<uint32_t>(kLen) = 16;
+      get = call(B_getsockopt, {uint64_t(pair[0]), 0xffff, uint64_t(opt), G(kData), G(kLen)});
+      value = *P<DarwinTimeval>(kData);
+      report("timeout reset", !set.err && !get.err && !value.sec && !value.usec && !value.pad);
+    }
+    auto nread = [&](int expected) {
+      *P<int>(kData) = -1;
+      *P<uint32_t>(kLen) = sizeof(int);
+      auto r = call(B_getsockopt, {uint64_t(alias), 0xffff, 0x1020, G(kData), G(kLen)});
+      return !r.err && *P<uint32_t>(kLen) == sizeof(int) && *P<int>(kData) == expected;
+    };
+    report("SO_NREAD empty", nread(0));
+    report("send data", send(pair[1], "hello", 5, 0) == 5);
+    report("SO_NREAD before read", nread(5));
+    if (type == SOCK_STREAM) {
+      report("partial read", recv(pair[0], gmem + kAddr, 2, 0) == 2);
+      report("SO_NREAD after partial read", nread(3));
+      report("drain", recv(pair[0], gmem + kAddr, 3, 0) == 3);
+    } else {
+      report("drain", recv(pair[0], gmem + kAddr, 5, 0) == 5);
+    }
+    report("SO_NREAD drained", nread(0));
+    *P<int>(kData) = -1;
+    *P<uint32_t>(kLen) = 4;
+    auto unknown = call(B_getsockopt, {uint64_t(alias), 0xffff, 0x7fffffff, G(kData), G(kLen)});
+    report("unknown advisory option retained", !unknown.err && *P<int>(kData) == 0);
+    if (alias >= 0) close(alias);
+    close(pair[0]);
+    close(pair[1]);
+  }
+}
+
 static bool socket_type(int fd, int expected) {
   for (uint32_t len = 0; len <= sizeof expected; ++len) {
     memset(gmem + kData, 0xa5, sizeof expected + 1);
@@ -877,6 +942,7 @@ static void ipv4_metadata() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  local_options();
   check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());
   for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
     int pair[2];
