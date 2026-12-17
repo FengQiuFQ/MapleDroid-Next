@@ -1184,6 +1184,11 @@ func TestRefreshCacheShortSubcachePreservesOriginals(t *testing.T) {
 	restoreForGPUByCache[uuid] = true
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
 	original := patchCacheFile(0x48)
+	// This helper's compact mapping table overlaps the real UUID field.
+	// Move it before selecting a GPU-restorable synthetic cache by UUID.
+	copy(original[0x100:], original[0x40:0x80])
+	clear(original[0x58:0x68])
+	le.PutUint32(original[0x10:], 0x100)
 	for path, data := range map[string][]byte{
 		main:              original,
 		main + ".01":      make([]byte, 0x100),
