@@ -6,6 +6,7 @@
 // counting as made now.
 #include <atomic>
 #include <cstdarg>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -80,9 +81,46 @@ static sensors::Report report(double latitude, int64_t at) {
   return r;
 }
 
-int main() {
+static void unrelated_deadline(uint32_t seen) {
+  ThreadHost th{};
+  sensors::Fix wf{};
+  uint32_t wgen = 0;
+  int64_t wage = 0;
+  rechecks = 0;
+  std::atomic<int64_t> unrelated_at{0};
+  const int64_t timeout_start = boottime_ns();
+  std::thread unrelated([&] {
+    const auto ready_by = boottime_ns() + 2000000000LL;
+    while (!__atomic_load_n(&th.location_wait, __ATOMIC_ACQUIRE) && boottime_ns() < ready_by) usleep(1000);
+    // Wake after a substantial part of the original one-second deadline.
+    // Restarting a full timeout here would take about 1.6 s, not 1 s.
+    usleep(600000);
+    if (auto* word = __atomic_load_n(&th.location_wait, __ATOMIC_ACQUIRE)) {
+      unrelated_at.store(boottime_ns(), std::memory_order_release);
+      shm::wake_all(word);
+    }
+  });
+  const bool timed_out = !sensors::wait_location(seen, 1000, &wf, &wgen, &wage, &th);
+  const int64_t timeout_end = boottime_ns();
+  unrelated.join();
+  const int64_t wake_at = unrelated_at.load(std::memory_order_acquire);
+  const int64_t timeout_elapsed = timeout_end - timeout_start;
+  check(timed_out && rechecks >= 2 && !th.location_wait &&
+            wake_at >= timeout_start + 500000000 && wake_at < timeout_end &&
+            timeout_elapsed >= 900000000 && timeout_elapsed < 1400000000,
+        "another reader's signal preserves the original timeout deadline");
+  if (timeout_elapsed >= 1400000000)
+    printf("  delayed-wake elapsed %lld ms (expected under 1400)\n", static_cast<long long>(timeout_elapsed / 1000000));
+}
+
+int main(int argc, char** argv) {
   shm::init();
   sensors::init();
+  if (argc == 2 && !strcmp(argv[1], "--deadline-only")) {
+    sensors::report_location(report(1, boottime_ns()));
+    unrelated_deadline(1);
+    return failures ? 1 : 0;
+  }
   sensors::Fix f;
   uint32_t generation = 0;
   int64_t age = 0;
@@ -163,31 +201,7 @@ int main() {
             !th.location_wait && rechecks >= 2,
         "another reader's signal does not end the wait before a fix");
   next.join();
-  rechecks = 0;
-  std::atomic<int64_t> unrelated_at{0};
-  const int64_t timeout_start = boottime_ns();
-  std::thread unrelated([&] {
-    const auto ready_by = boottime_ns() + 2000000000LL;
-    while (!__atomic_load_n(&th.location_wait, __ATOMIC_ACQUIRE) && boottime_ns() < ready_by) usleep(1000);
-    // Wake after a substantial part of the original one-second deadline.
-    // Restarting a full timeout here would take about 1.6 s, not 1 s.
-    usleep(600000);
-    if (auto* word = __atomic_load_n(&th.location_wait, __ATOMIC_ACQUIRE)) {
-      unrelated_at.store(boottime_ns(), std::memory_order_release);
-      shm::wake_all(word);
-    }
-  });
-  const bool timed_out = !sensors::wait_location(5, 1000, &wf, &wgen, &wage, &th);
-  const int64_t timeout_end = boottime_ns();
-  unrelated.join();
-  const int64_t wake_at = unrelated_at.load(std::memory_order_acquire);
-  const int64_t timeout_elapsed = timeout_end - timeout_start;
-  check(timed_out && rechecks >= 2 && !th.location_wait &&
-            wake_at >= timeout_start + 500000000 && wake_at < timeout_end &&
-            timeout_elapsed >= 900000000 && timeout_elapsed < 1400000000,
-        "another reader's signal preserves the original timeout deadline");
-  if (timeout_elapsed >= 1400000000)
-    printf("  delayed-wake elapsed %lld ms (expected under 1400)\n", static_cast<long long>(timeout_elapsed / 1000000));
+  unrelated_deadline(5);
 
   if (failures) {
     printf("%d failed\n", failures);
