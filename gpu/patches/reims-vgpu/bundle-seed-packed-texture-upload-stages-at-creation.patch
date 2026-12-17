@@ -20,6 +20,7 @@ the buffer initializers separately from the blits.
 
 Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
  guest/bundle/src/RgfxTexture.mm       | 11 ++++++---
  guest/bundle/tests/pool_less_tests.mm | 24 ++++++++++++++++++-
