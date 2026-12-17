@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell strict host wrapper inventory
+on:
+  push:
+    branches: [qa/russell-netiftest-wrapper-1217]
+permissions:
+  contents: read
+jobs:
+  wrapper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run real wrapper regression with the new native test inventory
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 3d3541d9da9d51681b8b50ff6bd5d24085089dde
+          test "$(git diff --name-only 3d3541d9da9d51681b8b50ff6bd5d24085089dde HEAD)" = .github/workflows/russell-netiftest-wrapper.yml
+          git diff --exit-code 56f18ca61481ad6e89a8b0f3668250413e6eae60 3d3541d9da9d51681b8b50ff6bd5d24085089dde -- kernel
+          python3 scripts/check-pr-hygiene.py --base 2ab86195aef763ba3857a4fb9de28423821d7c7b --head 3d3541d9da9d51681b8b50ff6bd5d24085089dde
+          git diff --check 56f18ca61481ad6e89a8b0f3668250413e6eae60 3d3541d9da9d51681b8b50ff6bd5d24085089dde
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
