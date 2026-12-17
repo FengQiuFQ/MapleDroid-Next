@@ -1470,6 +1470,7 @@ class Host {
       std::unique_lock<std::mutex> hold(lock_);
       if (!c->closed) {
         c->closed = true;
+        queue_waiters_.cancel(c->id);
         closer = true;
         c->wakes_changed.notify_all();
         deferred_changed_.notify_all();
@@ -2051,8 +2052,8 @@ class Host {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
           constexpr uint32_t kShaderRead = 1;
-          if (texture.desc.usage == kShaderRead)
-            wait_for_surface_writers(c.context, texture.iosurface_id);
+          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, fd, texture.iosurface_id))
+            return kIOReturnAborted;  // no view was posted
         }
         bool deferred = false, shared_hit = false;
         RgfxPipelineReflection kept = {};
@@ -2944,36 +2945,49 @@ class Host {
   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
   // is gone.
   bool still_runs(uint64_t queue, uint64_t seqno) {
-    for (auto& [id, c] : clients_)
+    // QueueCreate admits only IDs in the owning context's range.
+    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+    for (auto& [id, c] : clients_) {
+      if (c->context != context) continue;
       for (const Queue& q : c->queues)
         if (q.create.obj_id == queue) return q.completed < seqno;
+    }
     return false;
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
   // render pass finishes. The two queues do not order the first sample after that write.
-  void wait_for_surface_writers(uint32_t context, uint32_t surface) {
-    std::vector<std::pair<uint64_t, uint64_t>> writes;
+  bool wait_for_surface_writers(const Client& c, int fd, uint32_t surface) {
+    SurfaceWrites::Targets targets;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) return;
+      if (it == surfaces_.end()) return true;
       for (const auto& w : it->second.writes)
-        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
+        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) targets.add(w);
     }
-    if (writes.empty()) return;
+    if (targets.empty()) return true;
     std::unique_lock<std::mutex> queues(lock_);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(500);
+    constexpr auto kPeerCheck = std::chrono::milliseconds(100);
+    auto next_check = start + kPeerCheck;
     for (;;) {
-      auto pending = std::find_if(writes.begin(), writes.end(), [&](const auto& w) {
-        return still_runs(w.first, w.second);
-      });
-      if (pending == writes.end()) return;
+      if (c.closed) return false;
+      auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+      if (!pending) return true;
       if (std::chrono::steady_clock::now() >= deadline) {
         VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
-        return;
+        return true;
       }
-      queue_waiters_.wait_until(queues, pending->first, pending->second, deadline);
+      queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_check), c.id);
+      // If all connections are busy, no sibling may have reached detach yet.
+      if (std::chrono::steady_clock::now() >= next_check) {
+        queues.unlock();
+        if (peer_gone(fd)) return false;
+        queues.lock();
+        next_check = std::chrono::steady_clock::now() + kPeerCheck;
+      }
     }
   }
 
@@ -3268,15 +3282,15 @@ class Host {
     hold.unlock();
     int32_t result = kIOReturnSuccess;
     if (!writes.empty()) {
+      SurfaceWrites::Targets targets;
+      for (const auto& w : writes) targets.add(w);
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       constexpr auto kQueuePeerCheck = std::chrono::milliseconds(100);
       auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
       std::unique_lock<std::mutex> queues(lock_);
       while (result == kIOReturnSuccess) {
-        auto pending = std::find_if(writes.begin(), writes.end(), [&](const auto& w) {
-          return still_runs(w.first, w.second);
-        });
-        if (pending == writes.end()) break;
+        auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+        if (!pending) break;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
           if (++surface_waits_out_ <= 8)
