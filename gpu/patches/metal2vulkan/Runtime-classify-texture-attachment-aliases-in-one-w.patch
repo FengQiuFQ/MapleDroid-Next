@@ -15,6 +15,9 @@ aliases across draws or alter any ordering or MSAA state.
 Port the original Next #98 runtime change unchanged to the current source.
 Carry its target-walk budget into the existing current blended readback
 regression without changing that regression's pixel or barrier assertions.
+Only bound walks for feedback-loop or in-place reads; shadow-copy traversal
+is outside that budget. Keep the full pixel comparison unconditional.
+
 Historical checks are recorded in Next #98; no build or regression was
 executed locally for this port. Current-head verification is left to CI.
 
@@ -24,8 +27,8 @@ Upstream-Status: Pending
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
  .../src/render_encoder.rs                     | 92 ++++++++++---------
- .../src/tests/in_place_reads.rs               | 13 +++
- 2 files changed, 63 insertions(+), 42 deletions(-)
+ .../src/tests/in_place_reads.rs               | 15 +++
+ 2 files changed, 65 insertions(+), 42 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
 index e5a3b1785086c4b5e555802b652a57532177446b..a7a0ad60fc7668212927567af36d5944232bd8a1 100644
@@ -176,7 +179,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..a7a0ad60fc7668212927567af36d5944
                          {
                              return true;
 diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
-index fcb852f927370f935a77b2485bce9bd76c524739..1ca403f894458a6a77166fef1091daa7e6f5547c 100644
+index fcb852f927370f935a77b2485bce9bd76c524739..445bac193151e7b16c2806d535b9935cee5b4f5f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
 @@ -477,6 +477,8 @@
@@ -198,19 +201,21 @@ index fcb852f927370f935a77b2485bce9bd76c524739..1ca403f894458a6a77166fef1091daa7
                      draw(encoder.memory_barrier());
                  }
                  encoder.end_encoding();
-@@ -510,6 +514,15 @@
+@@ -510,6 +514,17 @@
                      .filter(|t| f32::from_le_bytes(**t) != want)
                      .count();
                  assert_eq!(wrong, 0, "{name}: pass {round}: texels that are not {want}");
 +                if round == 0 {
 +                    println!("{name}: {read_walks} attachment walks for {ROUNDS} reads");
 +                }
-+                // After the first read has established the layout, at most one walk to
-+                // check the changed bindings and one to classify the attachment per draw.
-+                assert!(
-+                    read_walks <= 2 * u64::from(ROUNDS) + 1,
-+                    "{name}: pass {round}: {read_walks} attachment walks for {ROUNDS} reads"
-+                );
++                // Shadow copies also walk the targets to check reusable copied areas.
++                // Bound the classification budget only for reads that need no shadow copy.
++                if core.feedback_loop || in_place {
++                    assert!(
++                        read_walks <= 2 * u64::from(ROUNDS) + 1,
++                        "{name}: pass {round}: {read_walks} attachment walks for {ROUNDS} reads"
++                    );
++                }
              }
              println!(
                  "in_place_reads_blended: {name}: native R32Float blend {native_blend}, pass two \
