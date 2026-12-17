@@ -220,7 +220,7 @@ final class Gpu {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                     }
-                    boolean cam = enableCamera && !a.adapt;
+                    boolean cam = cameraEnabled(enableCamera, cmd);
                     if (a.probe == Probe.SERVICES)
                         return new Host(p, serviceOptions(home, true, device == Device.PHONE && cam));
                     List<String> o = options(c, home, a.small, cam);
@@ -237,6 +237,10 @@ final class Gpu {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return null;
+    }
+
+    static boolean cameraEnabled(boolean requested, List<String> hostCommand) {
+        return requested && !hostCommand.contains("--adapt");
     }
 
     private static boolean hasCameraProvider(File home) {

@@ -275,7 +275,7 @@ bool try_userspace_relay(uint32_t selector, const std::vector<uint8_t>& inband,
   return false;
 #else
   char hp[path::kMax];
-  path::resolve("/var/run/idroid-fairplay.sock", true, hp);
+  if (path::resolve("/var/run/idroid-fairplay.sock", true, hp) != 0) return false;
   struct stat st;
   if (stat(hp, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
 
@@ -323,7 +323,7 @@ bool host_file_exists(const char* guest_path) {
   return false;
 #else
   char hp[path::kMax];
-  path::resolve(guest_path, true, hp);
+  if (path::resolve(guest_path, true, hp) != 0) return false;
   struct stat st;
   return stat(hp, &st) == 0 && S_ISREG(st.st_mode);
 #endif

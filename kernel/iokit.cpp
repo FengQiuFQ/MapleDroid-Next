@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -4032,10 +4033,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlayDriver" ||
                  cls == "FairPlayIOKit") {
-        uint32_t out_len = inband_out;
+        const bool ool = ool_addr && ool_out;
+        uint32_t out_len = ool ? static_cast<uint32_t>(std::min<uint64_t>(ool_out, UINT32_MAX)) : inband_out;
         std::vector<uint8_t> fp_in(inband.begin(), inband.end());
         out.ret = fairplay::call(selector, fp_in, &out_len, &obytes);
-        inband_out = out_len;
         static std::atomic<uint32_t> fp_log_cnt{0};
         static std::atomic<uint32_t> fp_sel40_cnt{0};
         static std::atomic<uint32_t> fp_sel26_cnt{0};
@@ -4051,6 +4052,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           b = b ? b + 1 : (gp[0] ? gp : "?");
           logf("ikernel: fairplay pid=%d(%s) sel=%u in=%zu out=%u ret=0x%x",
                proc::self_pid(), b, selector, fp_in.size(), out_len, static_cast<uint32_t>(out.ret));
+        }
+        if (out.ret) return true;
+        if (ool) {
+          if (obytes.size() > ool_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (!obytes.empty() && !trap::copy_out(ool_addr, obytes.data(), obytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          ool_written = obytes.size();
+          inband_out = 0;
+        } else {
+          inband_out = out_len;
         }
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
