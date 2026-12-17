@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="gpu_external">Host GPU eksternal telah dikonfigurasi di ikernel.args.</string>
     <string name="gpu_required">iOS memerlukan GPU yang dapat merender grafisnya, dan GPU perangkat ini tidak dapat. Yang sudah terpasang tetap disimpan.</string>
     <string name="gpu_unsupported">GPU tidak dapat merender grafis untuk iOS: perangkat ini tidak didukung.</string>
     <string name="gpu_required_android">Rendering perangkat keras memerlukan Android 11 atau lebih baru: perangkat ini tidak didukung.</string>

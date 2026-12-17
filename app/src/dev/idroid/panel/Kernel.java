@@ -59,13 +59,15 @@ final class Kernel {
         return boot(c, false);
     }
 
-    static synchronized State safeBoot(Context c, boolean cpuConfirmed) throws IOException {
+    static synchronized State safeBoot(Context c, int requestedBoot, boolean cpuConfirmed) throws IOException {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
+        // A restart during the confirmation invalidates this request.
+        if (requestedBoot != generation) return State.FAILED;
         // Check before stopping a working guest. Safe boot itself skips the GPU.
         if (!cpuConfirmed && !Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
             return State.GPU_REQUIRED;
@@ -259,6 +261,13 @@ final class Kernel {
             video.close();
             video = null;
         }
+    }
+
+    /** Use the same argument boundaries as a normal boot, including decoder flags. */
+    static boolean externalGpu(File home) {
+        java.util.List<String> extra = lines(new File(home, "ikernel.args"));
+        takeDecoderOptions(extra);
+        return BootStats.requestsGpu(withProgram(extra));
     }
 
     /** ikernel.args as requestsGpu reads a command, after the program name. */

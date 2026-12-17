@@ -1368,10 +1368,10 @@ public final class SettingsActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> startSafeBoot(false)).show();
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> startSafeBoot(Kernel.generation(), false)).show();
     }
 
-    private void startSafeBoot(boolean cpuConfirmed) {
+    private void startSafeBoot(int requestedBoot, boolean cpuConfirmed) {
         if (startingSafe || deleting || isDestroyed() || isFinishing()) return;
         startingSafe = true;
         final android.content.Context app = getApplicationContext();
@@ -1379,7 +1379,7 @@ public final class SettingsActivity extends Activity {
             Kernel.State result;
             String failure = getString(R.string.safe_failed);
             try {
-                result = Kernel.safeBoot(app, cpuConfirmed);
+                result = Kernel.safeBoot(app, requestedBoot, cpuConfirmed);
             } catch (java.io.IOException | RuntimeException e) {
                 result = Kernel.State.FAILED;
                 failure += " " + e.getMessage();
@@ -1390,7 +1390,7 @@ public final class SettingsActivity extends Activity {
                 startingSafe = false;
                 if (isDestroyed() || isFinishing()) return;
                 if (state == Kernel.State.GPU_REQUIRED)
-                    Dialogs.confirmCpu(this, () -> startSafeBoot(true));
+                    Dialogs.confirmCpu(this, () -> startSafeBoot(requestedBoot, true));
                 else if (state == Kernel.State.RUNNING) reopenMainActivityAfterRestart();
                 else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
             });
