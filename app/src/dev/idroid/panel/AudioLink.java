@@ -9,6 +9,7 @@ import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Process;
 import android.util.Log;
 
 import java.io.DataInputStream;
@@ -261,7 +262,19 @@ final class AudioLink {
         return live;
     }
 
+    private static void raiseAudioPriority() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (SecurityException | IllegalArgumentException e) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            } catch (SecurityException | IllegalArgumentException ignored) {
+            }
+        }
+    }
+
     private void run() {
+        raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {

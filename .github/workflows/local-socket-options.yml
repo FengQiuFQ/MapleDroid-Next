@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Local socket options
+on:
+  pull_request:
+    paths:
+      - 'kernel/bsd_net.cpp'
+      - 'tests/host/socktest.cpp'
+      - '.github/workflows/local-socket-options.yml'
+permissions:
+  contents: read
+jobs:
+  local-io:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Real local sockets must expose their deadlines and readable bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+              -Wl,--wrap=unlink,--wrap=connect,--wrap=send,--wrap=recv tests/host/socktest.cpp kernel/bsd_net.cpp \
+              kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"
+          }
+          ulimit -c 0
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
+          # Mutate only the old setter back into the candidate tree. This avoids
+          # replaying already-passed option/size controls on a stale network API.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          safe = '      if (!copy_in(&dtv, a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);'
+          old = '      if (!vm::range_in_guest(a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);\n      memcpy(&dtv, gp<void>(a[3]), sizeof dtv);'
+          assert s.count(safe) == 1
+          p.write_text(s.replace(safe, old))
+          PY
+          build
+          set +e
+          SOCKTEST_TIMEOUT_FAULTS=1 timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-fault-before.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/local-fault-before.log"
+          test "$status" = 139
+          grep -q 'timeout PROT_NONE setter probe' "$RUNNER_TEMP/local-fault-before.log"
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          build
+          timeout 90 "$RUNNER_TEMP/socktest"

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Video AIR and reflection
+on:
+  pull_request:
+    paths:
+      - 'gpu/patches/reims-vgpu/bundle-size-a-function-s-bitcode-from-its-wrapper-wh.patch'
+      - 'gpu/sources.lock'
+      - 'gpu/tests/video_reflection.mm'
+      - '.github/workflows/video-air-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest-video:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: scripts/gpu-sources.sh reims-vgpu
+      - name: Run the synthetic wrapper cases from the applied patch without a Metal compiler
+        working-directory: work/src/reims-vgpu/guest/bundle
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('tests/air_arguments_test.cpp').read_text()
+          # The rest of main requires several Xcode-generated metallibs.
+          main = src.index('int main()')
+          start = src.index('// A function without an MDSZ tag', main)
+          end = src.index('// The cache: equal bytes', start)
+          Path('wrapper.cpp').write_text(src[:main] + 'int main() {\n' + src[start:end] +
+              'std::printf("AIR wrapper: %d checks\\n", checks); return checks ? 0 : 1; }\n')
+          PY
+          clang++ -std=c++17 -I src -I ../../crates/reims-vgpu-graphics/include \
+            src/RgfxAirArguments.cpp src/RgfxFunctionConstants.cpp wrapper.cpp -o wrapper
+          ./wrapper
+      - name: Execute the actual render reflection decision with synthetic stages
+        run: |
+          src=work/src/reims-vgpu/guest/bundle/src/RgfxPipelineReflectionOf.mm
+          sed -n '/^id RgfxRenderPipelineReflectionOf(/,/^}/p' "$src" > "$RUNNER_TEMP/render-reflection.inc"
+          clang++ -std=c++17 -fobjc-arc -framework Foundation -framework Metal -I "$RUNNER_TEMP" \
+            gpu/tests/video_reflection.mm -o "$RUNNER_TEMP/video-reflection"
+          "$RUNNER_TEMP/video-reflection"

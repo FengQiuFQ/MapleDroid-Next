@@ -1605,7 +1605,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return option_result(a, type);
   }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
-  if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
+  // Local sockets also have real send/receive deadlines and readable data.
+  // Use the same Darwin timeval and SO_NREAD conversions as Internet sockets.
+  const bool local_io = domain == AF_UNIX && level == 0xffff &&
+                        (opt == 0x1005 || opt == 0x1006 || (get && opt == 0x1020));
+  if (domain != AF_INET && domain != AF_INET6 && !local_io &&
+      !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
@@ -1837,24 +1842,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   static_assert(sizeof(DarwinTimeval) == 16);
   if (is_timeval) {
     if (!get) {
-      if (a[4] != sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
-      if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
+      if (a[4] < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
       DarwinTimeval dtv;
-      memcpy(&dtv, gp<void>(a[3]), sizeof dtv);
+      if (!copy_in(&dtv, a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);
       timeval ltv{dtv.sec, dtv.usec};
       return host(setsockopt(fd, level, opt, &ltv, sizeof ltv));
     }
-    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
-    auto* len = gp<socklen_t>(a[4]);
-    if (*len < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
-    if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
     timeval ltv{};
     socklen_t llen = sizeof ltv;
     if (getsockopt(fd, level, opt, &ltv, &llen) < 0) return Sys::fail(d::err(errno));
     DarwinTimeval dtv{ltv.tv_sec, static_cast<int32_t>(ltv.tv_usec), 0};
-    memcpy(gp<void>(a[3]), &dtv, sizeof dtv);
-    *len = sizeof dtv;
-    return Sys::ok();
+    return option_result(a, dtv);
   }
   if (!get) {
     if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
