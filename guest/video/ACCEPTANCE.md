@@ -37,9 +37,42 @@ Record renderer discovery, context creation and video-layer submission
 separately from decoding and visible motion. A published property alone
 is not a passing video result. Preserve A before trying optional B or C.
 
+## Native attachment compatibility
+
+A candidate containing tiann/iDroid#1658 also translates a separate
+Depth32Float and Stencil8 pair into one Vulkan-compatible attachment.
+It preserves the original client textures, deferred stores and resolves,
+partial render area, memoryless usage and fixed-point depth behavior.
+This is not a player-backend selector or a decoder change. Whether the
+phone's Bilibili path uses such a pair is unobserved.
+
+An eligible separate pair whose required combined allocation or Load
+transfer fails now returns no encoder. Intentional bypasses stay unchanged.
+Failed post-pass Store or Resolve transfers identify their plane and action
+through the bundle's existing log. Both encoder completion paths also mark
+the command buffer so its completion reports an Internal error to the caller.
+These error-path checks and the 4x
+stencil output assertion do not establish pixel or playback correctness.
+
+The cloud routing checks exercise the actual bundle wrappers and
+serialized commands, including ordinary/parallel transfers and existing
+GL and IOSurface cases. Their texture/device fixtures are not a Vulkan
+rendering result, decoded frame, displayed layer or device playback pass.
+The compiler may additionally validate the helper shaders when the runner
+has a Metal device; its absence must not be described as a shader run.
+
+Include the native A sequence and camera/Photos checks below in the
+single-install window. For native-only acceptance start at step 3 below
+and follow the "Checks per run" matrix; no adapter artifact is needed.
+Record separate-pair pipeline/pass refusal counts
+only if existing content-free diagnostics expose them. Mark unavailable
+counts unknown. Keep the optional B/C profiles off for the native check.
+The port is an independent GPU-bundle change and can be reverted without
+removing renderer discovery, native decoding or the optional adapter.
+
 ## Pair the files
 
-1. Use the APK run's full commit and the corresponding **Bilibili playback
+1. **For optional B or C only**, use the APK run's full commit and the corresponding **Bilibili playback
    adapter** run. For automatic runs the summary names the APK run ID.
    Compare the downloaded ZIP's SHA-256 to its Actions artifact digest.
    Check the full commit in `SOURCE_SHA` and the four entries in
