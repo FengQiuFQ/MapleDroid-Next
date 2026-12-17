@@ -93,7 +93,7 @@ public final class BackgroundService extends Service {
         BackgroundService s = running;
         Playback p = s != null ? s.playback : null;
         if (p != null) {
-            if (p.audio.getMode() != AudioManager.MODE_NORMAL) {
+            if (p.transientLoss || p.audio.getMode() != AudioManager.MODE_NORMAL) {
                 p.interrupt();
             } else if (!s.stopping && p.link.takeBack(AudioLink.socketPath(c), p.focus)) {
                 // Let focus losses already queued on this handler run before
@@ -127,7 +127,8 @@ public final class BackgroundService extends Service {
         final AudioManager audio = getSystemService(AudioManager.class);
         final int boot = Kernel.generation();
         AudioFocusRequest focus;
-        boolean registered;
+        boolean registered, transientLoss;
+        Runnable removeModeListener;
 
         Playback(AudioLink link) { this.link = link; }
 
@@ -145,6 +146,18 @@ public final class BackgroundService extends Service {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(this, filter, RECEIVER_NOT_EXPORTED);
             else registerReceiver(this, filter);
             registered = true;
+            if (Build.VERSION.SDK_INT >= 31) {
+                AudioManager.OnModeChangedListener listener = this::modeChanged;
+                audio.addOnModeChangedListener(command -> main.post(command), listener);
+                removeModeListener = () -> audio.removeOnModeChangedListener(listener);
+            }
+        }
+
+        void modeChanged(int mode) {
+            // A call can start while the same transient focus loss is already
+            // active, without Android delivering another focus callback.
+            if (focus != null && mode != AudioManager.MODE_NORMAL)
+                interrupt();
         }
 
         void begin() {
@@ -168,12 +181,44 @@ public final class BackgroundService extends Service {
                     .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                     .setWillPauseWhenDucked(true)
-                    .setOnAudioFocusChangeListener(change -> {
-                        if (change < 0) interrupt();
-                    }, main).build();
+                    .setOnAudioFocusChangeListener(this::focusChanged, main).build();
             if (audio.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false;
             focus = request;
             return true;
+        }
+
+        void focusChanged(int change) {
+            if (focus == null) return;
+            if (playback != this) {
+                // A loss queued before the panel reclaimed the link still
+                // belongs to that exact request, as in the terminal path.
+                if (change < 0) interrupt();
+                return;
+            }
+            if (stopping || boot != Kernel.generation()
+                    || power.isPowerSaveMode() || power.isDeviceIdleMode()) {
+                stop();
+            } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                // Before API 31 there is no independent mode listener. Keep the
+                // original terminal policy rather than miss a call between polls.
+                if (Build.VERSION.SDK_INT < 31 || audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
+                else {
+                    transientLoss = true;
+                    link.setFocusVolume(change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                            ? AudioLink.DUCK_VOLUME : 0f);
+                }
+            } else if (change == AudioManager.AUDIOFOCUS_GAIN && transientLoss) {
+                // A notification can light the secure lock screen. Interactive
+                // state is not an unlock and must not filter this gain.
+                if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
+                else {
+                    if (link.restoreFocusVolume()) transientLoss = false;
+                    else interrupt();
+                }
+            } else if (change < 0) {
+                interrupt();
+            }
         }
 
         @Override public void onReceive(Context context, Intent intent) {
@@ -216,6 +261,10 @@ public final class BackgroundService extends Service {
 
         void detach() {
             playback = null;
+            if (removeModeListener != null) {
+                removeModeListener.run();
+                removeModeListener = null;
+            }
             if (registered) unregisterReceiver(this);
             if (!stopping) {
                 try {

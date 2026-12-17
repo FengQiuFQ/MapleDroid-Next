@@ -129,6 +129,9 @@ guest rendering and visible frame pacing still need device verification. Custom 
 arguments disable mode reuse, but keep the ordinary driver identity for the performance
 overlay and macOS device-lost recovery. If the identity itself is unavailable, only
 the successful driver name is recorded; no reduced mode is reused.
+A boot or setup probe snapshots its guest, driver preference, Turnip mode and
+`gpu-apps-only` once. Its identity, attempt order and all fallback commands use that
+snapshot, even if Settings changes the next boot's policy while a probe is running.
 The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is

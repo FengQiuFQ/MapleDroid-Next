@@ -122,6 +122,26 @@ final class Gpu {
         }
     }
 
+    /** One boot or probe uses the same policy for its identity, order and commands. */
+    static final class DriverPolicy {
+        final Device device;
+        final DriverMode driver;
+        final TurnipMode turnip;
+        final boolean appsOnly;
+
+        DriverPolicy(Device device, DriverMode driver, TurnipMode turnip, boolean appsOnly) {
+            this.device = device;
+            this.driver = driver;
+            this.turnip = turnip;
+            this.appsOnly = appsOnly;
+        }
+
+        static DriverPolicy current(Context c, File home) {
+            return new DriverPolicy(Device.current(c), DriverMode.current(c), TurnipMode.current(c),
+                    new File(home, "gpu-apps-only").exists());
+        }
+    }
+
     /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
     private static final String CPU_PREF = "cpu_rendering";
 
@@ -172,7 +192,8 @@ final class Gpu {
         Attempt active = null;
         String currentStamp = "";
         try {
-            Device device = Device.current(c);
+            DriverPolicy policy = DriverPolicy.current(c, home);
+            Device device = policy.device;
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
             if (!installBundle(c, bundleAsset, bundleDst)) {
@@ -182,8 +203,8 @@ final class Gpu {
             }
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
-            currentStamp = stamp(c);
-            List<Attempt> order = attempts(c, home, device, currentStamp);
+            currentStamp = stamp(c, policy);
+            List<Attempt> order = attempts(c, home, policy, currentStamp);
             log.delete();
             boolean capabilityOnly = true;
             for (Attempt a : order) {
@@ -191,7 +212,7 @@ final class Gpu {
                 // host of another user (the development boot's), unless the host connects directly.
                 // Opt in to -v or --trace in gpu-host.args. Otherwise the completion
                 // thread would walk posted draw commands under the host lock just to count them.
-                List<String> cmd = a.command(c, host);
+                List<String> cmd = a.command(libs, host, policy.turnip);
                 cmd.addAll(Kernel.lines(new File(home, "gpu-host.args")));
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
@@ -299,18 +320,20 @@ final class Gpu {
      */
     static Probe probe(Context c) {
         if (!supportsHost()) return Probe.NO_HOST;
-        File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
+        String libs = c.getApplicationInfo().nativeLibraryDir;
+        File host = new File(libs, HOST);
         if (!host.exists()) return Probe.NO_HOST;
         File home = Kernel.home(c);
         File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
         log.delete();
         Attempt active = null;
-        String currentStamp = stamp(c);
+        DriverPolicy policy = DriverPolicy.current(c, home);
+        String currentStamp = stamp(c, policy);
         try {
             boolean capabilityOnly = true;
-            for (Attempt a : attempts(c, home, Device.current(c), currentStamp)) {
-                List<String> cmd = a.command(c, host);
+            for (Attempt a : attempts(c, home, policy, currentStamp)) {
+                List<String> cmd = a.command(libs, host, policy.turnip);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
                 active = a;
@@ -349,10 +372,10 @@ final class Gpu {
             this.probe = probe;
         }
 
-        List<String> command(Context c, File host) {
+        List<String> command(String libs, File host, TurnipMode turnip) {
             List<String> cmd = new ArrayList<>();
             cmd.add(host.getPath());
-            cmd.addAll(driver(c, driver));
+            cmd.addAll(driver(libs, driver, turnip));
             if (adapt) cmd.add("--adapt");
             return cmd;
         }
@@ -366,11 +389,12 @@ final class Gpu {
         }
     }
 
-    private static List<Attempt> attempts(Context c, File home, Device device, String currentStamp) {
+    private static List<Attempt> attempts(Context c, File home, DriverPolicy policy, String currentStamp) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
-        boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        List<Attempt> order = attempts(device, drivers(c, home, currentStamp), shim, appsOnly, cpuAllowed(c, home));
-        if (home != null && DriverMode.current(c) == DriverMode.AUTO
+        boolean appsOnly = policy.device != Device.MAC && policy.appsOnly;
+        List<Attempt> order = attempts(policy.device, drivers(c, home, policy, currentStamp), shim, appsOnly,
+                cpuAllowed(c, home));
+        if (home != null && policy.driver == DriverMode.AUTO
                 && !new File(home, "gpu-host.args").exists()
                 && !new File(home, "gpu-probe.args").exists()
                 && !says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)"))
@@ -444,12 +468,12 @@ final class Gpu {
      * (Turnip, PanVK); whichever last succeeded with this package and system (or Turnip
      * when macOS lost the system GPU early) goes first.
      */
-    private static List<Driver> drivers(Context c, File home, String currentStamp) {
+    private static List<Driver> drivers(Context c, File home, DriverPolicy policy, String currentStamp) {
         List<Driver> available = new ArrayList<>();
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
         if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
-        DriverMode pref = DriverMode.current(c);
+        DriverMode pref = policy.driver;
         if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
             available.remove(Driver.TURNIP);
             available.add(0, Driver.TURNIP);
@@ -458,7 +482,7 @@ final class Gpu {
         if (pref == DriverMode.SYSTEM) {
             return available;
         }
-        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
+        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, policy.device)) {
             available.remove(Driver.TURNIP);
             available.add(0, Driver.TURNIP);
         } else if (home != null) {
@@ -511,10 +535,9 @@ final class Gpu {
         return hasDriver(c, Driver.TURNIP);
     }
 
-    private static List<String> driver(Context c, Driver drv) {
+    private static List<String> driver(String libs, Driver drv, TurnipMode turnip) {
         List<String> o = new ArrayList<>();
         if (drv == Driver.SYSTEM) return o;
-        String libs = c.getApplicationInfo().nativeLibraryDir;
         if (drv == Driver.PANVK) {
             Collections.addAll(o,
                     "--env", "IDROID_VULKAN_DRIVER_NAME=" + PANVK,
@@ -523,7 +546,7 @@ final class Gpu {
                     "--driver", libs);
         } else {
             Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
-            for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+            for (String env : turnip.env) Collections.addAll(o, "--env", env);
             Collections.addAll(o, "--driver", libs);
         }
         return o;
@@ -560,8 +583,7 @@ final class Gpu {
     }
 
     /** Bind a successful attempt to this installation, system, guest and driver policy. */
-    private static String stamp(Context c) {
-        File home = Kernel.home(c);
+    private static String stamp(Context c, DriverPolicy policy) {
         File apk = new File(c.getApplicationInfo().sourceDir);
         String install = GuestFiles.apkId(apk);
         if (install == null) return "";
@@ -574,8 +596,8 @@ final class Gpu {
         }
         String hardware = Build.HARDWARE + "|" + Build.DEVICE
                 + "|" + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : "");
-        return attemptStamp(install, Build.FINGERPRINT, hardware, Device.current(c), DriverMode.current(c),
-                TurnipMode.current(c), new File(home, "gpu-apps-only").exists());
+        return attemptStamp(install, Build.FINGERPRINT, hardware, policy.device, policy.driver,
+                policy.turnip, policy.appsOnly);
     }
 
     static String attemptStamp(String install, String system, String hardware, Device device, DriverMode driver,

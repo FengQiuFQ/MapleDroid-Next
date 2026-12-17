@@ -10,6 +10,8 @@ on:
             'tests/host/surfacewritestest.cpp', 'tests/host/queuewaiterstest.cpp',
             'tests/host/test_surface_ownership.py', 'tests/host/test_host_logs.py',
             'tests/host/test_surface_offsets.py',
+            'tests/host/test_display_signal_batch.py',
+            'tests/host/test_present_completion.py',
             'tests/host/controlmessagetest.cpp', 'tests/host/controlroomtest.cpp',
             '.github/workflows/gpu-host-qa.yml']
   workflow_dispatch:
@@ -57,6 +59,27 @@ jobs:
           python3 -B tests/host/test_surface_offsets.py 2>&1 | tee build/gpu-host-qa/surface-offsets.log
       - name: Pinned GPU headers
         run: scripts/gpu-sources.sh reims-vgpu
+      - name: Display producer dependency and bounded completion work
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          git fetch --no-tags --depth=1 origin 5705586a6c97e344aaf8437ced60b6cb70005eaf
+          git show 5705586a6c97e344aaf8437ced60b6cb70005eaf:gpu/host/gpu-host.cpp \
+            > build/gpu-host-qa/display-baseline.cpp
+          . gpu/env.sh
+          export DISPLAY_SIGNAL_RVG="$RVG"
+          export DISPLAY_SIGNAL_BASELINE="$PWD/build/gpu-host-qa/display-baseline.cpp"
+          python3 -B tests/host/test_display_signal_batch.py 2>&1 | tee build/gpu-host-qa/display-signals.log
+      - name: Present completion fast gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          . gpu/env.sh
+          export DISPLAY_PRESENT_RVG="$RVG"
+          export DISPLAY_PRESENT_BASELINE="$PWD/build/gpu-host-qa/display-baseline.cpp"
+          python3 -B tests/host/test_present_completion.py 2>&1 | tee build/gpu-host-qa/present-completion.log
       - name: GPU Host Android object (not a runnable binary)
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"

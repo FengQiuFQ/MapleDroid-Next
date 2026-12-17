@@ -365,6 +365,7 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
+  begin_call_writeback(c.th);  // workqueue reuse replaces the frame before bsd() returns
   auto& m = c.uc->uc_mcontext;
   for (int i = 0; i < 31; ++i) m.regs[i] = 0;
   for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
@@ -373,6 +374,7 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
   m.pc = r.pc;
   c.th->tsd = r.x18;
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
+  publish_call_snapshot(c.th);  // immutable until the BSD return finishes logging
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more

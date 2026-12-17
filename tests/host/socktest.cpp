@@ -1154,10 +1154,13 @@ static int resolver_client = -1;
 enum ResolverFault {
   kSendInterrupted = 1, kSendShort = 2, kRecvInterrupted = 4, kRecvShort = 8,
   kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
-  kGuestSignal = 256, kRecvDeadline = 512,
+  kGuestSignal = 256, kRecvDeadline = 512, kAnswerPhase = 1024, kFieldDelay = 2048,
+  kRecvCompleteSignal = 4096,
 };
 static unsigned resolver_faults;
 static unsigned resolver_injected;
+static size_t resolver_received, resolver_fault_after;
+static unsigned resolver_reads_with_signal;
 static void resolver_inject(unsigned fault) {
   resolver_injected |= fault;
   resolver_faults &= ~fault;
@@ -1200,8 +1203,12 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   // The resolver is the only receive path while resolve4 is active. Keep the
   // injected fault independent of the host descriptor number: dup2 may give
   // the test socket a different number on another runner.
+  if (fd == resolver_client && resolver_signal_pending) ++resolver_reads_with_signal;
+  const bool phase = !(resolver_faults & kAnswerPhase) || resolver_received >= resolver_fault_after;
+  if (phase && (resolver_faults & kAnswerPhase)) resolver_injected |= kAnswerPhase;
   bool delayed = false;
-  if (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout)) {
+  if (phase && (resolver_faults & kRecvCompleteSignal)) resolver_inject(kRecvCompleteSignal);
+  if (phase && (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout))) {
     if (resolver_faults & kRecvInterrupted) {
       resolver_inject(kRecvInterrupted);
       errno = EINTR;
@@ -1219,7 +1226,12 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
     }
   }
   ssize_t received = __real_recv(fd, data, size, flags);
+  if (fd == resolver_client && received > 0) resolver_received += static_cast<size_t>(received);
   if (delayed) usleep(30000);
+  if (phase && (resolver_faults & kFieldDelay) && received > 0) {
+    resolver_injected |= kFieldDelay;
+    usleep(8000);
+  }
   return received;
 }
 
@@ -1246,7 +1258,7 @@ static void dns_answers() {
     return row.append(reinterpret_cast<char*>(&n), sizeof n) + canon;
   };
   auto query = [](const std::string& wire, size_t cap, std::initializer_list<uint32_t> expected,
-                  unsigned faults = 0, bool sent = true) {
+                  unsigned faults = 0, bool sent = true, size_t fault_after = 4) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) ||
         write(pair[1], wire.data(), wire.size()) != static_cast<ssize_t>(wire.size()) ||
@@ -1255,6 +1267,9 @@ static void dns_answers() {
     resolver_faults = faults;
     resolver_injected = 0;
     resolver_signal_pending = false;
+    resolver_received = 0;
+    resolver_fault_after = fault_after;
+    resolver_reads_with_signal = 0;
     constexpr char name[] = "example.invalid";
     memcpy(P<char>(kAddr), name, sizeof name);
     *P<size_t>(kLen) = cap;
@@ -1276,7 +1291,7 @@ static void dns_answers() {
                          : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
-    if (injected != faults || signal_pending != bool(faults & kGuestSignal) ||
+    if (injected != faults || signal_pending != bool(faults & kGuestSignal) || resolver_reads_with_signal ||
         !sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
       printf("resolver fixture: faults=%u injected=%u got=%zd sent=%d err=%d bytes=%zu expected=%zu\n",
              faults, injected, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
@@ -1318,7 +1333,23 @@ static void dns_answers() {
         query(ok + plain + end, 8, {}, kSendShort | kGuestSignal));
   check("dnsproxyd yields a short status to a guest signal",
         query(ok + plain + end, 8, {}, kRecvShort | kGuestSignal));
+  check("dnsproxyd retries an interrupted answer", query(ok + plain + end, 8, {b}, kAnswerPhase | kRecvInterrupted));
+  check("dnsproxyd completes a short answer", query(ok + plain + end, 8, {b}, kAnswerPhase | kRecvShort));
+  check("dnsproxyd yields an interrupted answer to a guest signal",
+        query(ok + plain + end, 8, {}, kAnswerPhase | kRecvInterrupted | kGuestSignal));
+  check("dnsproxyd yields a short answer to a guest signal",
+        query(ok + plain + end, 8, {}, kAnswerPhase | kRecvShort | kGuestSignal));
+  check("dnsproxyd retains a complete nameless answer before a guest signal",
+        query(ok + plain + end, 8, {b}, kAnswerPhase | kRecvCompleteSignal | kGuestSignal,
+              true, ok.size() + plain.size() - 4));
+  check("dnsproxyd retains only complete answers before a guest signal",
+        query(ok + alias + plain + end, 8, {a}, kAnswerPhase | kRecvInterrupted | kGuestSignal,
+              true, ok.size() + alias.size()));
 #if defined(IDROID_RESOLVER_TIMEOUT_MS) && IDROID_RESOLVER_TIMEOUT_MS == 20
+  check("dnsproxyd keeps one deadline across a short answer",
+        query(ok + plain + end, 8, {}, kAnswerPhase | kRecvShort | kRecvDeadline));
+  check("dnsproxyd keeps one deadline across answer fields",
+        query(ok + plain + end, 8, {}, kAnswerPhase | kFieldDelay));
   check("dnsproxyd keeps one deadline across a short status",
         query(ok + plain + end, 8, {}, kRecvShort | kRecvDeadline));
 #endif

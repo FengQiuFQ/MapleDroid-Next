@@ -176,6 +176,55 @@ public class GpuDriverTest {
         if (!order.equals(before)) throw new AssertionError("empty identity reused");
     }
 
+    private static void checkDriverPolicy() {
+        String[][] envs = {
+                {"TU_DEBUG=noubwc"},
+                {"TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"},
+                {"TU_DEBUG="},
+                {"TU_DEBUG=sysmem,noubwc"}};
+        File host = new File("libs", Gpu.HOST);
+        for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+            Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.WATCH, Gpu.DriverMode.AUTO, mode, false);
+            // A newer selection belongs to the next boot, not this fallback chain.
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.SYSTEM,
+                    Gpu.TurnipMode.values()[(mode.ordinal() + 1) % envs.length], true);
+            String stamp = Gpu.attemptStamp("install", "system", "hardware", policy.device, policy.driver,
+                    policy.turnip, policy.appsOnly);
+            String changed = Gpu.attemptStamp("install", "system", "hardware", next.device, next.driver,
+                    next.turnip, next.appsOnly);
+            List<Gpu.Attempt> order = Gpu.attempts(policy.device,
+                    Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, policy.appsOnly);
+            List<String> turnip = new java.util.ArrayList<>(Arrays.asList(host.getPath(),
+                    "--env", "IDROID_VULKAN_DRIVER_NAME=" + Gpu.TURNIP));
+            for (String env : envs[mode.ordinal()]) turnip.addAll(Arrays.asList("--env", env));
+            turnip.addAll(Arrays.asList("--driver", "libs"));
+            for (Gpu.Attempt a : order) {
+                List<String> cmd = a.command("libs", host, policy.turnip);
+                if (a.driver == Gpu.Driver.TURNIP && !cmd.equals(turnip))
+                    throw new AssertionError("fallback lost its Turnip policy: " + mode + " / " + cmd);
+                if (a.driver == Gpu.Driver.SYSTEM && !cmd.equals(a.adapt
+                        ? Arrays.asList(host.getPath(), "--adapt") : Arrays.asList(host.getPath())))
+                    throw new AssertionError("system command changed");
+                if (a.driver == Gpu.Driver.PANVK && !cmd.equals(Arrays.asList(host.getPath(),
+                        "--env", "IDROID_VULKAN_DRIVER_NAME=" + Gpu.PANVK,
+                        "--env", "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1",
+                        "--env", "MESA_VK_ENABLE_SUBMIT_THREAD=1", "--driver", "libs")))
+                    throw new AssertionError("PanVK command changed");
+            }
+            Gpu.Attempt small = order.get(3);
+            checkAttempt(small, Gpu.Driver.TURNIP, true, false, Gpu.Probe.APPS);
+            if (!Gpu.formatRecord(small, stamp, true).equals("turnip\n" + stamp + "\nsmall\n")
+                    || !Gpu.formatRecord(small, stamp, false).equals("turnip\n" + stamp + "\n")
+                    || !Gpu.formatRecord(small, "", true).equals("turnip\n"))
+                throw new AssertionError("policy or failure eligibility lost in record");
+            List<Gpu.Attempt> before = new java.util.ArrayList<>(order);
+            Gpu.promoteRemembered(order, Arrays.asList("turnip", stamp, "small"), changed);
+            if (!order.equals(before)) throw new AssertionError("next policy reused the previous mode");
+            Gpu.promoteRemembered(order, Arrays.asList("turnip", stamp, "small"), "");
+            if (!order.equals(before)) throw new AssertionError("unknown identity reused the previous mode");
+        }
+    }
+
     private static final class Child extends Process {
         final boolean alive;
         final int code;
@@ -306,6 +355,7 @@ public class GpuDriverTest {
                 || Gpu.RefreshMode.HZ30.cap(60) != 30) throw new AssertionError("guest refresh cap");
         checkAttempts();
         checkAttemptIdentity();
+        checkDriverPolicy();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
