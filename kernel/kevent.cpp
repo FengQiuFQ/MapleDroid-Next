@@ -2306,7 +2306,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   if (which == 375) flags = static_cast<uint32_t>(a[7]);
   if (which == 375) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
-    int out = 0, first_err = 0;
+    int out = 0;
     KevHold h;
     const auto epoch = g_queue_epoch;
     int wkq = find_workloop(a[0], true);
@@ -2325,16 +2325,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
           store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
           ++out;
-        } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+        } else {
           return trap::Sys::fail(err);
-        } else if (!first_err) {
-          first_err = err;
         }
       }
-    }
-    if (first_err && !out) {
-      ILOG(kMissing, "kevent_id %#llx flags %#x: errno %d", (unsigned long long)a[0], flags, first_err);
-      return trap::Sys::fail(first_err);
     }
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
@@ -2368,13 +2362,11 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
-      } else if (err && (nevents == 0 || (err == d::EAGAIN_ && ch.filter == EVFILT_PROC))) {
-        // With no output list, report registration errors after releasing
-        // the active reference. Preserve failed process watches on a full list.
+      } else if (err) {
+        // Earlier receipts may have consumed the last slot. Release the
+        // active queue reference before reporting the registration error.
         change_error = err;
         break;
-      } else if (err) {
-        ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
@@ -2505,7 +2497,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
       *data_left = data_size;
       return 0;
     }
-    if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC && nerr < 16) {
+    if (err && nerr < 16) {
       ch.flags |= EV_ERROR;
       ch.data = err;
       evs[nerr++] = ch;
