@@ -46,6 +46,12 @@ partial render area, memoryless usage and fixed-point depth behavior.
 This is not a player-backend selector or a decoder change. Whether the
 phone's Bilibili path uses such a pair is unobserved.
 
+An eligible separate pair whose required combined allocation or Load
+transfer fails now returns no encoder. Intentional bypasses stay unchanged.
+Failed post-pass Store or Resolve transfers identify their plane and action
+through the bundle's existing log. These error-path checks and the 4x
+stencil output assertion do not establish pixel or playback correctness.
+
 The cloud routing checks exercise the actual bundle wrappers and
 serialized commands, including ordinary/parallel transfers and existing
 GL and IOSurface cases. Their texture/device fixtures are not a Vulkan

@@ -59,6 +59,7 @@ jobs:
               'test_render_pipeline_routing',
               'test_mesh_pipeline_routing',
               'test_separate_depth_stencil_transfers',
+              'test_separate_depth_stencil_failures',
           )
           calls = ''.join('    ' + name + '();\n' for name in selected)
           assert all('void ' + name + '(' in source[:main] for name in selected)
@@ -69,6 +70,9 @@ jobs:
           # Selected cases also spawn expected-failure children. Keep the
           # original argument dispatcher and initialise their executable path.
           p.write_text(source + '\nint main(int argc, char **argv) {\n'
+              '  if (argc == 2 && std::strcmp(argv[1], "--attachment-failures") == 0) {\n'
+              '    @autoreleasepool { test_separate_depth_stencil_failures(); }\n'
+              '    return 0;\n  }\n'
               '  if (argc > 1) return rgfxAllShellTestsMain(argc, argv);\n'
               '  g_self = argv[0];\n  @autoreleasepool {\n' + calls +
               '  }\n  std::printf("video attachment routing: OK (%d checks)\\n", g_checks.load());\n'
@@ -82,6 +86,57 @@ jobs:
           out="$RUNNER_TEMP/video-attachments"
           make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
           "$out/shell_tests" 2>&1 | tee build/video-attachments-qa/current.log
+      - name: Returning an incomplete pass must fail encoder creation regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          cp "$bundle/src/RgfxSeparateDepthStencil.mm" "$RUNNER_TEMP/attachment-transfer.good.mm"
+          trap 'cp "$RUNNER_TEMP/attachment-transfer.good.mm" "$bundle/src/RgfxSeparateDepthStencil.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxSeparateDepthStencil.mm')
+          source = p.read_text()
+          start = source.index('\tid<MTLTexture> combined = acquireCombinedTexture(', source.index('MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare('))
+          end = source.index('\n\tRgfxSeparateDepthStencil *record =', start)
+          required = source[start:end]
+          assert required.count('return nil;') == 3
+          p.write_text(source[:start] + required.replace('return nil;', 'return pass;') + source[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --attachment-failures > build/video-attachments-qa/incomplete-pass.log 2>&1; then
+            cat build/video-attachments-qa/incomplete-pass.log
+            echo 'incomplete separate pass unexpectedly created an encoder'; exit 1
+          fi
+          cat build/video-attachments-qa/incomplete-pass.log
+          grep -F 'enc == nil' build/video-attachments-qa/incomplete-pass.log
+      - name: Missing stencil resolve output must fail the client texture regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          cp "$bundle/src/RgfxSeparateDepthStencil.mm" "$RUNNER_TEMP/attachment-transfer.good.mm"
+          trap 'cp "$RUNNER_TEMP/attachment-transfer.good.mm" "$bundle/src/RgfxSeparateDepthStencil.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxSeparateDepthStencil.mm')
+          source = p.read_text()
+          start = source.index('\t\t[blitOut copyFromBuffer:sBuf')
+          end = source.index('\t\t[blitOut endEncoding];', start)
+          # Keep a well-formed encoder and all input reads/dispatches; omit only its output.
+          p.write_text(source[:start] + '\t\t(void)rw;\n\t\t(void)rh;\n' + source[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" > build/video-attachments-qa/missing-stencil-output.log 2>&1; then
+            cat build/video-attachments-qa/missing-stencil-output.log
+            echo 'missing client stencil output unexpectedly passed'; exit 1
+          fi
+          cat build/video-attachments-qa/missing-stencil-output.log
+          grep -F 'sawStencilResolveOutput' build/video-attachments-qa/missing-stencil-output.log
       - name: Original separate pipeline formats must fail the same routing assertion
         shell: bash
         run: |
