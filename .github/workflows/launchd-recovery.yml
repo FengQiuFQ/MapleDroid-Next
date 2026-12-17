@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Launchd recovery
+on:
+  pull_request:
+    paths:
+      - 'app/src/dev/idroid/panel/Kernel.java'
+      - 'tests/android/test_launchd_recovery.py'
+      - '.github/workflows/launchd-recovery.yml'
+  push:
+    branches: ['integration/next-launchd-recovery']
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+      - name: Known dead launchd must reject a stale panel
+        run: |
+          git show 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-before.java"
+          if python3 tests/android/test_launchd_recovery.py --source "$RUNNER_TEMP/Kernel-before.java" --case dead-stale-panel > "$RUNNER_TEMP/launchd-before.log" 2>&1; then
+            echo "Baseline unexpectedly rejected the stale panel"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/launchd-before.log"
+          grep -q 'AssertionError: dead-stale-panel: RUNNING != FRESH_BOOT' "$RUNNER_TEMP/launchd-before.log"
+          python3 tests/android/test_launchd_recovery.py
+      - name: Retain screen-off audio handoff and focus behavior
+        run: python3 tests/android/test_screen_audio.py

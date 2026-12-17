@@ -196,6 +196,7 @@ jobs:
         if: needs.plan.outputs.android == 'true'
         run: |
           python3 tests/android/test_screen_audio.py
+          python3 tests/android/test_launchd_recovery.py
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/AmbientLevel.java tests/android/AmbientLevelTest.java \
