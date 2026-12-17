@@ -33,10 +33,7 @@ jobs:
           else
             c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/framehint
             build/gpu-host-qa/framehint
-            python3 - <<'PY'
-            from pathlib import Path
-            p=Path('gpu/host/frame_hint.hpp');s=p.read_text();a='if (tids_.size() <= classified.size())';assert s.count(a)==1;p.write_text(s.replace(a,'if (tids_.size() < classified.size())',1))
-            PY
+            python3 -c 'from pathlib import Path; p=Path("gpu/host/frame_hint.hpp"); s=p.read_text(); a="if (tids_.size() <= classified.size())"; assert s.count(a)==1; p.write_text(s.replace(a,"if (tids_.size() < classified.size())",1))'
             c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/strict-before
             if build/gpu-host-qa/strict-before > build/gpu-host-qa/strict-before.log 2>&1; then
               echo 'negative control unexpectedly passed' >&2; exit 1
