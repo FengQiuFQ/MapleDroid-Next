@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Lazy watcher publication recovery
+on:
+  push:
+    branches: [qa/lazy-watcher-publication-recovery-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact publication-to-subscription recovery and negative control
+        env:
+          FIX: c361e8bd46f5a65533a60b99df1c83ebb5cc5a98
+          PARENT: c1c2f6efbaf95532d81ea018cbe9d1f9a60705b7
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-lazy-watcher-backoff.yml
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/fixed"
+          timeout 30 "$RUNNER_TEMP/fixed" --retry-only
+          git show "$PARENT:kernel/kevent.cpp" > kernel/kevent.cpp
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/prior"
+          set +e
+          timeout 30 "$RUNNER_TEMP/prior" --retry-only > "$RUNNER_TEMP/prior.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/prior.log"
+          test "$status" = 1
+          grep -F 'FAIL failed early child publication does not strand workloop subscriptions' "$RUNNER_TEMP/prior.log"
