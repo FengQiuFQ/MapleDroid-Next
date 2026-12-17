@@ -32,10 +32,12 @@
 @interface CTTestClient : NSObject
 - (instancetype)initWithQueue:(dispatch_queue_t)queue;
 - (void)getInternetDataStatus:(void (^)(id, NSError *))completion;
+- (void)copyRadioAccessTechnology:(id)context completion:(void (^)(NSString *, NSError *))completion;
 @end
 
 static id local_endpoint;
 static IMP original_connect;
+static IMP original_connect_simple;
 static unsigned redirects;
 
 // Redirect only the native consumer in this isolated test process. No launchd
@@ -50,6 +52,16 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
   }
   return ((CTInit)original_connect)(self, selector, name, options);
 }
+typedef id (*CTInitSimple)(id, SEL, id) __attribute__((ns_returns_retained));
+static id local_connect_simple(id self, SEL selector, NSString *name)
+    __attribute__((ns_returns_retained));
+static id local_connect_simple(id self, SEL selector, NSString *name) {
+  if ([name isEqualToString:@"com.apple.commcenter.coretelephony.xpc"]) {
+    @synchronized(local_endpoint) { ++redirects; }
+    return [(CTTestConnection *)self initWithListenerEndpoint:local_endpoint];
+  }
+  return ((CTInitSimple)original_connect_simple)(self, selector, name);
+}
 
 @interface CTMissingContext : NSObject
 @property(strong) Protocol *serviceProtocol;
@@ -60,6 +72,8 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
 @property unsigned dataRequests;
 @property unsigned dataWithContext;
 @property unsigned requestEnvelopes;
+@property unsigned radioRequests;
+@property unsigned radioWithContext;
 @property unsigned unsupported;
 @end
 
@@ -106,6 +120,13 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
   }
   reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
 }
+- (void)copyRadioAccessTechnology:(id)context completion:(void (^)(NSString *, NSError *))reply {
+  @synchronized(self) {
+    ++self.radioRequests;
+    self.radioWithContext += context != nil;
+  }
+  reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
+}
 - (void)sendRequest:(id)request completionHandler:(void (^)(id, NSError *))reply {
   // The native client may use its own typed request envelope. Dispatch that
   // through the runtime's public method shape, not a copied request payload.
@@ -129,11 +150,13 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
 @end
 
 static BOOL native_data_boundary(CTMissingContext *owner);
+static BOOL native_radio_boundary(CTMissingContext *owner);
 
 static BOOL native_context_boundary(Protocol *protocol) {
   Class connection = NSClassFromString(@"NSXPCConnection");
   SEL selector = NSSelectorFromString(@"initWithMachServiceName:options:");
   Method constructor = class_getInstanceMethod(connection, selector);
+  Method simple = class_getInstanceMethod(connection, NSSelectorFromString(@"initWithMachServiceName:"));
   CTTestListener *listener = [(id)NSClassFromString(@"NSXPCListener") anonymousListener];
   if (!constructor || !listener) return NO;
   CTMissingContext *owner = [CTMissingContext new];
@@ -143,6 +166,7 @@ static BOOL native_context_boundary(Protocol *protocol) {
   local_endpoint = listener.endpoint;
   [listener resume];
   original_connect = method_setImplementation(constructor, (IMP)local_connect);
+  if (simple) original_connect_simple = method_setImplementation(simple, (IMP)local_connect_simple);
   BOOL empty = NO;
   BOOL data = NO;
   @try {
@@ -159,11 +183,13 @@ static BOOL native_context_boundary(Protocol *protocol) {
     NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
     empty = active.length == 0 && rats.count == 0;
     data = native_data_boundary(owner);
+    data &= native_radio_boundary(owner);
   } @catch (id exception) {
     (void)exception;
     puts("ctnative consumer=exception");
   } @finally {
     method_setImplementation(constructor, original_connect);
+    if (simple) method_setImplementation(simple, original_connect_simple);
     [listener invalidate];
     @synchronized(owner) {
       for (CTTestConnection *peer in owner.peers) [peer invalidate];
@@ -196,6 +222,9 @@ static BOOL native_data_boundary(CTMissingContext *owner) {
   __block BOOL missing = NO;
   [client getInternetDataStatus:^(id status, NSError *error) {
     missing = !status && [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODATA;
+    printf("ctnative data_callback status_present=%d error_present=%d posix=%d cocoa=%d error_code=%ld\n",
+           status != nil, error != nil, [error.domain isEqualToString:NSPOSIXErrorDomain],
+           [error.domain isEqualToString:NSCocoaErrorDomain], (long)error.code);
     dispatch_semaphore_signal(done);
   }];
   if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return NO;
@@ -203,6 +232,36 @@ static BOOL native_data_boundary(CTMissingContext *owner) {
     printf("ctnative actual_data_requests=%u context_present=%u envelopes=%u missing_mapping_error=%d\n",
            owner.dataRequests, owner.dataWithContext, owner.requestEnvelopes, missing);
     return owner.dataRequests && !owner.unsupported && missing;
+  }
+}
+
+static BOOL native_radio_boundary(CTMissingContext *owner) {
+  Class clientClass = NSClassFromString(@"CoreTelephonyClient");
+  SEL selector = @selector(copyRadioAccessTechnology:completion:);
+  Method getter = class_getInstanceMethod(clientClass, selector);
+  NSMethodSignature *sig = getter ?
+      [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(getter)] : nil;
+  printf("ctnative client_selector=copyRadioAccessTechnology:completion: encoding=%s\n",
+         getter ? method_getTypeEncoding(getter) : "absent");
+  if (!sig || sig.numberOfArguments != 4 || strcmp(sig.methodReturnType, "v") ||
+      strcmp([sig getArgumentTypeAtIndex:2], "@") ||
+      strcmp([sig getArgumentTypeAtIndex:3], "@?")) return NO;
+  dispatch_queue_t queue = dispatch_queue_create("dev.idroid.tests.ctrat", NULL);
+  CTTestClient *client = [(CTTestClient *)[clientClass alloc] initWithQueue:queue];
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  __block BOOL empty = NO, missing = NO;
+  [client copyRadioAccessTechnology:nil completion:^(NSString *rat, NSError *error) {
+    empty = !rat && error != nil;
+    missing = [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODATA;
+    dispatch_semaphore_signal(done);
+  }];
+  if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return NO;
+  @synchronized(owner) {
+    printf("ctnative actual_radio_requests=%u context_present=%u unscoped_rejected=%d missing_mapping_error=%d\n",
+           owner.radioRequests, owner.radioWithContext, !owner.radioRequests && empty, missing);
+    // A client-side nil-context rejection is an explicit boundary, not a
+    // successful native read. Never manufacture a context to bypass it.
+    return empty && !owner.unsupported && (!owner.radioRequests || missing);
   }
 }
 
@@ -255,6 +314,7 @@ int main(void) {
     valid &= reply_method(protocol, "getActiveContexts:", 3);
     valid &= reply_method(protocol, "registerForNotifications:completion:", 4);
     valid &= reply_method(protocol, "getDataStatus:completion:", 4);
+    valid &= reply_method(protocol, "copyRadioAccessTechnology:completion:", 4);
     valid &= reply_method(protocol, "sendRequest:completionHandler:", 4);
     Class client = NSClassFromString(@"CoreTelephonyClient");
     for (NSString *name in @[@"initWithQueue:", @"initWithQueue:connection:", @"setConnection:",
