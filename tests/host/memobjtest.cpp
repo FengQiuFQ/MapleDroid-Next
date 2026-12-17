@@ -1241,10 +1241,24 @@ int main() {
       fatal("mmap cow_ro vm_copy buffers failed");
     memset(reinterpret_cast<void*>(src), 0x42, len);
     check(memobj::vm_copy(src, len, dst1) == 0, "first CoW vm_copy succeeds");
+    uint64_t entry_size = len, first_id = 0;
+    uint32_t first_port = 0;
+    if (memobj::make_entry(&entry_size, dst1, PROT_READ | 0x200000u, 0, &first_port) ||
+        ipc::kobject_of(first_port, &first_id) != mig::Kobj::kMemEntry)
+      fatal("name first split snapshot failed");
     // Split src's logical protection so the second copy misses find_local_covering while src stays
     // host PROT_READ across the full range.
     memobj::on_protect(src + len / 2, len / 2, PROT_READ);
     check(memobj::vm_copy(src, len, dst2) == 0, "second CoW vm_copy across mixed protection succeeds");
+    entry_size = len;
+    uint64_t second_id = 0;
+    uint32_t second_port = 0;
+    if (memobj::make_entry(&entry_size, dst2, PROT_READ | 0x200000u, 0, &second_port) ||
+        ipc::kobject_of(second_port, &second_id) != mig::Kobj::kMemEntry)
+      fatal("name second split snapshot failed");
+    check(second_id == first_id, "split CoW vm_copy reuses the immutable backing");
+    ipc::port_deallocate(first_port);
+    ipc::port_deallocate(second_port);
     auto* psrc_rw = reinterpret_cast<volatile uint8_t*>(src);
     auto* psrc_ro = reinterpret_cast<volatile uint8_t*>(src + len / 2);
     auto* pdst1 = reinterpret_cast<volatile uint8_t*>(dst1);
@@ -1265,6 +1279,33 @@ int main() {
     vm::release(src, len);
     vm::release(dst1, len);
     vm::release(dst2, len);
+  }
+
+  // Naming a copy of the same immutable object after a protection split must not
+  // recopy it or replace the source's distinct logical protections with host READ.
+  {
+    constexpr uint64_t src = 0x402000000ull, len = 128 * 1024;
+    if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap split entry source failed");
+    memset(reinterpret_cast<void*>(src), 0x53, len);
+    uint64_t size = len, first_id = 0, second_id = 0;
+    uint32_t first = 0, second = 0;
+    if (memobj::make_entry(&size, src, PROT_READ | PROT_WRITE | 0x200000u, 0, &first) ||
+        ipc::kobject_of(first, &first_id) != mig::Kobj::kMemEntry)
+      fatal("create split entry source failed");
+    memobj::on_protect(src + len / 2, len / 2, PROT_READ);
+    size = len;
+    if (memobj::make_entry(&size, src, PROT_READ | 0x200000u, 0, &second) ||
+        ipc::kobject_of(second, &second_id) != mig::Kobj::kMemEntry)
+      fatal("repeat split entry failed");
+    check(first_id == second_id, "split VM_COPY entry reuses the immutable backing");
+    check((memobj::logical_prot(src, PROT_READ) & PROT_WRITE) &&
+              memobj::logical_prot(src + len / 2, PROT_READ) == PROT_READ,
+          "split VM_COPY entry retains both source protections");
+    vm::release(src, len);
+    ipc::port_deallocate(first);
+    ipc::port_deallocate(second);
   }
 
   // Mapping-handoff coordinated with collection: if collect_unlocked() snapshots a zero-port

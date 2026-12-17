@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Immutable snapshot spans
+on:
+  push:
+    branches: [perf/boole-split-cow-snapshot]
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Reproduce split-snapshot copies with the current production code
+        shell: bash
+        run: |
+          set -euo pipefail
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-span"
+          timeout 90 "$RUNNER_TEMP/memobj-span" 2>&1 | tee "$RUNNER_TEMP/memobj-span.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memobj-span
+          path: ${{ runner.temp }}/memobj-span.log
+          retention-days: 7
