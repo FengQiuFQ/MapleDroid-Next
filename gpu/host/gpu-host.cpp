@@ -2808,7 +2808,8 @@ class Host {
                 else snprintf(one, sizeof one, " %.6g", f);
                 all += one;
               }
-              say("uniforms of %s at index %llu:%s", kernel.c_str(), (unsigned long long)(d[0] + k), all.c_str());
+              deferred_logs->push_back(format_log("uniforms of %s at index %llu:%s", kernel.c_str(),
+                  (unsigned long long)(d[0] + k), all.c_str()));
             }
           } else if (trace && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
                      h.len >= sizeof h + 48) {
