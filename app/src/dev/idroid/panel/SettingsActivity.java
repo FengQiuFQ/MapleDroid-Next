@@ -455,6 +455,17 @@ public final class SettingsActivity extends Activity {
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
+        if (Gpu.cpuChosen(this)) {
+            // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.
+            LinearLayout cpu = group(null);
+            ui.switchRow(cpu, getString(R.string.settings_cpu_rendering),
+                    Device.current(this).words(getString(R.string.settings_cpu_rendering_detail)).toString(), true,
+                    (button, checked) -> {
+                        Gpu.chooseCpu(this, checked);
+                        if (!checked) render();
+                    });
+            ui.footer(cpu, Device.current(this).words(getString(R.string.display_next_boot)));
+        }
         if (Gpu.carriesTurnip(this)) {
             Gpu.DriverMode driver = Gpu.DriverMode.current(this);
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
@@ -1357,27 +1368,33 @@ public final class SettingsActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    if (startingSafe || deleting) return;
-                    startingSafe = true;
-                    final android.content.Context app = getApplicationContext();
-                    new Thread(() -> {
-                        String failure = null;
-                        try {
-                            if (Kernel.safeBoot(app) != Kernel.State.RUNNING)
-                                failure = getString(R.string.safe_failed);
-                        } catch (java.io.IOException | RuntimeException e) {
-                            failure = getString(R.string.safe_failed) + " " + e.getMessage();
-                        }
-                        String error = failure;
-                        runOnUiThread(() -> {
-                            startingSafe = false;
-                            if (isDestroyed() || isFinishing()) return;
-                            if (error == null) reopenMainActivityAfterRestart();
-                            else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
-                        });
-                    }, "safe boot").start();
-                }).show();
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> startSafeBoot(Kernel.generation(), false)).show();
+    }
+
+    private void startSafeBoot(int requestedBoot, boolean cpuConfirmed) {
+        if (startingSafe || deleting || isDestroyed() || isFinishing()) return;
+        startingSafe = true;
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            Kernel.State result;
+            String failure = getString(R.string.safe_failed);
+            try {
+                result = Kernel.safeBoot(app, requestedBoot, cpuConfirmed);
+            } catch (java.io.IOException | RuntimeException e) {
+                result = Kernel.State.FAILED;
+                failure += " " + e.getMessage();
+            }
+            Kernel.State state = result;
+            String error = failure;
+            runOnUiThread(() -> {
+                startingSafe = false;
+                if (isDestroyed() || isFinishing()) return;
+                if (state == Kernel.State.GPU_REQUIRED)
+                    Dialogs.confirmCpu(this, () -> startSafeBoot(requestedBoot, true));
+                else if (state == Kernel.State.RUNNING) reopenMainActivityAfterRestart();
+                else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "safe boot").start();
     }
 
     private void openMainActivity() {

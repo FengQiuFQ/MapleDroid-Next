@@ -44,7 +44,7 @@
     <string name="device_unsupported">このデバイスでは iOS を実行できません。</string>
 
     <string name="gpu_title">グラフィックス</string>
-    <string name="gpu_body">iOS は可能な限りこのデバイスの GPU で描画します。利用できない場合はプロセッサで描画するため、動作はしますが遅くなります。</string>
+    <string name="gpu_body">iOS はこのデバイスの GPU で描画します。GPU が iOS を描画できないデバイスには対応していません。</string>
     <string name="gpu_checking">GPU を確認中…</string>
     <string name="gpu_ok">GPU で iOS を描画できます。</string>
     <string name="gpu_experimental">実験的な GPU サポート（PanVK）：GPU で iOS を描画できます。</string>
@@ -121,13 +121,6 @@
     <string name="notification_title_install">iOS ファームウェアを準備中</string>
     <string name="firmware_delete">ダウンロードを削除</string>
 
-    <string name="notice_title">iPhone の動作が遅くなります</string>
-    <string name="notice_banner_title">このデバイスは iDroid の推奨環境を下回っています</string>
-    <string name="notice_banner_body">iOS は起動して使用できますが、場面によっては動作が重くなります。このデバイスでは想定内の挙動です。</string>
-    <string name="notice_cpu">GPU ではなくプロセッサで描画するため、アニメーションやスクロールがカクついたり、一部の画面やアプリが正しく描画されなかったりする場合があります。</string>
-    <string name="notice_memory">%1$s。8 GB 以上を推奨します。複数アプリを開くと終了したり、メモリ不足時に Android が iOS を終了したりする場合があります。</string>
-    <string name="notice_expected">これらはこのデバイスにおける想定内の現象であり、不具合ではありません。問題を報告する際は、本来のバグと切り分けられるよう機種名とメモリ容量を明記してください。</string>
-    <string name="notice_continue">了解しました</string>
 
     <string name="first_boot_title">初回起動</string>
     <string name="first_boot_body">iOS の初回起動ではアプリレジストリとホーム画面を構築します。これには <b>約 1 分</b> かかります。次回以降はより速く起動します。\n\n• iDroid を開いたまま画面をオンに保ってください。履歴画面からスワイプして閉じると iOS が停止します。\n• プロセッサに高い負荷がかかるため、充電しながらの起動をおすすめします。\n• Android の左端からの戻るジェスチャーが iOS の「戻る」に対応します。音量ボタンは iPhone の音量ボタンとして動作します。</string>
