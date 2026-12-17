@@ -33,8 +33,10 @@ def main():
         ('shebang', '/var/jb/usr/bin/uicache', [], None),
     ]
     for name, executable, argv, expected in cases:
+        scratch = output / ('scratch-' + name)
+        scratch.mkdir()
         command = [str(args.ikernel.resolve()), '--root', str(root), '--scratch',
-                   str(output / ('scratch-' + name)), '--panel-port', '0', '--sileo', executable, *argv]
+                   str(scratch), '--panel-port', '0', '--sileo', executable, *argv]
         result = subprocess.run(command, capture_output=True, text=True, timeout=45)
         log = result.stdout + result.stderr
         (output / (name + '.log')).write_text(log)
