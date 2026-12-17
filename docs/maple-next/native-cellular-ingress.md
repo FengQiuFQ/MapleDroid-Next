@@ -1,0 +1,97 @@
+# Native cellular read ingress (#9 / #51)
+
+This opt-in is a production **raw CommCenter request receiver**, not another CT
+observer. It is not a registered CoreTelephony SIM or a native UI acceptance
+claim. Default phone behavior is unchanged. Keep #51 draft.
+
+## Data path and scope
+
+`PacketRegistration` checks Android's actual active data subscription. Its dated
+PS/WWAN record follows IDPS -> `sensors::active_line` -> the entitled
+`net.idroid.cellular` sysctl -> on-demand `dev.idroid.cellular` -> authenticated
+`subscribe.c` -> `ct_status.c` -> `com.apple.commcenter.xpc` raw requests.
+
+Wire names and the read-only request shape come from Barnabe Jouanard's public
+[upstream #2419, pinned 30eb288d](https://github.com/tiann/iDroid/blob/30eb288dc0e6ed37a53bb2e6f03335dc32b68613/guest/telephony/ct_status_xpc.m).
+This implementation is independent: no source providing synthetic identities,
+fixed SIM contexts, default operators or successful no-op writes is imported.
+
+The first supported request is `kGetDataStatus`. With a current registered
+observation and known LTE/NR, it returns only
+`kCTRegistrationRadioAccessTechnology` (`LTE`/`5G`) and `kError=0`. A dated
+explicit PS-unregistered observation returns `NONE`; that is not a claim about
+voice, emergency service or signal level. A withdrawn, expired, unknown or lost
+source returns `kError=ENODATA` **without** a RAT. Unknown and mutating requests
+return `ENOTSUP`; a missing request name returns `EINVAL`.
+
+Data attached/active/enabled, SIM ready/present, carrier, signal bars, country,
+roaming, slot, UUID, ICCID, IMEI, phone number and account are absent. None can
+be derived from the current source. LTE includes the unknown NSA case, not a
+5G/5G+ display override. No SystemStatus setter or UI drawing is used.
+
+Every reply rechecks source and lease lifetime under the same lock as revoke.
+A reply already sent before withdrawal can still be in transit; there is no
+claim of a system-side revocation receipt. Subsequent requests cannot renew or
+read an expired sample. `subscribe.c` still rejects old-session deliveries and
+clears state on interruption, explicit withdrawal and timeout.
+
+## Reversible activation, release-owner window only
+
+Before a planned boot of a matching prepared phone root:
+
+```sh
+fwprep job -root ROOT -ct-status
+```
+
+This records a separate opt-in and adds the on-demand
+`dev.idroid.cellular.status` job running
+`/usr/libexec/idroid-cellular --native-ps-status`. The ordinary provider stays
+separate. The job owns only `com.apple.commcenter.xpc`, and only while no other
+job declares that service. Existing native jobs, Wi-Fi and
+`com.apple.commcenter.coretelephony.xpc` are untouched. It does not re-enable
+CommCenter, baseband, accounts or any radio permission.
+
+```sh
+fwprep job -root ROOT -no-ct-status
+```
+
+The next planned boot removes the experimental job while retaining the
+ordinary provider and other services. A flag/cache edit is not proof that an
+already running process ended. Do not change a live user system for this test.
+Removing the opt-in is the behavior rollback; reverting the dedicated source
+commit is the code rollback.
+
+## Offline checks
+
+GitHub Actions only; no local full build or phone access:
+
+- `TestCellularStatusOptIn`: default unchanged, opt-in and opt-out, idempotence,
+  missing program, non-phone identity, existing service owner preservation,
+  Wi-Fi preservation and own-jobs-only cache negative control.
+- `tests/guest/ctstatus.c`: same production reply handler through real anonymous
+  libxpc; registered LTE/NR, explicit no service, unknown RAT, withdraw,
+  deadline, transport loss, stale pre-reconnect message, recovery and failed
+  mutations. Fixtures are test-only, not a runtime input path. It runs on macOS
+  and as an arm64e guest under ikernel. This is transport/handler validation,
+  not a real system UI test.
+- APK's existing Xcode job compiles and signs the production multi-source
+  binary; verify its archive against the submitted head. No independent QA
+  APK or device installation is requested here.
+
+## First remaining gap and device acceptance
+
+The raw request receiver is not the NSXPC
+`com.apple.commcenter.coretelephony.xpc` subscription owner. In the reference,
+`getCurrentDataSubscriptionContext` and `getActiveContexts` create fixed
+UUID/slot/account contexts. Next has no truthful native context mapping for
+the host's generation-only line, so those objects are not constructed here.
+There is also no native change-notification/revocation acknowledgement path.
+
+In the shared release window, first establish whether the actual native
+consumer requests `kGetDataStatus` and accepts omitted unknown fields/nonzero
+errors. Record only request-name counters and enum results, never request
+contents or identifiers. Then observe native status bar, Control Center and
+Settings separately on existing natural registration/loss/recovery events.
+Do not toggle the radio, collect identifiers, treat DNS/HTTPS as proof or mark
+an absent subscription context as passed. Failure to progress beyond a CT
+context request is the next concrete boundary, not permission to invent one.

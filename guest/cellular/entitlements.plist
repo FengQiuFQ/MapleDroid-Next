@@ -5,5 +5,7 @@
 <dict>
 	<key>dev.idroid.cellular.read</key>
 	<true/>
+	<key>dev.idroid.cellular.consume</key>
+	<true/>
 </dict>
 </plist>

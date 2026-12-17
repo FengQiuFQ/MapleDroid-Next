@@ -469,6 +469,11 @@ jobs:
           xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
             tests/guest/ctobserve.m -o build/host/ctobserve
           build/host/ctobserve
+      - name: Native cellular read endpoint (macOS, anonymous real XPC)
+        run: |
+          xcrun --sdk macosx clang -Wall -Wextra -fblocks -framework Foundation \
+            tests/guest/ctstatus.c -o build/host/ctstatus
+          build/host/ctstatus
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh

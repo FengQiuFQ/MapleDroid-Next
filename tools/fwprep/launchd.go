@@ -748,6 +748,8 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
+const cellularStatusJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.status.plist"
+const cellularStatusEnabled = "private/var/db/idroid/ct-status.enabled"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
@@ -862,6 +864,34 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, cellularJobKey)
 		changed = true
 	}
+	// Optional read-only raw CT ingress. Never steal an existing owner's
+	// service or make the ordinary phone/watch boot depend on this experiment.
+	const ctStatusService = "com.apple.commcenter.xpc"
+	marker, markerErr := os.Lstat(filepath.Join(root, cellularStatusEnabled))
+	statusEnabled := lds[cellularJobKey] != nil && markerErr == nil && marker.Mode().IsRegular()
+	for key, raw := range lds {
+		if key == cellularStatusJobKey {
+			continue
+		}
+		job, _ := raw.(map[string]any)
+		ports, _ := job["MachServices"].(map[string]any)
+		if _, exists := ports[ctStatusService]; exists {
+			statusEnabled = false
+		}
+	}
+	if statusEnabled {
+		job := map[string]any{
+			"Label":            "dev.idroid.cellular.status",
+			"ProgramArguments": []any{"/usr/libexec/idroid-cellular", "--native-ps-status"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{ctStatusService: true},
+		}
+		changed = changed || !reflect.DeepEqual(lds[cellularStatusJobKey], job)
+		lds[cellularStatusJobKey] = job
+	} else if lds[cellularStatusJobKey] != nil {
+		delete(lds, cellularStatusJobKey)
+		changed = true
+	}
 	// The location daemon (guest/location), where the app has put it there: it runs from the
 	// start and is started again unless it ended by itself (an iOS without the interface it
 	// uses).
@@ -881,9 +911,27 @@ func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
+	ctStatus := fl.Bool("ct-status", false, "opt in to the read-only native cellular status endpoint")
+	noCtStatus := fl.Bool("no-ct-status", false, "remove the read-only native cellular status endpoint opt-in")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *ctStatus && *noCtStatus {
+		return fmt.Errorf("-ct-status and -no-ct-status are mutually exclusive")
+	}
+	marker := filepath.Join(*root, cellularStatusEnabled)
+	if *ctStatus {
+		if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
+			return fmt.Errorf("create cellular status opt-in: %w", err)
+		}
+		if err := writeFileAtomic(marker, []byte("enabled\n")); err != nil {
+			return fmt.Errorf("write cellular status opt-in: %w", err)
+		}
+	} else if *noCtStatus {
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove cellular status opt-in: %w", err)
+		}
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
 	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge

@@ -57,7 +57,11 @@ static void accept_watch(xpc_connection_t peer) {
   xpc_connection_resume(peer);
 }
 
-int main(void) {
+int idroid_ct_status_main(void);
+
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--native-ps-status")) return idroid_ct_status_main();
+  if (argc != 1) return 64;
   xpc_connection_t listener = mach_listener("dev.idroid.cellular", dispatch_get_main_queue(),
                                             XPC_CONNECTION_MACH_SERVICE_LISTENER);
   if (!listener) return 1;
