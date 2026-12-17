@@ -434,6 +434,13 @@ class Test {
     }
     static void notification()throws Exception{
         s.startTest();
+        s.power.interactive=true;
+        HostSocket foreground=music(10);
+        check(s.audio.held==null && AudioTrack.current.audibleFrames>0);
+        foreground.write(3,4);
+        check(AudioTrack.current.lastSample==3 && AudioTrack.current.audibleFrames>0);
+        a.hide();stopped(foreground);
+        s.power.interactive=false;
         for(boolean effects:new boolean[]{false,true}){
             a.effects=effects;
             for(boolean waking:new boolean[]{false,true}){
@@ -450,10 +457,14 @@ class Test {
                     focus.listener.accept(loss);
                     if(socket.closed || s.audio.held!=focus)
                         throw new AssertionError("notification permanently retired the locked speaker: "+loss);
-                    check(track.volume==0);
+                    check(track.volume==(loss==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                            ? 0.2f : 0f));
                     int audible=track.audibleFrames;
                     socket.write(3,30);
-                    check(track.audibleFrames==audible && track.lastSample==3);
+                    if(loss==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                        check(track.audibleFrames==audible && track.lastSample==3);
+                    else
+                        check(track.audibleFrames>audible && track.lastSample==3);
                     s.power.interactive=waking; // GAIN must also work on the secure lock screen.
                     focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
                     socket.write(4,2);
@@ -469,7 +480,7 @@ class Test {
             }
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("Notification audio passed: transient/duck/gain, locked/waking, both mixer modes, no replay after exit");
+        System.out.println("Notification audio passed: foreground, transient/duck/gain, locked/waking, both mixer modes, no replay after exit");
     }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
