@@ -403,6 +403,27 @@ class Test {
         a.effects=null;
         System.out.println("Audio effects passed: phone opt-in, 60/25 ms, handoff, reconnect, non-phone default");
     }
+    static void screenExit()throws Exception{
+        // A removed task must not acquire focus or restart its socket even if
+        // its first audible screen-off packet has already posted the request.
+        for(boolean effects:new boolean[]{false,true}){
+            a.effects=effects;
+            HostSocket socket=music(10);
+            AudioTrack track=AudioTrack.current;
+            int frames=track.frames, requests=s.audio.requests, connects=HostSocket.connections;
+            int boot=Kernel.boot;
+            a.hide();socket.chunks.add(2);
+            Runnable focus=event();
+            s.onTaskRemoved(new Intent(MainActivity.class));
+            focus.run();
+            stopped(socket);
+            check(track.released.await(2,TimeUnit.SECONDS));
+            check(s.audio.requests==requests && track.frames==frames && HostSocket.connections==connects);
+            check(Kernel.boot==boot && Installer.tasks.isEmpty());
+        }
+        a.effects=null;
+        System.out.println("Screen exit passed: no late focus, PCM, socket or guest restart in either mixer mode");
+    }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
         // Idle terminates the chain in either publishing order. A normal
@@ -438,6 +459,7 @@ class Test {
         s.startTest();
         swipe();
         effects();
+        screenExit();
         for(int i=0;i<7;i++){
             s.power.interactive=i==0; s.power.saver=i==1; s.power.idle=i==2;
             a.finish=i==3; a.changing=i==4; a.mac=i==5; a.watch=i==6;
