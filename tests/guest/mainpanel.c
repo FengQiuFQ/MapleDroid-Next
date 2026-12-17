@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Check the built-in virtual panel through the guest framebuffer framework.
+#include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
