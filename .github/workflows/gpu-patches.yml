@@ -1,20 +1,50 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU control-wait fixture fix
+name: DeliveryGPU reviewed Host follow-ups
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  control-wait:
+  reviewed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: surface-peer
+            head: dd8a60339d9f11fcdd9c38c7cf1957a38c600a66
+          - kind: display-runner
+            head: 394ff9096640b2a819c395de521d7affa8754fc5
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: a1dae9c8c8cfe344f5183b3275785f1fabd8328e
+          ref: ${{ matrix.head }}
           fetch-depth: 1
-      - name: Exact-head detach and delivered-reply regression only
+      - name: Exact product source and targeted regression
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 'a1dae9c8c8cfe344f5183b3275785f1fabd8328e'
-          python3 -B tests/host/test_gpu_control_wait.py
+          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
+          ulimit -c 0
+          mkdir -p build/gpu-host-qa
+          if [ '${{ matrix.kind }}' = surface-peer ]; then
+            python3 -B tests/host/test_gpu_surface_peer.py
+          else
+            bash -n scripts/test-host.sh
+            c++ -std=gnu++20 -O1 -g -UNDEBUG -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/displayeventstest.cpp -o build/gpu-host-qa/displayevents
+            build/gpu-host-qa/displayevents
+          fi
+      - name: Android ARM64 affected object
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+          export ANDROID_NDK="$NDK"
+          if [ '${{ matrix.kind }}' = surface-peer ]; then
+            scripts/gpu-sources.sh reims-vgpu
+            . gpu/env.sh
+            "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/affected.o
+          else
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang++" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -c tests/host/displayeventstest.cpp -o build/gpu-host-qa/affected.o
+          fi
+          sha256sum build/gpu-host-qa/affected.o
