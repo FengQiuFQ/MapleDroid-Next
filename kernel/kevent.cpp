@@ -316,7 +316,7 @@ std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
-bool g_timer_live = false;  // A host timer survives same-process exec.
+std::atomic<bool> g_timer_live{false};  // A host timer survives same-process exec.
 std::atomic<bool> g_proc_requested{false}, g_proc_started{false};
 bool start_proc_watcher();
 bool g_threads_started = false;
@@ -2246,7 +2246,10 @@ void watch_processes() {
   if (proc::self_pid() <= 1 || !proc::events_word()) return;
   // Only first demand attempts synchronously. Once creation fails, later
   // registrations share the timer-backed retry instead of bypassing its delay.
-  if (g_proc_requested.exchange(true)) return;
+  const bool requested = g_proc_requested.exchange(true);
+  // Before any timer exists there is no retry service: a later child
+  // publication must still be able to recover a failed initial start.
+  if (requested && (g_proc_started.load() || g_timer_live.load())) return;
   if (!start_proc_watcher()) kick_timers();
 }
 

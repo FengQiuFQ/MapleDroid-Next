@@ -272,30 +272,36 @@ void lazy_watcher(bool init, bool signal = false) {
 
 // First child demand can precede any kqueue/timer. Coalesce its failures,
 // then let initial timer startup recover it without an extra explicit wake.
-void early_watcher_demand() {
+void early_watcher_demand(bool republish) {
   using namespace idroid;
   pid_t child = fork();
   if (!child) {
     alarm(8);
     kevent::reset_after_fork();
     fail_helpers.store(true);
-    for (int i = 0; i < 32; ++i) kevent::watch_processes();
-    if (failed_helpers.load() != 1 || created_helpers.load() != 0) {
-      fprintf(stderr, "early watcher attempts: %d, expected 1\n", failed_helpers.load());
-      _exit(1);
-    }
+    kevent::watch_processes();
+    if (failed_helpers.load() != 1 || created_helpers.load() != 0) _exit(1);
     fail_helpers.store(false);
+    if (republish) {
+      // No kqueue/timer has been created. Only another child publication
+      // can recover this initial failure; it must not be suppressed forever.
+      kevent::watch_processes();
+      for (int i = 0; i < 200 && proc::g_child_scans.load() == 0; ++i) sleep_ms(1);
+      if (created_helpers.load() != 1 || proc::g_child_scans.load() == 0) _exit(3);
+    }
     auto q = kevent::kqueue_create();
     for (int i = 0; i < 2000 && proc::g_child_scans.load() == 0; ++i) sleep_ms(1);
     _exit(!q.err && created_helpers.load() == 3 && proc::g_child_scans.load() > 0 ? 0 : 2);
   }
   int status = 0;
   bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
-  check(ok, "demand before timer startup coalesces and recovers automatically");
+  check(ok, republish ? "demand before timer startup can recover on later publication" :
+                        "failed early demand recovers when the timer first starts");
 }
 
 int main(int argc, char** argv) {
-  early_watcher_demand();
+  early_watcher_demand(false);
+  early_watcher_demand(true);
   if (argc == 2 && !strcmp(argv[1], "--retry-only")) {
     lazy_watcher(false);
     lazy_watcher(true);
