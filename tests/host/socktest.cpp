@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -163,13 +164,13 @@ uint32_t net_ipv4_source() {
 }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
-  memcpy(dst, reinterpret_cast<void*>(src), n);
-  return true;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (!vm::range_in_guest(dst, n)) return false;
-  memcpy(reinterpret_cast<void*>(dst), src, n);
-  return true;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 }
 
@@ -733,6 +734,59 @@ static void necp_monitor() {
 // Connect to a port held but not listening. Each attempt leaves one real
 // ECONNREFUSED for Darwin SO_ERROR, even if the caller asks for only a byte.
 // Check Darwin's truncated SO_TYPE result and the byte after the output.
+// Local and Internet timeouts share the fault-contained guest copy boundary.
+static void timeout_faults() {
+  struct DarwinTimeval { int64_t sec; int32_t usec, pad; };
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  uint8_t* guard = gmem + (1 << 19);
+  const uint64_t address = reinterpret_cast<uint64_t>(guard);
+  for (int domain : {AF_UNIX, AF_INET}) {
+    for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+      int fd = socket(domain, type, 0);
+      check("timeout fault socket", fd >= 0);
+      if (fd < 0) continue;
+      for (int opt : {0x1005, 0x1006}) {
+        auto set = [&](uint64_t value, uint32_t size = 16) {
+          return call(B_setsockopt, {uint64_t(fd), 0xffff, uint64_t(opt), value, size});
+        };
+        auto get = [&](uint64_t value, uint64_t length) {
+          return call(B_getsockopt, {uint64_t(fd), 0xffff, uint64_t(opt), value, length});
+        };
+        *P<DarwinTimeval>(kData) = {1, 500000, 0};
+        check("timeout fault seed", !set(G(kData)).err);
+        check("timeout guard PROT_NONE", mprotect(guard, page, PROT_NONE) == 0);
+        puts("timeout PROT_NONE setter probe");
+        check("timeout inaccessible setter returns EFAULT", set(address).err == darwin::EFAULT_);
+        check("timeout short size precedes copy", set(address, 15).err == darwin::EINVAL_);
+        *P<uint32_t>(kLen) = 16;
+        check("timeout inaccessible output returns EFAULT", get(address, G(kLen)).err == darwin::EFAULT_);
+        check("timeout inaccessible length returns EFAULT", get(G(kData), address).err == darwin::EFAULT_);
+        *P<uint32_t>(kLen) = 0;
+        check("timeout empty result skips inaccessible value", !get(address, G(kLen)).err && !*P<uint32_t>(kLen));
+        check("timeout guard restore", mprotect(guard, page, PROT_READ | PROT_WRITE) == 0);
+        *P<uint32_t>(kLen) = 16;
+        auto result = get(G(kData), G(kLen));
+        auto value = *P<DarwinTimeval>(kData);
+        check("timeout failed setter preserves host value", !result.err && value.sec == 1 && value.usec == 500000);
+
+        *reinterpret_cast<DarwinTimeval*>(guard) = {2, 250000, 0};
+        *reinterpret_cast<uint32_t*>(guard + 32) = 16;
+        check("timeout guard read-only", mprotect(guard, page, PROT_READ) == 0);
+        check("timeout read-only input succeeds", !set(address).err);
+        *P<uint32_t>(kLen) = 16;
+        check("timeout read-only output returns EFAULT", get(address, G(kLen)).err == darwin::EFAULT_);
+        check("timeout read-only length returns EFAULT", get(G(kData), address + 32).err == darwin::EFAULT_);
+        check("timeout guard final restore", mprotect(guard, page, PROT_READ | PROT_WRITE) == 0);
+        *P<uint32_t>(kLen) = 16;
+        result = get(G(kData), G(kLen));
+        value = *P<DarwinTimeval>(kData);
+        check("timeout read-only input reaches host", !result.err && value.sec == 2 && value.usec == 250000);
+      }
+      close(fd);
+    }
+  }
+}
+
 // Local sockets must reach the same timeval/FIONREAD conversions as Internet sockets.
 static void local_options() {
   struct DarwinTimeval { int64_t sec; int32_t usec, pad; };
@@ -1152,6 +1206,11 @@ static void dns_answers() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  if (getenv("SOCKTEST_TIMEOUT_FAULTS")) {
+    timeout_faults();
+    return failures ? 1 : 0;
+  }
+  timeout_faults();
   dns_answers();
   local_options();
   check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());

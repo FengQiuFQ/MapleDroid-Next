@@ -25,27 +25,27 @@ jobs:
               -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp \
               kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"
           }
+          ulimit -c 0
           cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
-          git fetch --no-tags --depth=1 origin df6fb013fb5ed8598ffee8fac6843d1c2e19c5fe
-          git show df6fb013fb5ed8598ffee8fac6843d1c2e19c5fe:kernel/bsd_net.cpp > kernel/bsd_net.cpp
+          # Mutate only the old setter back into the candidate tree. This avoids
+          # replaying already-passed option/size controls on a stale network API.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          safe = '      if (!copy_in(&dtv, a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);'
+          old = '      if (!vm::range_in_guest(a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);\n      memcpy(&dtv, gp<void>(a[3]), sizeof dtv);'
+          assert s.count(safe) == 1
+          p.write_text(s.replace(safe, old))
+          PY
           build
-          if timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-before.log" 2>&1; then
-            echo 'Baseline unexpectedly honored local options'
-            exit 1
-          fi
-          grep 'local .*FAILED' "$RUNNER_TEMP/local-before.log"
-          grep -q 'local stream receive timeout survives dup: FAILED' "$RUNNER_TEMP/local-before.log"
-          grep -q 'local stream SO_NREAD before read: FAILED' "$RUNNER_TEMP/local-before.log"
-          git fetch --no-tags --depth=1 origin bf496ca7f0078704c313d77d7f5948f360686e47
-          git show bf496ca7f0078704c313d77d7f5948f360686e47:kernel/bsd_net.cpp > kernel/bsd_net.cpp
-          build
-          if timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-timeval-before.log" 2>&1; then
-            echo 'Old timeval conversion unexpectedly accepted all prefixes'
-            exit 1
-          fi
-          grep 'local .*FAILED' "$RUNNER_TEMP/local-timeval-before.log"
-          grep -q 'local stream timeout get prefix: FAILED' "$RUNNER_TEMP/local-timeval-before.log"
-          grep -q 'local stream timeout set ignores trailing bytes: FAILED' "$RUNNER_TEMP/local-timeval-before.log"
+          set +e
+          SOCKTEST_TIMEOUT_FAULTS=1 timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-fault-before.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/local-fault-before.log"
+          test "$status" = 139
+          grep -q 'timeout PROT_NONE setter probe' "$RUNNER_TEMP/local-fault-before.log"
           cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
           build
           timeout 90 "$RUNNER_TEMP/socktest"

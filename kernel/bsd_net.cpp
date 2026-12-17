@@ -1843,9 +1843,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   if (is_timeval) {
     if (!get) {
       if (a[4] < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
-      if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
       DarwinTimeval dtv;
-      memcpy(&dtv, gp<void>(a[3]), sizeof dtv);
+      if (!copy_in(&dtv, a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);
       timeval ltv{dtv.sec, dtv.usec};
       return host(setsockopt(fd, level, opt, &ltv, sizeof ltv));
     }
