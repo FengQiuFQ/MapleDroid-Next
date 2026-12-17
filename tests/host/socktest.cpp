@@ -12,6 +12,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -43,6 +44,8 @@
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
+static bool limited_probe, lazy_epoll;
+static int probe_epoll = -1;
 static uint64_t mock_time = 1000;
 static std::string store_rows;
 
@@ -86,6 +89,7 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
 bool watch_network(int fd) {
+  if (lazy_epoll && probe_epoll < 0) probe_epoll = epoll_create1(EPOLL_CLOEXEC);
   route_source = fd;
   return true;
 }
@@ -147,7 +151,14 @@ namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
-uint32_t net_ipv4_source() { return route_addr; }
+uint32_t net_ipv4_source() {
+  if (limited_probe) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    close(fd);
+  }
+  return route_addr;
+}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   memcpy(dst, reinterpret_cast<void*>(src), n);
@@ -585,22 +596,33 @@ static void necp_monitor() {
         details(waiting, 0, 0x1400) && !readable(waiting));
   trap::net_fd_closed(waiting);
   close(waiting);
-  // Keep the limit change local to this subscriber. The route probe in
-  // socktest is synthetic, so check the real UDP socket slot separately.
-  pid_t limited = fork();
-  if (limited == 0) {
-    auto sub = call(B_necp_open, {});
-    int slot = dup(int(sub.v0));
-    rlimit limit{};
-    if (sub.err || slot < 0 || getrlimit(RLIMIT_NOFILE, &limit)) _exit(1);
-    close(slot);
-    limit.rlim_cur = slot + 1;
-    if (setrlimit(RLIMIT_NOFILE, &limit) || !add(int(sub.v0))) _exit(2);
-    int probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    _exit(probe == slot && close(probe) == 0 && route_source < 0 && consume(int(sub.v0), true) ? 0 : 3);
-  }
-  check("NECP retry watch leaves the final socket slot for polling", limited > 0 &&
-        waitpid(limited, &status, 0) == limited && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  // Give the synthetic route probe a real socket cost. With three slots
+  // epoll, the watch and the probe fit until a second descriptor opens.
+  auto limited = [&](int slots) {
+    pid_t child = fork();
+    if (child == 0) {
+      limited_probe = true;
+      lazy_epoll = slots > 1;
+      auto sub = call(B_necp_open, {});
+      int fd = int(sub.v0), spare[3];
+      rlimit limit{};
+      if (sub.err || getrlimit(RLIMIT_NOFILE, &limit)) _exit(1);
+      for (int i = 0; i < slots; ++i)
+        if ((spare[i] = dup(fd)) < 0) _exit(2);
+      limit.rlim_cur = spare[slots - 1] + 1;
+      for (int i = 0; i < slots; ++i) close(spare[i]);
+      if (setrlimit(RLIMIT_NOFILE, &limit) || !add(fd) || !consume(fd, true)) _exit(3);
+      if (lazy_epoll && probe_epoll != spare[0]) _exit(4);
+      if (slots < 3) _exit(route_source < 0 ? 0 : 5);
+      if (route_source < 0 || call(B_necp_open, {}).err) _exit(6);
+      route_addr = htonl(ip + 1);
+      _exit(consume(fd, true) && fcntl(route_source, F_GETFD) < 0 && errno == EBADF ? 0 : 7);
+    }
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  };
+  check("NECP retry watch leaves the final socket slot for polling", limited(1));
+  check("NECP lazy epoll takes priority over the retry watch", limited(2));
+  check("NECP retry watch yields to a later probe under pressure", limited(3));
   unlink(dns.c_str());
   rmdir(test_root.c_str());
   rmdir(dir);

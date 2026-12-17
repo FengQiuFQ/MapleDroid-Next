@@ -1941,6 +1941,8 @@ void start_route_watch() {
   // sampling on reads for this watch, even across later withdrawals.
   g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
   if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
+    // Give the timer and its lazy epoll descriptor priority over this watch.
+    if (g_poll_route_reads) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
     // Don't spend the last slot on a retry watch. The live IPv4 probe
     // needs one temporary socket even in polling mode.
@@ -1984,6 +1986,13 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
   auto route = network_route();
+  // A later open can consume the probe's last slot. Drop only the
+  // optional retry watch and sample again before applying route grace.
+  if (!route.addr && g_poll_route_reads && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+    close(g_route_source);
+    g_route_source = -1;
+    route = network_route();
+  }
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
