@@ -169,6 +169,8 @@ final class Gpu {
         if (!host.exists() || new File(home, "no-gpu").exists()) return null;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
+        Attempt active = null;
+        String currentStamp = "";
         try {
             Device device = Device.current(c);
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
@@ -180,8 +182,10 @@ final class Gpu {
             }
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
-            List<Attempt> order = attempts(c, home, device);
+            currentStamp = stamp(c);
+            List<Attempt> order = attempts(c, home, device, currentStamp);
             log.delete();
+            boolean capabilityOnly = true;
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's), unless the host connects directly.
@@ -205,11 +209,13 @@ final class Gpu {
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
+                active = a;
                 Process p = launch(cmd, dir, log, a.small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
-                    remember(c, home, a.driver);
+                    active = null;
+                    remember(home, a, currentStamp, capabilityOnly);
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
@@ -226,6 +232,9 @@ final class Gpu {
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return new Host(p, o);
                 }
+                capabilityOnly &= capabilityRefused(p, log, from);
+                forgetFailed(home, a, currentStamp);
+                active = null;
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
@@ -233,6 +242,7 @@ final class Gpu {
             }
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
+            if (active != null) forgetFailed(home, active, currentStamp);
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return null;
@@ -285,22 +295,32 @@ final class Gpu {
         File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
         log.delete();
+        Attempt active = null;
+        String currentStamp = stamp(c);
         try {
-            for (Attempt a : attempts(c, home, Device.current(c))) {
+            boolean capabilityOnly = true;
+            for (Attempt a : attempts(c, home, Device.current(c), currentStamp)) {
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
+                active = a;
                 Process p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
+                if (!up) {
+                    capabilityOnly &= capabilityRefused(p, log, from);
+                    forgetFailed(home, a, currentStamp);
+                }
+                active = null;
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, a.driver);
+                    if (ended) remember(home, a, currentStamp, capabilityOnly);
                     return a.probe;
                 }
                 if (!ended) break;
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
+            if (active != null) forgetFailed(home, active, currentStamp);
             Log.w(TAG, "the GPU's host did not start", e);
         }
         return Probe.REFUSED;
@@ -330,12 +350,22 @@ final class Gpu {
         String name() {
             return driver.label + (adapt ? " through the 1.3 adapter" : "");
         }
+
+        String mode() {
+            return adapt ? "adapt" : small ? "small" : "";
+        }
     }
 
-    private static List<Attempt> attempts(Context c, File home, Device device) {
+    private static List<Attempt> attempts(Context c, File home, Device device, String currentStamp) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+        List<Attempt> order = attempts(device, drivers(c, home, currentStamp), shim, appsOnly, cpuAllowed(c, home));
+        if (home != null && DriverMode.current(c) == DriverMode.AUTO
+                && !new File(home, "gpu-host.args").exists()
+                && !new File(home, "gpu-probe.args").exists()
+                && !says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)"))
+            promoteRemembered(order, Kernel.lines(new File(home, DRIVER)), currentStamp);
+        return order;
     }
 
     /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
@@ -343,6 +373,25 @@ final class Gpu {
         List<Attempt> order = attempts(device, drivers, shim, appsOnly);
         if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
+    }
+
+    static void promoteRemembered(List<Attempt> order, List<String> record, String currentStamp) {
+        if (order.isEmpty() || currentStamp.isEmpty() || record.size() != 3
+                || !currentStamp.equals(record.get(1))) return;
+        String savedDriver = record.get(0), savedMode = record.get(2);
+        if (savedMode.isEmpty() || "system".equals(savedDriver)
+                || !order.get(0).driver.id.equals(savedDriver)) return;
+        for (int i = 1; i < order.size(); i++) {
+            Attempt a = order.get(i);
+            if (a.driver.id.equals(savedDriver) && a.mode().equals(savedMode) && !a.probe.cpuRendering()) {
+                // Only the bundled driver's own normal-floor refusal is still
+                // known. Other drivers may update independently of the APK: keep
+                // their full-floor and adapter attempts ahead of this small mode.
+                Attempt normal = order.remove(0);
+                order.add(i, normal);
+                return;
+            }
+        }
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
@@ -385,7 +434,7 @@ final class Gpu {
      * (Turnip, PanVK); whichever last succeeded with this package and system (or Turnip
      * when macOS lost the system GPU early) goes first.
      */
-    private static List<Driver> drivers(Context c, File home) {
+    private static List<Driver> drivers(Context c, File home, String currentStamp) {
         List<Driver> available = new ArrayList<>();
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
@@ -399,13 +448,12 @@ final class Gpu {
         if (pref == DriverMode.SYSTEM) {
             return available;
         }
-        String currentStamp = stamp(c);
         if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
             available.remove(Driver.TURNIP);
             available.add(0, Driver.TURNIP);
         } else if (home != null) {
             List<String> saved = Kernel.lines(new File(home, DRIVER));
-            if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+            if (!currentStamp.isEmpty() && saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
                 for (Driver d : available) {
                     if (d.id.equals(saved.get(0))) {
                         available.remove(d);
@@ -425,13 +473,28 @@ final class Gpu {
     static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
         List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
                 : java.util.Collections.emptyList();
-        if (preferSoc && (record.size() != 2 || !stamp.equals(record.get(1)))) return true;
-        if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
+        boolean stamped = !stamp.isEmpty() && record.size() >= 2 && stamp.equals(record.get(1));
+        if (preferSoc && !stamped) return true;
+        if (stamped && "turnip".equals(record.get(0))) return true;
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
         return home != null && device == Device.MAC
-                && record.equals(java.util.Arrays.asList("system", stamp))
+                && record.size() >= 2 && !stamp.isEmpty()
+                && driverIdentity(stamp).equals(driverIdentity(record.get(1)))
+                && "system".equals(record.get(0))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
+    }
+
+    /** A system-driver loss is not invalidated by the next boot's unused Turnip policy. */
+    private static String driverIdentity(String stamp) {
+        if (!stamp.startsWith("v2|")) return stamp;
+        int end = stamp.length();
+        // The mode stamp ends in DriverMode, TurnipMode and apps-only.
+        for (int i = 0; i < 3; ++i) {
+            end = stamp.lastIndexOf('|', end - 1);
+            if (end < 0) return stamp;
+        }
+        return stamp.substring(0, end);
     }
 
     static boolean carriesTurnip(Context c) {
@@ -456,10 +519,18 @@ final class Gpu {
         return o;
     }
 
-    /** Records the driver that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, Driver drv) {
+    static String formatRecord(Attempt a, String stamp, boolean persistMode) {
+        if (stamp.isEmpty()) return a.driver.id + "\n";
+        String mode = persistMode && a.driver != Driver.SYSTEM && !a.probe.cpuRendering() ? a.mode() : "";
+        return a.driver.id + "\n" + stamp + "\n" + (mode.isEmpty() ? "" : mode + "\n");
+    }
+
+    /** Records the attempt that took the device, with this package's and this system's stamp. */
+    private static void remember(File home, Attempt a, String currentStamp, boolean persistMode) {
         if (home == null) return;
-        String record = drv.id + "\n" + stamp(c) + "\n";
+        String record = formatRecord(a, currentStamp, persistMode
+                && !new File(home, "gpu-host.args").exists()
+                && !new File(home, "gpu-probe.args").exists());
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
@@ -467,15 +538,66 @@ final class Gpu {
         }
     }
 
-    /** This package's install (its last update) and this system's build, the drivers' both. */
+    /** A failed probe must not erase another boot's successful driver or mode. */
+    static void forgetFailed(File home, Attempt a, String currentStamp) {
+        File file = new File(home, DRIVER);
+        List<String> record = Kernel.lines(file);
+        if (!record.isEmpty() && a.driver.id.equals(record.get(0))
+                && (record.size() == 1 || (record.size() <= 3
+                        && currentStamp.equals(record.get(1))
+                        && a.mode().equals(record.size() == 3 ? record.get(2) : ""))))
+            file.delete();
+    }
+
+    /** Bind a successful attempt to this installation, system, guest and driver policy. */
     private static String stamp(Context c) {
-        long installed = 0;
+        File home = Kernel.home(c);
+        File apk = new File(c.getApplicationInfo().sourceDir);
+        String install = GuestFiles.apkId(apk);
+        if (install == null) return "";
         try {
-            installed = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).lastUpdateTime;
+            install += ":" + c.getPackageManager().getPackageInfo(c.getPackageName(), 0).lastUpdateTime
+                    + ":" + c.getApplicationInfo().nativeLibraryDir;
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             Log.w(TAG, "no package info", e);
+            return "";
         }
-        return installed + " " + android.os.Build.FINGERPRINT;
+        String hardware = Build.HARDWARE + "|" + Build.DEVICE
+                + "|" + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : "");
+        return attemptStamp(install, Build.FINGERPRINT, hardware, Device.current(c), DriverMode.current(c),
+                TurnipMode.current(c), new File(home, "gpu-apps-only").exists());
+    }
+
+    static String attemptStamp(String install, String system, String hardware, Device device, DriverMode driver,
+            TurnipMode turnip, boolean appsOnly) {
+        if (install == null || install.isEmpty() || system == null || system.isEmpty()
+                || Build.UNKNOWN.equals(system) || hardware == null || hardware.isEmpty()) return "";
+        return "v2|" + install + "|" + system + "|" + hardware + "|" + device.name() + "|" + driver.name()
+                + "|" + turnip.name() + "|" + appsOnly;
+    }
+
+    /**
+     * Only a reported floor refusal justifies preferring a reduced mode next time.
+     * A timeout, crash, loader error or allocation failure must retry the normal floor.
+     * Check before end(): terminating a timed-out child must not turn it into evidence.
+     */
+    static boolean capabilityRefused(Process p, File log, long from) {
+        if (p.isAlive() || p.exitValue() != 1) return false;
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            r.seek(Math.min(from, r.length()));
+            byte[] b = new byte[(int) Math.min(r.length() - r.getFilePointer(), 65536)];
+            r.readFully(b);
+            String detail = new String(b, StandardCharsets.ISO_8859_1);
+            if (!detail.contains("gpu-host: no graphics device (status ")
+                    || detail.contains("gpu-host: listening on ")) return false;
+            for (String line : detail.split("\\n"))
+                if (line.startsWith("reims-vgpu: ")
+                        && line.contains("the device is below the runtime's floor: it lacks "))
+                    return true;
+        } catch (IOException e) {
+            // An unreadable reason is not a capability refusal.
+        }
+        return false;
     }
 
     /**

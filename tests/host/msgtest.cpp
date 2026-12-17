@@ -7,6 +7,7 @@
 // (mach_msg_destroy frees the memory only when it is true).
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -333,9 +334,44 @@ static void service_handoff() {
         "handoff: release broker names");
 }
 
+// The sender and the watcher's task are different. Publish the send right only
+// after registration, so the synchronous "already ready" path cannot satisfy this.
+static void remote_watch(int pid) {
+  const int worker = ipc::task_create_for_spawn(pid, ipc::current_task());
+  if (worker < 0) fatal("msgtest: no watcher task");
+  const pid_t child = fork();
+  if (child < 0) fatal("msgtest: fork watcher");
+  if (!child) {
+    alarm(5);
+    shm::reset_after_fork();
+    ipc::become_task(worker);
+    static std::atomic<uint64_t> seen{0};
+    uint32_t port = ipc::port_allocate(1);
+    if (!port || !ipc::set_ready_hook(port, [](uint64_t cookie) { seen.store(cookie); }, pid) ||
+        ipc::special_port_set(worker, 4, port)) _exit(1);
+    for (int i = 0; i < 1000 && !seen.load(); ++i) usleep(1000);
+    _exit(seen.load() == static_cast<uint64_t>(pid) && ipc::peek(port, nullptr) ? 0 : 2);
+  }
+  uint32_t dest = 0;
+  for (int i = 0; i < 1000 && !dest; ++i) {
+    if (ipc::special_port_get(worker, 4, &dest)) break;
+    if (!dest) usleep(1000);
+  }
+  uint32_t request[] = {19, 24, dest, 0, 0, 46};  // COPY_SEND
+  check(dest && !ipc::kernel_send(dest, 19, reinterpret_cast<const uint8_t*>(request), sizeof request),
+        "post to the remote watcher");
+  int status;
+  check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "remote watcher receives the right cookie");
+  ipc::task_destroy(worker, pid);
+  if (dest) ipc::port_deallocate(dest);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  remote_watch(206);
+  remote_watch(207);  // Reuse the slot with the preceding watcher's port id still in the ring.
   service_handoff();
   // TASK_BOOTSTRAP_PORT (Darwin task_special_ports.h). A standalone ctlookup
   // gets success with no name. An inherited right may die after the get.
@@ -1124,6 +1160,7 @@ int main() {
       memcpy(buf + 8, &dest, 4);
       memcpy(buf + 12, &local, 4);
       memcpy(buf + 20, &msgid, 4);
+      memset(buf + 24, static_cast<int>(body_bytes), body_bytes);
       trap::Ctx ctx{};
       ipc::MsgArgs a{};
       a.options = 1;  // MACH_SEND_MSG
@@ -1159,6 +1196,24 @@ int main() {
       }
       return r;
     };
+
+    // Mix inline and separately allocated bodies in a queue. Neither may refer back
+    // to the sender's buffer, or get freed twice on normal receive or port death.
+    {
+      uint32_t p = ipc::port_allocate(1);
+      for (uint32_t len : {12u, 24u, 28u})
+        check(send_msg(p, 20, len, 0, 0, len) == 0, "queue patterned body");
+      for (uint32_t len : {12u, 24u, 28u}) {
+        uint8_t raw[128], expected[28];
+        memset(expected, static_cast<int>(len), len);
+        uint32_t size = 0;
+        check(ipc::receive_into(p, 2, reinterpret_cast<uint64_t>(raw), sizeof raw, &size) == 0 &&
+                  size == 24 + len && !memcmp(raw + 24, expected, len),
+              "queued body survives sender buffer reuse");
+      }
+      check(send_msg(p, 20, 1, 0, 0, 24) == 0 && send_msg(p, 20, 2, 0, 0, 28) == 0 &&
+                ipc::port_destruct(p, 0, 0) == 0, "release unread bodies on port death");
+    }
 
     // 1. COPY_SEND, MAKE_SEND, and MOVE_SEND all release their destination send right on receive,
     //    so mps_srights returns to 0 and NO_SENDERS armed afterwards fires immediately.
@@ -1421,7 +1476,10 @@ int main() {
           if (ipc::peek(t, &sz) && sz > 0) { fired = true; break; }
           usleep(2000);
         }
-        check(fired && recv_nonblock(t, 128) == 0, "receive mk_timer expiry");
+        uint8_t raw[128], zero[24] = {};
+        uint32_t size = 0;
+        check(fired && ipc::receive_into(t, 2, reinterpret_cast<uint64_t>(raw), sizeof raw, &size) == 0 &&
+                  size == 48 && !memcmp(raw + 24, zero, sizeof zero), "receive zero-filled mk_timer expiry");
       }
       check(recv_status(t, st) && st[6] == 1 && recv_nonblock(np, 128) == ipc::MACH_RCV_TIMED_OUT,
             "mk_timer expiries do not decrement p.srights");

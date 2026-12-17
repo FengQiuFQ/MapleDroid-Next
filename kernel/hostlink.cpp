@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -120,6 +121,12 @@ void* touch_main(void* arg) {
   pthread_setname_np(pthread_self(), "panel-input");
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
+  // Only the private listener verifies the app UID in accept_link. TCP peers
+  // and sockets of unknown provenance keep the reader's inherited priority.
+  int domain = 0;
+  socklen_t size = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0 && domain == AF_UNIX)
+    setpriority(PRIO_PROCESS, 0, -8);
   PanelReader reader;
   auto receive = [fd](uint8_t* p, size_t n) { return recv(fd, p, n, 0); };
   uint64_t at = 0;  // when the client's touches happened, as it last said
@@ -796,6 +803,7 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // What the guest's driver writes to `in` (one record per write), out to the socket's
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
+  pthread_setname_np(pthread_self(), "audio-link");
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
   if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
@@ -806,7 +814,10 @@ void* audio_main(void* arg) {
     ls_tcp = listen_tcp(g_port + 1, 1, "audio", retry_at != 0);
     retry_at = ls_tcp < 0 && errno == EADDRINUSE ? now_ms() + 500 : 0;
   };
+  // One worker handles both listeners, including late TCP retries. Only the
+  // app's Unix-only configuration can never hand the boost to a TCP client.
   if (g_port > 0) start_tcp();
+  else if (ls_unix >= 0) setpriority(PRIO_PROCESS, 0, -8);
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
