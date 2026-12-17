@@ -441,7 +441,7 @@ static void necp_monitor() {
       if (route_source < 0 || call(B_necp_open, {}).err) _exit(6);
       route_addr = 0x0a000003;
       trap::necp_route_tick();
-      _exit(consume(fd, true) && fcntl(route_source, F_GETFD) < 0 && errno == EBADF ? 0 : 7);
+      _exit(readable(fd) && consume(fd, true) && fcntl(route_source, F_GETFD) < 0 && errno == EBADF ? 0 : 7);
     }
     return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
   };
