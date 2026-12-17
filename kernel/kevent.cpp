@@ -943,8 +943,8 @@ void start_threads() {
   if (!g_timer_live)
     g_timer_live = create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr) == 0;
   // PID 1 monitors pressure; a leaf starts no parked process watcher.
-  if (proc::events_word() && proc::self_pid() <= 1) g_proc_requested.store(true);
-  if (g_proc_requested.load() && !start_proc_watcher()) kick_timers();
+  if (proc::events_word() && proc::self_pid() <= 1 && !g_proc_requested.exchange(true))
+    if (!start_proc_watcher()) kick_timers();
 }
 
 void kick_timers() {
@@ -2244,9 +2244,9 @@ void wake_timers() { kick_timers(); }
 
 void watch_processes() {
   if (proc::self_pid() <= 1 || !proc::events_word()) return;
-  g_proc_requested.store(true);
-  // Retain every subscription on transient startup failure, as before. The
-  // existing timer retries, including when demand arrived before kqueue setup.
+  // Only first demand attempts synchronously. Once creation fails, later
+  // registrations share the timer-backed retry instead of bypassing its delay.
+  if (g_proc_requested.exchange(true)) return;
   if (!start_proc_watcher()) kick_timers();
 }
 

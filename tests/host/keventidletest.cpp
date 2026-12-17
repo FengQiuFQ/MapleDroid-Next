@@ -32,10 +32,10 @@ namespace idroid {
 
 ThreadHost* current_thread() { return nullptr; }
 
-static std::atomic<int> created_helpers{0};
+static std::atomic<int> created_helpers{0}, failed_helpers{0};
 static std::atomic<bool> fail_helpers{false};
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
-  if (fail_helpers.load()) return EAGAIN;
+  if (fail_helpers.load()) { ++failed_helpers; return EAGAIN; }
   int error = pthread_create(t, attr, main, arg);
   if (!error) ++created_helpers;
   return error;
@@ -52,6 +52,8 @@ void clear_ready_hook(uint32_t, uint64_t) {}
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
 static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
+static bool count_failure_batch;
+static int proc_batch_attempts, signal_batch_attempts;
 static int32_t test_pid = 100;
 int32_t self_pid() { return test_pid; }
 std::atomic<uint32_t>* events_word() { return &g_proc_events; }
@@ -59,9 +61,13 @@ void post_signal(int32_t, int) {}
 static std::atomic<uint32_t> test_signals{0};
 uint32_t signal_posts(int32_t, int) { return test_signals.load(); }
 void set_signal_watched(bool) {}
-uint32_t watch_signal(int32_t) { return test_signals.load(); }
+uint32_t watch_signal(int32_t) {
+  if (count_failure_batch) signal_batch_attempts = failed_helpers.load();
+  return test_signals.load();
+}
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
   if (pid < 101 || pid > 118) return false;
+  if (count_failure_batch && pid == 118) proc_batch_attempts = failed_helpers.load();
   *execs = g_execs.load();
   *forks = 0;
   *exited = false;
@@ -209,15 +215,25 @@ void lazy_watcher(bool init, bool signal = false) {
     if (waitpid(reset_child, &status, 0) != reset_child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(3);
     fail_helpers.store(true);
     trap::Ctx ctx{};
-    Kevent64 watch[18]{};
+    Kevent64 watch[20]{};
     for (unsigned i = 0; i < 18; ++i)
       watch[i] = {101 + i, -5, 1, 0x20000000, 0, 0, {}}; // PROC / NOTE_EXEC
-    uint64_t args[8] = {queue.v0, reinterpret_cast<uint64_t>(watch), 18, 0, 0, 0, 0, 0};
+    watch[18] = {12, -6, 1, 0, 0, 0, {}};
+    watch[19] = {13, -6, 1, 0, 0, 0, {}};
+    proc::count_failure_batch = true;
+    uint64_t args[8] = {queue.v0, reinterpret_cast<uint64_t>(watch), 20, 0, 0, 0, 0, 0};
     auto added = kevent::kevent(ctx, 369, args);
-    if (added.err || created_helpers.load() != 2) _exit(4);
+    proc::count_failure_batch = false;
+    // Snapshot under the collector lock: an independently scheduled, due
+    // timer retry after this call returns is legitimate, not a batch retry.
+    if (added.err || created_helpers.load() != 2 || proc::proc_batch_attempts != 1 ||
+        proc::signal_batch_attempts != 1) {
+      fprintf(stderr, "watcher failure batch: PROC=%d SIGNAL=%d, expected 1/1\n",
+              proc::proc_batch_attempts, proc::signal_batch_attempts);
+      _exit(4);
+    }
     proc::g_execs.fetch_add(1);
-    fail_helpers.store(false);
-    kevent::wake_timers();
+    fail_helpers.store(false);  // only the original failure notification starts retry
     Kevent64 event{};
     DarwinTimespec timeout{2, 0};
     args[2] = 0;
@@ -232,6 +248,15 @@ void lazy_watcher(bool init, bool signal = false) {
       seen |= 1u << (event.ident - 101);
     }
     if (seen != (1u << 18) - 1 || created_helpers.load() != 3) _exit(6);
+    // A real fork after demand must discard an inherited active startup claim.
+    pid_t active_child = fork();
+    if (!active_child) {
+      created_helpers.store(0);
+      kevent::reset_after_fork();
+      auto q = kevent::kqueue_create();
+      _exit(!q.err && created_helpers.load() == 2 ? 0 : 9);
+    }
+    if (waitpid(active_child, &status, 0) != active_child || !WIFEXITED(status) || WEXITSTATUS(status)) _exit(10);
     // Same-process reset retains the already-live timer and process watcher.
     sleep_ms(50);
     kevent::reset_after_fork();
@@ -245,7 +270,38 @@ void lazy_watcher(bool init, bool signal = false) {
                   "leaf omits watcher; real fork, failed-start retry and exec retention work");
 }
 
+// First child demand can precede any kqueue/timer. Coalesce its failures,
+// then let initial timer startup recover it without an extra explicit wake.
+void early_watcher_demand() {
+  using namespace idroid;
+  pid_t child = fork();
+  if (!child) {
+    alarm(8);
+    kevent::reset_after_fork();
+    fail_helpers.store(true);
+    for (int i = 0; i < 32; ++i) kevent::watch_processes();
+    if (failed_helpers.load() != 1 || created_helpers.load() != 0) {
+      fprintf(stderr, "early watcher attempts: %d, expected 1\n", failed_helpers.load());
+      _exit(1);
+    }
+    fail_helpers.store(false);
+    auto q = kevent::kqueue_create();
+    for (int i = 0; i < 2000 && proc::g_child_scans.load() == 0; ++i) sleep_ms(1);
+    _exit(!q.err && created_helpers.load() == 3 && proc::g_child_scans.load() > 0 ? 0 : 2);
+  }
+  int status = 0;
+  bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+  check(ok, "demand before timer startup coalesces and recovers automatically");
+}
+
 int main(int argc, char** argv) {
+  early_watcher_demand();
+  if (argc == 2 && !strcmp(argv[1], "--retry-only")) {
+    lazy_watcher(false);
+    lazy_watcher(true);
+    lazy_watcher(false, true);
+    return failures ? 1 : 0;
+  }
   lazy_watcher(false);
   lazy_watcher(true);
   lazy_watcher(false, true);
