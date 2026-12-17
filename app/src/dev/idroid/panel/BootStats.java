@@ -50,7 +50,8 @@ final class BootStats {
     // consume the next option when parsing the command.
     static int optionWidth(String arg) {
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
-                || "--tweaks".equals(arg) ? 1 : 2;
+                || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
+                || "--avc-software-decoder".equals(arg) ? 1 : 2;
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */

@@ -46,9 +46,26 @@ static inline BOOL installPkgClientBinaryAt(NSString* dstPath, NSString* clientS
     if (signFn && signFn(dstPath, infoCache) == ADHOC_SIGN_ERROR) return NO;
     return YES;
   }
-  NSString* tmp = [dstPath stringByAppendingString:@".new"];
-  unlink(tmp.fileSystemRepresentation);
-  if (![client writeToFile:tmp atomically:NO]) {
+  NSString* pattern = [dstPath stringByAppendingString:@".new.XXXXXX"];
+  char* temporary = strdup(pattern.fileSystemRepresentation);
+  if (!temporary) return NO;
+  int fd = mkstemp(temporary);
+  NSString* tmp = fd < 0 ? nil : [NSFileManager.defaultManager
+      stringWithFileSystemRepresentation:temporary length:strlen(temporary)];
+  free(temporary);
+  if (fd < 0) return NO;
+  const uint8_t* cursor = client.bytes;
+  size_t remaining = client.length;
+  BOOL written = YES;
+  while (remaining) {
+    ssize_t n = write(fd, cursor, remaining);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { written = NO; break; }
+    cursor += n;
+    remaining -= n;
+  }
+  if (close(fd) != 0) written = NO;
+  if (!written) {
     unlink(tmp.fileSystemRepresentation);
     return NO;
   }
@@ -390,6 +407,8 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
       if (!registered) {
         NSLog(@"JB app %@: swap/registration failed (swap=%d); rolling back", bundleID, swapOk);
         if (swapOk) [fm removeItemAtPath:dstApp error:nil];
+        // A failed first rollback must retain the durable provisional owner.
+        if (!prevTracked[bundleID] && !absent(dstApp)) tracked[bundleID] = record;
         NSString* restoredOld = nil;
         for (NSString* old in backedUp) {
           NSString* target = [bundle.path stringByAppendingPathComponent:old];
@@ -449,7 +468,10 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
       }
     }
 
-    if (!realDirectory(oldContainer)) continue;
+    if (!realDirectory(oldContainer)) {
+      if (!absent(oldContainer)) tracked[oldID] = prevTracked[oldID];
+      continue;
+    }
     NSString* rmBackup = [oldContainer stringByAppendingPathComponent:@".jb-remove-backup"];
     if (!recoverJBBackup([oldContainer stringByAppendingPathComponent:@".jb-backup"], oldID, rebuild, isInstalled) ||
         !recoverJBBackup(rmBackup, oldID, rebuild, isInstalled)) {

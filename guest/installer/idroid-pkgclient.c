@@ -104,14 +104,26 @@ static void kill_userspace_as_root(void) {
   free(pids);
 }
 
+static int request_userspace_restart(void) {
+  char temporary[] = "/private/var/idroid/reboot-request.XXXXXX";
+  int fd = mkstemp(temporary);
+  if (fd < 0) return 1;
+  const char request[] = "restart\n";
+  int failed = write_all(fd, request, sizeof request - 1) != 0;
+  if (close(fd) != 0) failed = 1;
+  if (failed || rename(temporary, "/private/var/idroid/reboot-request") != 0) {
+    unlink(temporary);
+    return 1;
+  }
+  return 0;
+}
+
 static int run_direct_reboot_as_root(const char *self_real, int argc, char **argv) {
   const char *base = strrchr(self_real, '/');
   base = base ? base + 1 : self_real;
   if (strcmp(base, "launchctl") == 0) {
-    if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
-      kill_userspace_as_root();
-      return 0;
-    }
+    if (argc >= 2 && strcmp(argv[1], "reboot") == 0)
+      return request_userspace_restart();
     if (argc >= 3 && (strcmp(argv[1], "kickstart") == 0 || strcmp(argv[1], "stop") == 0)) {
       for (int i = 2; i < argc; ++i) {
         if (strcasestr(argv[i], "SpringBoard") != NULL) {
@@ -122,8 +134,11 @@ static int run_direct_reboot_as_root(const char *self_real, int argc, char **arg
     }
     return 0;
   }
-  kill_userspace_as_root();
-  return 0;
+  if (strcmp(base, "sbreload") == 0) {
+    kill_userspace_as_root();
+    return 0;
+  }
+  return request_userspace_restart();
 }
 
 static int verify_caller(char *self_real, size_t self_cap, int *out_direct_helper) {
@@ -186,6 +201,9 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  // Inspect inherited sinks before socket() can reuse either descriptor number.
+  int has_fd5 = (fcntl(5, F_GETFD) != -1);
+  int has_fd6 = (fcntl(6, F_GETFD) != -1);
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
     perror("idroid-pkgclient: socket");
@@ -222,9 +240,6 @@ int main(int argc, char **argv) {
     }
   }
   shutdown(fd, SHUT_WR);
-
-  int has_fd5 = (fcntl(5, F_GETFD) != -1);
-  int has_fd6 = (fcntl(6, F_GETFD) != -1);
 
   int exit_code = 1;
   uint8_t buf[4096];

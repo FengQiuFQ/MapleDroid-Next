@@ -13,7 +13,11 @@ extern "C" {
 // posix_spawn_file_actions_addclose on parent pipe endpoints never collide with or close
 // forwarded child descriptors (STDIN=0, STDOUT=1, STDERR=2, APT::Status-Fd=5, APT::Keep-Fds=6).
 static inline int pkgRelocateFdAbove(int* fd, int minFd) {
-  if (!fd || *fd < 0 || *fd > minFd) return 0;
+  if (!fd || *fd < 0) return 0;
+  if (*fd > minFd) {
+    int flags = fcntl(*fd, F_GETFD);
+    return flags < 0 ? -1 : fcntl(*fd, F_SETFD, flags | FD_CLOEXEC);
+  }
   int moved = fcntl(*fd, F_DUPFD_CLOEXEC, minFd + 1);
   if (moved < 0) return -1;
   close(*fd);

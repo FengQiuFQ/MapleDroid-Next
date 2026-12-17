@@ -27,6 +27,10 @@ int main() {
   // preserves pipe I/O and FD_CLOEXEC while freeing fds 5 and 6 for APT::Status-Fd=5 / Keep-Fds=6.
   close(5);
   close(6);
+  // Occupy 3/4: the two pipes then straddle both <=6 and >6 descriptor cases.
+  int hold3 = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  int hold4 = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  check(hold3 >= 0 && hold4 >= 0, "occupy lower descriptor slots");
   int p1[2] = {-1, -1};
   int p2[2] = {-1, -1};
   check(pipe(p1) == 0 && pipe(p2) == 0, "create low pipes");
@@ -36,8 +40,11 @@ int main() {
         "relocate pipes above fd 6");
   check(p1[0] > 6 && p1[1] > 6 && p2[0] > 6 && p2[1] > 6,
         "all relocated endpoints are >= 7");
-  check((fcntl(p1[0], F_GETFD) & FD_CLOEXEC) != 0 && (fcntl(p1[1], F_GETFD) & FD_CLOEXEC) != 0,
-        "relocated pipe endpoints carry FD_CLOEXEC");
+  check((fcntl(p1[0], F_GETFD) & FD_CLOEXEC) != 0 && (fcntl(p1[1], F_GETFD) & FD_CLOEXEC) != 0 &&
+        (fcntl(p2[0], F_GETFD) & FD_CLOEXEC) != 0 && (fcntl(p2[1], F_GETFD) & FD_CLOEXEC) != 0,
+        "all package pipe endpoints carry FD_CLOEXEC");
+  close(hold3);
+  close(hold4);
   // Simulate child dup2 onto fd 5 and 6 followed by closing relocated parent endpoints:
   // fds 5 and 6 must stay open and deliver their exact payloads.
   check(dup2(p2[1], 5) == 5 && dup2(p1[1], 6) == 6, "dup2 onto APT fds 5 and 6");
@@ -54,6 +61,12 @@ int main() {
         "finish fd 6 stream intact");
   close(p1[0]);
   close(p2[0]);
+
+  int high = fcntl(STDOUT_FILENO, F_DUPFD, 40);
+  check(high >= 40 && (fcntl(high, F_GETFD) & FD_CLOEXEC) == 0, "create inheritable high fd");
+  check(pkgRelocateFdAbove(&high, 6) == 0 && (fcntl(high, F_GETFD) & FD_CLOEXEC) != 0,
+        "high endpoint is made close-on-exec");
+  close(high);
 
   if (failures) {
     fprintf(stderr, "pkgspawntest: %d failed\n", failures);
