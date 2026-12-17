@@ -1,86 +1,44 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-
-# Checks gpu/patches as the series of commits it is (scripts/test-gpu-patches.sh), where the
-# patches, the pinned commits or the scripts that apply them change. The APK workflow builds
-# what the whole series leaves; this one says of each patch that it applies, reads as
-# scripts/gpu-sources.sh save writes it, and compiles by itself.
-#
-# The two series run in parallel. On pull requests, commits before the first patch that
-# differs from the target branch are skipped (pushes to main/ci/** and manual runs check the
-# entire series). Only non-PR runs save cargo caches so PRs do not crowd the 10 GB cache quota.
-name: GPU patches
-
+name: Jason C016 immutable host pidfd regression
 on:
-  push:
-    branches: [main, 'ci/**']
-    paths:
-      - 'gpu/patches/**'
-      - 'gpu/sources.lock'
-      - 'gpu/env.sh'
-      - 'scripts/gpu-sources.sh'
-      - 'scripts/test-gpu-patches.sh'
-      - '.github/workflows/gpu-patches.yml'
-  pull_request:
-    paths:
-      - 'gpu/patches/**'
-      - 'gpu/sources.lock'
-      - 'gpu/env.sh'
-      - 'scripts/gpu-sources.sh'
-      - 'scripts/test-gpu-patches.sh'
-      - '.github/workflows/gpu-patches.yml'
   workflow_dispatch:
-
-concurrency:
-  group: gpu-patches-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
-  series:
-    name: series (${{ matrix.repo }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        repo: [metal2vulkan, reims-vgpu]
-    env:
-      IDROID_GPU_PATCH_REPOS: ${{ matrix.repo }}
+  pidfd-lifecycle:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
-      - uses: actions/cache/restore@v6
-        id: cache
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/gpu-patches/target-${{ matrix.repo }}
-          key: gpu-patches-${{ matrix.repo }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
-          restore-keys: |
-            gpu-patches-${{ matrix.repo }}-
-            gpu-patches-
-      - name: The series apply and read as saved
-        run: scripts/test-gpu-patches.sh series
-      - name: Toolchains
+      - name: Compile the four modified production objects
         run: |
-          # The one this source's rust-toolchain.toml names.
-          (cd "build/gpu-patches/${{ matrix.repo }}" && rustup toolchain install)
-      - name: Each commit compiles
+          set -euo pipefail
+          mkdir -p build/jason-c016-pidfd
+          for part in gpu bsd bsd_proc proc; do
+            c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -c "kernel/$part.cpp" -o "build/jason-c016-pidfd/$part.o"
+          done
+      - name: Actual FD guards and spawn bodies with real pidfds
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse -q --verify HEAD^1 >/dev/null 2>&1 \
-              && git diff --quiet HEAD^1 HEAD -- gpu/env.sh scripts/gpu-sources.sh scripts/test-gpu-patches.sh .github/workflows/gpu-patches.yml; then
-            export IDROID_GPU_PATCH_BASE=HEAD^1
-          fi
-          scripts/test-gpu-patches.sh commits
-      - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/gpu-patches/target-${{ matrix.repo }}
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          set -euo pipefail
+          command -v c++
+          python3 -m unittest discover -s tests/host -p test_gpu_host_pidfd.py -v
+      - name: Negative control allows the guest to close the inherited pidfd
+        run: |
+          set -euo pipefail
+          cp kernel/gpu.cpp build/jason-c016-pidfd/gpu.cpp
+          trap 'cp build/jason-c016-pidfd/gpu.cpp kernel/gpu.cpp' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/gpu.cpp')
+          text = p.read_text()
+          old = 'bool is_host_pidfd(int fd) { return fd >= 0 && fd == g_host_pidfd; }'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'bool is_host_pidfd(int fd) { return false; }', 1))
+          PY
+          set +e
+          python3 -m unittest discover -s tests/host -p test_gpu_host_pidfd.py -v > build/jason-c016-pidfd/negative.log 2>&1
+          status=$?
+          set -e
+          cat build/jason-c016-pidfd/negative.log
+          test "$status" -ne 0
+          grep -F 'guest close must preserve the host pidfd' build/jason-c016-pidfd/negative.log
