@@ -75,3 +75,4 @@ Runtime-trace-driver-feedback-and-primary-render-bin.patch
 Runtime-recheck-texture-availability-before-a-pool-m.patch
 Runtime-keep-the-first-free-span-inline.patch
 Runtime-skip-impossible-whole-allocation-scans.patch
+Runtime-publish-a-foreground-allocation-under-one-po.patch

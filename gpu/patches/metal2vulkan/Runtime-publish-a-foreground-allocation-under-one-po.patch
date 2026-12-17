@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Thu, 17 Dec 2026 00:01:49 +0000
+Subject: [PATCH] Runtime: publish a foreground allocation under one pool lock
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+After mapping succeeds, settle the class and wake the maker in the same critical section as the push. Avoid reacquiring the pool immediately after insertion. Time the take after unlocking, as on a hit.
+
+Refs #5
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 42edf6d5b20ece8de392f387324ccd74a0e5ebf9..a4e9896081f013acfa72b137819d5b8ead84c618 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2332,9 +2332,6 @@ impl Pool {
+             Err(make) => make,
+         };
+         let memory = self.own(core, class, len, align, make, site)?;
+-        let mut state = self.lock();
+-        self.settle(&mut state, class);
+-        self.wake(&mut state);
+         Ok(self.took(class, memory, started, true))
+     }
+ 
+@@ -2528,7 +2525,12 @@ impl Pool {
+         allocation.live = 1;
+         allocation.placed = len;
+         allocation.texture = matches!(site, Site::TextureBlock);
+-        self.lock().push(allocation);
++        // Publish the mapped block, its gauges and the maker wake under one lock.
++        // As on a pool hit, record the take after releasing it.
++        let mut state = self.lock();
++        state.push(allocation);
++        self.settle(&mut state, class);
++        self.wake(&mut state);
+         Ok(memory)
+     }
+ 
