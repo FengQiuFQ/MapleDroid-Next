@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Franklin GPU policy snapshot replay
+on:
+  push:
+    branches: ['qa/franklin-gpu-policy-snapshot']
+    paths: ['.github/workflows/franklin-policy.yml', 'tests/android/qa_gpu_policy.py']
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+      - name: Fix candidate identity and capture the camera composition patch
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin 5705586a6c97e344aaf8437ced60b6cb70005eaf 2039d6287ca8b152c604ec5c21e151f1cbfd9910
+          test "$(git rev-parse HEAD:app/src/dev/idroid/panel/Gpu.java)" = "$(git rev-parse f364766ef71d84f452a1dd249d46b3f7c59e7d92:app/src/dev/idroid/panel/Gpu.java)"
+          git diff 5705586a6c97e344aaf8437ced60b6cb70005eaf 2039d6287ca8b152c604ec5c21e151f1cbfd9910 -- app/src/dev/idroid/panel/Gpu.java tests/android/GpuDriverTest.java > "$RUNNER_TEMP/camera.patch"
+      - name: Compile real panel resources and six existing JVM tests
+        run: |
+          set -euo pipefail
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          if [ ! -f "$JAR" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          OUT="$RUNNER_TEMP/panel"
+          mkdir -p "$OUT/gen" "$OUT/classes"
+          "$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
+          "$BT/aapt2" link --debug-mode -o "$OUT/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$OUT/gen" --version-code 350 --version-name Next "$OUT/res.zip"
+          find app/src "$OUT/gen" -name '*.java' > "$OUT/sources"
+          tests="GpuDriverTest GpuCacheKeyTest BootWaitTest BootStatsTest PhoneDisplayTest PosterCacheTest"
+          for name in $tests; do echo "tests/android/$name.java" >> "$OUT/sources"; done
+          javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" "@$OUT/sources"
+          for name in $tests; do
+            java -ea -cp "$OUT/classes:$JAR" "dev.idroid.panel.$name"
+            echo "PASS $name"
+          done
+      - name: Parent red control and real start/probe mode-switch replay
+        run: python3 tests/android/qa_gpu_policy.py
+      - name: Preserve actual-command camera decisions from 258
+        run: |
+          set -euo pipefail
+          git apply --check "$RUNNER_TEMP/camera.patch"
+          git apply "$RUNNER_TEMP/camera.patch"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          OUT="$RUNNER_TEMP/panel"
+          javac --release 8 -Xlint:-options -cp "$OUT/classes:$JAR" -d "$OUT/classes" app/src/dev/idroid/panel/Gpu.java tests/android/GpuDriverTest.java
+          java -ea -cp "$OUT/classes:$JAR" dev.idroid.panel.GpuDriverTest
+          python3 tests/android/qa_gpu_policy.py
