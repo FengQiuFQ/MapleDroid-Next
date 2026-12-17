@@ -131,9 +131,41 @@ struct Host {
 };
 int main() {
   alarm(15);
+  {
+    int stop[2]; assert(pipe(stop) == 0);
+    pid_t pid = fork(); assert(pid >= 0);
+    if (!pid) { ::close(stop[1]); char c; while (read(stop[0], &c, 1) < 0 && errno == EINTR) {} _exit(0); }
+    ::close(stop[0]); Host host{pid, stop[1]};
+    gpu::g_host_pid = pid;
+    if (!check(gpu::has_host(), "PID fallback observes a live host")) return 1;
+  }
+  if (!check(!gpu::has_host(), "PID fallback observes a reaped host")) return 1;
+  puts("host PID fallback: live and reaped passed");
+  int probe = pidfd::open(getpid());
+  if (probe < 0) {
+    if (errno == ENOSYS || errno == EPERM || errno == EACCES) {
+      puts("SKIP private host pidfd: pidfd_open unavailable or denied");
+      return 77;
+    }
+    std::perror("pidfd_open capability probe");
+    return 1;
+  }
+  assert(::close(probe) == 0);
   rlimit limit{};
   assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
-  if (limit.rlim_cur < 4096) { limit.rlim_cur = 4096; assert(setrlimit(RLIMIT_NOFILE, &limit) == 0); }
+  const rlim_t want = limit.rlim_max < 4096 ? limit.rlim_max : 4096;
+  if (limit.rlim_cur < want) {
+    limit.rlim_cur = want;
+    if (setrlimit(RLIMIT_NOFILE, &limit) < 0 && errno != EPERM && errno != EACCES) {
+      std::perror("setrlimit capability probe");
+      return 1;
+    }
+    assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+  }
+  if (limit.rlim_cur <= static_cast<rlim_t>(fileport::kPrivate + 1)) {
+    puts("SKIP private host pidfd: descriptor limit leaves no room for both private descriptors");
+    return 77;
+  }
   int stop[2]; assert(pipe(stop) == 0);
   pid_t pid = fork(); assert(pid >= 0);
   if (!pid) { ::close(stop[1]); char c; while (read(stop[0], &c, 1) < 0 && errno == EINTR) {} _exit(0); }
@@ -191,8 +223,13 @@ int main() {
                                     str(cpp), "-o", str(binary)], capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=25)
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("inheritance guards passed", run.stdout)
+            self.assertIn("host PID fallback: live and reaped passed", run.stdout)
+            with self.subTest(capability="private host pidfd"):
+                if run.returncode == 77:
+                    self.assertIn("SKIP private host pidfd:", run.stdout)
+                    self.skipTest(run.stdout.strip())
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("inheritance guards passed", run.stdout)
 
 
 if __name__ == "__main__":
