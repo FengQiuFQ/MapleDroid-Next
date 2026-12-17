@@ -99,7 +99,7 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   const auto route = network_route();
-  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, route.routed()};
+  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
   NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
 

@@ -175,6 +175,8 @@ public class TransportReplay {
     }
 }
 """
+ROUTE_INTERFACE_DRIVER = '// Synthetic route records; exercise the real production NET_RT_DUMP serializer.\n#include <cstdio>\n#include <cstring>\n#include "kernel/network_route.h"\n#include "kernel/trap.h"\nnamespace idroid::wifi {\nbool enabled() { return false; }\nbool powered() { return false; }\nbool associated() { return false; }\n}\nnamespace idroid::proc { int32_t self_pid() { return 1; } }\nnamespace idroid::trap {\nstatic NetworkRoute fixture;\nNetworkRoute network_route() { return fixture; }\nuint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }\nuint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }\nbool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }\nbool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }\nSys net_mib(const int*, unsigned, uint64_t, uint64_t);\n}\nint main() {\n  using namespace idroid::trap;\n  fixture.addr = 1; fixture.mask = 0xffffff; fixture.published = true; fixture.flags = 0x0864;\n  const int name[] = {4,17,0,2,1,0};\n  unsigned char bytes[256] = {};\n  auto dump = [&] {\n    uint64_t size = sizeof bytes;\n    auto result = net_mib(name, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&size));\n    return result.err ? UINT64_MAX : size;\n  };\n  if (!fixture.routed() || dump() != 0) {\n    fprintf(stderr, "NET_RT_DUMP published nondefault omitted: FAILED\\n"); return 1;\n  }\n  fixture.flags |= 1;\n  if (!fixture.routed() || dump() != 144 || bytes[2] != 5 || bytes[3] != 4) return 2;\n  fixture.addr = 0;\n  if (fixture.routed() || dump() != 0) return 3;\n  puts("route interface replay: 3 cases ok");\n}\n'
+
 class NetworkTransportTest(unittest.TestCase):
     def test_same_address_capabilities_and_multi_network_records(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,4 +188,16 @@ class NetworkTransportTest(unittest.TestCase):
             subprocess.run(['javac','--release','8','-d',str(folder),*map(str,folder.glob('*.java')),
                             str(PANEL/'NetworkLink.java')],check=True)
             subprocess.run(['java','-cp',str(folder),'dev.idroid.panel.TransportReplay',str(folder)],check=True)
+    def test_published_default_bit_is_independent_of_effective_reachability(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / 'route-interface.cpp'
+            source.write_text(ROUTE_INTERFACE_DRIVER)
+            binary = folder / 'route-interface'
+            subprocess.run(['c++', '-std=gnu++20', '-O2', '-pthread', '-I', str(root),
+                            str(source), str(root / 'kernel/bsd_if.cpp'),
+                            str(root / 'kernel/darwin.cpp'), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
 """No real network service, application permissions or physical route is exercised."""
