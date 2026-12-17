@@ -13,20 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: d9d0e434a927a85873f4a2fd9ae95dadc1d940e9
+          ref: 97960efd5b6c3080296113084ecfb2327edab161
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: cb1544fa38ddfdc97276aa27225e1fb4eee47881
+          ref: 7c37cc17980a0dd76ae880dcc5b7fb4a10b7eea9
           fetch-depth: 12
           path: candidate
           persist-credentials: false
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "d9d0e434a927a85873f4a2fd9ae95dadc1d940e9"
-          test "$(git -C candidate rev-parse HEAD)" = "cb1544fa38ddfdc97276aa27225e1fb4eee47881"
+          test "$(git rev-parse HEAD)" = "97960efd5b6c3080296113084ecfb2327edab161"
+          test "$(git -C candidate rev-parse HEAD)" = "7c37cc17980a0dd76ae880dcc5b7fb4a10b7eea9"
           git -C candidate diff --binary bea520ab843ca85a6c92871d0815dff020253c25 HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
           git apply --3way --index "$RUNNER_TEMP/mode.patch"
@@ -35,7 +35,7 @@ jobs:
           git write-tree
           git rev-parse :app/src/dev/idroid/panel/MainActivity.java
           python3 -B tests/android/test_screen_audio.py
-          echo 'Next d9d0e434a927a85873f4a2fd9ae95dadc1d940e9 + topic cb1544fa38ddfdc97276aa27225e1fb4eee47881'
+          echo 'Next 97960efd5b6c3080296113084ecfb2327edab161 + topic 7c37cc17980a0dd76ae880dcc5b7fb4a10b7eea9'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -107,7 +107,7 @@ jobs:
               }
               static class Kernel {
                   enum State {RUNNING,FAILED,GPU_REQUIRED}
-                  static int stops,boots;
+                  static int stops,boots,generation;
                   static boolean hasFirmware(Context c){return true;}
                   static Object home(Context c){return c;}
                   static void offline(Context c){stops++;}
@@ -175,32 +175,38 @@ jobs:
               PREFS
               public static void main(String[] args){
                   Recovery c=new Recovery();
-                  c.startSafeBoot(false);
+                  c.startSafeBoot(Kernel.generation,false);
                   AlertDialog d=Dialogs.last;
                   assert Gpu.probes==1 && !d.button.enabled && Kernel.stops==0;
                   d.open=false;d.button.tick();
                   assert d.button.task==null && Gpu.writes==0 && Kernel.stops==0 && c.starts==0;
-                  c.startSafeBoot(false);
+                  c.startSafeBoot(Kernel.generation,false);
                   Installer.running=true;
                   Dialogs.last.confirm();
                   assert Kernel.stops==0 && Toast.errors==1 && Gpu.probes==2;
                   Installer.running=false;
-                  c.startSafeBoot(false);
+                  c.startSafeBoot(Kernel.generation,false);
                   assert Kernel.stops==0;
                   Dialogs.last.confirm();
                   assert Gpu.probes==3 && Kernel.stops==1 && Kernel.boots==1 && c.starts==1 && Gpu.writes==0;
-                  c.startSafeBoot(false);
+                  c.startSafeBoot(Kernel.generation,false);
                   assert Gpu.probes==4 && Kernel.stops==1 && !Dialogs.last.button.enabled;
                   Dialogs.last.open=false;
                   Gpu.missing=false;
-                  c.startSafeBoot(false);
+                  c.startSafeBoot(Kernel.generation,false);
                   assert Kernel.stops==2 && c.starts==2 && Gpu.writes==0;
                   Gpu.missing=true;
                   c.chooseCpu();
                   Dialogs.last.confirm();
                   assert Gpu.writes==1 && c.renders==1 && c.gpu==null;
-                  c.startSafeBoot(false);
+                  c.startSafeBoot(Kernel.generation,false);
                   assert Gpu.probes==5 && Kernel.stops==3 && c.starts==3;
+                  Gpu.granted=false;
+                  c.startSafeBoot(Kernel.generation,false);
+                  Kernel.generation++;
+                  Dialogs.last.confirm();
+                  assert Kernel.stops==3 && Kernel.boots==3 && c.starts==3 && Toast.errors==2;
+                  System.out.println("PASS stale generation did not stop the replacement guest");
                   System.out.println("PASS safe boot cancel, 8s, busy recheck, one-shot retry, GPU available, guide consent");
               }
           }
@@ -208,4 +214,37 @@ jobs:
           Path("/tmp/Recovery.java").write_text(s)
           subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
           subprocess.run(["java","-ea","-cp","/tmp","Recovery"],check=True)
+
+          external=method("Kernel","static boolean externalGpu")
+          args=method("Kernel","private static java.util.List<String> withProgram")
+          decoders=method("Kernel","private static java.util.List<String> takeDecoderOptions")
+          read=method("Kernel","static java.util.List<String> lines")
+          consts=" ".join(l for l in (panel/"Kernel.java").read_text().splitlines() if "private static final String" in l and "_DECODER =" in l)
+          boot=" ".join([method("BootStats","static int optionWidth"),method("BootStats","static boolean requestsGpu")])
+          test='''
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+          class External {
+              static final String TAG="";
+              static class Log {static void w(String a,String b,Throwable t){throw new AssertionError(t);}}
+              static class BootStats { BOOT }
+              REAL
+              public static void main(String[] args) throws Exception {
+                  File home=Files.createTempDirectory("gpu-guide").toFile();
+                  assert !externalGpu(home);
+                  for(String cmd: new String[]{"--gpu @external","--avc-decoder --gpu @external","--hevc-decoder --no-qos-nice --gpu @external"}){
+                      Files.write(new File(home,"ikernel.args").toPath(),Arrays.asList(cmd.split(" ")));
+                      assert externalGpu(home):cmd;
+                  }
+                  for(String cmd: new String[]{"--gpu","--only --gpu","--root dir /bin/program --gpu @external","--gpu-not camera","--avc-decoder --gpu"}){
+                      Files.write(new File(home,"ikernel.args").toPath(),Arrays.asList(cmd.split(" ")));
+                      assert !externalGpu(home):cmd;
+                  }
+                  System.out.println("PASS external GPU 3 positive and 6 negative cases");
+              }
+          }
+          '''.replace("BOOT",boot).replace("REAL",consts+external+args+decoders+read)
+          Path("/tmp/External.java").write_text(test)
+          subprocess.run(["java","-ea","/tmp/External.java"],check=True)
           PY
