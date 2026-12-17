@@ -301,7 +301,8 @@ def main():
     if args.report_only:
         print("Diagnostic observations only: assertions are not approved product policy.")
     elif args.regression_control:
-        symptoms = {case: ("stamp resampled sapd after the cache decision" if "during_write" in case
+        symptoms = {case: ("unusable asset cache still registered a persistent sapd job" if case in CACHE_REGRESSIONS
+                          else "stamp resampled sapd after the cache decision" if "during_write" in case
                           else "missing sapd-ios still has a launchd job (KeepAlive loop)") for case in selected}
         if failed != set(selected) or any("AssertionError: " + symptoms[row["case"]] not in row["detail"]
                                           for row in results):
