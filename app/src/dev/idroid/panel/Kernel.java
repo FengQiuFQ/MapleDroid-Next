@@ -103,9 +103,9 @@ final class Kernel {
             // A killed child's panel can outlive the signal. Do not launch a
             // successor against that listener, even if process enumeration failed.
             long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-            while (panelAnswers(c)) {
+            while (panelAnswers(c) || socketAnswers(AudioLink.socketPath(c))) {
                 if (android.os.SystemClock.uptimeMillis() >= deadline) {
-                    Log.w(TAG, "previous guest panel is still answering");
+                    Log.w(TAG, "previous guest panel or speaker is still answering");
                     return State.FAILED;
                 }
                 android.os.SystemClock.sleep(50);
@@ -589,8 +589,10 @@ final class Kernel {
                     if (boot != generation) return;  // a later boot owns the marker and the screen
                     BluetoothLink.stop();
                     String how = requestedEnd(p, ended);
-                    ended.delete();
+                    // Keep an unrecognized marker until recovery, so admission
+                    // does not reinterpret its absent file as an R/H fallback.
                     if (how == null) return;  // killed, crashed, or stopped by the app
+                    ended.delete();
                     restart = "restart".equals(how);
                     ++generation;  // this boot's end is no failure
                     Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
@@ -813,7 +815,10 @@ final class Kernel {
      * Not on the main thread.
      */
     private static boolean panelAnswers(Context c) {
-        File path = PanelLink.socketPath(c);
+        return socketAnswers(PanelLink.socketPath(c));
+    }
+
+    private static boolean socketAnswers(File path) {
         if (!path.exists()) return false;
         // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.
         if (DisplayLink.LOADED) return DisplayLink.listening(path.getPath());

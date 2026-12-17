@@ -11,7 +11,9 @@ CASES = ('live-panel', 'live-no-panel', 'dead-stale-panel', 'dead-no-panel',
          'fresh', 'shutting-down', 'missing-firmware', 'panel-lingers', 'panel-stuck',
          'intent-halt-marker', 'intent-restart-marker', 'intent-halt-status',
          'intent-restart-status', 'unknown-marker', 'marker-over-status',
-         'watcher-halt-handoff', 'watcher-restart-handoff', 'stale-watcher')
+         'watcher-halt-handoff', 'watcher-restart-handoff', 'stale-watcher',
+         'audio-lingers', 'audio-stuck', 'rejected-halt-marker',
+         'rejected-restart-marker', 'rejected-empty-marker')
 
 CLOCK = '''package android.os;
 public class SystemClock {
@@ -32,8 +34,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 class Context {
-    boolean firmware = true, panel, cleaned, stuck;
-    int linger, afterCleanup;
+    boolean firmware = true, panel, cleaned, stuck, speaker, speakerStuck;
+    int linger, afterCleanup, speakerProbes;
     final File home;
     Device device = Device.PHONE;
     Context() throws IOException { home = Files.createTempDirectory("launchd-home-").toFile(); }
@@ -48,6 +50,7 @@ class ExitReport { static void finish() {} }
 class NetworkLink { static void start(Context c, File home) {} }
 class AndroidFolder { static void start(Context c, Device device) {} }
 class BluetoothLink { static void stop() {} }
+class AudioLink { static File socketPath(Context c) { return new File(c.home, "audio.sock"); } }
 class Log {
     static CountDownLatch accepted, proceed;
     static void i(String tag, String message) {
@@ -104,6 +107,11 @@ class Kernel {
         return c.panel && (c.stuck || c.afterCleanup <= c.linger);
     }
     static String savedMacPanelSpec(Context c) { return "saved-mac-panel"; }
+    static boolean socketAnswers(File path) {
+        if (!path.equals(AudioLink.socketPath(current))) throw new AssertionError("unexpected endpoint");
+        ++current.speakerProbes;
+        return current.speaker && (current.speakerStuck || current.speakerProbes <= 3);
+    }
     static void closeVideo() {
         if (video != null) video.closed = true;
         video = null;
@@ -155,9 +163,12 @@ public class Test {
         c.panel = !mode.equals("live-no-panel") && !mode.equals("dead-no-panel")
                 && !mode.equals("fresh");
         if (mode.startsWith("live")) Kernel.process = new Child(true);
-        if (mode.startsWith("dead") || mode.startsWith("panel-")) Kernel.process = new Child(false);
+        if (mode.startsWith("dead") || mode.startsWith("panel-") || mode.startsWith("audio-"))
+            Kernel.process = new Child(false);
         if (mode.equals("panel-lingers")) c.linger = 3;
         if (mode.equals("panel-stuck")) c.stuck = true;
+        if (mode.startsWith("audio-")) c.speaker = true;
+        if (mode.equals("audio-stuck")) c.speakerStuck = true;
         if (mode.equals("reattach-mac")) c.device = Device.MAC;
         if (mode.equals("reattach-pad")) c.device = Device.PAD;
         Kernel.shuttingDown = mode.equals("shutting-down");
@@ -189,6 +200,17 @@ public class Test {
         if (mode.equals("unknown-marker")) {
             Kernel.process = new Child(false, 'R');
             marker(c, "unknown");
+        }
+        if (mode.startsWith("rejected-")) {
+            Child p = new Child(false, mode.contains("halt") ? 'H' : 'R');
+            Kernel.process = p;
+            marker(c, mode.contains("empty") ? "" : "unknown");
+            Kernel.startWatcher(c, p);
+            joinWatcher(p);
+            check(Kernel.shutdowns == 0, mode + ": rejected exit triggered shutdown");
+            check(Kernel.invoke(c) == Kernel.State.FRESH_BOOT,
+                    mode + ": recovery deferred to a finished watcher");
+            return;
         }
         if (mode.equals("marker-over-status")) {
             Child p = new Child(false, 'R');
@@ -239,8 +261,8 @@ public class Test {
         Process original = Kernel.process;
         Kernel.State result = Kernel.invoke(c);
         boolean fresh = mode.startsWith("dead") || mode.equals("fresh")
-                || mode.equals("panel-lingers") || mode.equals("unknown-marker");
-        boolean stuck = mode.equals("panel-stuck");
+                || mode.equals("panel-lingers") || mode.equals("audio-lingers") || mode.equals("unknown-marker");
+        boolean stuck = mode.equals("panel-stuck") || mode.equals("audio-stuck");
         Kernel.State expected = fresh ? Kernel.State.FRESH_BOOT :
                 Kernel.shuttingDown || stuck ? Kernel.State.FAILED :
                 !c.firmware ? Kernel.State.NO_FIRMWARE : Kernel.State.RUNNING;
@@ -248,11 +270,12 @@ public class Test {
         check(Kernel.cleanups == (fresh || stuck ? 1 : 0), mode + ": cleanup count");
         check(Kernel.generation == (fresh || stuck ? 8 : 7), mode + ": boot generation changed");
         check(Kernel.process == original, mode + ": admission replaced process handle");
-        if (mode.startsWith("live") || mode.startsWith("dead") || mode.startsWith("panel-")
+        if (mode.startsWith("live") || mode.startsWith("dead") || mode.startsWith("panel-") || mode.startsWith("audio-")
                 || mode.equals("unknown-marker") || Kernel.shuttingDown || !c.firmware) {
             check(Kernel.preCleanupProbes == 0, mode + ": probed a known launchd before cleanup");
         } else check(Kernel.preCleanupProbes == 1, mode + ": missing reattach probe");
         if (mode.equals("panel-lingers")) check(c.afterCleanup == 4, "panel handoff was not awaited");
+        if (mode.equals("audio-lingers")) check(c.speakerProbes == 4, "speaker handoff was not awaited");
         if (stuck) check(android.os.SystemClock.uptimeMillis() == Kernel.PANEL_GONE_MS,
                 "stuck endpoint did not consume the bounded deadline");
         if (existing != null) {
