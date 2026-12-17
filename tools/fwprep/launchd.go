@@ -937,6 +937,11 @@ func jobCmd(args []string) (result error) {
 	if packagesErr != nil {
 		defer func() { result = errors.Join(packagesErr, result) }()
 	}
+	// Before what may fail and end this, too: the list of the daemons tweaks ask for is made
+	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
+	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
+	}
 	stageErr := stageSystemApps(*root)
 	jobErr := syncLaunchdOverrides(*root)
 	if jobErr == nil {
