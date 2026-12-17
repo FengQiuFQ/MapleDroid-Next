@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell original PR review repair 3164
+on:
+  push:
+    branches: [qa/russell-review3164-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preserve runtime controls for the reviewed path
+        run: |
+          set -euo pipefail
+          head=c48e4418dea04b465fc02523816df0849dcaacd2
+          old=0bfccd52dc6944eccc205049f40dab7c5158ee10
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-review3164.yml
+          python3 scripts/check-pr-hygiene.py --base 2ab86195aef763ba3857a4fb9de28423821d7c7b --head "$head"
+          git diff --check "$old" "$head"
+          build() { c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"; }
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/bsd_net.cpp');s=p.read_text();a='    g_retry_route_watch = false;\n    source = net_ipv4_source();';assert s.count(a)==1;p.write_text(s.replace(a,'    g_retry_route_watch = false;',1))
+          PY
+          build
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/missing-resample.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/missing-resample.log"
+          test "$rc" -eq 1
+          grep -Fx 'NECP retry watch yields to a later probe under pressure: FAILED' "$RUNNER_TEMP/missing-resample.log"
+          git show "$head:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build
+          timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/candidate.log" 2>&1
+          grep -E '^NECP retry watch|^NECP lazy epoll|^socktest: all ok' "$RUNNER_TEMP/candidate.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: review-3164-runtime-controls
+          path: ${{ runner.temp }}/*.log
