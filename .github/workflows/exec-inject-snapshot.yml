@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Exec injection snapshot
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/apk.yml'
+      - 'kernel/proc.cpp'
+      - 'kernel/proc.h'
+      - 'kernel/codesign.cpp'
+      - 'kernel/fairplay.cpp'
+      - 'tests/host/execinjecttest.cpp'
+      - '.github/workflows/exec-inject-snapshot.yml'
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Build the real exec, fork, image and STATUS regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
+            -fdata-sections -pthread -Wl,--gc-sections \
+            tests/host/execinjecttest.cpp kernel/fairplay.cpp kernel/path.cpp \
+            kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+            -o "$RUNNER_TEMP/execinjecttest"
+      - name: Running images keep the single exec-time selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 30 "$RUNNER_TEMP/execinjecttest" | tee "$RUNNER_TEMP/exec-inject.log"
+      - name: The previous STATUS implementation must expose the lifetime mismatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp kernel/codesign.cpp "$RUNNER_TEMP/codesign-candidate.cpp"
+          git fetch --no-tags --depth=1 origin c2f4f9394a4eaa03d44765a4f7fc4db97805f874
+          git show c2f4f9394a4eaa03d44765a4f7fc4db97805f874:kernel/codesign.cpp > kernel/codesign.cpp
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
+            -fdata-sections -pthread -Wl,--gc-sections \
+            tests/host/execinjecttest.cpp kernel/fairplay.cpp kernel/path.cpp \
+            kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+            -o "$RUNNER_TEMP/execinject-before"
+          cp "$RUNNER_TEMP/codesign-candidate.cpp" kernel/codesign.cpp
+          if timeout 30 "$RUNNER_TEMP/execinject-before" > "$RUNNER_TEMP/exec-inject-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/exec-inject-before.log"
+            echo 'Old STATUS unexpectedly kept the exec-time decision'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/exec-inject-before.log"
+          grep -q 'FAIL install after exec does not change STATUS' "$RUNNER_TEMP/exec-inject-before.log"
+          grep -q 'FAIL remove after exec does not change STATUS' "$RUNNER_TEMP/exec-inject-before.log"
+          grep -q 'FAIL install between selection and entry' "$RUNNER_TEMP/exec-inject-before.log"
+      - name: The previous delayed publication must expose replacement corruption
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp kernel/proc.cpp "$RUNNER_TEMP/proc-candidate.cpp"
+          cp kernel/proc.h "$RUNNER_TEMP/proc-candidate.h"
+          git fetch --no-tags --depth=1 origin cde0d496bf98b8577b7ac35f0df5d7f062410827
+          git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/proc.cpp > kernel/proc.cpp
+          git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/proc.h > kernel/proc.h
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
+            -fdata-sections -pthread -Wl,--gc-sections \
+            tests/host/execinjecttest.cpp kernel/fairplay.cpp kernel/path.cpp \
+            kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+            -o "$RUNNER_TEMP/execinject-delayed"
+          cp "$RUNNER_TEMP/proc-candidate.cpp" kernel/proc.cpp
+          cp "$RUNNER_TEMP/proc-candidate.h" kernel/proc.h
+          if timeout 30 "$RUNNER_TEMP/execinject-delayed" > "$RUNNER_TEMP/exec-inject-delayed.log" 2>&1; then
+            cat "$RUNNER_TEMP/exec-inject-delayed.log"
+            echo 'Delayed publication unexpectedly preserved the replacement image'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/exec-inject-delayed.log"
+          grep -q 'FAIL image and selection are published together' "$RUNNER_TEMP/exec-inject-delayed.log"
+          grep -q 'FAIL late selected exec does not overwrite' "$RUNNER_TEMP/exec-inject-delayed.log"
+          grep -q 'FAIL late unselected exec does not overwrite' "$RUNNER_TEMP/exec-inject-delayed.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: exec-inject-snapshot
+          path: |
+            ${{ runner.temp }}/exec-inject.log
+            ${{ runner.temp }}/exec-inject-before.log
+            ${{ runner.temp }}/exec-inject-delayed.log

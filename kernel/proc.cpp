@@ -440,14 +440,15 @@ bool location_reader() {
   }
 }
 
-int record_exec_image(const char* gpath, char* host_out) {
+int record_exec_image(const char* gpath, char* host_out, std::string* inject_libs) {
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
-  int error = path::resolve(gpath, true, host_out, g_exe_path);
+  char resolved[path::kMax];
+  int error = path::resolve(gpath, true, host_out, resolved);
   // Match XNU's vn_getpath(p_textvp) so PROC_PIDPATHINFO and dyld executable_path agree
   // (e.g. both report /private/var/... instead of /var/...).
-  if (error) snprintf(g_exe_path, sizeof g_exe_path, "%s", gpath);
+  if (error) snprintf(resolved, sizeof resolved, "%s", gpath);
   int fd = -1;
   if (!error) {
     const int flags = path::has_nofollow_prefix(gpath) ? O_NOFOLLOW : 0;
@@ -462,11 +463,16 @@ int record_exec_image(const char* gpath, char* host_out) {
     img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   }
-  if (g_image_fd >= 0) close(g_image_fd);
-  g_image_fd = img.fd;
+  if (inject_libs) {
+    inject_libs->clear();
+    if (!error) img.auto_dyld_inject = fairplay::find_dyld_inject(resolved, inject_libs);
+  }
   {
     shm::Hold h(g->lock);
-    snprintf(self().path, sizeof self().path, "%s", g_exe_path);
+    if (g_image_fd >= 0) close(g_image_fd);
+    g_image_fd = img.fd;
+    snprintf(g_exe_path, sizeof g_exe_path, "%s", resolved);
+    snprintf(self().path, sizeof self().path, "%s", resolved);
     set_comm(self(), g_exe_path);
     self().image = img;
     ++g_image_generation;
@@ -512,7 +518,8 @@ const char* spawn_home(const char* explicit_path, const char* const* envp) {
 void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
                 char** append, const char* spawn_container) {
   char host[path::kMax];
-  const int fd = record_exec_image(path_in, host);
+  std::string inject_libs;
+  const int fd = record_exec_image(path_in, host, &inject_libs);
   const char* resolved = g_exe_path;
   if (append) {
     const char* added[kExtraEnv];
@@ -586,10 +593,9 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     // Filter the full snapshot, including entries inherited across another exec.
     std::vector<const char*> filtered;
     const char* const* active = envp;
-    std::string inject_libs;
     std::vector<std::string> injected_strings;
     std::vector<const char*> injected_env;
-    if (fairplay::find_dyld_inject(resolved, &inject_libs)) {
+    if (!inject_libs.empty()) {
       const char* b = strrchr(resolved, '/');
       logf("ikernel: dyld-inject pid=%d (%s) -> %s", self().pid, b ? b + 1 : resolved, inject_libs.c_str());
       size_t nenv = 0;

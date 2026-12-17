@@ -18,7 +18,6 @@
 #include "path.h"
 #include "pidfd.h"
 #include "proc.h"
-#include "fairplay.h"
 #include "trap.h"
 
 namespace idroid::trap {
@@ -205,7 +204,7 @@ Sys csops(Ctx&, const uint64_t* a) {
                // RESTRICT, ENFORCEMENT, REQUIRE_LV, ENTITLEMENTS_VALIDATED, DYLD_PLATFORM,
                // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated)
       uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000;
-      if (fairplay::find_dyld_inject(gpath, nullptr) || getenv("IDROID_ALLOW_DYLD_INSERT")) {
+      if (img.auto_dyld_inject || getenv("IDROID_ALLOW_DYLD_INSERT")) {
         flags = (flags & ~(0x800u | 0x2000u)) | 0x4u;
       }
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
