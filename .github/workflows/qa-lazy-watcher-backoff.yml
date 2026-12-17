@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Lazy watcher retry backoff review
+on:
+  push:
+    branches: [qa/lazy-watcher-backoff-review-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact demand, startup and retained-event regression
+        env:
+          FIX: f4277590a44b19d3d9f1df80de3b302a9e8efb41
+          PARENT: 32eabea9dbd66e2ff10af02dcc1608ebcc62a182
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-lazy-watcher-backoff.yml
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/fixed"
+          timeout 30 "$RUNNER_TEMP/fixed" --retry-only
+          git show "$PARENT:kernel/kevent.cpp" > kernel/kevent.cpp
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/negative"
+          set +e
+          timeout 30 "$RUNNER_TEMP/negative" --retry-only > "$RUNNER_TEMP/negative.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/negative.log"
+          test "$status" = 1
+          grep -F 'early watcher attempts: 32, expected 1' "$RUNNER_TEMP/negative.log"
+          grep -F 'watcher failure batch: PROC=17 SIGNAL=19, expected 1/1' "$RUNNER_TEMP/negative.log"
+          echo 'Same event/lifetime fixture rejects per-registration startup attempts.'
