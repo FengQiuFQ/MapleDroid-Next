@@ -93,6 +93,15 @@ jobs:
             --case stale_sapd_unreadable_original --case sapd_removed_during_write --case sapd_added_during_write \
             --case sapd_home_file --case sapd_home_symlink --case sapd_home_parent_file \
             --output build/apple-services-qa/sapd-control
+      - name: Reproduce unusable runtime-cache registration on the pinned prior source
+        run: |
+          BASE=91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de
+          git cat-file -e "$BASE" || git fetch --no-tags origin "$BASE"
+          git show "$BASE:app/src/dev/idroid/panel/AppleServicesEnabler.java" > build/apple-services-qa/before-cache.java
+          python3 -B tests/host/test_apple_services.py --source build/apple-services-qa/before-cache.java \
+            --regression-control --case sapd_cache_file --case sapd_cache_parent_file \
+            --case sapd_cache_symlink --case sapd_cache_denied --case sapd_cache_stale \
+            --case sapd_cache_bad_original --output build/apple-services-qa/cache-control
       - name: Repeated case selections execute once in first-selection order
         run: |
           python3 - <<'PY'
