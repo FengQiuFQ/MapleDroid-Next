@@ -69,8 +69,13 @@ final class Kernel {
         // A restart during the confirmation invalidates this request.
         if (requestedBoot != generation) return State.FAILED;
         // Check before stopping a working guest. Safe boot itself skips the GPU.
-        if (!cpuConfirmed && !Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
-            return State.GPU_REQUIRED;
+        boolean needsCpu = !cpuConfirmed && !Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering();
+        synchronized (bootLock) {
+            // watchEnd can accept a restart during the probe. Claim this boot before going offline.
+            if (requestedBoot != generation) return State.FAILED;
+            if (needsCpu) return State.GPU_REQUIRED;
+            ++generation;
+        }
         offline(c);
         return boot(c, true);
     }
@@ -401,8 +406,7 @@ final class Kernel {
         Device.select(c, d);
     }
 
-    static synchronized void offline(Context c) throws IOException {
-        synchronized (bootLock) { ++generation; }
+    private static void offline(Context c) throws IOException {
         switchTo(c, Device.PHONE);
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
