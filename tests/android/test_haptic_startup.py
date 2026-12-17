@@ -129,6 +129,7 @@ class LocalServerSocket implements AutoCloseable {
     LocalServerSocket(FileDescriptor fd) throws IOException {
         bound=Os.sockets.get(fd); live=this; Test.listening.countDown();
     }
+    FileDescriptor getFileDescriptor() { return bound.fd; }
     LocalSocket accept() throws IOException {
         Test.accepting.countDown();
         try {
