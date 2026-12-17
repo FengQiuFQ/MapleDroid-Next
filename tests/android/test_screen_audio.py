@@ -206,14 +206,14 @@ class AudioTrack {
     float volume=1;
     boolean stall,failWrite,lowLatency;
     final CountDownLatch released=new CountDownLatch(1);
-    volatile boolean eofReturned;
+    volatile boolean inputEnded;
     final CountDownLatch drainObserved=new CountDownLatch(1);
     AudioTrack(){current=this;}
     int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
     int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){Test.check(t==1200);}
     int getPlaybackHeadPosition(){
-        if(eofReturned && stall)drainObserved.countDown();
+        if(inputEnded && stall)drainObserved.countDown();
         return stall?0:frames;
     } int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
@@ -283,11 +283,11 @@ class HostSocket extends InputStream {
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
         if(value==-1){
             eof=true;
-            AudioTrack.current.eofReturned=true;
+            AudioTrack.current.inputEnded=true;
             eofRead.countDown();
             return -1;
         }
-        if(value==-2)throw new SocketTimeoutException();
+        if(value==-2){AudioTrack.current.inputEnded=true;throw new SocketTimeoutException();}
         if(value==-3){
             idleReader=Thread.currentThread();
             idleObserved.release();
@@ -351,6 +351,8 @@ class Test {
         Runnable request=event();
         check(AudioTrack.current.frames==before);
         request.run();
+        if(s.audio.held==null)throw new AssertionError("handoff callback did not acquire focus: closed="
+                +socket.closed+", receiver="+(s.receiver!=null)+", type="+s.type+", mode="+s.audio.mode);
         socket.waitForRead();
         check(!socket.closed && s.type==serviceType(true) && s.audio.held!=null && AudioTrack.current.frames>before);
     }
@@ -582,7 +584,7 @@ class Test {
                     Kernel.boot++;
                 }
             }
-            for(int end=0;end<9;end++){
+            for(int end=0;end<10;end++){
                 HostSocket socket=music(10);a.hide();confirm(socket);
                 AudioTrack track=AudioTrack.current;
                 AudioFocusRequest focus=s.audio.held;
@@ -609,10 +611,10 @@ class Test {
                 case 5:Kernel.boot++;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);break;
                 case 6:s.power.saver=true;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);s.power.saver=false;break;
                 case 7:s.onTaskRemoved(new Intent(MainActivity.class));break;
-                case 8:
+                case 8:case 9:
                     track.stall=true;
-                    socket.chunks.add(-1);
-                    check(socket.eofRead.await(2,TimeUnit.SECONDS));
+                    socket.chunks.add(end==8?-1:-2);
+                    if(end==8)check(socket.eofRead.await(2,TimeUnit.SECONDS));
                     check(track.drainObserved.await(2,TimeUnit.SECONDS));
                     check(track.state==AudioTrack.PLAYSTATE_PLAYING && track.volume==0
                             && track.released.getCount()!=0);
@@ -627,6 +629,7 @@ class Test {
                 focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
                 check(track.released.await(3,TimeUnit.SECONDS));
                 check(HostSocket.connections==connects && track.plays==plays);
+                if(!Handler.queue.isEmpty())throw new AssertionError("pending lifecycle callback after notification end "+end);
                 Kernel.boot++;
             }
             for(int mode:new int[]{AudioManager.MODE_IN_CALL,AudioManager.MODE_IN_COMMUNICATION}){
