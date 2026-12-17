@@ -53,6 +53,9 @@ int main() {
                     trap::g_ulock_waiters.leave(0x1000) == 1;
   trap::g_ulock_waiters_lock.unlock();
   if (pthread_join(resetter, nullptr)) return 1;
+  // leave() returns zero for both absence and a final waiter. Add a probe
+  // first: an uncleared old waiter would now leave a nonzero count.
+  trap::ulock_waiter_enter(0x1000);
   bool cleared = reset_finished.load(std::memory_order_acquire) &&
                  trap::ulock_waiter_leave(0x1000) == 0;
   trap::ulock_waiter_enter(0x2000);
@@ -64,10 +67,12 @@ int main() {
   // for its vanished owner, and must not clear the parent's private table.
   trap::g_ulock_waiters_lock.lock();
   trap::g_ulock_waiters.enter(0x3000);
+  trap::g_ulock_waiters.enter(0x3000);
   pid_t child = fork();
   if (!child) {
     alarm(3);
     trap::reset_sync_after_fork();
+    trap::ulock_waiter_enter(0x3000);
     if (trap::ulock_waiter_leave(0x3000) != 0) _exit(2);
     trap::ulock_waiter_enter(0x4000);
     _exit(trap::ulock_waiter_leave(0x4000) == 0 ? 0 : 3);
@@ -75,7 +80,8 @@ int main() {
   int status = 0;
   bool forked = child > 0 && waitpid(child, &status, 0) == child &&
                 WIFEXITED(status) && WEXITSTATUS(status) == 0;
-  forked = forked && trap::g_ulock_waiters.leave(0x3000) == 0;
+  forked = forked && trap::g_ulock_waiters.leave(0x3000) == 1 &&
+                     trap::g_ulock_waiters.leave(0x3000) == 0;
   trap::g_ulock_waiters_lock.unlock();
   printf("%s same-process reset serializes with active waiter removal\n", serialized ? "ok" : "FAIL");
   printf("%s reset clears and reuses packed waiter counts\n", cleared ? "ok" : "FAIL");
