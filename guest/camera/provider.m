@@ -70,8 +70,10 @@ struct StreamState {
   pthread_cond_t done;
   bool lockInit;
   NSMutableDictionary *properties;
-  bool hasStillOutput;
   bool outputsChanged;
+  bool handlersChanged, configurationsChanged;
+  NSDictionary *outputHandlers, *outputConfigurations;
+  NSMutableArray *pendingStills;
   int width, height;
   bool front;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
@@ -408,32 +410,55 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
-    if (state->control && state->hasStillOutput) {
+    id enabled = state->properties[@"VideoOutputsEnabled"][@"StillImage"];
+    id outputHandler = state->outputHandlers[@"StillImage"];
+    id outputConfig = state->outputConfigurations[@"StillImage"];
+    id handler = [outputHandler isKindOfClass:[NSDictionary class]] ? outputHandler[@"PixelBufferHandler"] : nil;
+    id pool = [outputConfig isKindOfClass:[NSDictionary class]] ? outputConfig[@"BufferPool"] : nil;
+    if (state->control && [enabled respondsToSelector:@selector(boolValue)] && [enabled boolValue] &&
+        handler && handler != [NSNull null] && pool && pool != [NSNull null]) {
       const uint8_t shutter = 1;
       ssize_t n;
       do {
         n = send(state->control - 1, &shutter, 1, MSG_DONTWAIT);
       } while (n < 0 && errno == EINTR);
-      if (n == 1) err = 0;
+      if (n == 1) {
+        if (!state->pendingStills) state->pendingStills = [[NSMutableArray alloc] init];
+        // Keep an accepted shutter with its original recipient across output replacement.
+        [state->pendingStills addObject:@{@"PixelBufferHandler": handler, @"BufferPool": pool,
+                                          @"StillImage": @YES}];
+        err = 0;
+      }
     }
     pthread_mutex_unlock(&state->lock);
     return err;
   }
-  id old = nil;
+  id old = nil, oldHandlers = nil, oldConfigurations = nil;
   pthread_mutex_lock(&state->lock);
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
-  if (CFEqual(k, CFSTR("VideoOutputsEnabled")) ||
-      CFEqual(k, CFSTR("VideoOutputHandlers")) ||
-      CFEqual(k, CFSTR("VideoOutputConfigurations")))
-    state->outputsChanged = true;
+  if (CFEqual(k, CFSTR("VideoOutputsEnabled"))) state->outputsChanged = true;
+  if (CFEqual(k, CFSTR("VideoOutputHandlers"))) state->handlersChanged = true;
+  if (CFEqual(k, CFSTR("VideoOutputConfigurations"))) state->configurationsChanged = true;
   old = [state->properties[(NSString *)k] retain];
   if (v)
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
+  if (!state->pumping || (state->handlersChanged && state->configurationsChanged)) {
+    // Fig writes the pair separately. Until both arrive, keep the last complete pair, as
+    // the original startup snapshot did, rather than invoke a new handler with an old pool.
+    oldHandlers = state->outputHandlers;
+    oldConfigurations = state->outputConfigurations;
+    state->outputHandlers = [state->properties[@"VideoOutputHandlers"] retain];
+    state->outputConfigurations = [state->properties[@"VideoOutputConfigurations"] retain];
+    state->handlersChanged = state->configurationsChanged = false;
+    state->outputsChanged = true;
+  }
   pthread_mutex_unlock(&state->lock);
   [old release];
+  [oldHandlers release];
+  [oldConfigurations release];
   return 0;
 }
 typedef void (^FrameHandler)(CVPixelBufferRef, CMTime);
@@ -453,8 +478,10 @@ static int stop_stream(CFTypeRef stream) {
   state->torchConfirmedOn = false;
   state->torchOnDeadlineNs = 0;
   state->torchStatusValid = false;
-  state->hasStillOutput = false;
+  NSMutableArray *cancelledStills = state->pendingStills;
+  state->pendingStills = nil;
   pthread_mutex_unlock(&state->lock);
+  [cancelledStills release];
   if (tfd >= 0) close(tfd);
   if (fd >= 0) {
     shutdown(fd, SHUT_RDWR);
@@ -525,18 +552,18 @@ static bool supported_size(struct FrameSize size) {
 // Fig supplies a handler and pool per enabled output. A video-data consumer
 // can have a different pool from the preview. Only StillImage takes tag 1.
 // Called with the stream lock held. The pump owns the snapshot during callbacks.
-static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool starting) {
+static NSArray *stream_outputs(struct StreamState *state, bool starting) {
+  NSDictionary *props = state->properties;
   NSDictionary *enabled = props[@"VideoOutputsEnabled"];
   NSMutableArray *outputs = [NSMutableArray array];
-  *hasStill = false;
   for (NSString *name in enabled) {
     if (![name isKindOfClass:[NSString class]] ||
         ![enabled[name] respondsToSelector:@selector(boolValue)] || ![enabled[name] boolValue])
       continue;
     BOOL still = [name isEqualToString:@"StillImage"];
     BOOL preview = [name isEqualToString:@"PrimaryScaler"];
-    id handler = props[@"VideoOutputHandlers"][name];
-    id config = props[@"VideoOutputConfigurations"][name];
+    id handler = (starting ? props[@"VideoOutputHandlers"] : state->outputHandlers)[name];
+    id config = (starting ? props[@"VideoOutputConfigurations"] : state->outputConfigurations)[name];
     id block = [handler isKindOfClass:[NSDictionary class]] ? handler[@"PixelBufferHandler"] : nil;
     id pool = [config isKindOfClass:[NSDictionary class]] ? config[@"BufferPool"] : nil;
     if (!block || block == [NSNull null] || !pool || pool == [NSNull null]) {
@@ -545,7 +572,6 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
       if (starting && (preview || still)) return nil;
       continue;
     }
-    *hasStill |= still;
     NSDictionary *output = @{@"BufferPool" : pool, @"PixelBufferHandler" : block,
                              @"StillImage" : @(still)};
     if (preview)
@@ -565,8 +591,15 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   pthread_mutex_lock(&state->lock);
   state->pumpThread = pthread_self();
   state->hasPumpThread = true;
+  id oldHandlers = state->outputHandlers, oldConfigurations = state->outputConfigurations;
+  state->outputHandlers = [state->properties[@"VideoOutputHandlers"] retain];
+  state->outputConfigurations = [state->properties[@"VideoOutputConfigurations"] retain];
+  state->handlersChanged = state->configurationsChanged = false;
+  state->outputsChanged = true;
   active = (state->session == session && state->control != 0);
   pthread_mutex_unlock(&state->lock);
+  [oldHandlers release];
+  [oldConfigurations release];
 
   struct FrameSize sizes[2];
   if (active && read_all(fd, sizes, sizeof(sizes)) &&
@@ -582,13 +615,18 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
       if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
       @autoreleasepool {
-        NSArray *previous = nil;
+        NSArray *previous = nil, *frameOutputs = nil;
         pthread_mutex_lock(&state->lock);
         active = (state->session == session && state->control != 0);
         if (active && (!outputs || state->outputsChanged)) {
           previous = outputs;
-          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];
+          outputs = [stream_outputs(state, false) retain];
           state->outputsChanged = false;
+        }
+        frameOutputs = outputs;
+        if (active && tag == 1 && state->pendingStills.count) {
+          frameOutputs = [NSArray arrayWithObject:state->pendingStills.firstObject];
+          [state->pendingStills removeObjectAtIndex:0];
         }
         pthread_mutex_unlock(&state->lock);
         [previous release];
@@ -600,7 +638,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           base = CMClockGetTime(CMClockGetHostTimeClock());
         }
         CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
-        for (NSDictionary *output in outputs) {
+        for (NSDictionary *output in frameOutputs) {
           BOOL still = [output[@"StillImage"] boolValue];
           if (still != (tag == 1))
             continue;
@@ -623,11 +661,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
                                 (CFTypeRef) @{@"PortType" : (NSString *)port},
                                 kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
-          if (output == outputs.firstObject)
+          if (output == frameOutputs.firstObject)
             count++;
           CVPixelBufferRelease(pixel);
           // A handler can stop its own stream without waiting for the pump.
-          if (output != outputs.lastObject) {
+          if (output != frameOutputs.lastObject) {
             pthread_mutex_lock(&state->lock);
             active = state->session == session && state->control != 0;
             pthread_mutex_unlock(&state->lock);
@@ -641,19 +679,22 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   free(buf);
   close(fd);
   int staleControl = -1;
+  NSMutableArray *staleStills = nil;
   pthread_mutex_lock(&state->lock);
   if (state->session == session) {
     if (state->control) {
       staleControl = state->control - 1;
       state->control = 0;
     }
-    state->hasStillOutput = false;
+      staleStills = state->pendingStills;
+    state->pendingStills = nil;
   }
   state->hasPumpThread = false;
   state->pumping = false;
   pthread_cond_broadcast(&state->done);
   pthread_mutex_unlock(&state->lock);
   if (staleControl >= 0) close(staleControl);
+  [staleStills release];
   fprintf(stderr, "camera-provider stopped after %d frames\n", count);
   CFRelease(stream);
 }
@@ -675,8 +716,7 @@ static int start_stream(CFTypeRef stream) {
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
-  bool hasStillOutput;
-  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {
+  if (!stream_outputs(state, true).count) {
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
@@ -714,7 +754,6 @@ static int start_stream(CFTypeRef stream) {
     return alreadyRunning ? 0 : -12780;
   }
   uint64_t session = ++state->session;
-  state->hasStillOutput = hasStillOutput;
   state->control = control + 1;
   state->pumping = true;
   state->hasPumpThread = false;
@@ -732,6 +771,9 @@ static void stream_dispose(CFTypeRef o) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   [state->properties release];
   state->properties = nil;
+  [state->outputHandlers release];
+  [state->outputConfigurations release];
+  state->outputHandlers = state->outputConfigurations = nil;
   if (state->port) CFRelease(state->port);
   if (state->unique) CFRelease(state->unique);
   state->port = state->unique = NULL;

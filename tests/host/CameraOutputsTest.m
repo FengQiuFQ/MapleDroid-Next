@@ -140,7 +140,7 @@ static void test_zero_timestamps(void) {
   stream_dispose(stream);
 }
 
-static void test_reconfigure(void) {
+static void test_reconfigure(bool handlerFirst) {
   init_stream();
   CFTypeRef stream = CFSTR("reconfigure");
   __block int before = 0, after = 0;
@@ -154,15 +154,72 @@ static void test_reconfigure(void) {
   FrameHandler original = ^(CVPixelBufferRef pixel, CMTime pts) {
     assert(CVPixelBufferGetWidth(pixel) == 16);
     before++;
-    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
-    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
+    // Process a whole frame between the two property writes, in either order.
+    if ((before == 1) == handlerFirst)
+      set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
+    else
+      set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
   };
   set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"Extra": @YES});
   set(stream, CFSTR("VideoOutputHandlers"),
       (CFTypeRef)@{@"Extra": @{@"PixelBufferHandler": [[original copy] autorelease]}});
   set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"Extra": configuration(16, 16)});
   run_small_frames(stream, false);
-  assert(before == 1 && after == 2);
+  assert(before == 2 && after == 1);
+  stream_dispose(stream);
+}
+
+static void test_shutter_ownership(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("pending-shutter");
+  int control[2];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+  __block int previews = 0, photos = 0;
+  FrameHandler replacement = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(!"an accepted shutter must not change recipient");
+  };
+  FrameHandler photo = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(CVPixelBufferGetWidth(image) == 16);
+    photos++;
+  };
+  FrameHandler preview = ^(CVPixelBufferRef image, CMTime pts) {
+    if (++previews != 1) return;
+    assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
+    uint8_t command = 0;
+    assert(read(control[1], &command, 1) == 1 && command == 1);
+    // Disable before another pump refresh: no new shutter is accepted from cached eligibility.
+    set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
+    assert(set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == -12780);
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+        @"StillImage": @{@"PixelBufferHandler": [[replacement copy] autorelease]}});
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+        @"StillImage": configuration(8, 8)});
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES, @"StillImage": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]},
+      @"StillImage": @{@"PixelBufferHandler": [[photo copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": configuration(16, 16), @"StillImage": configuration(16, 16)});
+  FILE *input = tmpfile();
+  assert(input);
+  struct FrameSize sizes[] = {{16, 16}, {16, 16}};
+  assert(fwrite(sizes, sizeof sizes, 1, input) == 1);
+  uint8_t pixels[16 * 16 * 3 / 2];
+  memset(pixels, 42, sizeof pixels);
+  for (uint8_t tag = 0; tag < 2; ++tag) {
+    int64_t ts = 1000000000LL + tag * 33333333LL;
+    assert(fwrite(&tag, 1, 1, input) == 1);
+    assert(fwrite(&ts, sizeof ts, 1, input) == 1);
+    assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
+  }
+  rewind(input);
+  state.control = control[0] + 1;
+  state.pumping = true;
+  pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeFront"));
+  fclose(input);
+  close(control[1]);
+  assert(previews == 1 && photos == 1 && state.pendingStills == nil);
   stream_dispose(stream);
 }
 
@@ -213,7 +270,9 @@ int main(void) {
     test_dynamic_outputs();
     test_dynamic_outputs();  // Reopen after the old handler/pool snapshot is released.
     test_zero_timestamps();
-    test_reconfigure();
+    test_reconfigure(true);
+    test_reconfigure(false);
+    test_shutter_ownership();
     test_callback_stop();
     test_non_nv12_pool();
     puts("camera outputs: dynamic enable/disable, restart, reconfigure, stop, format: OK");
