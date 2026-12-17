@@ -181,7 +181,7 @@ void lazy_watcher(bool init, bool signal = false) {
     if (signal) {
       trap::Ctx ctx{};
       Kevent64 watch{12, -6, 1, 0, 0, 0, {}}, event{};
-      uint64_t args[8] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1, 0, 0, 0, 0, 0, 0};
+      uint64_t args[8] = {queue.v0, reinterpret_cast<uint64_t>(&watch), 1, 0, 0, 0, 0, 0};
       auto added = kevent::kevent(ctx, 369, args);
       ++proc::test_signals;
       ++proc::g_proc_events;
