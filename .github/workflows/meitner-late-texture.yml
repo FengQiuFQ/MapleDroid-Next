@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner late texture return
+on:
+  push:
+    branches: ['qa/meitner-late-texture-b582a856']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      RUSTFLAGS: --cfg m2v_cpu_icd
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      METAL2VULKAN_TEST_UNVALIDATED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b582a8566f8481f7c11be3554a1c03505cbaa76e
+          persist-credentials: false
+      - name: Replay the exact series and candidate runtime
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b582a8566f8481f7c11be3554a1c03505cbaa76e
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = 31e4a14ad86b1f25b0cb7edb897a5477cd56face
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = 28dfff675a2e16d04c3ce5ca2b2fab410b6810c1
+          rustup toolchain install
+      - name: Pure pool regressions and 100 rounds of the changed boundaries
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          cargo test -p metal2vulkan-runtime --lib -- --exact \
+            memory::a_texture_return_after_buffer_preparation_uses_the_original_take \
+            memory::a_late_texture_check_keeps_the_existing_reuse_boundaries \
+            memory::a_stocked_unit_can_replace_a_prepared_texture_make_without_a_wake \
+            memory::a_pool_stop_in_the_miss_window_prevents_a_foreground_make \
+            memory::private_pool_trace_follows_idle_periods \
+            memory::idle_selection_preserves_stamp_ties_and_reserve \
+            memory::whole_takes_need_enough_idle_bytes_in_their_class \
+            places::whole_ranges_need_no_heap_slots \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole \
+            | tee "$RUNNER_TEMP/pool.txt"
+          grep -F '20 passed; 0 failed' "$RUNNER_TEMP/pool.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          echo "TEST_EXE=$(realpath "$exe")" >> "$GITHUB_ENV"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact \
+              memory::a_texture_return_after_buffer_preparation_uses_the_original_take \
+              memory::a_late_texture_check_keeps_the_existing_reuse_boundaries \
+              memory::a_stocked_unit_can_replace_a_prepared_texture_make_without_a_wake \
+              memory::a_pool_stop_in_the_miss_window_prevents_a_foreground_make \
+              memory::texture_take_rechecks_before_a_foreground_make > "$RUNNER_TEMP/race.txt"
+            grep -q '5 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 rounds: late returns, rejection, stop and early reuse passed'
+          git diff --exit-code HEAD
+      - name: Install the CPU Vulkan driver
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$driver" vulkaninfo --summary
+      - name: Real buffer preparation, allocation cap, stop, pressure and teardown
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          timeout 180 "$TEST_EXE" --exact --test-threads=1 --nocapture \
+            tests::places::on_device::every_device_reuses_a_whole_texture_returned_after_buffer_preparation \
+            tests::places::on_device::every_device_drops_a_prepared_texture_buffer_when_the_pool_stops \
+            | tee "$RUNNER_TEMP/driver.txt"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/driver.txt"
+          grep -F '16777216: 32 late returns, zero new allocations, pressure reclaimed' "$RUNNER_TEMP/driver.txt"
+          grep -F '24248320: 32 late returns, zero new allocations, pressure reclaimed' "$RUNNER_TEMP/driver.txt"
+      - name: Old behavior negative control still makes a fresh allocation
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('crates/metal2vulkan-runtime/src/memory.rs')
+          s=p.read_text()
+          old='match self.reuse_prepared(len, align, &make) {'
+          assert s.count(old)==1
+          p.write_text(s.replace(old, 'match Ok::<Option<Memory>, Error>(None) {'))
+          PY
+          set +e
+          timeout 180 cargo test -p metal2vulkan-runtime --lib -- --exact --test-threads=1 --nocapture \
+            tests::places::on_device::every_device_reuses_a_whole_texture_returned_after_buffer_preparation \
+            > "$RUNNER_TEMP/red.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/red.txt"
+          test "$code" -ne 0
+          test "$code" -ne 124
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$RUNNER_TEMP/red.txt"
+          git restore --worktree -- crates/metal2vulkan-runtime/src/memory.rs
+          git diff --exit-code HEAD
+          echo 'negative control failed the actual driver-path late-return test; candidate restored'
