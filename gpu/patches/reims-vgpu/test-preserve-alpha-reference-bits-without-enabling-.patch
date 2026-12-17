@@ -11,6 +11,7 @@ Content-Transfer-Encoding: 8bit
 Keep the camera selector repair on the existing 0x102b wire. Assert raw float forwarding and rejection of each short body, and read back the normal platform pipeline at references both below and above its alpha. The existing runtime private-alpha pixel test owns enabled Greater and per-encoder defaults. No runtime product or wire change.
 
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+Upstream-Status: Pending
 ---
  .../src/rt_platform/render.rs                 | 67 +++++++++++++++++++
  .../reims-vgpu/src/graphics/decode/render.rs  | 47 +++++++++++++
