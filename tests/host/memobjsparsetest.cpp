@@ -94,83 +94,86 @@ int main(int argc, char**) {
   for (PageRead mode : {PageRead::kNormal, PageRead::kDenied, PageRead::kInterruptedShort,
                         PageRead::kError, PageRead::kSwap, PageRead::kWriter, PageRead::kFileRemap}) {
   if (argc > 1 && mode != PageRead::kNormal) break;  // fixed old-code allocation control
-  for (bool entry : {true, false}) {
-    page_read = mode;
-    pagemap_fd = -1;
-    pagemap_calls = 0;
-    changed_source = false;
-    if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
-      fatal("map sparse snapshot source");
-    // Bound this fixture's initial population independently of the runner's THP policy.
-    if (madvise(reinterpret_cast<void*>(src), len, MADV_NOHUGEPAGE))
-      fatal("disable huge pages on the fixture source");
-    const uint64_t offsets[] = {0, 511 * hpage, len - hpage};
-    for (uint64_t off : offsets) *reinterpret_cast<uint8_t*>(src + off) = 0x69;
-    if (mode == PageRead::kFileRemap) {
-      replacement_fd = static_cast<int>(syscall(SYS_memfd_create, "snapshot-source", 1));
-      if (replacement_fd < 0 || ftruncate(replacement_fd, len)) fatal("create replacement file");
-      const uint8_t tag = 0x69, extra = 0xa7;
-      for (uint64_t off : offsets)
-        if (pwrite(replacement_fd, &tag, 1, off) != 1) fatal("populate replacement file");
-      if (pwrite(replacement_fd, &extra, 1, 2 * hpage) != 1) fatal("populate replacement hole");
-    }
+    for (bool entry : {true, false}) {
+      page_read = mode;
+      pagemap_fd = -1;
+      pagemap_calls = 0;
+      changed_source = false;
+      if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        fatal("map sparse snapshot source");
+      // Bound this fixture's initial population independently of the runner's THP policy.
+      if (madvise(reinterpret_cast<void*>(src), len, MADV_NOHUGEPAGE))
+        fatal("disable huge pages on the fixture source");
+      const uint64_t offsets[] = {0, 511 * hpage, len - hpage};
+      for (uint64_t off : offsets) *reinterpret_cast<uint8_t*>(src + off) = 0x69;
+      if (mode == PageRead::kFileRemap) {
+        replacement_fd = static_cast<int>(syscall(SYS_memfd_create, "snapshot-source", 1));
+        if (replacement_fd < 0 || ftruncate(replacement_fd, len)) fatal("create replacement file");
+        const uint8_t tag = 0x69, extra = 0xa7;
+        for (uint64_t off : offsets)
+          if (pwrite(replacement_fd, &tag, 1, off) != 1) fatal("populate replacement file");
+        if (pwrite(replacement_fd, &extra, 1, 2 * hpage) != 1) fatal("populate replacement hole");
+      }
 
-    uint64_t id = 0, size = len, mapped = dst;
-    uint32_t port = 0;
-    if (entry) {
-      if (memobj::make_entry(&size, src, PROT_READ | PROT_WRITE | 0x200000u, 0, &port) ||
-          ipc::kobject_of(port, &id) != mig::Kobj::kMemEntry ||
-          memobj::map_entry(id, &mapped, len, 0, 0, 0, true,
-                            PROT_READ | PROT_WRITE))
-        fatal("make sparse VM_COPY snapshot");
-    } else {
-      if (mmap(reinterpret_cast<void*>(dst), len, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
-          memobj::vm_copy(src, len, dst)) fatal("make sparse vm_copy snapshot");
-      memobj::SnapshotBacking snapshot;
-      if (!memobj::find_local_snapshot(dst, len, &snapshot)) fatal("find sparse snapshot");
-      id = static_cast<uint64_t>(snapshot.entry_id);
-    }
+      uint64_t id = 0, size = len, mapped = dst;
+      uint32_t port = 0;
+      if (entry) {
+        if (memobj::make_entry(&size, src, PROT_READ | PROT_WRITE | 0x200000u, 0, &port) ||
+            ipc::kobject_of(port, &id) != mig::Kobj::kMemEntry ||
+            memobj::map_entry(id, &mapped, len, 0, 0, 0, true,
+                              PROT_READ | PROT_WRITE))
+          fatal("make sparse VM_COPY snapshot");
+      } else {
+        if (mmap(reinterpret_cast<void*>(dst), len, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
+            memobj::vm_copy(src, len, dst)) fatal("make sparse vm_copy snapshot");
+        memobj::SnapshotBacking snapshot;
+        if (!memobj::find_local_snapshot(dst, len, &snapshot)) fatal("find sparse snapshot");
+        id = static_cast<uint64_t>(snapshot.entry_id);
+      }
 
-    // Observe physical backing allocation BEFORE reading any snapshot holes.
-    int fd = memobj::fd_for(static_cast<int>(id), true);
-    struct stat st {};
-    if (fd < 0 || fsync(fd) || fstat(fd, &st)) fatal("stat sparse snapshot backing");
-    close(fd);
-    const uint64_t allocated = static_cast<uint64_t>(st.st_blocks) * 512;
-    pagemap_fd = -1;
-    printf("sparse %s mode=%d bytes=%llu allocated=%llu populated=%llu\n",
-           entry ? "VM_COPY" : "vm_copy", static_cast<int>(mode), (unsigned long long)len,
-           (unsigned long long)allocated, (unsigned long long)(3 * hpage));
-    if (mode == PageRead::kNormal || mode == PageRead::kInterruptedShort || mode == PageRead::kSwap)
-      check(allocated < len / 4, entry ? "VM_COPY keeps untouched anonymous holes sparse"
-                                      : "vm_copy keeps untouched anonymous holes sparse");
-    if (mode != PageRead::kNormal)
-      check(pagemap_calls > 0, "fallback/classification control reached real pagemap boundary");
-    if (mode == PageRead::kWriter || mode == PageRead::kFileRemap)
-      check(changed_source, "concurrent change ran after absent PTEs were captured");
-    bool exact = true;
-    for (uint64_t off = 0; off < len; ++off) {
-      const uint8_t want = off == offsets[0] || off == offsets[1] || off == offsets[2] ? 0x69
-                           : changed_source && off == 2 * hpage ? 0xa7 : 0;
-      if (*reinterpret_cast<const uint8_t*>(dst + off) != want) exact = false;
+      // Observe physical backing allocation BEFORE reading any snapshot holes.
+      int fd = memobj::fd_for(static_cast<int>(id), true);
+      struct stat st {};
+      if (fd < 0 || fsync(fd) || fstat(fd, &st)) fatal("stat sparse snapshot backing");
+      close(fd);
+      const uint64_t allocated = static_cast<uint64_t>(st.st_blocks) * 512;
+      pagemap_fd = -1;
+      printf("sparse %s mode=%d bytes=%llu allocated=%llu populated=%llu\n",
+             entry ? "VM_COPY" : "vm_copy", static_cast<int>(mode), (unsigned long long)len,
+             (unsigned long long)allocated, (unsigned long long)(3 * hpage));
+      if (mode == PageRead::kNormal || mode == PageRead::kInterruptedShort || mode == PageRead::kSwap)
+        check(allocated < len / 4, entry ? "VM_COPY keeps untouched anonymous holes sparse"
+                                        : "vm_copy keeps untouched anonymous holes sparse");
+      if (mode != PageRead::kNormal)
+        check(pagemap_calls > 0, "fallback/classification control reached real pagemap boundary");
+      if (mode == PageRead::kError || mode == PageRead::kInterruptedShort)
+        check(pagemap_calls >= (mode == PageRead::kError ? 2 : 3),
+              "I/O error and EINTR/short-read controls actually ran");
+      if (mode == PageRead::kWriter || mode == PageRead::kFileRemap)
+        check(changed_source, "concurrent change ran after absent PTEs were captured");
+      bool exact = true;
+      for (uint64_t off = 0; off < len; ++off) {
+        const uint8_t want = off == offsets[0] || off == offsets[1] || off == offsets[2] ? 0x69
+                             : changed_source && off == 2 * hpage ? 0xa7 : 0;
+        if (*reinterpret_cast<const uint8_t*>(dst + off) != want) exact = false;
+      }
+      check(exact, entry ? "VM_COPY preserves all populated and zero bytes"
+                        : "vm_copy preserves all populated and zero bytes");
+      *reinterpret_cast<volatile uint8_t*>(src + hpage) = 0xa7;
+      *reinterpret_cast<volatile uint8_t*>(dst) = 0x3c;
+      check(*reinterpret_cast<const uint8_t*>(dst + hpage) == 0 &&
+                *reinterpret_cast<const uint8_t*>(src) == 0x69,
+            entry ? "VM_COPY retains bidirectional CoW isolation"
+                  : "vm_copy retains bidirectional CoW isolation");
+      vm::release(src, len);
+      vm::release(dst, len);
+      if (port) ipc::port_deallocate(port);
+      if (replacement_fd >= 0) close(replacement_fd);
+      replacement_fd = -1;
+      memobj::collect_unlocked();
     }
-    check(exact, entry ? "VM_COPY preserves all populated and zero bytes"
-                      : "vm_copy preserves all populated and zero bytes");
-    *reinterpret_cast<volatile uint8_t*>(src + hpage) = 0xa7;
-    *reinterpret_cast<volatile uint8_t*>(dst) = 0x3c;
-    check(*reinterpret_cast<const uint8_t*>(dst + hpage) == 0 &&
-              *reinterpret_cast<const uint8_t*>(src) == 0x69,
-          entry ? "VM_COPY retains bidirectional CoW isolation"
-                : "vm_copy retains bidirectional CoW isolation");
-    vm::release(src, len);
-    vm::release(dst, len);
-    if (port) ipc::port_deallocate(port);
-    if (replacement_fd >= 0) close(replacement_fd);
-    replacement_fd = -1;
-    memobj::collect_unlocked();
-  }
   }
   if (argc == 1) {
     page_read = PageRead::kNormal;

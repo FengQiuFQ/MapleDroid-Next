@@ -1132,7 +1132,8 @@ bool copy_sparse_snapshot(void* dst, uint64_t src, uint64_t len, int idx, const 
   // on_unmap notification and its final MAP_FIXED/bump_maps_gen. No guest bytes
   // are dereferenced while LocalGuard is held.
   MapInfo now;
-  if (!map_info(src, &now) || now.lo > src || now.hi < src + len || !anonymous(now)) return false;
+  if (!map_info(src, &now) || now.lo > src || now.hi < src + len || !anonymous(now) ||
+      now.prot != (mi.prot & ~PROT_WRITE)) return false;
   LocalGuard lg;
   if (g_maps_gen.load(std::memory_order_acquire) != gen) return false;
   for (int i = 0; i < g_local_used; ++i) {
