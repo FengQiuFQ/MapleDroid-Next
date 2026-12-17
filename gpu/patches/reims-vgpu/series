@@ -51,3 +51,4 @@ bundle-accept-the-camera-s-viewport-transform-select.patch
 bundle-fail-disabled-viewport-transforms-before-subm.patch
 test-distinguish-the-supported-viewport-transform-fr.patch
 bundle-carry-the-camera-pixel-transfer-alpha-test-re.patch
+test-preserve-alpha-reference-bits-without-enabling-.patch

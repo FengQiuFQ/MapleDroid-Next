@@ -84,3 +84,11 @@ draws. Actions must reject both removing the selector and replacing its argument
 with zero. The existing viewport YES/NO completion, no-present and pixel tests
 remain in the same job. Actual camera preview and Bilibili playback are still
 separate device acceptance items.
+
+Franklin's paired host tests pin the decoder's eight raw reference values and all
+0–7-byte truncations, plus a normal pipeline's sixteen texels at the untouched
+reference and 0/0.25/0.75/1, before and after pipeline binds. The existing private
+alpha-test GREATER pixel test separately exercises enabled comparisons and each
+encoder's default reference. Runtime reference starts at 1; a normal pipeline
+leaves testing disabled, independent of this setter. No claim is made that this
+bundle entry point enables otherwise-unmapped private pipeline descriptor fields.

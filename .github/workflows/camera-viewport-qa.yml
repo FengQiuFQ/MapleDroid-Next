@@ -165,7 +165,7 @@ jobs:
           if-no-files-found: error
   viewport-pixels:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/build/gpu-patches/target-reims-vgpu
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -212,6 +212,36 @@ jobs:
             ../../../build/camera-viewport-pixels/pixels.log
           grep -E '^test result: ok\. 1 passed; 0 failed;' \
             ../../../build/camera-viewport-pixels/pixels.log
+      - name: Decode the raw alpha reference and reject every truncated body
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work/src/reims-vgpu
+          cargo test -p reims-vgpu --lib \
+            graphics::decode::render::tests::an_alpha_test_reference_keeps_its_float_bits_and_requires_its_whole_body \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-decode.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-decode.log
+      - name: A dynamic reference must not enable testing on a normal pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          cd work/src/reims-vgpu
+          cargo test -p reims-vgpu-vulkan --lib \
+            rt_platform::render::tests::an_alpha_reference_does_not_enable_testing_on_an_ordinary_pipeline_on_vulkan \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-pixels.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-pixels.log
+      - name: The existing enabled alpha-test comparison and encoder defaults must still draw correctly
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          cd work/src/metal2vulkan
+          cargo test -p metal2vulkan-runtime --lib \
+            tests::alpha_test::on_device::every_device_alpha_tests_against_the_encoder_s_reference \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-compare.log
+          grep -F 'alpha_test:' ../../../build/camera-viewport-pixels/alpha-compare.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-compare.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
