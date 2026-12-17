@@ -35,15 +35,30 @@ jobs:
           grep -q -- 'FAIL: TestAlertStartupLegacyDeferredOverlay' "$RUNNER_TEMP/alert-before.log"
           grep -q -- 'FAIL: TestAlertStartupWatchBackupMustHaveJobs' "$RUNNER_TEMP/alert-before.log"
           grep -q -- 'FAIL: TestAlertStartupRetiresOldStampBeforeCacheWrite' "$RUNNER_TEMP/alert-before.log"
+      - name: Invalid stamp directories must reproduce the publication failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin cb3a350c2ceba6063cd8e08c64cb311ef63115cf
+          git worktree add --detach "$RUNNER_TEMP/stamp-before" cb3a350c2ceba6063cd8e08c64cb311ef63115cf
+          if (cd "$RUNNER_TEMP/stamp-before/tools/fwprep" && ./with-apfs.sh test -count=1 -run '^TestJobCommCenterRollback$' .) > "$RUNNER_TEMP/stamp-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/stamp-before.log"
+            echo 'The unfixed writer unexpectedly preserved its stamp error'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/stamp-before.log"
+          grep -q -- 'FAIL: TestJobCommCenterRollback' "$RUNNER_TEMP/stamp-before.log"
+          grep -q -- 'expected a stamp error, got <nil>' "$RUNNER_TEMP/stamp-before.log"
       - name: Prepared roots retain independent repairs without publishing a new policy
         shell: bash
         run: |
           set -euo pipefail
-          tools/fwprep/with-apfs.sh test -count=1 -v -run 'TestAlert|TestJob(V23|Pending|Preferences|OldStamp)|Test(JobInvalid|JobMissing)BackupReadOnly' . | tee "$RUNNER_TEMP/alert-after.log"
+          tools/fwprep/with-apfs.sh test -count=1 -v -run 'TestAlert|TestJobCommCenterRollback|TestJob(V23|Pending|Preferences|OldStamp)|Test(JobInvalid|JobMissing)BackupReadOnly' . | tee "$RUNNER_TEMP/alert-after.log"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: alert-startup-recovery
           path: |
             ${{ runner.temp }}/alert-before.log
+            ${{ runner.temp }}/stamp-before.log
             ${{ runner.temp }}/alert-after.log

@@ -676,8 +676,12 @@ func pruneLaunchdCache(root string) error {
 	}
 	// An older binary must not trust its old stamp if interrupted after
 	// the cache replacement but before the new policy stamp is published.
-	if err := os.Remove(stampPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear previous launchd stamp: %w", err)
+	// Only a readable marker can make an older binary trust this policy.
+	// Leave an invalid stamp path in place so publication still reports it.
+	if stampErr == nil {
+		if err := os.Remove(stampPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clear previous launchd stamp: %w", err)
+		}
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
