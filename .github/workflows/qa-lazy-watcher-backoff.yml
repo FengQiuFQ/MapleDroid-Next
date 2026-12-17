@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Lazy watcher subscription review
+on:
+  push:
+    branches: [qa/lazy-watcher-subscription-review-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Exact pre-timer subscriptions and active-fork ownership
+        env:
+          FIX: c1c2f6efbaf95532d81ea018cbe9d1f9a60705b7
+          PARENT: 657534e0ef295e95ee681f5ecae73815b3f680ce
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-lazy-watcher-backoff.yml
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/fixed"
+          timeout 30 "$RUNNER_TEMP/fixed" --retry-only
+          git show "$PARENT:kernel/kevent.cpp" > kernel/kevent.cpp
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/prior"
+          set +e
+          timeout 30 "$RUNNER_TEMP/prior" --retry-only > "$RUNNER_TEMP/prior.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/prior.log"
+          test "$status" = 1
+          grep -F 'pre-timer subscription attempts: PROC=17 SIGNAL=19, expected 1/1' "$RUNNER_TEMP/prior.log"
+          git restore --source="$FIX" -- kernel/kevent.cpp
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/kevent.cpp')
+          s = p.read_text()
+          gate = '    g_proc_requested.store(false);\n    g_proc_started.store(false);'
+          assert s.count(gate) == 1
+          p.write_text(s.replace(gate, '    // Negative control: inherited watcher claims were not reset.'))
+          PY
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/claims"
+          set +e
+          timeout 30 "$RUNNER_TEMP/claims" --retry-only > "$RUNNER_TEMP/claims.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/claims.log"
+          test "$status" = 1
+          grep -F 'FAIL leaf omits watcher; real fork, failed-start retry and exec retention work' "$RUNNER_TEMP/claims.log"
