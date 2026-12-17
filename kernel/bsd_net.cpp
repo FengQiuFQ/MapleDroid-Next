@@ -54,8 +54,8 @@ Sys net_ctl_write(int fd, const void* buf, size_t len);
 
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
-NetworkRoute network_route() {
-  NetworkRoute route{net_ipv4_source()};
+static NetworkRoute route_for_source(uint32_t addr) {
+  NetworkRoute route{addr};
   if (!route.addr) return route;
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
@@ -72,6 +72,10 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+NetworkRoute network_route() {
+  return route_for_source(net_ipv4_source());
 }
 
 uint32_t dns_scope_id(const char* zone) {
@@ -2002,6 +2006,7 @@ NetworkRoute g_route_last;        // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
+  constexpr uint32_t kPsRegistered = 0x80;
   auto route = network_route();
   // A later open can consume the probe's last slot. Drop only the
   // optional retry watch and sample again before applying route grace.
@@ -2010,6 +2015,7 @@ void refresh_route() {
     g_route_source = -1;
     route = network_route();
   }
+  std::vector<std::unique_lock<shm::Lock>> grace_locks;
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -2019,6 +2025,42 @@ void refresh_route() {
     const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
     if (recent) {
+      if (g_route_last.functional_type() == 5) {
+        // Fork copies the cache but shares descriptors. A peer can recover
+        // while we read an older panel inode. Keep file I/O outside the
+        // shared locks and validate every generation before publishing.
+        NetworkRoute panel{};
+        std::vector<uint32_t> before(g_necp.size());
+        grace_locks.reserve(g_necp.size());
+        for (int attempt = 0; ; ++attempt) {
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            shm::Hold hold(g_necp[i].state->lock);
+            before[i] = g_necp[i].state->generation;
+          }
+          panel = route_for_source(g_route_last.addr);
+          // Descriptors are appended and erased in place. All processes
+          // acquire the shared subset in the same creation order.
+          bool stable = true;
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            grace_locks.emplace_back(g_necp[i].state->lock);
+            if (before[i] != g_necp[i].state->generation) stable = false;
+          }
+          if (stable) break;
+          if (attempt) return;  // Continued churn: defer to the next event or timer tick.
+          grace_locks.clear();
+        }
+        uint32_t sampled = 0;
+        for (auto& desc : g_necp) {
+          auto& state = *desc.state;
+          if (state.generation <= sampled || state.route.addr != g_route_last.addr ||
+              (state.route.flags >> 8) != (g_route_last.flags >> 8)) continue;
+          sampled = state.generation;
+          g_route_last.flags = (g_route_last.flags & ~kPsRegistered) | (state.route.flags & kPsRegistered);
+        }
+        // Only a live probe can grant PS. The panel alone can withdraw it.
+        if (!(panel.flags & kPsRegistered) || (panel.flags >> 8) != (g_route_last.flags >> 8))
+          g_route_last.flags &= ~kPsRegistered;
+      }
       route = g_route_last;
     } else {
       g_route_seen_up = false;
@@ -2027,11 +2069,14 @@ void refresh_route() {
   }
   // A duplicate inherited across fork may already have seen this handover.
   // Take the generation from shared states, including for new subscribers.
+  auto lock_state = [&](NecpState& state) {
+    return grace_locks.empty() ? std::unique_lock(state.lock) : std::unique_lock<shm::Lock>{};
+  };
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     bool different = state.route != route;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -2039,7 +2084,7 @@ void refresh_route() {
   if (!changed) return;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     // A Wi-Fi/cellular handover can keep the same source address. The
     // result's interface generation lets clients notice that change too.
     if (state.generation > generation || (state.route == route && state.generation == generation)) continue;
