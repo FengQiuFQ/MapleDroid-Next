@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  views:
+  review:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -18,18 +18,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Replay the unchanged 85-item GPU baseline
+      - name: Replay the published 86-item product source
         run: |
           set -euo pipefail
-          git merge-base --is-ancestor 52f85b12226361c6cdd65501c799f00624e23254 HEAD
-          test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 99bf1f410da74c9f3503fd68ae6413ec4573b2a6
+          git merge-base --is-ancestor 9b8b4c02854ba85ba22df2c01b874329e70e5065 HEAD
+          test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 03388987f92ecb5c42b6ee7d46a383733d5a6427
           scripts/test-gpu-patches.sh series
           cd build/gpu-patches/metal2vulkan
-          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = 9fce63c585c1befefadc1e650639caaa2829905b
-          git apply "$GITHUB_WORKSPACE/qa-bound-elements/tests.diff"
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = a29c6fda9fe811b6e0516e90b1b7bebf19f8a66a
           rustup toolchain install
-          cargo fmt --all
-      - name: Install actual CPU Vulkan and the fixture assembler
+      - name: Install CPU Vulkan and the fixture assembler
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -43,63 +41,56 @@ jobs:
           test -n "$driver"
           echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
           VK_DRIVER_FILES="$driver" vulkaninfo --summary
-          /usr/lib/llvm-21/bin/llvm-as --version
-      - name: Unchanged source demonstrates duplicate bound-view creates
+      - name: The old assertion rejects a legal copy fallback
         working-directory: build/gpu-patches/metal2vulkan
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bound-proof"
+          mkdir -p "$RUNNER_TEMP/bound-review"
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('crates/metal2vulkan-runtime/src/texture.rs')
+          text = source.read_text()
+          token = 'let memory_fits = !own'
+          assert text.count(token) == 1
+          source.write_text(text.replace(token, 'let memory_fits = false && !own'))
+          PY
           set +e
-          timeout 300 cargo test -p metal2vulkan-runtime --lib bound_elements -- --test-threads=1 --nocapture > "$RUNNER_TEMP/bound-proof/before.txt" 2>&1
+          timeout 300 cargo test -p metal2vulkan-runtime --lib every_device_bound_elements_preserve_pixels_after_backing_handles_drop -- --test-threads=1 --nocapture > "$RUNNER_TEMP/bound-review/before.txt" 2>&1
           code=$?
           set -e
-          cat "$RUNNER_TEMP/bound-proof/before.txt"
+          cat "$RUNNER_TEMP/bound-review/before.txt"
           test "$code" -eq 101
-          grep -F 'test result: FAILED. 0 passed; 2 failed' "$RUNNER_TEMP/bound-proof/before.txt"
-          grep -F 'heap Type2D stores=true creates=2 expected=1' "$RUNNER_TEMP/bound-proof/before.txt"
-          grep -F 'buffer in_place=true stores=true creates=2' "$RUNNER_TEMP/bound-proof/before.txt"
-          grep -F 'surface OpaqueFd InPlace stores=true creates=2' "$RUNNER_TEMP/bound-proof/before.txt"
-          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
-          bash "$GITHUB_WORKSPACE/qa-bound-elements/isolated.sh" "$exe" over heap surface present | tee "$RUNNER_TEMP/bound-proof/baseline-adjacent.txt"
-      - name: Common one-owner path preserves counts and actual storage pixels
+          grep -F 'authored linear layout' "$RUNNER_TEMP/bound-review/before.txt"
+          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/bound-review/before.txt"
+      - name: Retain actual pixels in the legal copy-backed form
         working-directory: build/gpu-patches/metal2vulkan
         run: |
           set -euo pipefail
-          git apply "$GITHUB_WORKSPACE/qa-bound-elements/fix.diff"
+          git apply "$GITHUB_WORKSPACE/qa-bound-elements/review.diff"
           cargo fmt --all
-          timeout 300 cargo test -p metal2vulkan-runtime --lib bound_elements -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F 'heap Type2D stores=true creates=1 expected=1' "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F 'heap Cube stores=true creates=2 expected=2' "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F 'buffer in_place=true stores=true creates=1' "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F 'surface OpaqueFd InPlace stores=true creates=1' "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F 'Private: 16 RGBA32Float texels read and written, backing handles dropped' "$RUNNER_TEMP/bound-proof/after.txt"
-          grep -F 'Shared: 16 RGBA32Float texels read and written, backing handles dropped' "$RUNNER_TEMP/bound-proof/after.txt"
-          ! grep -F 'SKIPPED:' "$RUNNER_TEMP/bound-proof/after.txt"
-          git diff --check
-          git diff --binary > "$RUNNER_TEMP/bound-proof/runtime.diff"
-          for f in texture.rs tests/labels.rs tests/make_parts.rs tests/read_write_tier.rs; do
-            mkdir -p "$RUNNER_TEMP/bound-proof/source/$(dirname "$f")"
-            cp "crates/metal2vulkan-runtime/src/$f" "$RUNNER_TEMP/bound-proof/source/$f"
+          timeout 300 cargo test -p metal2vulkan-runtime --lib every_device_bound_elements_preserve_pixels_after_backing_handles_drop -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-review/fallback.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bound-review/fallback.txt"
+          grep -F 'Shared copy cause Some(ImageMemory)' "$RUNNER_TEMP/bound-review/fallback.txt"
+          for mode in Private Shared; do
+            grep -F "$mode: 16 RGBA32Float texels read and written, backing handles dropped" "$RUNNER_TEMP/bound-review/fallback.txt"
           done
-      - name: Adjacent actual bound-image and pixel paths
+      - name: Restore real capability results and check the same revised test
         working-directory: build/gpu-patches/metal2vulkan
         run: |
           set -euo pipefail
-          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
-          bash "$GITHUB_WORKSPACE/qa-bound-elements/isolated.sh" "$exe" make_parts read_write_tier over heap surface present labels | tee "$RUNNER_TEMP/bound-proof/adjacent.txt"
-          timeout 180 cargo test -p metal2vulkan-runtime --lib every_device_reads_zero_from_a_new_texture_where_another_was_written -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-proof/zeros.txt"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bound-proof/zeros.txt"
-          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
-          for i in {1..10}; do
-            timeout 60 "$exe" bound_elements --test-threads=1 --nocapture > "$RUNNER_TEMP/bound-proof/round-$i.txt"
-            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/bound-proof/round-$i.txt"
-          done
-      - name: Retain only source and numerical proof
+          git restore -- crates/metal2vulkan-runtime/src/texture.rs
+          cargo fmt --all
+          timeout 300 cargo test -p metal2vulkan-runtime --lib every_device_bound_elements_preserve_pixels_after_backing_handles_drop -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-review/native.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bound-review/native.txt"
+          ! grep -F 'SKIPPED:' "$RUNNER_TEMP/bound-review/native.txt"
+          git diff --check
+          cp crates/metal2vulkan-runtime/src/tests/read_write_tier.rs "$RUNNER_TEMP/bound-review/read_write_tier.rs"
+          git diff --binary -- crates/metal2vulkan-runtime/src/tests/read_write_tier.rs > "$RUNNER_TEMP/bound-review/review.diff"
+      - name: Retain the focused correctness proof
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: bound-elements-proof
-          path: ${{ runner.temp }}/bound-proof
+          name: bound-review-proof
+          path: ${{ runner.temp }}/bound-review
           if-no-files-found: ignore
           retention-days: 7

@@ -211,23 +211,125 @@ int main() {
 }
 '''
 
+# Exercise the production service-loop owner routing as well as its present
+# lookup. A pipeline refusal is a reflection, not a present or a CB completion.
+CONTROL_HOST = r'''
+  CountedMutex lock_;
+  static constexpr uint32_t kPresentCopied = 0x49444350;
+  using DeferredAnswers = RgfxDeferredAnswers<256, 64, 128>;
+  DeferredAnswers deferred_answers_;
+  struct Shared {
+    void seed(const void*, uint32_t, uint32_t) {}
+    void answered(const void*, uint32_t, const uint8_t*) {}
+  } *shared_pipelines_ = nullptr;
+  std::map<uint64_t, Waiter> waiters_;
+  std::condition_variable replies_changed_, deferred_changed_;
+  std::vector<uint8_t> memory = std::vector<uint8_t>(RGFX_RING_HEADER_SIZE + RGFX_CONTROL_RING_DATA_SIZE);
+  uint64_t consumed_ = 0, produced_ = 0;
+  volatile uint8_t* ring0_complete() { return memory.data(); }
+  void arm_control() {}
+  template<class Record> void answer(Record record) {
+    record.header.size = sizeof record;
+    const uint64_t left = RGFX_CONTROL_RING_DATA_SIZE - produced_ % RGFX_CONTROL_RING_DATA_SIZE;
+    if (left < sizeof record) {
+      const uint32_t pad[] = {RGFX_MSG_PAD, static_cast<uint32_t>(left)};
+      memcpy(memory.data() + RGFX_RING_HEADER_SIZE + produced_ % RGFX_CONTROL_RING_DATA_SIZE, pad, sizeof pad);
+      produced_ += left;
+    }
+    memcpy(memory.data() + RGFX_RING_HEADER_SIZE + produced_ % RGFX_CONTROL_RING_DATA_SIZE, &record, sizeof record);
+    produced_ += sizeof record;
+    memcpy(memory.data() + kProducer, &produced_, sizeof produced_);
+  }
+'''
 
-def harness(source, baseline=False):
+CONTROL_TESTS = r'''
+void mixed_camera_replies_keep_their_owner() {
+  Host h;
+  issue(h, 90); const auto first = h.shown_seqno_;
+  h.copies_.try_emplace(first);
+  const auto pipeline = first + 1, release = first + 2, failed = first + 3;
+  h.waiters_.try_emplace(pipeline, RGFX_EVT_PIPELINE_REFLECTION, RGFX_CMD_RENDER_PIPELINE_CREATE);
+  h.waiters_.try_emplace(release, RGFX_EVT_COMPLETE, RGFX_CMD_BLOCK_RELEASE);
+  h.waiters_.try_emplace(failed, RGFX_EVT_COMPLETE, RGFX_CMD_SURFACE_DOWNLOAD);
+  h.seqno_ = failed;
+  issue(h, 91); const auto current = h.shown_seqno_;
+  h.copies_.try_emplace(current);
+  RgfxPipelineReflection refused = {};
+  refused.header.type = RGFX_EVT_PIPELINE_REFLECTION; refused.header.seqno = pipeline; refused.header.size = sizeof refused;
+  refused.obj_id = 0x123400000001; refused.status = 1;
+  RgfxComplete complete = {};
+  complete.header.type = RGFX_EVT_COMPLETE; complete.header.seqno = release; complete.status = RGFX_STATUS_OK;
+  RgfxComplete error = complete; error.header.seqno = failed; error.status = 1;
+  RgfxComplete present = error; present.header.seqno = current;
+  struct { RgfxMsgHeader header; } copied = {};
+  copied.header.type = Host::kPresentCopied; copied.header.seqno = first;
+  h.answer(refused); h.answer(complete); h.answer(error); h.answer(copied); h.answer(present);
+  h.control_once();
+  const auto& p = h.waiters_.at(pipeline);
+  assert(p.done && p.reply.size() == sizeof refused && "pipeline reflection must reach its own waiter");
+  assert(memcmp(p.reply.data(), &refused, sizeof refused) == 0 && "pipeline refusal must remain byte exact");
+  assert(h.waiters_.at(release).done && h.status_of(h.waiters_.at(release).reply) == RGFX_STATUS_OK &&
+         "block release completion must reach its own waiter");
+  assert(h.waiters_.at(failed).done && h.status_of(h.waiters_.at(failed).reply) == 1 &&
+         "ordinary failure completion must reach its own waiter");
+  assert(h.copies_.at(first).state == CopyState::kDrawn);
+  assert(h.copies_.at(current).state == CopyState::kRefused);
+  assert(h.presents_.count(first) == 1 && !h.presents_.count(current));
+
+  // A detached caller has no reply destination. Its late reflection must not
+  // change the newer present of a reused surface or manufacture a drawn notice.
+  h.waiters_.erase(pipeline);
+  issue(h, 90); const auto reused = h.shown_seqno_;
+  h.copies_.try_emplace(reused);
+  complete.header.seqno = first;
+  h.answer(refused); h.answer(complete); h.answer(copied); h.control_once();
+  assert(h.presents_.count(reused) && h.copies_.at(reused).state == CopyState::kPending &&
+         "late replies must not complete a reused surface's newer present");
+  assert(h.consumed_ == h.produced_);
+  puts("camera control routing: refusal bytes, release/failure waiters, copy notice and reused present passed");
+}
+int main() { mixed_camera_replies_keep_their_owner(); }
+'''
+
+
+def harness(source, baseline=False, control=False):
     signatures = ['uint64_t post_present(', 'bool present_answered(']
     if not baseline:
         signatures += ['void publish_pending_present_range()']
     methods = '\n'.join(function(source, signature) for signature in signatures)
     methods = methods.replace('std::mutex', 'CountedMutex')
     tests = 'int main() { completion_lock_work(false); }' if baseline else TESTS
-    return PREAMBLE + HOST + methods + '\n};\n' + WORK + tests
+    extra, headers = '', ''
+    if control:
+        headers = '''
+#include <array>
+#include <cstdlib>
+#include "RgfxDeferredAnswers.hpp"
+#include "gpu/host/control_message.hpp"
+using idroid::snapshot_control_reply;
+constexpr uint32_t kProducer = offsetof(RgfxRingHeader, producer), kConsumer = offsetof(RgfxRingHeader, consumer);
+uint64_t load64(volatile uint8_t* p) { uint64_t n; memcpy(&n, const_cast<uint8_t*>(p), sizeof n); return n; }
+void store64(volatile uint8_t* p, uint64_t n) { memcpy(const_cast<uint8_t*>(p), &n, sizeof n); }
+'''
+        waiter = function(source, 'struct Waiter {') + ';\n'
+        flush = function(source, '    auto flush_control = [&]() {') + ';\n'
+        drain = function(source, '      for (;;) {\n        uint64_t produced = load64(ring0_complete() + kProducer);')
+        extra = (waiter + CONTROL_HOST + function(source, 'static uint32_t status_of(')
+                 + '\nvoid control_once() {\n'
+                 + 'const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;\n'
+                 + 'std::array<std::vector<uint8_t>, 64> replies; size_t count = 0;\n'
+                 + flush + drain + '\n}\n')
+        extra = extra.replace('std::mutex', 'CountedMutex')
+        tests = TESTS[:TESTS.index('int main() {')] + CONTROL_TESTS
+    return PREAMBLE + headers + HOST + methods + extra + '\n};\n' + WORK + tests
 
 
 class PresentCompletion(unittest.TestCase):
-    def run_harness(self, source, name, symptom=None, baseline=False):
+    def run_harness(self, source, name, symptom=None, baseline=False, control=False):
         OUT.mkdir(parents=True, exist_ok=True)
         rvg = Path(os.environ['DISPLAY_PRESENT_RVG'])
         cpp, binary = OUT / f'{name}.cpp', OUT / name
-        cpp.write_text(harness(source, baseline))
+        cpp.write_text(harness(source, baseline, control))
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g', '-pthread',
                         '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',
                         '-I', str(ROOT), '-I', str(rvg / 'crates/reims-vgpu-graphics/include'),
@@ -272,6 +374,16 @@ class PresentCompletion(unittest.TestCase):
         self.assertEqual(SOURCE.count(old), 1)
         self.run_harness(SOURCE.replace(old, '    presents_.erase(it);', 1),
                          'unretired', 'h.presents_.empty() && h.pending_present_first_ == UINT64_MAX')
+
+    def test_camera_control_reply_owners(self):
+        self.run_harness(SOURCE, 'camera-control', control=True)
+
+    def test_swallowing_nonpresent_failure_is_rejected(self):
+        old = 'if (present_answered(h.seqno, bytes.empty() ? plain.status : status_of(bytes))) continue;'
+        self.assertEqual(SOURCE.count(old), 1)
+        changed = SOURCE.replace(old, 'present_answered(h.seqno, bytes.empty() ? plain.status : status_of(bytes)); continue;', 1)
+        self.run_harness(changed, 'swallowed-failure',
+                         'block release completion must reach its own waiter', control=True)
 
 
 if __name__ == '__main__':

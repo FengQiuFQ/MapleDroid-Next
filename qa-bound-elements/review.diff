@@ -1,0 +1,20 @@
+diff --git a/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs b/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
+index a5192cc..840aa57 100644
+--- a/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
+@@ -526,11 +526,11 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
+                             .minimum_linear_texture_alignment(d.pixel_format)
+                             .unwrap(),
+                     );
++                    let predicted = buffer.texture_copy_cause(&d, 0, pitch).unwrap();
+                     let texture = buffer.new_texture(&d, Some(1), 0, pitch).unwrap();
+-                    assert!(
+-                        texture.copied_over().is_none(),
+-                        "{name}: authored linear layout"
+-                    );
++                    let actual = texture.copied_over().map(|(_, copy)| copy.kind.cause);
++                    assert_eq!(actual, predicted, "{name}: linear layout");
++                    println!("bound elements layout: {name}: Shared copy cause {actual:?}");
+                     texture
+                 } else {
+                     let heap = HeapRange {
