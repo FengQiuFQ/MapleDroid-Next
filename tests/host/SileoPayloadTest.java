@@ -51,10 +51,15 @@ public final class SileoPayloadTest {
         File fwprep = new File(args[0]);
         File home = new File(args[1]);
         File root = new File(home, "root");
-        SileoBootstrap.installOrRefresh(null, root, false);
-        check(!root.exists(), "ordinary mode must not install or download a bootstrap");
-        Files.createDirectories(new File(root, "private/var").toPath());
-        Files.createSymbolicLink(new File(root, "var").toPath(), Paths.get("private/var"));
+        boolean firmware = args.length == 3 && args[2].equals("--installed-firmware");
+        if (firmware) {
+            check(new File(root, "sbin/launchd").isFile(), "installed guest firmware is required");
+        } else {
+            SileoBootstrap.installOrRefresh(null, root, false);
+            check(!root.exists(), "ordinary mode must not install or download a bootstrap");
+            Files.createDirectories(new File(root, "private/var").toPath());
+            Files.createSymbolicLink(new File(root, "var").toPath(), Paths.get("private/var"));
+        }
         List<SileoDownload.Item> items = SileoDownload.items(fwprep);
         File downloads = SileoDownload.dir(home);
         SileoDownload.fetch(items, downloads, SileoDownload.https("MapleDroid-Next-rootless-QA"),
@@ -83,6 +88,7 @@ public final class SileoPayloadTest {
         check(java.util.Arrays.equals(marker, Files.readAllBytes(personal)), "refresh changed user source");
         SileoBootstrap.installOrRefresh(null, root, false);
         check(java.util.Arrays.equals(marker, Files.readAllBytes(personal)), "disabled refresh removed user data");
+        Files.delete(personal);
         System.out.println("real pinned rootless inputs and production installation passed");
     }
 }

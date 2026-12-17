@@ -595,3 +595,14 @@ jobs:
           [ -e build/android/ikernel-base ] || { echo "no ikernel of the base: nothing to compare"; exit 0; }
           scripts/bench-compare.py --summary "$GITHUB_STEP_SUMMARY" "$IDROID_LOCAL_DIR/root" \
             build/android/ikernel-base build/android/ikernel
+      - name: Execute actual opt-in packages in the installed guest firmware
+        run: |
+          python3 -B tests/host/test_rootless_guest.py --home "$IDROID_LOCAL_DIR" \
+            --fwprep build/host/fwprep --ikernel "$IDROID_LOCAL_DIR/ikernel" \
+            --output "$RUNNER_TEMP/rootless-guest"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-guest-execution
+          path: ${{ runner.temp }}/rootless-guest/*.log
+          if-no-files-found: warn
