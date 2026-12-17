@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Workloop slot review regression
+on:
+  push:
+    branches: [qa/workloop-slot-review2-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Review fix and negative control
+        env:
+          FIX: 6e73c1a7b402da929e6475c3263b7c50c3d7e468
+          PARENT: 84c46969ac85d8fb2a0637a6d917a45b2fe1c4a8
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-workloop-slot-review.yml
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/keventservicetest.cpp kernel/kevent.cpp -o "$RUNNER_TEMP/service"
+          timeout 30 "$RUNNER_TEMP/service"
+          git show "5301ae02d482e0499885cba098c932b5f8427152:kernel/kevent.cpp" > kernel/kevent.cpp
+          c++ "${flags[@]}" tests/host/keventservicetest.cpp kernel/kevent.cpp -o "$RUNNER_TEMP/negative"
+          set +e
+          timeout 30 "$RUNNER_TEMP/negative" --held-slot-only > "$RUNNER_TEMP/negative.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/negative.log"
+          test "$status" = 1
+          grep -Fx 'FAIL: held workloop slot reuse cannot enable a disabled workqueue registration' "$RUNNER_TEMP/negative.log"
+          echo 'Same interleaving rejects the old restore-by-index path.'
