@@ -12,6 +12,7 @@ The existing host reports disabled coordinates as REFUSED and continues later dr
 Exercise the actual private Objective-C selector for normal and parallel encoders, before/after draws and across false-to-true; require zero submission, no event signal or present, one error completion, slot recovery and the next valid buffer. Follow-up to tiann/iDroid#2840 (80d3073e). Disabled coordinate rendering remains unsupported; no device capability is reduced.
 
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+Upstream-Status: Pending
 ---
  guest/bundle/src/RgfxCommandObjects.mm  |  39 +++++++-
  guest/bundle/tests/protocol_members.txt |   2 +-

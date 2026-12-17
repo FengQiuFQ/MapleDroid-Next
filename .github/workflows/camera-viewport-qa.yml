@@ -125,7 +125,6 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/build/gpu-patches/target-reims-vgpu
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUSTFLAGS: --cfg m2v_cpu_icd
-      XDG_RUNTIME_DIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,6 +155,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
           vulkaninfo --summary 2>&1 | tee build/camera-viewport-pixels/device.log
           cd work/src/reims-vgpu
           rustup toolchain install
