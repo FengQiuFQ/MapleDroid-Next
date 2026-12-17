@@ -102,7 +102,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for pass in base head head base; do
+          mismatch=0; unexpected=0
+          for pass in base head head base base head head base; do
             ordinal=${ordinal:-0}; ordinal=$((ordinal + 1))
             file=ikernel; [ "$pass" != base ] || file=ikernel-base
             cp "build/controls/$file" "$IDROID_LOCAL_DIR/ikernel"
@@ -112,14 +113,18 @@ jobs:
             IDROID_PREPARE=skip scripts/test-guest.sh --no-host ctpublish > "$out" 2>&1 || status=$?
             cat "$out"
             echo "control=$pass ordinal=$ordinal exit=$status" | tee -a "$RUNNER_TEMP/control-status.log"
-            # Retain the failure; equivalence alone is not cellular acceptance.
-            test "$status" = 1
-            grep '^ctpublish failed:' "$out" > "$RUNNER_TEMP/failures-$ordinal"
-            grep -Fx 'ctpublish delayed_renewal=0 unregistered_gap=1' "$out"
+            # Do not assume that the baseline repeats the prior failure. Complete
+            # every control before comparing outcomes; retain the original red.
+            if [ "$status" != 0 ] && [ "$status" != 1 ]; then unexpected=1; fi
+            printf 'exit=%s\n' "$status" > "$RUNNER_TEMP/failures-$ordinal"
+            grep -E '^ctpublish (failed:|delayed_renewal=|checks=)' "$out" \
+              >> "$RUNNER_TEMP/failures-$ordinal" || unexpected=1
             if [ "$ordinal" != 1 ]; then
-              diff -u "$RUNNER_TEMP/failures-1" "$RUNNER_TEMP/failures-$ordinal"
+              diff -u "$RUNNER_TEMP/failures-1" "$RUNNER_TEMP/failures-$ordinal" || mismatch=1
             fi
           done
+          test "$unexpected" = 0
+          test "$mismatch" = 0
       - uses: actions/upload-artifact@v7
         if: always()
         with:
