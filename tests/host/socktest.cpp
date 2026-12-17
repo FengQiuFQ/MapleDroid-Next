@@ -1158,14 +1158,13 @@ enum ResolverFault {
 };
 static unsigned resolver_faults;
 static unsigned resolver_injected;
-static void resolver_interrupted(unsigned fault) {
+static void resolver_inject(unsigned fault) {
   resolver_injected |= fault;
   resolver_faults &= ~fault;
   if (resolver_faults & kGuestSignal) {
     resolver_injected |= kGuestSignal;
     resolver_signal_pending = true;
   }
-  errno = EINTR;
 }
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
 extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t len) {
@@ -1182,14 +1181,14 @@ extern "C" ssize_t __real_send(int, const void*, size_t, int);
 extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags) {
   if (fd == resolver_client) {
     if (resolver_faults & kSendInterrupted) {
-      resolver_interrupted(kSendInterrupted);
+      resolver_inject(kSendInterrupted);
+      errno = EINTR;
       return -1;
     }
     if (resolver_faults & kSendZero) { resolver_injected |= kSendZero; return 0; }
     if (resolver_faults & kSendFailed) { resolver_injected |= kSendFailed; errno = EPIPE; return -1; }
     if (resolver_faults & kSendShort) {
-      resolver_injected |= kSendShort;
-      resolver_faults &= ~kSendShort;
+      resolver_inject(kSendShort);
       size = std::min<size_t>(size, 2);
     }
   }
@@ -1203,14 +1202,14 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   // the test socket a different number on another runner.
   if (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout)) {
     if (resolver_faults & kRecvInterrupted) {
-      resolver_interrupted(kRecvInterrupted);
+      resolver_inject(kRecvInterrupted);
+      errno = EINTR;
       return -1;
     }
     if (resolver_faults & kRecvFailed) { resolver_injected |= kRecvFailed; errno = EIO; return -1; }
     if (resolver_faults & kRecvTimeout) { resolver_injected |= kRecvTimeout; errno = EAGAIN; return -1; }
     if (resolver_faults & kRecvShort) {
-      resolver_injected |= kRecvShort;
-      resolver_faults &= ~kRecvShort;
+      resolver_inject(kRecvShort);
       size = std::min<size_t>(size, 2);
     }
   }
@@ -1263,8 +1262,10 @@ static void dns_answers() {
     constexpr char request[] = "getaddrinfo example.invalid ^ 0 2 1 6 0";
     char received[sizeof request + 1];
     ssize_t got = recv(pair[1], received, sizeof received, MSG_DONTWAIT);
-    bool sent_ok = sent ? got == sizeof request && !memcmp(request, received, sizeof request)
-                        : got < 0 && errno == EAGAIN;
+    bool partial_sent = (faults & (kSendShort | kGuestSignal)) == (kSendShort | kGuestSignal);
+    bool sent_ok = partial_sent ? got == 2 && !memcmp(request, received, 2)
+                  : sent ? got == sizeof request && !memcmp(request, received, sizeof request)
+                         : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
     if (injected != faults || signal_pending != bool(faults & kGuestSignal) ||
@@ -1305,6 +1306,10 @@ static void dns_answers() {
         query(ok + plain + end, 8, {}, kSendInterrupted | kGuestSignal, false));
   check("dnsproxyd yields an interrupted status to a guest signal",
         query(ok + plain + end, 8, {}, kRecvInterrupted | kGuestSignal));
+  check("dnsproxyd yields a short request to a guest signal",
+        query(ok + plain + end, 8, {}, kSendShort | kGuestSignal));
+  check("dnsproxyd yields a short status to a guest signal",
+        query(ok + plain + end, 8, {}, kRecvShort | kGuestSignal));
 }
 
 int main() {

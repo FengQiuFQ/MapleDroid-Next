@@ -81,6 +81,28 @@ jobs:
             grep -Fx "$check: FAILED" "$RUNNER_TEMP/signal-base.log"
           done
           cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          # A positive short transfer can also leave a guest signal pending.
+          # Keep the EINTR guards and remove only the partial-progress guards.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          guarded = '        if (size && guest_signal_has_pending(current_thread())) return false;\n'
+          assert s.count(guarded) == 2
+          p.write_text(s.replace(guarded, ''))
+          PY
+          build "$RUNNER_TEMP/socktest-short-signal-base"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-short-signal-base" > "$RUNNER_TEMP/short-signal-base.log" 2>&1
+          short_signal_status=$?
+          set -e
+          test "$short_signal_status" = 1
+          for check in \
+            'dnsproxyd yields a short request to a guest signal' \
+            'dnsproxyd yields a short status to a guest signal'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/short-signal-base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
           build "$RUNNER_TEMP/socktest-candidate"
           nm -u "$RUNNER_TEMP/socktest-candidate" | grep -E 'recv|send|read' || true
           timeout 90 "$RUNNER_TEMP/socktest-candidate" | tee "$RUNNER_TEMP/candidate.log"

@@ -2742,6 +2742,7 @@ Sys resolve4(const uint64_t* a) {
         if (written <= 0) return false;
         p += written;
         size -= static_cast<size_t>(written);
+        if (size && guest_signal_has_pending(current_thread())) return false;
       }
       return true;
     };
@@ -2753,6 +2754,7 @@ Sys resolve4(const uint64_t* a) {
         if (received <= 0) return false;
         p += received;
         size -= static_cast<size_t>(received);
+        if (size && guest_signal_has_pending(current_thread())) return false;
       }
       return true;
     };
