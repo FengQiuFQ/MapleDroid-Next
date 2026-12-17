@@ -370,7 +370,13 @@ static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
-  rq.data = reinterpret_cast<const uint8_t*>(data.data());
+  // Missing-call diagnostics inspect the same body/header fields as a parsed MIG request.
+  std::string body(8, 0);  // NDR before the inline method arguments.
+  body[4] = 1;  // little endian
+  body += data;
+  rq.body = reinterpret_cast<const uint8_t*>(body.data());
+  rq.size = 24 + static_cast<uint32_t>(body.size());
+  rq.data = rq.body + 8;
   rq.data_size = static_cast<uint32_t>(data.size());
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
