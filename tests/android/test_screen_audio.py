@@ -591,6 +591,13 @@ class Test {
         System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, terminal idle, write failure recovery, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
+        if(args.length>0){
+            s.startTest();s.optIn=true;
+            s.onTaskRemoved(new Intent(MainActivity.class));Installer.tasks.remove().run();
+            check(Kernel.stops==0);
+            System.out.println("Swipe kept session: "+args[0]);
+            return;
+        }
         Thread t=new Thread(() -> {
             try{tests();}catch(Throwable e){e.printStackTrace();System.exit(1);}
         });
@@ -626,7 +633,19 @@ def main():
         src.write_text(HARNESS.replace("WHEN_IDLE", idle).replace("START_SOUND", start).replace("STOP_SOUND", stop)
                        + audio + service, encoding="utf-8")
         subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src), str(jobs)], check=True)
-        subprocess.run(["java", "-cp", tmp, "Test"], check=True, timeout=30, cwd=tmp)
+        # A separate process owns the daemon's POSIX locks (kernel/bsd_lock.cpp).
+        import fcntl
+        def run(*args):
+            subprocess.run(["java", "-cp", tmp, "Test", *args], check=True, timeout=30, cwd=tmp)
+        gate = Path(tmp) / "guest/root/private/var/mobile/Media/iDroidInbox/.installer-lock"
+        gate.parent.mkdir(parents=True)
+        run("legacy installer")
+        with gate.open("wb") as daemon:
+            run("stale marker")
+            fcntl.lockf(daemon, fcntl.LOCK_EX, 2, 0)
+            run("daemon owns bundle mutation")
+            fcntl.lockf(daemon, fcntl.LOCK_UN, 1, 0)
+            run()  # Live daemon, no active mutation.
 
 
 if __name__ == "__main__":

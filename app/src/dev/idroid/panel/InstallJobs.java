@@ -4,6 +4,8 @@ package dev.idroid.panel;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -211,6 +213,22 @@ final class InstallJobs {
     // Check in handoff order: the daemon creates the transaction before moving the inbox entry.
     private boolean published(String id) {
         return new File(inbox, id).isDirectory() || new File(transactions, id).isDirectory();
+    }
+
+    // idroid-installd holds byte 1 throughout its lifetime and byte 0 while changing
+    // bundles. Hold byte 0 through shutdown so a late PC drop stays queued until boot.
+    void whileGuestIdle(Runnable stop) {
+        File gate = new File(inbox, ".installer-lock");
+        if (!Files.isRegularFile(gate.toPath(), LinkOption.NOFOLLOW_LINKS)) return;
+        try (FileChannel channel = FileChannel.open(gate.toPath(), LinkOption.NOFOLLOW_LINKS);
+             FileLock idle = channel.tryLock(0, 1, true)) {
+            if (idle == null) return;
+            try (FileLock absent = channel.tryLock(1, 1, true)) {
+                if (absent == null && !guestBusy()) stop.run();
+            }
+        } catch (IOException | java.nio.channels.OverlappingFileLockException e) {
+            // A missing, older or busy installer leaves the guest running.
+        }
     }
 
     // The Android worker may be done while the guest is still registering the bundle.

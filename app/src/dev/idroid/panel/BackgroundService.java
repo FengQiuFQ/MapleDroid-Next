@@ -262,7 +262,6 @@ public final class BackgroundService extends Service {
                 if (Kernel.generation() != removed || !stopOnRemoval()) return;
                 // A reattached guest has no BootStats. Verify its live panel under the boot lock.
                 if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
-                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
                 // The callback can arrive after the user already reopened the panel.
                 try {
                     ActivityManager am = app.getSystemService(ActivityManager.class);
@@ -273,7 +272,9 @@ public final class BackgroundService extends Service {
                 } catch (RuntimeException e) {
                     return;  // Cannot verify that the panel is gone.
                 }
-                if (stopOnRemoval()) Kernel.restart(app);  // the next launch boots
+                new InstallJobs(Device.PHONE.home(app)).whileGuestIdle(() -> {
+                    if (stopOnRemoval()) Kernel.restart(app);  // the next launch boots
+                });
             }
         });
     }
