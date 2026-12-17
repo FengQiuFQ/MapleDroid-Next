@@ -12,8 +12,10 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -42,6 +44,8 @@
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
+static bool limited_probe, lazy_epoll;
+static int probe_epoll = -1;
 static uint64_t mock_time = 1000;
 static std::string store_rows;
 
@@ -85,6 +89,7 @@ bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
 bool watch_network(int fd) {
+  if (lazy_epoll && probe_epoll < 0) probe_epoll = epoll_create1(EPOLL_CLOEXEC);
   route_source = fd;
   return true;
 }
@@ -146,7 +151,14 @@ namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
-uint32_t net_ipv4_source() { return route_addr; }
+uint32_t net_ipv4_source() {
+  if (limited_probe) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    close(fd);
+  }
+  return route_addr;
+}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   memcpy(dst, reinterpret_cast<void*>(src), n);
@@ -606,6 +618,68 @@ static void necp_monitor() {
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
   unlink((std::string(dir) + "/network-v4").c_str());
+
+  // NetworkLink withdraws a failed publication and writes an empty DNS policy.
+  // A new client can drain its offline result before the next route rename.
+  std::string dns = std::string(dir) + "/network-dns";
+  int policy = open(dns.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  check("NECP empty panel policy", policy >= 0 && close(policy) == 0);
+  auto retry = call(B_necp_open, {});
+  int waiting = int(retry.v0);
+  check("NECP subscriber starts offline after withdrawal", !retry.err && add(waiting) &&
+        consume(waiting, false) && !readable(waiting));
+  // Even without a panel rename, a direct read still samples the live route.
+  route_addr = htonl(ip);
+  check("NECP pending snapshot keeps interface polling", details(waiting, 0, 0x1400) &&
+        readable(waiting) && consume(waiting, true));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP pending snapshot keeps result polling", consume(waiting, false) && !readable(waiting));
+  check("NECP restored snapshot wakes idle subscriber before timer tick",
+        publish_route(true, ip, mobile) && readable(waiting));
+  check("NECP restored snapshot delivers the default route", consume(waiting, true) &&
+        details(waiting, 5, 0x1401) && !readable(waiting));
+  trap::necp_route_tick();
+  check("NECP timer does not redeliver the restored route", !readable(waiting));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP second withdrawal reaches the subscriber",
+        unlink((std::string(dir) + "/network-v4").c_str()) == 0 && readable(route_source, 1000));
+  trap::necp_route_event();
+  check("NECP second withdrawal drains offline", readable(waiting) && consume(waiting, false));
+  route_addr = htonl(ip);
+  check("NECP read sees recovery ahead of a second publication", consume(waiting, true) &&
+        details(waiting, 0, 0x1400) && !readable(waiting));
+  trap::net_fd_closed(waiting);
+  close(waiting);
+  // Give the synthetic route probe a real socket cost. With three slots
+  // epoll, the watch and the probe fit until a second descriptor opens.
+  auto limited = [&](int slots) {
+    pid_t child = fork();
+    if (child == 0) {
+      limited_probe = true;
+      lazy_epoll = slots > 1;
+      auto sub = call(B_necp_open, {});
+      int fd = int(sub.v0), spare[3];
+      rlimit limit{};
+      if (sub.err || getrlimit(RLIMIT_NOFILE, &limit)) _exit(1);
+      for (int i = 0; i < slots; ++i)
+        if ((spare[i] = dup(fd)) < 0) _exit(2);
+      limit.rlim_cur = spare[slots - 1] + 1;
+      for (int i = 0; i < slots; ++i) close(spare[i]);
+      if (setrlimit(RLIMIT_NOFILE, &limit) || !add(fd) || !consume(fd, true)) _exit(3);
+      if (lazy_epoll && probe_epoll != spare[0]) _exit(4);
+      if (slots < 3) _exit(route_source < 0 ? 0 : 5);
+      if (route_source < 0 || call(B_necp_open, {}).err) _exit(6);
+      route_addr = htonl(ip + 1);
+      _exit(consume(fd, true) && fcntl(route_source, F_GETFD) < 0 && errno == EBADF ? 0 : 7);
+    }
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  };
+  check("NECP retry watch leaves the final socket slot for polling", limited(1));
+  check("NECP lazy epoll takes priority over the retry watch", limited(2));
+  check("NECP retry watch yields to a later probe under pressure", limited(3));
+  unlink(dns.c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
   test_root = "/";
@@ -613,6 +687,59 @@ static void necp_monitor() {
 
 // Connect to a port held but not listening. Each attempt leaves one real
 // ECONNREFUSED for Darwin SO_ERROR, even if the caller asks for only a byte.
+// Check Darwin's truncated SO_TYPE result and the byte after the output.
+static bool socket_type(int fd, int expected) {
+  for (uint32_t len = 0; len <= sizeof expected; ++len) {
+    memset(gmem + kData, 0xa5, sizeof expected + 1);
+    *P<uint32_t>(kLen) = len;
+    auto r = call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1008, G(kData), G(kLen)});
+    if (r.err || *P<uint32_t>(kLen) != len || memcmp(gmem + kData, &expected, len) ||
+        gmem[kData + len] != 0xa5) return false;
+  }
+  return true;
+}
+
+static bool received_route_type() {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+  char byte = 0;
+  iovec iov{&byte, 1};
+  alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  // Only the sender opens a Darwin route socket. No process-local hint
+  // is available to the parent when it queries the received descriptor.
+  pid_t sender = fork();
+  if (!sender) {
+    close(pair[0]);
+    auto route = call(B_socket, {17, SOCK_RAW, 0});
+    if (route.err) _exit(1);
+    int fd = static_cast<int>(route.v0);
+    auto* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof fd);
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    _exit(sendmsg(pair[1], &msg, 0) == 1 ? 0 : 2);
+  }
+  close(pair[1]);
+  bool received = sender > 0 && readable(pair[0], 3000) && recvmsg(pair[0], &msg, 0) == 1;
+  close(pair[0]);
+  int status;
+  if (sender < 0 || waitpid(sender, &status, 0) != sender || status || !received) return false;
+  auto* c = CMSG_FIRSTHDR(&msg);
+  if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+      c->cmsg_len != CMSG_LEN(sizeof(int))) return false;
+  int fd;
+  memcpy(&fd, CMSG_DATA(c), sizeof fd);
+  bool ok = socket_type(fd, SOCK_RAW);
+  close(fd);
+  return ok;
+}
+
 static void pending_error() {
   int server = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};
@@ -806,6 +933,15 @@ static void ipv4_metadata() {
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    int pair[2];
+    if (socketpair(AF_UNIX, type, 0, pair)) return 1;
+    check(type == SOCK_STREAM ? "stream SO_TYPE prefixes" : "datagram SO_TYPE prefixes",
+          socket_type(pair[0], type));
+    close(pair[0]);
+    close(pair[1]);
+  }
   spawn_net_fds();
   loopback_handoff();
   loopback_handoff(true);

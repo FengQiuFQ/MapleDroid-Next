@@ -3,7 +3,9 @@
 package dev.idroid.panel;
 
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
@@ -15,6 +17,9 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
@@ -39,6 +44,8 @@ final class AudioLink {
     private static final int MAX_LAG_MS = 120;
     /** Upper bound on reported audio-to-haptic sync delay. */
     private static final int MAX_SYNC_MS = 250;
+    /** Maximum wait for the panel/service handoff, never on the UI thread. */
+    static final int HANDOFF_MS = 250;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
 
@@ -48,6 +55,163 @@ final class AudioLink {
     private volatile HostSocket socket;
     private Thread thread;
     private volatile int latencyMs;
+    private int boot;
+    private AudioTrack active;
+    private long lastSound, lastWrite;
+    private Runnable onData, onEnd;
+    private Interruption interrupted;
+    private AudioFocusRequest returning;
+    private volatile Interruption returnLoss;
+
+    // Replacements inherit the exact burst, including a late aligned idle.
+    // A later interruption gets its own burst and cannot be released by it.
+    static final class Burst {
+        final int boot;
+        final CountDownLatch checked;
+        final AtomicInteger readers = new AtomicInteger();
+        Burst previous;
+        volatile boolean complete;
+        volatile boolean idle;
+
+        Burst(int boot, boolean checking) {
+            this.boot = boot;
+            checked = new CountDownLatch(checking ? 1 : 0);
+        }
+
+        void finishCheck(Burst previous) {
+            this.previous = previous;
+            complete = true;
+            checked.countDown();
+        }
+
+        void finishIdle() {
+            // A normal mode query can still return and attach its predecessor.
+            // No such result can undo an observed frame-aligned idle.
+            idle = true;
+            complete = true;
+            checked.countDown();
+        }
+    }
+
+    static final class Interruption {
+        volatile Burst pending;
+        final AudioManager audio;
+
+        Interruption(Burst pending, AudioManager audio) {
+            this.pending = pending;
+            this.audio = audio;
+        }
+
+        Burst forBoot(int boot) {
+            Burst burst = pending;
+            // A normal mode result clears only its own provisional check.
+            while (burst != null && burst.complete) {
+                if (burst.idle) return null;
+                burst = burst.previous;
+            }
+            return burst != null && burst.boot == boot ? burst : null;
+        }
+    }
+
+    // Reopening the panel after an interruption must not restart the mix that
+    // lost focus. Discard it through the next idle boundary, including on calls.
+    synchronized void skipInterruptedBurst(Interruption interruption) {
+        interrupted = interruption;
+    }
+
+    synchronized boolean hold(Runnable data, Runnable ended) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!running || boot != Kernel.generation() || active == null || returnLoss != null
+                || active.getPlayState() != AudioTrack.PLAYSTATE_PLAYING
+                || now - lastWrite >= IDLE_MS || now - lastSound >= HANDOFF_MS) return false;
+        returning = null;
+        onData = data;
+        onEnd = ended;
+        return true;
+    }
+
+    synchronized boolean awaitingFocus() {
+        return running && onData != null && boot == Kernel.generation();
+    }
+
+    synchronized boolean confirm() {
+        if (!running || boot != Kernel.generation() || onEnd == null) return false;
+        onData = null;
+        notifyAll();
+        return true;
+    }
+
+    synchronized boolean takeBack(File current, AudioFocusRequest focus) {
+        if (!current.equals(path) || !confirm()) return false;
+        returning = focus;
+        onEnd = null;
+        return true;
+    }
+
+    // The main queue may already contain a loss for the reclaimed burst.
+    synchronized boolean finishReturn(AudioFocusRequest focus, Interruption loss) {
+        if (returning != focus || focus == null) return false;
+        returning = null;
+        // The track can still be playing its tail after it stops qualifying
+        // for another handoff. endBurst() retires the request at actual stop.
+        if (loss == null || !running || boot != Kernel.generation()) return false;
+        returnLoss = loss;
+        active = null;
+        return true;
+    }
+
+    private static boolean audible(byte[] pcm, int length) {
+        for (int i = 0; i < length; i++) if (pcm[i] != 0) return true;
+        return false;
+    }
+
+    // A tail already queued before onStop is not a reason to take focus.
+    // Require further sound in this same burst. Only the reader waits for
+    // the main thread, before writing the first new audible frames.
+    private synchronized boolean accept(AudioTrack track, boolean sound) throws InterruptedException {
+        if (onEnd != null && (boot != Kernel.generation() || active != track
+                || track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING)) return false;
+        if (onData == null) return running;
+        long remaining = HANDOFF_MS - (android.os.SystemClock.elapsedRealtime() - lastSound);
+        if (remaining <= 0) return false;
+        if (!sound) return running;
+        long deadline = System.nanoTime() + remaining * 1_000_000L;
+        Runnable requested = null;
+        while (running && onData != null) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                endBurst(true);
+                return false;
+            }
+            // The same link can return to the panel and be handed off again
+            // before the reader gets to run after notifyAll().
+            if (requested != onData) {
+                requested = onData;
+                requested.run();
+            }
+            wait(1 + left / 1_000_000L);
+        }
+        return running;
+    }
+
+    // A hidden speaker may finish its current burst, never reconnect or
+    // start the next one. The callback only posts to the service's main thread.
+    private synchronized void endBurst(boolean inputEnded) {
+        // Output failure can leave the guest sending the same mix. Keep
+        // queued focus loss effective across recovery of that connection.
+        if (inputEnded) returning = null;
+        if (returnLoss != null) {
+            interrupted = returnLoss;
+            returnLoss = null;
+        }
+        active = null;
+        onData = null;
+        if (onEnd != null) {
+            running = false;
+            onEnd.run();
+            onEnd = null;
+        }
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -70,11 +234,18 @@ final class AudioLink {
         thread.start();
     }
 
-    void stop() {
+    // Report whether this stop interrupted a live service burst. A queued
+    // loss can arrive between endBurst() and the main-thread cleanup.
+    boolean stop() {
         HostSocket s;
         Thread t;
+        boolean live;
         synchronized (this) {
+            live = running && onEnd != null && boot == Kernel.generation();
             running = false;
+            returning = null;
+            onData = null;
+            onEnd = null;
             s = socket;
             t = thread;
         }
@@ -83,6 +254,7 @@ final class AudioLink {
             try { s.close(); } catch (IOException ignored) { }
         }
         if (t != null) t.interrupt();
+        return live;
     }
 
     private void run() {
@@ -90,9 +262,17 @@ final class AudioLink {
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {
             AudioTrack track = null;
+            Burst observing = null;
+            boolean failed = false;
+            // A reclaimed foreground reader can reconnect after Kernel.boot
+            // replaced the guest. Never relabel its existing socket.
+            int connectingBoot = Kernel.generation();
             try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {
                     if (!running) break;
+                    if (connectingBoot != Kernel.generation()) continue;
+                    if (boot != connectingBoot) returning = null;
+                    boot = connectingBoot;
                     socket = s;
                 }
                 DataInputStream in = new DataInputStream(s.getInputStream());
@@ -137,7 +317,17 @@ final class AudioLink {
                 boolean trackActive = false;
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
+                // The connected guest may differ from the one observed when
+                // the panel opened.
+                Burst discard = interrupted == null ? null : interrupted.forBoot(boot);
+                boolean firstChunk = true;
+                if (discard != null) s.setSoTimeout(IDLE_MS);
                 while (running) {
+                    if (observing != discard) {
+                        if (observing != null) observing.readers.decrementAndGet();
+                        observing = discard;
+                        if (observing != null) observing.readers.incrementAndGet();
+                    }
                     if (trackActive && carry == 0) {
                         int avail = in.available();
                         int head = track.getPlaybackHeadPosition();
@@ -160,14 +350,78 @@ final class AudioLink {
                     }
                     int n;
                     try {
-                        n = in.read(buf, carry, buf.length - carry);
+                        // Finish a discarded partial frame before resuming.
+                        int limit = discard != null && carry != 0 ? frame : buf.length;
+                        n = in.read(buf, carry, limit - carry);
                     } catch (SocketTimeoutException e) {
                         n = 0;
+                    }
+                    if (returnLoss != null) {
+                        interrupted = returnLoss;
+                        returnLoss = null;
+                        discard = interrupted.forBoot(boot);
+                        if (discard != null) s.setSoTimeout(IDLE_MS);
+                        if (trackActive) {
+                            track.pause();
+                            track.flush();
+                            drainDeadline = 0;
+                            trackActive = false;
+                            latencyMs = 0;
+                        }
+                    }
+                    // During reader overlap an old idle or mode result can
+                    // still arrive. Check for a distinct call on this input
+                    // before waiting. A settled discard needs no Binder poll.
+                    if (n > 0 && interrupted != null && (discard == null
+                            || discard.readers.get() > 1 || discard.checked.getCount() != 0
+                            || discard.complete)) {
+                        Burst previous = discard;
+                        // Publish the new burst before getMode() can block. A
+                        // replacement after stop() must inherit it even if the
+                        // call ends while this reader is still in Binder.
+                        synchronized (this) {
+                            if (!running) break;
+                            discard = new Burst(boot, true);
+                            interrupted.pending = discard;
+                        }
+                        if (interrupted.audio.getMode() == AudioManager.MODE_NORMAL) {
+                            discard.finishCheck(previous);
+                            if (firstChunk && previous != null)
+                                previous.checked.await(IDLE_MS, TimeUnit.MILLISECONDS);
+                            if (carry == 0) {
+                                discard = interrupted.forBoot(boot);
+                                interrupted.pending = discard;
+                                if (discard == null) interrupted = null;
+                            } else {
+                                // Complete the discarded partial frame before
+                                // consulting the result on aligned input.
+                                discard = previous;
+                            }
+                        } else {
+                            discard.checked.countDown();
+                            s.setSoTimeout(IDLE_MS);
+                        }
+                        firstChunk = false;
+                    }
+                    if (discard != null) {
+                        if (n < 0) break;
+                        // A socket timeout can split a frame. Keep counting
+                        // discarded bytes until an idle, frame-aligned boundary.
+                        carry = (carry + n) % frame;
+                        if (n > 0 || carry != 0) continue;
+                        discard.finishIdle();
+                        discard = null;
+                        // The old burst ended even if the call is still active.
+                        // Check the mode again when the next bytes arrive.
+                        interrupted.pending = null;
+                        s.setSoTimeout(0);
+                        continue;
                     }
                     // A clean speaker close can follow the final PCM write immediately.
                     // Drain on EOF too, before release discards the queued frames.
                     if (n <= 0) {
                         if (trackActive && running) {
+                            synchronized (this) { active = null; }  // already draining
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -204,6 +458,7 @@ final class AudioLink {
                                 playing = rate;
                             }
                             trackActive = false;
+                            endBurst(true);
                             latencyMs = 0;
                             written = 0;
                             played = 0;
@@ -223,6 +478,8 @@ final class AudioLink {
                         carry = rem;
                         continue;
                     }
+                    boolean sound = audible(buf, usable);
+                    if (!accept(track, sound)) break;
                     if (!trackActive) {
                         lastHead = track.getPlaybackHeadPosition();
                         written = 0;
@@ -281,18 +538,31 @@ final class AudioLink {
                             latencyMs = clampSyncMs(halLatencyMs + queuedMs);
                         }
                     }
+                    synchronized (this) {
+                        lastWrite = android.os.SystemClock.elapsedRealtime();
+                        if (sound && returnLoss == null) {
+                            active = track;
+                            lastSound = lastWrite;
+                        }
+                    }
                     if (rem > 0) System.arraycopy(buf, usable, buf, 0, rem);
                     carry = rem;
                 }
+            } catch (InterruptedException e) {
+                return;
             } catch (IOException | RuntimeException e) {
+                failed = true;
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {
+                if (observing != null) observing.readers.decrementAndGet();
+                endBurst(!failed);
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
                 }
                 if (track != null) track.release();
             }
+            if (!running) return;
             try {
                 Thread.sleep(500);
             } catch (InterruptedException e) {

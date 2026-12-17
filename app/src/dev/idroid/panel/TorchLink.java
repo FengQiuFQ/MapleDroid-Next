@@ -40,7 +40,7 @@ final class TorchLink {
     static final int FLAG_HAS_FLASH = 1 << 2;
     static final int FLAG_KNOWN = 1 << 3;
 
-    private static TorchLink instance;
+    private static volatile TorchLink instance;
 
     private final Context app;
     private final Object lock = new Object();
@@ -53,7 +53,7 @@ final class TorchLink {
     private byte[] lastStatus;
     private boolean fresh;
     private LocalSocket socket;
-    private boolean started;
+    private volatile boolean initialized;
 
     private TorchLink(Context c) {
         app = c;
@@ -63,18 +63,18 @@ final class TorchLink {
         return new File(Kernel.home(c), "torch.sock");
     }
 
-    static synchronized void start(Context c) {
-        if (instance == null) instance = new TorchLink(c.getApplicationContext());
+    static void start(Context c) {
+        synchronized (TorchLink.class) {
+            if (instance == null) instance = new TorchLink(c.getApplicationContext());
+        }
         instance.begin();
     }
 
     /** Turns the LED off if iDroid turned it on (e.g. on Kernel.shutdown()). */
     static void turnOff() {
-        TorchLink t;
-        synchronized (TorchLink.class) {
-            t = instance;
-        }
-        if (t != null) t.turnOffIfOwned();
+        TorchLink t = instance;
+        // Until the probe completes this link cannot own a torch or accept a request.
+        if (t != null && t.initialized) t.turnOffIfOwned();
     }
 
     static int levelToStrength(float level, int maxStrength) {
@@ -85,11 +85,12 @@ final class TorchLink {
         return TorchLinkState.strengthToLevel(on, strength, maxStrength);
     }
 
-    private void begin() {
-        if (started) return;
-        started = true;
+    private synchronized void begin() {
+        if (initialized || Kernel.isShuttingDown()) return;
+        // Serialize concurrent boots without holding the class lock over Binder.
         cm = app.getSystemService(CameraManager.class);
         probeHardware();
+        if (Kernel.isShuttingDown()) return;
         synchronized (lock) {
             state.configureHardware(cameraId != null, maxStrength);
         }
@@ -140,7 +141,8 @@ final class TorchLink {
                 Log.w(TAG, "cannot register torch callback", e);
             }
         }
-        new Thread(this::run, "torch-link").start();
+        initialized = true;
+        if (!Kernel.isShuttingDown()) new Thread(this::run, "torch-link").start();
     }
 
     private void probeHardware() {
@@ -233,6 +235,9 @@ final class TorchLink {
             op = REQUEST_OFF;
         }
         synchronized (hwLock) {
+            // An in-flight ON finishes before turnOff takes hwLock. An ON
+            // arriving after terminal cleanup must never reactivate the LED.
+            if (Kernel.isShuttingDown()) return;
             synchronized (lock) {
                 if (socket != s) return;
             }

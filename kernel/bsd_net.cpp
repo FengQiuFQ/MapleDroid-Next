@@ -107,6 +107,16 @@ constexpr int kIpOutIf = 0x25e0;
 // follow the socket through dup and fork without another descriptor to close or inherit.
 std::atomic<bool> g_has_routes{false};
 
+bool route_address(int fd) {
+  sockaddr_un local{}, peer{};
+  socklen_t len = sizeof local, n = sizeof peer;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
+         len <= sizeof local && !local.sun_path[0] &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
+         !memcmp(&local, &peer, len);
+}
+
 Sys open_route_socket(int type) {
   if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
   int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -1578,6 +1588,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  if (get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX) {  // SOL_SOCKET/SO_TYPE
+    // A transferred route socket need not have been opened by this process.
+    // Copy both results through guest memory, including writable CoW pages.
+    int type = SOCK_RAW;
+    socklen_t len = sizeof type;
+    if (!route_address(fd) && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len))
+      return Sys::fail(d::err(errno));
+    return option_result(a, type);
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -1924,6 +1943,7 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+bool g_poll_route_reads = false;  // guarded by g_necp_lock
 
 NecpDescriptor* necp_descriptor(int fd) {
   for (auto& desc : g_necp)
@@ -1939,8 +1959,23 @@ void start_route_watch() {
   if (g_route_source >= 0) return;
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
-  if (access((home + "/network-v4").c_str(), F_OK) == 0) {
+  // After a failed publication NetworkLink removes network-v4 and writes
+  // an empty network-dns. Also watch for its retry. Keep the original
+  // sampling on reads for this watch, even across later withdrawals.
+  g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
+  if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
+    // Give the timer and its lazy epoll descriptor priority over this watch.
+    if (g_poll_route_reads) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    // Don't spend the last slot on a retry watch. The live IPv4 probe
+    // needs one temporary socket even in polling mode.
+    if (fd >= 0 && g_poll_route_reads) {
+      int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (spare < 0) {
+        close(fd);
+        fd = -1;
+      } else close(spare);
+    }
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
@@ -1975,6 +2010,13 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 void refresh_route() {
   constexpr uint32_t kPsRegistered = 0x80;
   auto route = network_route();
+  // A later open can consume the probe's last slot. Drop only the
+  // optional retry watch and sample again before applying route grace.
+  if (!route.addr && g_poll_route_reads && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+    close(g_route_source);
+    g_route_source = -1;
+    route = network_route();
+  }
   const bool live = route.addr != 0;
   uint32_t sampled = 0;
   const uint64_t now = commpage::absolute_time();
@@ -2108,7 +2150,7 @@ Sys necp_action(const uint64_t* a, int& path_bits) {
     Interface iface{};
     if (req_index == kInterfaceIndex) {
       auto& state = *owner->state;
-      if (!state.nclients || g_route_source < 0) refresh_route();
+      if (!state.nclients || g_route_source < 0 || g_poll_route_reads) refresh_route();
       shm::Hold hold(state.lock);
       const auto& route = state.route;
       uint32_t flags = route.routed() ? 0x1400u : 0u;  // IPV4_ROUTABLE | HAS_DNS
@@ -2133,7 +2175,7 @@ Sys necp_action(const uint64_t* a, int& path_bits) {
     if (!size) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
     refresh_route();
-  } else if (copy && (action == 4 || g_route_source < 0)) {
+  } else if (copy && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
@@ -2390,14 +2432,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_route_fd(int fd) {
-  if (!g_has_routes) return false;
-  sockaddr_un local{}, peer{};
-  socklen_t len = sizeof local, n = sizeof peer;
-  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
-         len <= sizeof local && !local.sun_path[0] &&
-         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
-         !memcmp(&local, &peer, len);
+  return g_has_routes && route_address(fd);
 }
 
 // write and writev are sends too. Keep the whole vector in one datagram and

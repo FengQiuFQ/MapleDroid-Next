@@ -178,7 +178,6 @@ public final class MainActivity extends Activity {
         }
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -812,12 +811,13 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        final AudioLink startSound = new AudioLink();
+        final AudioLink startSound = BackgroundService.takeSpeaker(this);
         sound = startSound;
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
+            TorchLink.start(app);  // normal panel boot only, outside the kernel monitor
             Kernel.State state = Kernel.boot(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
@@ -1068,7 +1068,11 @@ public final class MainActivity extends Activity {
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
-        if (sound != null) sound.stop();
+        if (sound != null) {
+            if (isFinishing() || isChangingConfigurations() || mac || watch
+                    || !BackgroundService.keepSpeaker(sound)) sound.stop();
+            sound = null;
+        }
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Thu, 17 Dec 2026 00:10:02 +0000
+Subject: [PATCH] Runtime: select the oldest idle allocation without sorting
+ unique minima
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+During synchronous pressure recovery and normal retirement, track the minimum stamp in one pass. Only replay the original unstable ordering if the selected stamp ties and a specific allocation must be freed. Keep the existing reserve, spill and long limit rules.
+
+Refs #5
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 63 +++++++++++++++++++----
+ 1 file changed, 52 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 42edf6d5b20ece8de392f387324ccd74a0e5ebf9..6eb39e9ec565c9e23d88e784edc35a1fc4e7b122 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2670,22 +2670,38 @@ impl Pool {
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory, Cause::Spilled);
+         }
+-        // Keep the existing retirement order, including ties on both stamp fields.
+-        let (aging, _) = state.aging(class, pass == Pass::Quiet);
+-        let mut weighed: Vec<_> = aging.collect();
+-        weighed.sort_unstable_by_key(|&(since, _)| (since.at, since.events));
+-        let Some(&(since, memory)) = weighed.first() else {
++        let quiet = pass == Pass::Quiet;
++        let (mut aging, _) = state.aging(class, quiet);
++        let Some((mut since, mut memory)) = aging.next() else {
+             return Rule::Keep;
+         };
+-        match pass {
+-            Pass::Short => Rule::Free(memory, Cause::Short),
+-            Pass::Quiet => Rule::Free(memory, Cause::Quiet),
++        let mut tied = false;
++        for (stamp, candidate) in aging {
++            if (stamp.at, stamp.events) < (since.at, since.events) {
++                since = stamp;
++                memory = candidate;
++                tied = false;
++            } else if stamp == since {
++                tied = true;
++            }
++        }
++        let cause = match pass {
++            Pass::Short => Cause::Short,
++            Pass::Quiet => Cause::Quiet,
+             Pass::At(now) => match (state.over_bound(class), idle_due(since, now)) {
+-                (Some(long), _) => Rule::Free(long, Cause::OverBound),
+-                (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+-                (None, due) => Rule::KeepUntil(Wake::of(due)),
++                (Some(long), _) => return Rule::Free(long, Cause::OverBound),
++                (None, Due::Now) => Cause::PassedOver,
++                (None, due) => return Rule::KeepUntil(Wake::of(due)),
+             },
++        };
++        if tied {
++            // The old unstable sort may select any tied minimum. Replay it on
++            // the same input only when the identity of that minimum matters.
++            let mut weighed: Vec<_> = state.aging(class, quiet).0.collect();
++            weighed.sort_unstable_by_key(|&(stamp, _)| (stamp.at, stamp.events));
++            memory = weighed[0].1;
+         }
++        Rule::Free(memory, cause)
+     }
+ 
+     /// Takes back a block taken with [`take`](Self::take): its bytes are a free range of its
+@@ -2870,6 +2886,31 @@ impl Pool {
+     }
+ }
+ 
++/// Pressure and quiet passes must pick the same allocation as the original
++/// ordering, even when only the event count differs or both fields tie.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn idle_selection_preserves_stamp_ties_and_reserve() {
++    let class = MemoryClass::Private;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    pool.stock_sized_for_test(class, 6, 24_248_320);
++    pool.stock_for_test(class, 25);
++    let mut state = pool.lock();
++    for tied in [false, true] {
++        for (i, allocation) in state.allocations[class.index()].iter_mut().enumerate() {
++            allocation.idle_since = Stamp {
++                at: (30 - i) as u64 % 5,
++                events: if tied { 0 } else { (30 - i) as u64 },
++            };
++        }
++        for pass in [Pass::Short, Pass::Quiet] {
++            let mut old: Vec<_> = state.aging(class, pass == Pass::Quiet).0.collect();
++            old.sort_unstable_by_key(|&(stamp, _)| (stamp.at, stamp.events));
++            assert!(matches!(pool.rule(&state, class, pass), Rule::Free(id, _) if id == old[0].1));
++        }
++    }
++}
++
+ /// Eleven idle 23.125 MiB allocations fit the long bound, even beside a 16 MiB
+ /// reserve. Returning the twelfth crosses it. No Vulkan device is involved.
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
