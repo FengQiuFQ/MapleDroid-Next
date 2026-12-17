@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Hooke upstream route transport port
+on:
+  push:
+    branches: [qa/hooke-route-transport-1217-v3]
+permissions:
+  contents: read
+jobs:
+  route:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Compare current main and exact port using real publisher and NECP regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          head=325c3cf20ea9817032b8d5d1104ec0cc05fb4cc6
+          git merge-base --is-ancestor "$base" "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/hooke-route-port.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/route-head.cpp"
+          git show "$base:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          # The old NECP code remains exact main. Retain only the new standalone
+          # snapshot reader so the same media assertions link; it does not alter NECP.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          h=Path(os.environ['RUNNER_TEMP']+'/route-head.cpp').read_text()
+          a=h.index('// Android publishes LinkProperties independently')
+          z=h.index('\nnamespace {',a)
+          p=Path('kernel/bsd_net.cpp')
+          s=p.read_text().replace('#include "memobj.h"','#include "memobj.h"\n#include "network_route.h"',1)
+          s=s.replace('\nnamespace {','\n'+h[a:z]+'\nnamespace {',1)
+          p.write_text(s)
+          PY
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Wl,--wrap=unlink \
+              tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+              -o "$RUNNER_TEMP/socktest-$1"
+          }
+          build base
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-base" > "$RUNNER_TEMP/base.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          for check in \
+            'NECP offline en0 has no routed or DNS flags' \
+            'NECP Wi-Fi default' \
+            'NECP metered cellular replaces Wi-Fi at the same address and index' \
+            'NECP cost alone changes'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/base.log"
+          done
+          git show "$base:app/src/dev/idroid/panel/NetworkLink.java" > app/src/dev/idroid/panel/NetworkLink.java
+          set +e
+          python3 -m unittest discover -s tests/host -p test_network_transport.py > "$RUNNER_TEMP/producer-base.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -F 'java.lang.AssertionError: flags 1' "$RUNNER_TEMP/producer-base.log"
+          cp "$RUNNER_TEMP/route-head.cpp" kernel/bsd_net.cpp
+          git show "$head:app/src/dev/idroid/panel/NetworkLink.java" > app/src/dev/idroid/panel/NetworkLink.java
+          build head
+          timeout 90 "$RUNNER_TEMP/socktest-head" > "$RUNNER_TEMP/head.log" 2>&1
+          grep -E '^NECP |medium|^socktest: all ok$' "$RUNNER_TEMP/head.log"
+          grep -Fx 'socktest: all ok' "$RUNNER_TEMP/head.log"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -c kernel/bsd_if.cpp -o "$RUNNER_TEMP/bsd_if.o"
+          javac -d "$RUNNER_TEMP/summary" app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
+          java -cp "$RUNNER_TEMP/summary" dev.idroid.panel.NetworkSummaryTest
+          python3 -m unittest discover -s tests/host -p 'test_network_*.py' -v 2>&1 | tee "$RUNNER_TEMP/producer-head.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hooke-route-verdicts
+          path: |
+            ${{ runner.temp }}/base.log
+            ${{ runner.temp }}/head.log
+            ${{ runner.temp }}/producer-*.log
+          if-no-files-found: ignore
