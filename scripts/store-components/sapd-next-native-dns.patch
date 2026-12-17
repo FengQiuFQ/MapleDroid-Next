@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Next-only delta against akshaynexus/OneiOS 8e4f942efdbedd21ca0b25b6224dae0656f706f8.
+# This iOS kit runs under ikernel, independently of the service cache location.
+--- a/tools/sapd/src/httpc.rs
++++ b/tools/sapd/src/httpc.rs
+@@ -47,8 +47,6 @@
+-// Only the native launchd job sets this home (oneios-sapd/src/native.rs).
+-// Hosted XNU and host-side asset fetches must keep using the system resolver.
++// The Next iOS kit uses ikernel's live Android resolver. Host-side asset
++// tools retain their system resolver; the cache path is not a DNS capability.
+ #[cfg(any(target_os = "ios", test))]
+ pub(crate) fn uses_ikernel_dns() -> bool {
+     cfg!(target_os = "ios")
+-        && std::env::var_os("SAPD_HOME").as_deref()
+-            == Some(std::ffi::OsStr::new("/private/var/oneios/native-sapd/sapd-home"))
+ }
