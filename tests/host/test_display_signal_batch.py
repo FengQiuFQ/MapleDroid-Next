@@ -125,12 +125,12 @@ class Host {
   struct Output { bool showing(bool) { return true; } } output, *display_out_ = &output;
   struct Hint { template<class F> void before_wait(F f) { (void)f(); } } frame_hint_;
   bool display_start() { return start_ok; }
-  void post(Bytes bytes, uint32_t expected = 0, std::vector<uint8_t>* reply = nullptr) {
+  void post(Bytes message, uint32_t expected = 0, std::vector<uint8_t>* reply = nullptr) {
     if (!expected) {
-      const auto* h = static_cast<const RgfxMsgHeader*>(bytes.data);
+      const auto* h = static_cast<const RgfxMsgHeader*>(message.data);
       if (h->type == RGFX_CMD_SHARED_EVENT_SET_VALUE) {
-        assert(bytes.size == sizeof(RgfxSharedEventSetValue));
-        release_posts.push_back(*static_cast<const RgfxSharedEventSetValue*>(bytes.data));
+        assert(message.size == sizeof(RgfxSharedEventSetValue));
+        release_posts.push_back(*static_cast<const RgfxSharedEventSetValue*>(message.data));
       }
       return;
     }
