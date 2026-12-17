@@ -49,7 +49,9 @@ phone's Bilibili path uses such a pair is unobserved.
 An eligible separate pair whose required combined allocation or Load
 transfer fails now returns no encoder. Intentional bypasses stay unchanged.
 Failed post-pass Store or Resolve transfers identify their plane and action
-through the bundle's existing log. These error-path checks and the 4x
+through the bundle's existing log. Both encoder completion paths also mark
+the command buffer so its completion reports an Internal error to the caller.
+These error-path checks and the 4x
 stencil output assertion do not establish pixel or playback correctness.
 
 The cloud routing checks exercise the actual bundle wrappers and
@@ -60,7 +62,9 @@ The compiler may additionally validate the helper shaders when the runner
 has a Metal device; its absence must not be described as a shader run.
 
 Include the native A sequence and camera/Photos checks below in the
-single-install window. Record separate-pair pipeline/pass refusal counts
+single-install window. For native-only acceptance start at step 3 below
+and follow the "Checks per run" matrix; no adapter artifact is needed.
+Record separate-pair pipeline/pass refusal counts
 only if existing content-free diagnostics expose them. Mark unavailable
 counts unknown. Keep the optional B/C profiles off for the native check.
 The port is an independent GPU-bundle change and can be reverted without
@@ -68,7 +72,7 @@ removing renderer discovery, native decoding or the optional adapter.
 
 ## Pair the files
 
-1. Use the APK run's full commit and the corresponding **Bilibili playback
+1. **For optional B or C only**, use the APK run's full commit and the corresponding **Bilibili playback
    adapter** run. For automatic runs the summary names the APK run ID.
    Compare the downloaded ZIP's SHA-256 to its Actions artifact digest.
    Check the full commit in `SOURCE_SHA` and the four entries in
