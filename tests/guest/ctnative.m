@@ -352,8 +352,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "radio") &&
         !method(protocol, @selector(copyRadioAccessTechnology:completion:)).types) {
       puts("ctnative radio_service_selector=absent native_read=unproven");
-      puts("done");
-      return 0;
+      puts("ctnative skip=legacy_radio_selector_absent");
+      return 77;
     }
     if (!strcmp(mode, "radio"))
       valid &= reply_method(protocol, "copyRadioAccessTechnology:completion:", 4);

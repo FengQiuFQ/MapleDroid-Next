@@ -105,3 +105,62 @@ func TestCellularNativeFlags(t *testing.T) {
 		t.Fatal("opt-out did not remove the marker")
 	}
 }
+
+// An unrelated override failure must not leave either opted-out receiver in
+// the live binary table. The independent provider and other opt-in survive.
+func TestCellularNativeOptOutOnUnrelatedFailure(t *testing.T) {
+	for _, flag := range []string{"-no-ct-native", "-no-ct-status"} {
+		t.Run(flag, func(t *testing.T) {
+			root := t.TempDir()
+			writeJobProduct(t, root, "iPhone OS")
+			write := func(name string) {
+				t.Helper()
+				path := filepath.Join(root, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"usr/libexec/idroid-cellular", "usr/libexec/idroid-ctservice", cellularNativeEnabled, cellularStatusEnabled} {
+				write(name)
+			}
+			wifi := map[string]any{"Label": "com.apple.wifid", "RunAtLoad": true}
+			jobs := map[string]any{"native-wifi": wifi}
+			ownJobs(root, jobs)
+			if jobs[cellularNativeJobKey] == nil || jobs[cellularStatusJobKey] == nil {
+				t.Fatal("missing initial opt-ins")
+			}
+			cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePlist(cache, map[string]any{"LaunchDaemons": jobs}); err != nil {
+				t.Fatal(err)
+			}
+			// An actual read error before the normal final ensureOwnJobs call.
+			flags := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
+			if err := os.MkdirAll(flags, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := jobCmd([]string{"-root", root, flag}); err == nil {
+				t.Fatal("lost unrelated maintenance error")
+			}
+			got, ok := binaryLaunchdJobs(cache)
+			if !ok {
+				t.Fatal("lost live table")
+			}
+			removed, kept := cellularNativeJobKey, cellularStatusJobKey
+			if flag == "-no-ct-status" {
+				removed, kept = kept, removed
+			}
+			if got[removed] != nil {
+				t.Fatal("opted-out job survived unrelated failure")
+			}
+			if got[kept] == nil || got[cellularJobKey] == nil || !reflect.DeepEqual(got["native-wifi"], wifi) {
+				t.Fatal("opt-out changed independent receiver, provider or Wi-Fi")
+			}
+		})
+	}
+}

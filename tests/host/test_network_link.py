@@ -322,6 +322,16 @@ public class Replay {
         TelephonyManager.dispatch(new ServiceState(ps));
         int first = line(2, 1);
         System.out.write(BatteryLink.last);
+        if (transition.equals("publish-expiry")) {
+            // A route write/retry can outlast the registration refresh. The
+            // final publication must not renew that expired observation.
+            android.os.SystemClock.now += 5000;
+            source.publish();
+            line(0, 0);
+            if (listener != null) throw new AssertionError("expired publication stayed bound");
+            System.out.write(BatteryLink.last);
+            return;
+        }
 
         android.os.SystemClock.now += 200;
         if (!transition.equals("direct")) source.close();
@@ -1001,6 +1011,9 @@ def replay(folder, sdk):
         same = trace("same")
         if len(same) != 60 or same != trace("other") or same != trace("direct"):
             raise AssertionError("same-RAT reacquisition leaked a stable line distinction")
+        expired = trace("publish-expiry")
+        if len(expired) != 40 or expired[:20] != same[:20] or expired[32:] != bytes(8):
+            raise AssertionError("expired final publication renewed a stale line")
         changed = trace("rat")
         if same[:-2] != changed[:-2] or same == changed:
             raise AssertionError("radio technology control")

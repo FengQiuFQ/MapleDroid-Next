@@ -11,7 +11,7 @@
 cd "$(dirname "$0")/.." || exit 1
 HOST=1
 if [ "${1:-}" = --no-host ]; then HOST=0; shift; fi
-TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst ctstatus ctnative ctpublish manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion motionattitude timebase itimer aio threadinfo torch quickactions csreplace once location}"
+TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst ctstatus ctnative ctpublish ctwatch manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion motionattitude timebase itimer aio threadinfo torch quickactions csreplace once location}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
@@ -23,10 +23,10 @@ fi
 # Keep the same "done" verdict. Network also prints addresses and gateways:
 # report only fixed subtest names, once each, and only on a failing run.
 passed() {
-  if [ "$1" = ctnative ] || [ "$1" = ctpublish ]; then
+  if [ "$1" = ctnative ] || [ "$1" = ctpublish ] || [ "$1" = ctwatch ]; then
     # This test emits only selected selector names and anonymous counters.
     # Keep the first failing native boundary visible, not framework payloads.
-    LC_ALL=C awk '/^ctnative |^ctpublish / { print } /^done$/ { ok = 1 } END { exit !ok }'
+    LC_ALL=C awk '/^ctnative |^ctpublish |^ctwatch / { print } /^done$/ { ok = 1 } END { exit !ok }'
     return
   fi
   if [ "$1" != network ]; then grep -q '^done$'; return; fi
@@ -41,19 +41,46 @@ passed() {
     }'
 }
 
+# Preserve both the native program's exit status and its self-check verdict.
+# A late crash or timeout after "done" is still a failure.
+run_native() {
+  native_test=$1
+  shift
+  native_out=$(IDROID_PREPARE=skip scripts/run.sh "/usr/local/bin/$native_test" "$@" 2>&1)
+  native_status=$?
+  if [ "$native_status" = 77 ] && [ "$native_test" = ctnative ] && [ "${1:-}" = radio ] &&
+      printf '%s\n' "$native_out" | grep -Fxq 'ctnative skip=legacy_radio_selector_absent'; then
+    printf '%s\n' "$native_out" | LC_ALL=C awk '/^ctnative / { print }'
+    return 77
+  fi
+  printf '%s\n' "$native_out" | passed "$native_test"
+  native_done=$?
+  [ "$native_status" = 0 ] && [ "$native_done" = 0 ]
+}
+
 failed=0
 for t in $TESTS; do
   if [ "$t" = ctnative ]; then
     # Native clients can share a process-wide connection. Isolate their error
     # paths so the missing-descriptor control cannot poison a later request.
     for mode in info data radio; do
-      if IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/ctnative "$mode" 2>&1 | passed "$t"; then
-        echo "ok      $t/$mode"
-      else
-        echo "FAILED  $t/$mode"
-        failed=1
-      fi
+      run_native "$t" "$mode"
+      native_status=$?
+      case "$native_status" in
+        0) echo "ok      $t/$mode" ;;
+        77) echo "SKIP    $t/$mode (legacy selector absent)" ;;
+        *) echo "FAILED  $t/$mode"; failed=1 ;;
+      esac
     done
+    continue
+  fi
+  if [ "$t" = ctpublish ] || [ "$t" = ctwatch ]; then
+    if run_native "$t"; then
+      echo "ok      $t"
+    else
+      echo "FAILED  $t"
+      failed=1
+    fi
     continue
   fi
   if IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/$t 2>&1 | passed "$t"; then

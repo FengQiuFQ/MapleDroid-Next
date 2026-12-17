@@ -1031,6 +1031,15 @@ func jobCmd(args []string) (result error) {
 		}
 		return refreshMacDefaultWallpaper(*root)
 	}
+	// Revocation is independent of later cache/index maintenance. A stale
+	// native job must not survive an opt-out just because an unrelated
+	// disabled.plist or bundle cannot be read. Each daemon also checks its
+	// marker before starting in case publishing this table itself fails.
+	if *noCtNative || *noCtStatus {
+		if err := ensureOwnJobs(*root); err != nil {
+			return err
+		}
+	}
 	// The app still boots after unrelated job/cache failures. This independent iOS
 	// repair must run on those returns too, without interrupting the other jobs.
 	defer func() { result = errors.Join(result, quarantineBrokenPosters(*root)) }()

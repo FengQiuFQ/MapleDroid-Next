@@ -44,12 +44,19 @@ final class PacketRegistration {
     void publish() {
         if (Build.VERSION.SDK_INT < 34) return;
         if (packet == UNKNOWN && lease == 0) return;
+        long now = SystemClock.elapsedRealtime();
+        // A failed route retry can consume the old lease after refresh().
+        // Recheck at publication, so its new timestamp cannot revive it.
+        if (packet != UNKNOWN && lease != 0 && now - checkedAt >= LEASE_MS) {
+            close();
+            return;
+        }
         if (packet == UNKNOWN) lease = 0;
         else if (lease == 0) {
             if (++nextLease == 0) ++nextLease;
             lease = nextLease;
         }
-        checkedAt = SystemClock.elapsedRealtime();
+        checkedAt = now;
         BatteryLink.post(app, ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
                 .putInt(MAGIC).putLong(checkedAt).putInt(lease)
                 .putShort((short)packet).putShort((short)radio).array());

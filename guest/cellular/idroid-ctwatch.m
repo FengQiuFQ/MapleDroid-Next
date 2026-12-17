@@ -30,7 +30,7 @@ static int idroid_line_registered(void) {
 
 @implementation NextCTObserver
 - (BOOL)current {
-  return idroid_line_registered() && self.generation == atomic_load(&revision);
+  return self.info && self.token && idroid_line_registered() && self.generation == atomic_load(&revision);
 }
 
 - (void)refresh {
@@ -98,14 +98,16 @@ void idroid_subscription_changed(const struct IDroidSubscription *source, int ch
   int registered = source && source->active_since;
   // Invalidate the old observer before publishing a replacement deadline.
   // A heartbeat only refreshes the deadline, without restarting CT.
-  uint64_t next = changed ? atomic_fetch_add(&revision, 1) + 1 : 0;
+  uint64_t next = changed ? atomic_fetch_add(&revision, 1) + 1 : atomic_load(&revision);
   atomic_store(&registered_until, registered ? source->expires : 0);
-  if (!changed) return;
-  puts(!line ? "feed=lost" : !line->generation ? "feed=withdrawn" :
+  if (changed) puts(!line ? "feed=lost" : !line->generation ? "feed=withdrawn" :
        registered ? "feed=registered" : "feed=not-registered");
   dispatch_async(dispatch_get_main_queue(), ^{
     static NextCTObserver *observer;
     @autoreleasepool {
+      // A previous startup can have missed a renewal while reading an old
+      // deadline. Heartbeats retry absent observers, leaving a current one.
+      if (!changed && [observer current]) return;
       [observer stop];
       observer = nil;
       if (!registered || !idroid_line_registered() || next != atomic_load(&revision)) return;

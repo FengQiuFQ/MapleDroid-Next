@@ -3,6 +3,11 @@
 // publisher. Test inputs are local enums/lifetimes, never device subscriptions.
 #import "../../guest/cellular/native_service.m"
 #include "ctprobe.h"
+#define main ctpublish_disabled_native_main
+#include "../../guest/cellular/native_main.m"
+#undef main
+// A stale job must exit before requesting a real source subscription.
+void idroid_follow_lines(void) { abort(); }
 
 @interface CTNativeTestListener : NSObject
 + (id)anonymousListener;
@@ -174,6 +179,8 @@ static BOOL unregistered_gap(CTNativeTestService *owner, id proxy) {
 }
 
 static BOOL exercise(void) {
+  CHECK(!idroid_ct_enabled(IDROID_CT_NATIVE_ENABLED));
+  CHECK(ctpublish_disabled_native_main(1, NULL) == 0);
   [CTTelephonyNetworkInfo class];
   Protocol *protocol = NSProtocolFromString(@"CTXPCServiceInterface");
   for (NSString *name in @[@"getDescriptorsForDomain:completion:", @"getCurrentDataSubscriptionContext:",

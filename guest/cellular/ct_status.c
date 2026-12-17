@@ -6,6 +6,7 @@
 #include <dispatch/dispatch.h>
 
 #include "ct_status.h"
+#include "activation.h"
 
 extern xpc_connection_t ct_status_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
@@ -37,6 +38,7 @@ static void accept_status(xpc_connection_t peer) {
 }
 
 int idroid_ct_status_main(void) {
+  if (!idroid_ct_enabled(IDROID_CT_STATUS_ENABLED)) return 0;
   xpc_connection_t listener = ct_status_listener("com.apple.commcenter.xpc", NULL,
                                                 XPC_CONNECTION_MACH_SERVICE_LISTENER);
   if (!listener) return 69;

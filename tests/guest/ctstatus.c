@@ -29,7 +29,13 @@ static xpc_object_t query(xpc_connection_t peer, const char* operation) {
 static void expect_reply(xpc_connection_t peer, const char* operation, const char* field,
                          const char* rat, int error) {
   xpc_object_t reply = query(peer, operation);
-  assert(xpc_dictionary_get_int64(reply, "kError") == error);
+  int64_t actual = xpc_dictionary_get_int64(reply, "kError");
+  if (actual != error) {
+    fprintf(stderr, "ctstatus operation=%s expected_error=%d actual_error=%lld\n",
+            operation ? operation : "absent", error, (long long)actual);
+    fflush(stderr);
+  }
+  assert(actual == error);
   const char* value = xpc_dictionary_get_string(reply, field);
   assert(rat ? value && !strcmp(value, rat) : !value);
   // In particular, no SIM identity/readiness, slot, data-attach/active, voice
@@ -60,6 +66,8 @@ static void sample(uint32_t generation, uint16_t registration, uint16_t technolo
 }
 
 int main(void) {
+  assert(!idroid_ct_enabled(IDROID_CT_STATUS_ENABLED));
+  assert(idroid_ct_status_main() == 0); // No listener or subscription without opt-in.
   xpc_connection_t listener = xpc_connection_create(NULL, NULL);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) == XPC_TYPE_CONNECTION) accept_status(peer);
