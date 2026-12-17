@@ -21,6 +21,7 @@ void idroid_follow_lines(void) { abort(); }
 @end
 @interface CTNativeTestClient : NSObject
 - (id)initWithQueue:(dispatch_queue_t)queue;
+- (BOOL)supportsCellular;
 - (void)getDescriptorsForDomain:(NSInteger)domain completion:(void (^)(id, NSError *))reply;
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply;
 - (void)getCurrentDataServiceDescriptor:(void (^)(id, NSError *))reply;
@@ -43,10 +44,16 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
 @interface CTNativeTestDelegate : NSObject
 @property(strong) dispatch_semaphore_t signal;
 @property unsigned changes;
+@property(strong) dispatch_semaphore_t dataSignal;
+@property(strong) NSMutableArray *dataChanges;
 @end
 @implementation CTNativeTestDelegate
 - (id)init {
-  if ((self = [super init])) _signal = dispatch_semaphore_create(0);
+  if ((self = [super init])) {
+    _signal = dispatch_semaphore_create(0);
+    _dataSignal = dispatch_semaphore_create(0);
+    _dataChanges = [NSMutableArray new];
+  }
   return self;
 }
 - (void)subscriptionInfoDidChange {
@@ -54,6 +61,10 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
   dispatch_semaphore_signal(_signal);
 }
 - (void)activeSubscriptionsDidChange {}
+- (void)currentDataServiceDescriptorChanged:(id)descriptor {
+  @synchronized(self) { [_dataChanges addObject:descriptor ?: NSNull.null]; }
+  dispatch_semaphore_signal(_dataSignal);
+}
 @end
 
 // Selected request metadata only, never descriptions, identifiers or payloads.
@@ -280,8 +291,29 @@ static BOOL exercise(void) {
     printf("ctpublish native_info_accepted=%d descriptors=%u contexts=%u envelopes=%u\n",
            infoRead, owner.descriptorReads, owner.contextReads, owner.envelopeReads);
   }
-  CHECK(currentDescriptor && !currentCode && [currentDescriptor isEqual:oldDescriptor]);
-  CHECK(infoRead);
+  printf("ctpublish consumer_supports_cellular=%d\n", [client supportsCellular]);
+  // The actual convenience APIs rejected in the first red run, before any
+  // current-descriptor handler. Keep that boundary explicit, not a false pass.
+  CHECK(!currentDescriptor && currentCode == ENODEV);
+  CHECK(!infoRead);
+  puts("ctpublish unscoped_consumer=client_no_device ui_acceptance=unverified");
+  // Native consumers also receive typed current-data invalidations. A generic
+  // subscription notification is not a replacement for this native callback.
+  struct objc_method_description event = ct_method(
+      NSProtocolFromString(@"CoreTelephonyClientDelegateProxyInterface"),
+      @selector(currentDataServiceDescriptorChanged:));
+  NSMethodSignature *eventABI = event.types ?
+      [NSMethodSignature signatureWithObjCTypes:event.types] : nil;
+  CHECK(eventABI && eventABI.numberOfArguments == 3 &&
+        !strcmp(eventABI.methodReturnType, "v") &&
+        !strcmp([eventABI getArgumentTypeAtIndex:2], "@"));
+  CHECK(wait_for(delegate.dataSignal) && wait_for(delegate.dataSignal));
+  @synchronized(delegate) {
+    CHECK(delegate.dataChanges.count == 2 &&
+          delegate.dataChanges[0] == NSNull.null &&
+          [delegate.dataChanges[1] isEqual:oldDescriptor]);
+  }
+  puts("ctpublish native_current_data_snapshot=accepted");
 
   struct IDroidSubscription heartbeat = first;
   heartbeat.sampled = idroid_line_now();
@@ -318,6 +350,14 @@ static BOOL exercise(void) {
   CHECK(wait_for(delegate.signal));
   IDCTModel *newContext = read_value(proxy, 1, nil, &code);
   CHECK(!code && newContext && ![newContext isEqual:oldContext]);
+  @synchronized(delegate) {
+    NSUInteger count = delegate.dataChanges.count;
+    id newDescriptor = [(id)NSClassFromString(@"CTServiceDescriptor")
+        descriptorWithSubscriptionContext:newContext];
+    CHECK(count >= 2 && delegate.dataChanges[count - 2] == NSNull.null &&
+          [delegate.dataChanges.lastObject isEqual:newDescriptor]);
+  }
+  puts("ctpublish native_current_data_withdraw_before_replace=accepted");
   CHECK(!read_value(proxy, 3, oldContext, &code) && code == ESTALE);
   CHECK(!read_value(client, 4, oldContext, &code) && code == ESTALE);
   CHECK([read_value(client, 4, newContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
@@ -359,6 +399,7 @@ static BOOL exercise(void) {
   [owner expire];
   CHECK(wait_for(delegate.signal));
   CHECK(!read_value(proxy, 1, nil, &code) && code == ENODATA);
+  @synchronized(delegate) { CHECK(delegate.dataChanges.lastObject == NSNull.null); }
   puts("ctpublish replacement_loss_expiry_replay=accepted");
   BOOL renewal = delayed_renewal(owner, proxy);
   BOOL unregistered = unregistered_gap(owner, proxy);
