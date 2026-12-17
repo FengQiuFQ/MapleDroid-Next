@@ -189,6 +189,7 @@ bool may_fork() {
 int g_image_fd = -1;
 // Replaced on every exec, even when the new program has the same path.
 std::atomic<int> g_location_reader{-1};
+uint64_t g_image_generation;  // process-local, under g->lock
 const char* g_bili_profile = nullptr;
 
 // Under the process lock, claim the task once. The IPC slot and the process
@@ -417,17 +418,28 @@ int task_of_pid(int32_t pid) {
 }
 
 bool location_reader() {
-  int allowed = g_location_reader.load(std::memory_order_relaxed);
-  if (allowed < 0) {
+  for (;;) {
+    const int cached = g_location_reader.load(std::memory_order_acquire);
+    if (cached >= 0) return cached != 0;
+    char executable[path::kMax];
+    uint64_t generation;
+    {
+      shm::Hold h(g->lock);
+      generation = g_image_generation;
+      snprintf(executable, sizeof executable, "%s", self().path);
+    }
+    // entitlement() takes the process lock itself. An exec can replace the
+    // image during this lookup, even with another file at the same path.
     char value[8];
-    allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
-    g_location_reader.store(allowed, std::memory_order_relaxed);
+    const bool allowed = trap::entitlement(executable, sensors::kReaderEntitlement, value, sizeof value);
+    shm::Hold h(g->lock);
+    if (generation != g_image_generation) continue;
+    g_location_reader.store(allowed, std::memory_order_release);
+    return allowed;
   }
-  return allowed != 0;
 }
 
 int record_exec_image(const char* gpath, char* host_out) {
-  g_location_reader.store(-1, std::memory_order_relaxed);
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
@@ -456,6 +468,8 @@ int record_exec_image(const char* gpath, char* host_out) {
     snprintf(self().path, sizeof self().path, "%s", g_exe_path);
     set_comm(self(), g_exe_path);
     self().image = img;
+    ++g_image_generation;
+    g_location_reader.store(-1, std::memory_order_release);
   }
   return error ? -error : fd;
 }

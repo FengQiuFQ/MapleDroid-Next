@@ -23,9 +23,20 @@
 namespace idroid::trap {
 static int lookups;
 static bool entitled;
+static bool replace_during_lookup;
 bool entitlement(const char* path, const char* key, char*, size_t) {
   ++lookups;
-  return entitled && !strcmp(key, sensors::kReaderEntitlement) && !strcmp(path, g_exe_path);
+  const bool result = entitled && !strcmp(key, sensors::kReaderEntitlement) && !strcmp(path, g_exe_path);
+  if (replace_during_lookup) {
+    // Publish a same-path exec before the old lookup can return its result.
+    replace_during_lookup = false;
+    entitled = !entitled;
+    char host[idroid::path::kMax];
+    int fd = proc::record_exec_image(path, host);
+    if (fd < 0) abort();
+    close(fd);
+  }
+  return result;
 }
 }  // namespace idroid::trap
 
@@ -176,6 +187,14 @@ int main() {
   check("same path exec invalidates allow", record(want) && !proc::location_reader() && trap::lookups == 2);
   trap::entitled = true;
   check("same path exec invalidates denial", record(want) && proc::location_reader() && trap::lookups == 3);
+  for (bool old : {true, false}) {
+    trap::entitled = old;
+    trap::replace_during_lookup = true;
+    int before = trap::lookups;
+    check(old ? "discard late allow" : "discard late denial",
+          record(want) && proc::location_reader() == !old && proc::location_reader() == !old &&
+              trap::lookups == before + 2);
+  }
 
   // 2. Chained symlink whose basename differs from target resolves both path and comm to target.
   canonical[0] = 0;
