@@ -1125,6 +1125,19 @@ class Host {
     const uint64_t at = display_complete_.load();
     if (!at) return;
     volatile uint8_t* ring = region_ + at;
+    std::array<RgfxEventSignalled, 64> signals;
+    size_t count = 0;
+    auto flush_signals = [&] {
+      if (!count) return;
+      bool advanced = false;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        for (size_t i = 0; i < count; ++i)
+          if (display_events_.advance(signals[i].obj_id, signals[i].value)) advanced = true;
+      }
+      count = 0;
+      if (advanced) events_changed_.notify_all();
+    };
     for (;;) {
       const uint64_t produced = load64(ring + kProducer);
       while (display_consumed_ != produced) {
@@ -1132,6 +1145,7 @@ class Host {
         uint32_t words[2];
         memcpy(words, const_cast<uint8_t*>(rec), sizeof words);
         if (words[1] < 8 || words[1] % 8 || words[1] > kDisplayRing - display_consumed_ % kDisplayRing) {
+          flush_signals();  // the valid prefix has already been consumed
           say("a broken record on the display's ring (type %u, size %u)", words[0], words[1]);
           display_complete_.store(0);
           return;
@@ -1139,12 +1153,12 @@ class Host {
         RgfxEventSignalled s = {};
         if (words[0] == RGFX_EVT_EVENT_SIGNALLED && words[1] >= sizeof s)
           memcpy(&s, const_cast<uint8_t*>(rec), sizeof s);
+        if (s.obj_id) signals[count++] = s;  // snapshot before publishing reusable ring space
         display_consumed_ += words[1];
         store64(ring + kConsumer, display_consumed_);
-        if (!s.obj_id) continue;
-        std::lock_guard<std::mutex> hold(lock_);
-        if (display_events_.advance(s.obj_id, s.value)) events_changed_.notify_all();
+        if (count == signals.size()) flush_signals();
       }
+      flush_signals();  // wake dependents before arming or taking another producer snapshot
       store32(ring + kArmed, 1);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (load64(ring + kProducer) == display_consumed_) break;

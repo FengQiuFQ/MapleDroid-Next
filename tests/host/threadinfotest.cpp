@@ -115,7 +115,12 @@ namespace proc {
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
-bool cred_of_pid(int32_t, Cred*) { return false; }
+bool cred_of_pid(int32_t pid, Cred* out) {
+  if (pid != getpid()) return false;
+  out->euid = 501;
+  out->egid = 20;
+  return true;
+}
 bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t) { return -1; }
@@ -621,6 +626,92 @@ int main() {
         "starting worker has no invented identity");
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &err) && err.ret == kKernInvalidArgument,
         "retired worker has no policy");
+
+  // 8. A new executable must register its own dispatch queue offset.
+  ipc::owned_thread = kSelfPort;
+  {
+    const uint64_t saved_tsd = self->tsd;
+    self->tsd = 0x16fe00000ull;
+    set_dispatchqueue_offset(0xa0ull);
+    ReplyView rdq{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq) && rdq.ret == kKernSuccess,
+          "THREAD_IDENTIFIER_INFO with dispatchqueue_offset succeeds");
+    uint64_t id_words[3] = {};
+    memcpy(id_words, rdq.words, sizeof id_words);
+    check(id_words[1] == 0x16fe00000ull && id_words[2] == 0x16fe000a0ull,
+          "THREAD_IDENTIFIER_INFO populates dispatch_qaddr = tsd + dispatchqueue_offset");
+    set_dispatchqueue_offset(UINT64_MAX);
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq) && rdq.ret == kKernSuccess &&
+              !rdq.words[4] && !rdq.words[5], "identifier rejects a wrapping slot address");
+    set_dispatchqueue_offset(0xa0ull);
+    guest_signals_on_exec(nullptr);
+    ReplyView rdq0{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq0) && rdq0.ret == kKernSuccess,
+          "THREAD_IDENTIFIER_INFO after guest_signals_on_exec succeeds");
+    memcpy(id_words, rdq0.words, sizeof id_words);
+    check(id_words[2] == 0, "guest_signals_on_exec resets dispatchqueue_offset to 0");
+    self->tsd = saved_tsd;
+
+    uint32_t exc[4] = {1, 2, 3, 4}, exc_cnt = 3;
+    check(thread_get_state_port(kSelfPort, 7, exc, &exc_cnt) == 4 && exc[0] == 1,
+          "ARM_EXCEPTION_STATE64 rejects short output");
+    exc_cnt = 4;
+    check(thread_get_state_port(kSelfPort, 7, exc, &exc_cnt) == 0 && exc_cnt == 4 &&
+              exc[0] == 0 && exc[1] == 0 && exc[2] == 0 && exc[3] == 0,
+          "ARM_EXCEPTION_STATE64 answers 4 zero words");
+  }
+
+  // 9. task_info (MIG 3405) exact and short capacities for flavors 7, 14, 19, 24, 28.
+  {
+    auto call_task_info = [](int32_t fl, uint32_t cnt, int32_t* ret_out, uint32_t* cnt_out, uint32_t* first_word) {
+      uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &fl, 4);
+      memcpy(body + 12, &cnt, 4);
+      mig::Request rq{};
+      rq.size = 40;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3405;  // MIG_task_info_from_user
+      rq.kobj_pid = getpid();
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[512] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(ret_out, reply + 32, 4);
+      if (*ret_out == 0) {
+        memcpy(cnt_out, reply + 36, 4);
+        if (first_word) memcpy(first_word, reply + 40, 4);
+      }
+      return true;
+    };
+    int32_t tret = -1;
+    uint32_t tcnt = 0, tw0 = 0;
+    check(call_task_info(7, 7, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "TASK_KERNELMEMORY_INFO (7) rejects short 7-word buffer");
+    check(call_task_info(7, 8, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 8,
+          "TASK_KERNELMEMORY_INFO (7) returns 8 words");
+    check(call_task_info(13, 1, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "TASK_SECURITY_TOKEN rejects a short buffer");
+    check(call_task_info(13, 2, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 2 && tw0 == 501,
+          "TASK_SECURITY_TOKEN returns the effective uid");
+    check(call_task_info(16, 3, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "TASK_AFFINITY_TAG_INFO rejects a short buffer");
+    check(call_task_info(16, 4, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 4,
+          "TASK_AFFINITY_TAG_INFO returns four words");
+    check(call_task_info(14, 16, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "obsolete TASK_SCHED_INFO (14) returns KERN_INVALID_ARGUMENT");
+    check(call_task_info(19, 15, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "TASK_EXTMOD_INFO (19) rejects short 15-word buffer");
+    check(call_task_info(19, 16, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 16,
+          "TASK_EXTMOD_INFO (19) returns 16 words");
+    check(call_task_info(24, 16, &tret, &tcnt, nullptr) && tret == 46 /*KERN_NOT_SUPPORTED*/,
+          "obsolete TASK_TRACE_MEMORY_INFO (24) returns KERN_NOT_SUPPORTED");
+    check(call_task_info(28, 1, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 1 && tw0 == 0x3u,
+          "TASK_FLAGS_INFO (28) returns TF_LP64 | TF_64B_DATA");
+  }
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
