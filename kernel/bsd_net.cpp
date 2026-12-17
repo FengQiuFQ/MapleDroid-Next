@@ -2028,14 +2028,29 @@ void refresh_route() {
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
     if (recent) {
       if (g_route_last.functional_type() == 5) {
-        // Fork copies the cache but shares descriptors. Read the panel
-        // outside the locks, then keep one snapshot through publication:
-        // a peer's withdrawal must not promote stale PS on another fd.
-        // Descriptors are appended and erased in place, so processes
-        // acquire the shared subset in the same creation order.
-        const auto panel = route_for_source(g_route_last.addr);
+        // Fork copies the cache but shares descriptors. A peer can recover
+        // while we read an older panel inode. Keep file I/O outside the
+        // shared locks and validate every generation before publishing.
+        NetworkRoute panel{};
+        std::vector<uint32_t> before(g_necp.size());
         grace_locks.reserve(g_necp.size());
-        for (auto& desc : g_necp) grace_locks.emplace_back(desc.state->lock);
+        for (int attempt = 0; ; ++attempt) {
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            shm::Hold hold(g_necp[i].state->lock);
+            before[i] = g_necp[i].state->generation;
+          }
+          panel = route_for_source(g_route_last.addr);
+          // Descriptors are appended and erased in place. All processes
+          // acquire the shared subset in the same creation order.
+          bool stable = true;
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            grace_locks.emplace_back(g_necp[i].state->lock);
+            if (before[i] != g_necp[i].state->generation) stable = false;
+          }
+          if (stable) break;
+          if (attempt) return;  // Continued churn: defer to the next event or timer tick.
+          grace_locks.clear();
+        }
         uint32_t sampled = 0;
         for (auto& desc : g_necp) {
           auto& state = *desc.state;
