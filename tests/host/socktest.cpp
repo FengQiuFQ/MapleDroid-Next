@@ -560,11 +560,19 @@ static void necp_monitor() {
   int waiting = int(retry.v0);
   check("NECP subscriber starts offline after withdrawal", !retry.err && add(waiting) &&
         consume(waiting, false) && !readable(waiting));
+  // Even without a panel rename, a direct read still samples the live route.
+  route_addr = htonl(ip);
+  check("NECP pending snapshot keeps interface polling", details(waiting, 0, 0x1400) &&
+        readable(waiting) && consume(waiting, true));
+  route_addr = 0;
+  mock_time += 15 * commpage::kFrequency;
+  check("NECP pending snapshot keeps result polling", consume(waiting, false) && !readable(waiting));
   check("NECP restored snapshot wakes idle subscriber before timer tick",
         publish_route(true, ip, mobile) && readable(waiting));
+  check("NECP restored snapshot delivers the default route", consume(waiting, true) &&
+        details(waiting, 5, 0x1401) && !readable(waiting));
   trap::necp_route_tick();
-  check("NECP restored route delivers global internet once",
-        consume(waiting, true) && !readable(waiting) && details(waiting, 5, 0x1401));
+  check("NECP timer does not redeliver the restored route", !readable(waiting));
   trap::net_fd_closed(waiting);
   close(waiting);
   unlink(dns.c_str());

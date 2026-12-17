@@ -1920,6 +1920,7 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+bool g_awaiting_route_snapshot = false;  // guarded by g_necp_lock
 
 NecpDescriptor* necp_descriptor(int fd) {
   for (auto& desc : g_necp)
@@ -1935,7 +1936,11 @@ void start_route_watch() {
   if (g_route_source >= 0) return;
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
-  if (access((home + "/network-v4").c_str(), F_OK) == 0) {
+  // After a failed publication NetworkLink removes network-v4 and writes
+  // an empty network-dns. Watch for its retry, but keep sampling on reads
+  // until we actually see a matching snapshot.
+  g_awaiting_route_snapshot = access((home + "/network-v4").c_str(), F_OK) != 0;
+  if (!g_awaiting_route_snapshot || access((home + "/network-dns").c_str(), F_OK) == 0) {
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
@@ -1970,6 +1975,7 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
   auto route = network_route();
+  if (route.published) g_awaiting_route_snapshot = false;
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -2081,7 +2087,7 @@ Sys necp_action(const uint64_t* a, int& path_bits) {
     Interface iface{};
     if (req_index == kInterfaceIndex) {
       auto& state = *owner->state;
-      if (!state.nclients || g_route_source < 0) refresh_route();
+      if (!state.nclients || g_route_source < 0 || g_awaiting_route_snapshot) refresh_route();
       shm::Hold hold(state.lock);
       const auto& route = state.route;
       uint32_t flags = route.routed() ? 0x1400u : 0u;  // IPV4_ROUTABLE | HAS_DNS
@@ -2106,7 +2112,7 @@ Sys necp_action(const uint64_t* a, int& path_bits) {
     if (!size) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
     refresh_route();
-  } else if (copy && (action == 4 || g_route_source < 0)) {
+  } else if (copy && (action == 4 || g_route_source < 0 || g_awaiting_route_snapshot)) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
