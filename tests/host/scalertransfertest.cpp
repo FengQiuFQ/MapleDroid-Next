@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the real scaler method, not only copy(): request validation, holds,
 // CPU access order, NV12/P010 pixels and metadata-only rejection diagnostics.
+// Standalone on an arm64 Linux host from the repository root:
+// g++ -std=c++20 -O1 -g -pthread -fsanitize=address,undefined tests/host/scalertransfertest.cpp kernel/scaler.cpp -o /tmp/scaler-transfer
+// ASAN_OPTIONS=detect_leaks=0 /tmp/scaler-transfer
 #include <pthread.h>
 
 #include <cstdarg>
@@ -106,16 +109,21 @@ int main() {
   reset();
   refused(std::string(8, 0), bad, "request-size");
   reset(); source.exists = false;
-  refused(request(), missing, "surface");
+  refused(request(), missing, "reason surface src 1 held 0 dst 2 held 0");
   reset(); destination.exists = false;
-  refused(request(), missing, "surface");
+  refused(request(), missing, "reason surface src 1 held 1 dst 2 held 0");
   reset(); source.props.pixel_format = 0x62336138;
-  refused(request(), unsupported, "unsupported");
+  refused(request(), unsupported, "src-known 0 dst-known 1");
   reset(); source.props.planes[1].bytes_per_row = 1;
-  refused(request(), unsupported, "unsupported");
+  refused(request(), unsupported, "src-known 0 dst-known 1");
+  reset();
+  destination.props.bytes_per_row = 1;
+  refused(request(), unsupported, "src-known 1 dst-known 0");
   reset();
   auto transform = request(); put(transform, 0x20, 8);
-  refused(transform, unsupported, "unsupported");
+  refused(transform, unsupported, "transform 0x8: unsupported");
+  expect(diagnostics.find("src-known 1 dst-known 1") != std::string::npos,
+         "unsupported transform retains both known layouts");
   reset();
   auto crop = request();
   put(crop, 0x28, 4ull << 16); put(crop, 0x30, 2ull << 16);
