@@ -18,11 +18,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-<<<<<<< HEAD
 const launchdPruneVersion = "p1-2-v25\n"
-=======
-const launchdPruneVersion = "p1-2-v24\n"
->>>>>>> origin/integration/next-apple-services-2294-signed
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -35,22 +31,9 @@ const launchdPruneVersion = "p1-2-v24\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-<<<<<<< HEAD
-	// IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
-=======
-	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
-	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
-	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
-	// answer that never comes; locationd makes one on a queue its listener waits on, and
-	// every client asking locationd (Settings' Date & Time, Shortcuts) hangs with it.
-	// lskdd (FairPlay Live Streaming Key Delivery Daemon, gated on device-supports-gf2) hits
-	// the same lack of SEP/FairPlay: it exits 92 in a 1s crash loop while launchd keeps
-	// com.apple.lskdd.xpc registered, stalling mediaplaybackd on HLS setup until CoreMedia's
-	// 100s XPC watchdog kills it.
-	"com.apple.fairplayd.H2",
-	"com.apple.fairplayd.A2",
+	// lskdd exits without its hardware support and blocks ordinary HLS clients.
 	"com.apple.lskdd",
->>>>>>> origin/integration/next-apple-services-2294-signed
+	// IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
