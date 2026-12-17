@@ -13,13 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 4c50d3064713892a45dfe9f35758fc8e742df00f
+          ref: 1cba6bd5be4e45f26adc6769d9354dcdf5800c47
           fetch-depth: 1
           persist-credentials: false
       - name: Compile the signed candidate and test capability, identity and fallback
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "4c50d3064713892a45dfe9f35758fc8e742df00f"
+          test "$(git rev-parse HEAD)" = "1cba6bd5be4e45f26adc6769d9354dcdf5800c47"
           JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
           if [ ! -f "$JAR" ]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null
