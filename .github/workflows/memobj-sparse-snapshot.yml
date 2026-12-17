@@ -103,7 +103,8 @@ jobs:
         run: |
           set -euo pipefail
           mismatch=0; unexpected=0
-          for pass in base head head base base head head base; do
+          for round in {1..8}; do
+          for pass in base head head base; do
             ordinal=${ordinal:-0}; ordinal=$((ordinal + 1))
             file=ikernel; [ "$pass" != base ] || file=ikernel-base
             cp "build/controls/$file" "$IDROID_LOCAL_DIR/ikernel"
@@ -123,6 +124,32 @@ jobs:
               diff -u "$RUNNER_TEMP/failures-1" "$RUNNER_TEMP/failures-$ordinal" || mismatch=1
             fi
           done
+          done
+          # Existing VM logging establishes whether the new helper can be reached
+          # by this program. Keep only counts and selected anonymous CT outcomes.
+          for pass in base head head base; do
+            ordinal=$((ordinal + 1))
+            file=ikernel; [ "$pass" != base ] || file=ikernel-base
+            cp "build/controls/$file" "$IDROID_LOCAL_DIR/ikernel"
+            chmod 755 "$IDROID_LOCAL_DIR/ikernel"
+            raw="$RUNNER_TEMP/vm-raw"
+            out="$RUNNER_TEMP/vm-$ordinal-$pass.log"
+            status=0
+            IDROID_PREPARE=skip scripts/run.sh --log vm /usr/local/bin/ctpublish > "$raw" 2>&1 || status=$?
+            python3 - "$raw" "$out" "$pass" "$status" <<'PY'
+          import pathlib, re, sys
+          raw, out, variant, status = sys.argv[1:]
+          text = pathlib.Path(raw).read_text(errors='replace')
+          entries = re.findall(r'memory entry \d+: (0x[0-9a-f]+|\d+) bytes \(flags (0x[0-9a-f]+|\d+)\)', text)
+          large = sum(int(size, 0) >= 65536 and bool(int(flags, 0) & 0x200000) for size, flags in entries)
+          lines = [f'vm_control={variant} exit={status} large_vm_copy_entries={large} vm_copy_snapshots={text.count("vm_copy snapshot ")}']
+          lines += [line for line in text.splitlines() if re.match(r'^ctpublish (failed:|delayed_renewal=|checks=)', line)]
+          pathlib.Path(out).write_text('\n'.join(lines) + '\n')
+          PY
+            rm "$raw"
+            cat "$out"
+            if [ "$status" != 0 ] && [ "$status" != 1 ]; then unexpected=1; fi
+          done
           test "$unexpected" = 0
           test "$mismatch" = 0
       - uses: actions/upload-artifact@v7
@@ -131,6 +158,7 @@ jobs:
           name: sparse-snapshot-guest-control
           path: |
             ${{ runner.temp }}/ct-*.log
+            ${{ runner.temp }}/vm-*.log
             ${{ runner.temp }}/failures-*
             ${{ runner.temp }}/control-status.log
             ${{ runner.temp }}/kernel-hashes.log
