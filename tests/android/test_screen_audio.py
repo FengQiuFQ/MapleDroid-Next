@@ -206,6 +206,7 @@ class AudioTrack {
     float volume=1;
     boolean stall,failWrite,lowLatency;
     final CountDownLatch released=new CountDownLatch(1);
+    final CountDownLatch eofRead=new CountDownLatch(1);
     AudioTrack(){current=this;}
     int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
@@ -273,7 +274,7 @@ class HostSocket extends InputStream {
         reads.release();
         int value;
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
-        if(value==-1)return -1;
+        if(value==-1){eofRead.countDown();return -1;}
         if(value==-2)throw new SocketTimeoutException();
         if(value==-3){
             idleReader=Thread.currentThread();
@@ -497,6 +498,24 @@ class Test {
                 s.onTaskRemoved(new Intent(MainActivity.class));stopped(normal);
                 check(s.audio.modeListener==null);Kernel.boot++;
             }
+            if(api>=31){
+                HostSocket returned=music(10);a.hide();confirm(returned);
+                AudioFocusRequest focus=s.audio.held;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                AudioLink original=a.sound;
+                s.audio.changeMode(AudioManager.MODE_IN_CALL);
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                a.enter();check(a.sound==original);
+                Runnable callMode=event(), release=event();
+                callMode.run();release.run();
+                returned.write(3,1);returned.write(-2,1);
+                check(AudioTrack.current.frames==0 && AudioTrack.current.state==2);
+                returned.write(4,1);
+                check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==4);
+                s.power.interactive=true;a.hide();stopped(returned);s.power.interactive=false;
+                Kernel.boot++;
+            }
             check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
         }
         System.out.println("Notification mode passed: API 26/30/31/37, transient/duck then call without repeated focus, normal gain, stale observers and cleanup");
@@ -547,7 +566,7 @@ class Test {
                     Kernel.boot++;
                 }
             }
-            for(int end=0;end<8;end++){
+            for(int end=0;end<9;end++){
                 HostSocket socket=music(10);a.hide();confirm(socket);
                 AudioTrack track=AudioTrack.current;
                 AudioFocusRequest focus=s.audio.held;
@@ -574,6 +593,19 @@ class Test {
                 case 5:Kernel.boot++;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);break;
                 case 6:s.power.saver=true;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);s.power.saver=false;break;
                 case 7:s.onTaskRemoved(new Intent(MainActivity.class));break;
+                case 8:
+                    track.stall=true;
+                    socket.chunks.add(-1);
+                    check(socket.eofRead.await(2,TimeUnit.SECONDS));
+                    check(track.state==AudioTrack.PLAYSTATE_PLAYING && track.volume==0
+                            && track.released.getCount()!=0);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    if(track.volume!=0 || track.released.getCount()==0)
+                        throw new AssertionError("focus gain unmuted the EOF tail before the playback head drained");
+                    track.stall=false;
+                    check(track.released.await(3,TimeUnit.SECONDS));
+                    Runnable eofCleanup=event();eofCleanup.run();
+                    break;
                 }
                 stopped(socket);
                 focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
