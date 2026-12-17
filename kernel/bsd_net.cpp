@@ -1973,9 +1973,11 @@ NetworkRoute g_route_last;        // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
+  constexpr uint32_t kPsRegistered = 0x80;
   auto route = network_route();
+  const bool live = route.addr != 0;
   const uint64_t now = commpage::absolute_time();
-  if (route.addr) {
+  if (live) {
     g_route_seen_up = true;
     g_route_last_up = now;
     g_route_last = route;
@@ -1986,7 +1988,6 @@ void refresh_route() {
       // Grace keeps the path up, but a withdrawn PS confirmation must
       // still change the interface generation. Only a live source may
       // restore it or adopt a different interface's metadata.
-      constexpr uint32_t kPsRegistered = 0x80;
       if (g_route_last.flags & kPsRegistered) {
         auto panel = route_for_source(g_route_last.addr);
         if (!(panel.flags & kPsRegistered) || (panel.flags >> 8) != (g_route_last.flags >> 8))
@@ -1996,6 +1997,22 @@ void refresh_route() {
     } else {
       g_route_seen_up = false;
       g_route_last = {};
+    }
+  }
+  // A fork shares NecpState but copies g_route_last. A child may have
+  // withdrawn PS and drained its notification before our next sample.
+  auto withdrawn = [&](const NetworkRoute& shared) {
+    return !live && (route.flags & kPsRegistered) && shared.addr == route.addr &&
+           !(shared.flags & kPsRegistered);
+  };
+  if (!live && (route.flags & kPsRegistered)) {
+    for (auto& desc : g_necp) {
+      shm::Hold hold(desc.state->lock);
+      if (withdrawn(desc.state->route)) {
+        route.flags &= ~kPsRegistered;
+        g_route_last = route;
+        break;
+      }
     }
   }
   // A duplicate inherited across fork may already have seen this handover.
@@ -2016,6 +2033,7 @@ void refresh_route() {
     // A Wi-Fi/cellular handover can keep the same source address. The
     // result's interface generation lets clients notice that change too.
     if (state.generation > generation || (state.route == route && state.generation == generation)) continue;
+    if (withdrawn(state.route)) continue;  // withdrawn between the two scans
     state.route = route;
     state.generation = generation;
     for (auto& c : state.clients()) c.read = false;
