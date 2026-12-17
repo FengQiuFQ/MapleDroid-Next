@@ -63,3 +63,8 @@ int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
 
 }  // namespace idroid::path
+
+namespace idroid {
+// The full guest identity recorded for the current executable, including expanded aliases.
+extern char g_exe_path[path::kMax];
+}  // namespace idroid

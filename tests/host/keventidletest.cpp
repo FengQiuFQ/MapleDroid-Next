@@ -4,7 +4,9 @@
 // wakeups when no EVFILT_TIMER, active workloop, or NECP route watch is armed,
 // while still firing timers, workloop watchdog recovery, and NECP route ticks.
 #include <dirent.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -160,6 +162,60 @@ struct DarwinTimespec {
   int64_t sec;
   int64_t nsec;
 };
+
+// Leave part of a TCP response unread. There is no second send to
+// rescue a reader that loses readiness on an explicit enable.
+void tcp_rearm(uint64_t kq) {
+  using namespace idroid;
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof addr;
+  int peer = -1;
+  auto exercise = [&] {
+    if (client < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), len) ||
+        getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) || listen(listener, 1))
+      return false;
+    kevent::socket_waiting(client);
+    constexpr int16_t read_filter = -1, write_filter = -2;
+    constexpr uint16_t add_clear = 0x21, enable = 0x04;
+    auto step = [&](int16_t filter, uint16_t flags, int16_t expected) {
+      Kevent64 change{}, event{};
+      change.ident = client;
+      change.filter = filter;
+      change.flags = flags;
+      DarwinTimespec timeout{expected ? 1 : 0, expected ? 0 : 30000000};
+      trap::Ctx ctx{};
+      uint64_t args[8] = {kq, reinterpret_cast<uint64_t>(&change), flags ? 1u : 0u,
+                          reinterpret_cast<uint64_t>(&event), 1, 0, reinterpret_cast<uint64_t>(&timeout)};
+      auto r = kevent::kevent(ctx, 369, args);
+      if (r.err || !expected) return !r.err && !r.v0;
+      return r.v0 == 1 && event.ident == change.ident && event.filter == expected &&
+             !(event.flags & 0xc000) && event.data > 0;
+    };
+    if (!step(write_filter, add_clear, 0) || !step(write_filter, enable, 0) ||
+        connect(client, reinterpret_cast<sockaddr*>(&addr), len)) return false;
+    kevent::socket_ready(client);
+    peer = accept(listener, nullptr, nullptr);
+    if (peer < 0 || !step(0, 0, write_filter) || write(peer, "ab", 2) != 2 ||
+        !step(read_filter, add_clear, read_filter)) return false;
+    char byte;
+    if (recv(client, &byte, 1, MSG_DONTWAIT) != 1 || byte != 'a') return false;
+    check(step(read_filter, enable, read_filter), "EV_ENABLE resamples an unread TCP response");
+    check(step(write_filter, add_clear, write_filter), "EV_ADD resamples writable TCP independently");
+    check(step(0, 0, 0), "explicit TCP rearm does not replay the other filter");
+    return recv(client, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'b' && step(read_filter, enable, 0);
+  };
+  check(exercise(), "TCP edges stay quiet before connect and after draining the response");
+  if (client >= 0) {
+    kevent::fd_closed(client);
+    close(client);
+  }
+  if (peer >= 0) close(peer);
+  if (listener >= 0) close(listener);
+}
 
 // Return buffers hold 16 events. The last two watches must survive even
 // when all 18 attempts to create the watcher fail in this batch.
@@ -401,6 +457,7 @@ int main() {
         "first EVFILT_PROC delivers NOTE_EXEC");
   kevent::watch_processes();
   check(helpers == 3, "a child and EVFILT_PROC use one watcher");
+  tcp_rearm(kq);
 
   return failures ? 1 : 0;
 }

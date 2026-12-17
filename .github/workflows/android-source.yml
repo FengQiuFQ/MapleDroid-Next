@@ -5,7 +5,7 @@ name: Android source
 on:
   pull_request:
     branches: [Maple-iDroid-Next]
-    paths: ['app/src/**', 'app/res/**', 'app/AndroidManifest.xml', '.github/workflows/android-source.yml']
+    paths: ['app/src/**', 'app/res/**', 'app/AndroidManifest.xml', 'tests/android/test_touch_samples.py', 'tests/android/test_panel_input.py', '.github/workflows/android-source.yml']
 
 permissions:
   contents: read
@@ -20,6 +20,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      - name: Touch sample routing and existing reversal controls
+        run: |
+          python3 tests/android/test_touch_samples.py
+          python3 tests/android/test_panel_input.py
       - name: Link resources and compile the panel
         run: |
           JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"

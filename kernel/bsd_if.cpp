@@ -17,11 +17,10 @@
 
 #include "darwin.h"
 #include "network_route.h"
+#include "path.h"
 #include "proc.h"
 #include "trap.h"
 #include "wifi.h"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {

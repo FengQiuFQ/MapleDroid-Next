@@ -34,7 +34,7 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
-char g_exe_path[1024] = "iosurfacetest";
+char g_exe_path[path::kMax] = "iosurfacetest";
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;

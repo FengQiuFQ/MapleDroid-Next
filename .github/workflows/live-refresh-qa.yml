@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Live display refresh QA
+on:
+  pull_request:
+    paths: ['app/jni/display.c', 'app/src/dev/idroid/panel/MainActivity.java', 'app/src/dev/idroid/panel/DisplayLink.java', 'app/src/dev/idroid/panel/MacExternalDisplay.java', 'kernel/display_link.h', 'gpu/host/display_out.hpp', 'tests/host/displayrefreshtest.cpp', 'tests/android/test_live_refresh.py', '.github/workflows/live-refresh-qa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-refresh-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Packet policy, live sender and display callback regression
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/live-refresh-qa
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/host/displayrefreshtest.cpp -o build/live-refresh-qa/policy
+          build/live-refresh-qa/policy | tee build/live-refresh-qa/policy.log
+          python3 -B tests/android/test_live_refresh.py | tee build/live-refresh-qa/contracts.log
+          python3 -B scripts/test_host_wrapper.py | tee build/live-refresh-qa/wrapper.log
+      - name: Android JNI object using the APK compiler (not a runnable bundle)
+        shell: bash
+        run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" \
+            -O2 -Wall -Wextra -Werror -fPIC -c app/jni/display.c -o build/live-refresh-qa/display.o
+          git rev-parse HEAD > build/live-refresh-qa/head.txt
+          sha256sum build/live-refresh-qa/display.o > build/live-refresh-qa/sha256.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: live-refresh-source-qa
+          path: build/live-refresh-qa/
