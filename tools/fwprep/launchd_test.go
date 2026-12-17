@@ -1886,7 +1886,7 @@ func TestRefreshMacLoginHint(t *testing.T) {
 		if err := os.MkdirAll(dyldDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), []byte("not-a-cache"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), make([]byte, 0x200), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		stampPath := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
@@ -1936,7 +1936,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 				"Label":            "com.apple.mDNSResponder.reloaded",
 				"ProgramArguments": []any{"/usr/sbin/mDNSResponder"},
 				"MachServices": map[string]any{
-					"com.apple.dnssd.service":        true,
+					"com.apple.dnssd.service":         true,
 					"com.apple.mDNSResponder.control": true,
 				},
 			},
@@ -2023,7 +2023,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 	if err := os.MkdirAll(dyldDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), []byte("not-a-cache"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), make([]byte, 0x200), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	stampPath := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")

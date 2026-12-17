@@ -929,19 +929,20 @@ func jobCmd(args []string) (result error) {
 	source, recoverable := jobErr.(launchdSourceError)
 	product := productName(*root)
 	legacyTableReady := false
-	if jobErr != nil && product == "iPhone OS" {
-		// The v23 phone already used the same guest registrations. Whether
-		// overrides or pruning failed, check those jobs on a decoded copy.
-		// Never publish it, replace the original or advance the prune stamp.
+	if jobErr != nil && (product == "iPhone OS" || product == "Watch OS") {
+		// A v23 phone or watch already has a usable launchd table. Whether
+		// overrides or pruning failed, check it on a decoded copy.
+		// Never promote it to the original or advance the prune stamp.
 		xpc := filepath.Join(*root, "System/Library/xpc")
 		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == "p1-2-v23\n" {
 			live := filepath.Join(xpc, "launchd.plist")
 			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
-				// ownJobs only mutates the decoded copy. A false result means
-				// the v23 table already has the guest registrations, so cache
-				// maintenance does not need a successful launchd write.
-				legacyTableReady = !ownJobs(*root, jobs)
-				recoverable = recoverable || legacyTableReady
+				// Preserve the old registration handoff without treating the
+				// live table as firmware or advancing the migration stamp.
+				// A failed registration still permits independent cache work.
+				legacyTableReady = true
+				recoverable = true
+				jobErr = errors.Join(jobErr, ensureOwnJobs(*root))
 			}
 		}
 	}

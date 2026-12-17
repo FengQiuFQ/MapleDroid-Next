@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -1105,5 +1106,55 @@ func TestJobMalformedNativeOverlay(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, cpuFile)); !os.IsNotExist(err) {
 			t.Error("stale overlay survived a boot with malformed jobs")
 		}
+	}
+}
+
+// A short required cache must not look like a completed no-op refresh.
+// Retrying with the complete file applies the same pending patches.
+func TestRefreshCacheRejectsShortFile(t *testing.T) {
+	for _, size := range []int{0, 0x100, 0x1ff} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, iosCacheDir)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+			if err := os.WriteFile(main, make([]byte, size), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			if err := mapFile(main, func([]byte) error { called = true; return nil }); err == nil || called {
+				t.Fatalf("short cache accepted: size=%d called=%v err=%v", size, called, err)
+			}
+			stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+			if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stamp, []byte("old"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := refreshCachePatches(root); err == nil || !strings.Contains(err.Error(), "cache file is too small") {
+				t.Fatalf("short cache refresh succeeded: %v", err)
+			}
+			if b, err := os.ReadFile(stamp); err != nil || string(b) != "old" {
+				t.Fatalf("advanced completion stamp: %q, %v", b, err)
+			}
+			saved, active := codePatches, activePatches
+			defer func() { codePatches, activePatches = saved, active }()
+			codePatches = []codePatch{{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0x22222222}}}
+			if err := os.WriteFile(main, patchCacheFile(0x48), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := refreshCachePatches(root); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(main); err != nil || le.Uint32(b[0x1040:]) != 0x22222222 {
+				t.Fatalf("cache patch not retried: %v", err)
+			}
+			if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
+				t.Fatalf("retry did not complete: %q, %v", b, err)
+			}
+		})
 	}
 }
