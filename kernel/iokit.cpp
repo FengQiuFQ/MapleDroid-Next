@@ -469,6 +469,16 @@ class XmlParser {
     if (!empty) { std::string n2; bool c2, e2; tag(&n2, &c2, &e2); }
     if (name == "string") { v->t = Value::kString; v->s = t; return true; }
     if (name == "integer") { v->t = Value::kNumber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
+    if (name == "real") {
+      char* end;
+      const double number = strtod(t.c_str(), &end);
+      if (end == t.c_str() || t.find_first_not_of(" \t\r\n", end - t.c_str()) != std::string::npos)
+        return false;
+      v->t = Value::kNumber;
+      v->bits = 63;  // same representation as a binary double
+      memcpy(&v->num, &number, sizeof number);
+      return true;
+    }
     if (name == "data") {
       v->t = Value::kData;
       uint32_t acc = 0;
@@ -3105,6 +3115,9 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
       o.bytes_per_element = static_cast<uint16_t>(num_of(pl, "IOSurfacePlaneBytesPerElement"));
       o.element_width = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementWidth"));
       o.element_height = static_cast<uint8_t>(num_of(pl, "IOSurfacePlaneElementHeight"));
+      // Compressed borders are discarded when converting to a linear layout.
+      // Leave unrecognized '&' formats to method() for the linear retry signal.
+      if ((p->pixel_format >> 24) == '&') continue;
       if (!ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnLeft", &o.ext_left) ||
           !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnRight", &o.ext_right) ||
           !ext_pixels_of(pl, "IOSurfacePlaneExtendedPixelsOnTop", &o.ext_top) ||
