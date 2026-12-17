@@ -158,10 +158,52 @@ void test_event_overflow() {
 
   for (unsigned i = 0; i < kCapacity; ++i) check(q.push({0}));
   check(events.push(q, {wl, 45}));
+  check(events.push(q, {kFlagKevent}));
   q.clear();
   events.clear();
   check(!pop(false) && !pop(true));
   puts("workqueue: saturated single notifications, order, rescan and reset ok");
+}
+
+void test_fresh_reservation() {
+  for (const bool manager : {false, true}) {
+    for (const bool full : {false, true}) {
+      PendingRequests q;
+      EventOverflow<2> events;
+      std::atomic<bool> requested[2]{true, true};
+      Request r{};
+      auto pop = [&](bool allow) { return events.pop(q, allow, r, requested); };
+      const auto flags = kFlagKevent | (manager ? kFlagManager : 0u);
+      const auto other = flags ^ kFlagManager;
+      constexpr auto wl = kFlagKevent | kFlagWorkloop;
+      for (unsigned i = 0; i < kCapacity; ++i) check(q.push({0, i}));
+      if (full) check(events.push(q, {wl, 41}));
+      check(events.push(q, {flags}));
+      if (full) {
+        check(events.push(q, {other}));
+        check(events.push(q, {wl, 42}));
+      }
+
+      // A returning collector consumed the first reservation. Older
+      // overcommit work must precede the next event of the same class.
+      requested[manager] = false;
+      check(pop(true) && r.constrained());
+      if (!full) check(pop(true) && r.constrained());
+      check(events.push(q, {kFlagOvercommit, 43}));
+      check(!requested[manager].exchange(true));
+      check(events.push(q, {flags}));
+      check(q.size() == kCapacity && events.size() == (full ? 4u : 0u));
+      if (full) {
+        check(pop(false) && r.wl_id == 41);
+        check(pop(false) && r.upcall_flags == other);
+        check(pop(false) && r.wl_id == 42);
+      }
+      check(pop(false) && r.upcall_flags == kFlagOvercommit && r.wl_id == 43);
+      check(pop(false) && r.upcall_flags == flags);
+      check(!pop(false) && events.size() == 0);
+    }
+  }
+  puts("workqueue: fresh normal and manager reservations retain arrival order");
 }
 
 // Keep the operation opaque to the driver so a compiler cannot fold the
@@ -207,6 +249,7 @@ void compare(const char* name, unsigned depth, Before before, After after) {
 int main(int argc, char** argv) {
   test_pending();
   test_event_overflow();
+  test_fresh_reservation();
   if (argc != 2 || std::strcmp(argv[1], "--bench") != 0) return 0;
   puts("mode,depth,before_ns,after_ns");
   for (bool bypass : {false, true}) {

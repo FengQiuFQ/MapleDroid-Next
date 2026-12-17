@@ -110,35 +110,52 @@ class EventOverflow {
   bool push(PendingRequests& queue, const Request& rq) {
     const bool workq = (rq.upcall_flags & kFlagKevent) && !(rq.upcall_flags & kFlagWorkloop);
     const bool manager = rq.upcall_flags & kFlagManager;
-    if (workq && queued_[manager]) return true;
+    // kevent_request acquired a fresh requested bit under g_wq_lock.
+    // A previous entry for this class was spent by a returning collector.
+    // Remove its position before trying an ordinary slot or taking new fences.
+    if (workq && position_[manager]) {
+      if (position_[!manager] > position_[manager]) --position_[!manager];
+      position_[manager] = 0;
+      --count_;
+    }
     if (queue.push(rq)) return true;
-    if (!(rq.upcall_flags & kFlagKevent) || count_ == kSlots) return false;
+    if (!(rq.upcall_flags & kFlagKevent)) return false;
 
     // Save the end of each older stream. Distances stay <= kCapacity
     // across wrap: newer work cannot pass an eligible deferred event.
     const auto limited = queue.limited_count();
-    auto& e = entries_[(head_ + count_++) % kSlots];
-    e = {rq.wl_id, rq.upcall_flags, static_cast<uint16_t>(limited_done_ + limited),
-         static_cast<uint16_t>(ready_done_ + PendingRequests::kCapacity - limited)};
-    if (workq) queued_[manager] = true;
+    const Event e{rq.wl_id, rq.upcall_flags, static_cast<uint16_t>(limited_done_ + limited),
+                  static_cast<uint16_t>(ready_done_ + PendingRequests::kCapacity - limited)};
+    if (workq) {
+      position_[manager] = count_ + 1;
+      classes_[manager] = e;
+    } else {
+      const auto workloops = count_ - (position_[0] != 0) - (position_[1] != 0);
+      if (workloops == MaxWorkloops) return false;
+      entries_[(head_ + workloops) % MaxWorkloops] = e;
+    }
+    ++count_;
     return true;
   }
 
   bool pop(PendingRequests& queue, bool allow, Request& out, const std::atomic<bool> (&requested)[2]) {
     while (count_) {
-      const auto& e = entries_[head_];
+      const bool manager = position_[1] == 1;
+      const bool workq = manager || position_[0] == 1;
+      const auto& e = workq ? classes_[manager] : entries_[head_];
       if (e.ready != ready_done_ || (allow && e.limited != limited_done_)) {
         if (!queue.pop(allow, out)) return false;
         if (out.constrained()) ++limited_done_;
         else ++ready_done_;
         return true;
       }
-      head_ = (head_ + 1) % kSlots;
       --count_;
-      if (!(e.flags & kFlagWorkloop)) {
-        const bool manager = e.flags & kFlagManager;
-        queued_[manager] = false;
+      for (auto& pos : position_)
+        if (pos) --pos;
+      if (workq) {
         if (!requested[manager].load()) continue;  // already rescanned
+      } else {
+        head_ = (head_ + 1) % MaxWorkloops;
       }
       out = {e.flags, e.id};
       return true;
@@ -148,13 +165,13 @@ class EventOverflow {
 
   void clear() {
     head_ = count_ = limited_done_ = ready_done_ = 0;
-    queued_[0] = queued_[1] = false;
+    position_[0] = position_[1] = 0;
   }
 
  private:
-  // A requested workloop cannot be reclaimed until collection. The
-  // normal and manager classes each need at most one more slot.
-  static constexpr unsigned kSlots = MaxWorkloops + 2;
+  // Keep the workloops in FIFO order. Two separate class entries store
+  // their one-based positions in the combined order (zero means absent).
+  // Replacing either reservation never scans or shifts the workloop ring.
   struct Event {
     uint64_t id;
     uint32_t flags;
@@ -162,8 +179,8 @@ class EventOverflow {
   };
   unsigned head_ = 0, count_ = 0;
   uint16_t limited_done_ = 0, ready_done_ = 0;
-  bool queued_[2]{};
-  Event entries_[kSlots]{};
+  unsigned position_[2]{};
+  Event classes_[2]{}, entries_[MaxWorkloops]{};
 };
 
 }  // namespace idroid::threads
