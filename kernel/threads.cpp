@@ -374,7 +374,7 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
   m.pc = r.pc;
   c.th->tsd = r.x18;
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
-  stop_if_suspended(c.th, c.uc);  // publish a complete replacement before return logging
+  publish_call_snapshot(c.th);  // immutable until the BSD return finishes logging
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more

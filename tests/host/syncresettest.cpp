@@ -240,7 +240,7 @@ static void check_call_snapshot() {
 
   // Stop the writer after closing publication, while a reader still owns
   // the entry frame, then pause it between the two result stores.
-  std::atomic<bool> returning{false}, writeback{false}, partial{false}, finish{false};
+  std::atomic<bool> returning{false}, writeback{false}, partial{false}, finish{false}, replaced{false}, leave{false};
   std::thread writer([&] {
     // A return logger can still block before the first register write.
     returning = true;
@@ -251,6 +251,10 @@ static void check_call_snapshot() {
     while (!finish) std::this_thread::yield();
     m.regs[1] = 90;
     m.pstate = 0x20000000;
+    publish_call_snapshot(&peer);
+    replaced = true;
+    while (!leave) std::this_thread::yield();
+    begin_call_writeback(&peer);
     stop_if_suspended(&peer, &frame);
   });
   while (!returning) std::this_thread::yield();
@@ -271,7 +275,13 @@ static void check_call_snapshot() {
   assert(thread_get_state_port(44, 6, regs, &count) == 5);
   assert(count == 132 && !memcmp(saved, regs, sizeof saved) && peer.suspend_count == 1);
   finish = true;
+  while (!replaced) std::this_thread::yield();
+  assert(!load(&peer.stopped));
+  assert(!thread_get_state_port(44, 6, regs, &count));
+  assert(count == 68 && regs[0] == 78 && regs[2] == 90 && regs[66] == 0x20000000);
+  leave = true;
   while (!load(&peer.stopped)) std::this_thread::yield();
+  count = 132;
   assert(!thread_get_state_port(44, 1, regs, &count));
   assert(count == 70 && regs[0] == 6 && regs[1] == 68 && regs[2] == 78 &&
          regs[4] == 90 && regs[68] == 0x20000000 && peer.suspend_count == 1);

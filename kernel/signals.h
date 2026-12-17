@@ -100,6 +100,12 @@ inline void begin_call_writeback(ThreadHost* th) {
     drain_call_reader();
 }
 
+// A context replacement is complete. Keep it readable through return logging,
+// then close it again before any subsequent register write.
+inline void publish_call_snapshot(ThreadHost* th) {
+  if (th) __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+}
+
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
 // For a system that has stopped doing something: what each thread waits in.

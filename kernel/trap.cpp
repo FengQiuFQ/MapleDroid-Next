@@ -121,10 +121,11 @@ static void call(ucontext_t* uc) {
     begin_call_writeback(c.th);
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
-      if (c.th) stop_if_suspended(c.th, uc);
+      publish_call_snapshot(c.th);
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
            (unsigned long long)a[0], (unsigned long long)a[1],
            (unsigned long long)uc->uc_mcontext.pc);
+      begin_call_writeback(c.th);
       return;
     }
     constexpr uint64_t kCarry = 1ull << 29;
