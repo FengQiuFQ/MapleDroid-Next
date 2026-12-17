@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner stopped pool take
+on:
+  push:
+    branches: ['qa/meitner-stopped-pool-9e6974ae']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 9e6974aeb37a41092c6f3b92d1aeac18c4cda46d
+          persist-credentials: false
+      - name: Replay the current GPU series and verify the candidate tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9e6974aeb37a41092c6f3b92d1aeac18c4cda46d
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = 93c0f31ad2571789294e560bfc284e696385be6e
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = bd81c43d9fe4510fcae4c668386af743c0ec5ffe
+          rustup toolchain install
+          # Check only formatting introduced by this patch; preserve preceding patches.
+          rustfmt --edition 2021 --emit stdout crates/metal2vulkan-runtime/src/memory.rs > "$RUNNER_TEMP/formatted.rs"
+          python3 - "$RUNNER_TEMP/formatted.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          s=Path('crates/metal2vulkan-runtime/src/memory.rs').read_text()
+          f=Path(sys.argv[1]).read_text()
+          start='/// A stop in the unlocked miss window'
+          end="/// What one allocation adds to its class's gauges"
+          assert s[s.index(start):s.index(end)] == f[f.index(start):f.index(end)]
+          guard='            if state.stop {\n                return Err(Error::Quiesced);\n            }\n            if texture && !state.unmapped && (len == ALLOCATION_LEN || state.wakes != wakes) {'
+          assert s.count(guard)==f.count(guard)==1
+          PY
+      - name: Candidate, 12 stop conditions and normal reuse regressions
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          cargo test -p metal2vulkan-runtime --lib -- --exact \
+            memory::a_pool_stop_in_the_miss_window_prevents_a_foreground_make \
+            memory::private_pool_trace_follows_idle_periods \
+            memory::idle_selection_preserves_stamp_ties_and_reserve \
+            memory::whole_takes_need_enough_idle_bytes_in_their_class \
+            places::whole_ranges_need_no_heap_slots \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole \
+            | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '17 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact \
+              memory::a_pool_stop_in_the_miss_window_prevents_a_foreground_make \
+              memory::texture_take_rechecks_before_a_foreground_make \
+              memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks > "$RUNNER_TEMP/race.txt"
+            grep -q '3 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 rounds: stop boundary and live returned blocks passed'
+          git diff --exit-code HEAD
+      - name: Negative control restores the exact original stop behavior
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          path='crates/metal2vulkan-runtime/src/memory.rs'
+          p=Path(path)
+          s=p.read_text()
+          fixed='''            if state.stop {
+                          return Err(Error::Quiesced);
+                      }
+                      if texture && !state.unmapped && (len == ALLOCATION_LEN || state.wakes != wakes) {'''
+          # Avoid indentation assumptions in YAML's block scalar.
+          fixed='\n'.join(('            if state.stop {',
+                           '                return Err(Error::Quiesced);',
+                           '            }',
+                           '            if texture && !state.unmapped && (len == ALLOCATION_LEN || state.wakes != wakes) {'))
+          prior='\n'.join(('            if texture',
+                           '                && !state.stop',
+                           '                && !state.unmapped',
+                           '                && (len == ALLOCATION_LEN || state.wakes != wakes)',
+                           '            {'))
+          assert s.count(fixed)==1
+          s=s.replace(fixed,prior)
+          original=subprocess.check_output(['git','show','HEAD^:'+path]).decode()
+          start='/// A stop in the unlocked miss window'
+          end="/// What one allocation adds to its class's gauges"
+          assert s[:s.index(start)]+s[s.index(end):]==original
+          p.write_text(s)
+          PY
+          set +e
+          cargo test -p metal2vulkan-runtime --lib -- --exact memory::a_pool_stop_in_the_miss_window_prevents_a_foreground_make > "$RUNNER_TEMP/red.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/red.txt"
+          test "$code" -ne 0
+          grep -F 'assertion failed: matches!(result, Err(Error::Quiesced))' "$RUNNER_TEMP/red.txt"
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$RUNNER_TEMP/red.txt"
+          git restore --worktree -- crates/metal2vulkan-runtime/src/memory.rs
+          git diff --exit-code HEAD
+          echo 'negative control failed only the new stop-window assertion; candidate restored'
+
