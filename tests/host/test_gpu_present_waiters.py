@@ -113,7 +113,8 @@ int main() {
   assert(h.present_answered(4,RGFX_STATUS_OK));
   {
     std::lock_guard<std::mutex> hold(h.present_lock_);
-    assert(h.copies_.at(4).state==Host::CopyState::kPending && notifications==2 &&
+    const auto outstanding=h.copies_.find(4);
+    assert(outstanding!=h.copies_.end() && outstanding->second.state==Host::CopyState::kPending && notifications==2 &&
            "successful COMPLETE must leave a registered copy waiter pending");
   }
   for(unsigned i=1;i<=8;++i) if(i!=2 && i!=3) h.notice(i);
