@@ -37,16 +37,16 @@ public final class RootlessRestartTest {
         need(new File(dir, "reboot-claimed").isFile() && !new File(dir, "reboot-request").exists(),
                 "accepted request remains durable until its boot ends");
         need(first.equals(RootlessRestart.claim(dir)), "app observer restart recovers the durable claim");
-        CountDownLatch waiting = new CountDownLatch(1), release = new CountDownLatch(1);
+        CountDownLatch waiting = new CountDownLatch(1), releaseWorker = new CountDownLatch(1);
         Thread delayed = new Thread(() -> {
             waiting.countDown();
-            try { release.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+            try { releaseWorker.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
             need(!Kernel.restartPhone(context, first), "old delayed request cannot stop a replacement guest");
         });
         delayed.setUncaughtExceptionHandler((thread, error) -> { error.printStackTrace(); System.exit(1); });
         delayed.start(); waiting.await();
         RootlessRestart.newBoot(dir);
-        release.countDown(); delayed.join();
+        releaseWorker.countDown(); delayed.join();
         need(Kernel.restarts == 0, "stale request never reaches process shutdown");
         request(dir, first);
         need(RootlessRestart.claim(dir) == null, "stale published token is not a new session request");

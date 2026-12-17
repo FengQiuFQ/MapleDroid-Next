@@ -138,6 +138,26 @@ jobs:
         run: |
           tools/fwprep/with-apfs.sh test -count=1 -run 'Test(SyncPackage|Tweak|Sileo)' .
           tools/fwprep/with-apfs.sh build -o "$RUNNER_TEMP/fwprep" .
+      - name: Compiled package inventory failure control
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tools/fwprep/pkgjobs.go "$RUNNER_TEMP/pkgjobs.go"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/fwprep/pkgjobs.go')
+          s = p.read_text()
+          old = '\t\t\treturn err // A failed inventory must not revoke the last known jobs.'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, '\t\t\t_ = err'))
+          PY
+          if tools/fwprep/with-apfs.sh test -count=1 -run '^TestSyncPackageInventoryFailure$' . > "$RUNNER_TEMP/rootless-inventory-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/rootless-inventory-before.log"
+            echo 'Inventory failure control unexpectedly passed'; exit 1
+          fi
+          cat "$RUNNER_TEMP/rootless-inventory-before.log"
+          grep -q 'inventory I/O failure must not acknowledge activation' "$RUNNER_TEMP/rootless-inventory-before.log"
+          cp "$RUNNER_TEMP/pkgjobs.go" tools/fwprep/pkgjobs.go
       - name: Real disabled boot preflight, native jobs and user payload preservation
         run: |
           python3 -B tests/host/test_rootless_off.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off" | tee "$RUNNER_TEMP/rootless-off.log"

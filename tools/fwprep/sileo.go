@@ -60,14 +60,25 @@ func sileoCmd(args []string) error {
 	case len(args) == 2 && args[0] == "disable":
 		// Unlike general migration errors, failure here must keep a boot that
 		// explicitly disabled packages from starting their old launchd jobs.
-		return errors.Join(syncPackageJobs(args[1], false), syncTweakDaemons(args[1], false))
+		err := syncPackageJobs(args[1], false)
+		// Without --tweaks the old list is dormant. Failure to remove it is
+		// reported, but must not prevent revocation of package jobs.
+		if filterErr := syncTweakDaemons(args[1], false); filterErr != nil {
+			fmt.Printf("inactive tweak list: %v\n", filterErr)
+		}
+		return err
 	case len(args) == 2 && args[0] == "enable":
 		// This separate post-migration preflight makes package activation an
 		// observable result even when general job migration has a recoverable error.
 		if isWatch(args[1]) {
 			return errors.New("rootless packages require the phone guest")
 		}
-		return errors.Join(syncPackageJobsRequired(args[1], true, true), syncTweakDaemons(args[1], true))
+		return syncPackageJobsRequired(args[1], true, true)
+	case len(args) == 2 && args[0] == "tweaks":
+		if isWatch(args[1]) {
+			return errors.New("rootless tweaks require the phone guest")
+		}
+		return syncTweakDaemons(args[1], true)
 	case len(args) == 1 && args[0] == "list":
 		for _, in := range sileoInputs {
 			fmt.Printf("%s\t%d\t%s\t%s\n", in.name, in.size, in.sha256, in.url)

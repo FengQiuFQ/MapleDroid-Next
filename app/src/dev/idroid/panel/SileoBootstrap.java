@@ -103,7 +103,15 @@ final class SileoBootstrap {
     }
 
     static void enablePackageJobs(File fwprep, File root) throws IOException {
-        Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "enable", root.getPath())
+        runActivation(fwprep, root, "enable");
+    }
+
+    static void enableTweakDaemons(File fwprep, File root) throws IOException {
+        runActivation(fwprep, root, "tweaks");
+    }
+
+    private static void runActivation(File fwprep, File root, String operation) throws IOException {
+        Process p = new ProcessBuilder(fwprep.getPath(), "sileo", operation, root.getPath())
                 .redirectErrorStream(true)
                 .redirectOutput(new File(root.getParentFile(), "fwprep-rootless-on.log")).start();
         try {

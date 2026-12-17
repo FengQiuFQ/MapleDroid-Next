@@ -15,6 +15,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,12 +49,15 @@ func isPackageJobKey(key string) bool {
 
 // packageJobs reads the jobs packages have installed, by their key in launchd's cache. A file that is not a job is reported and
 // left out.
-func packageJobs(root string) map[string]map[string]any {
+func packageJobs(root string) (map[string]map[string]any, error) {
 	jobs := map[string]map[string]any{}
 	dir := filepath.Join(root, "private", packageJobDir)
 	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return jobs, nil
+	}
 	if err != nil {
-		return jobs
+		return nil, fmt.Errorf("read package jobs: %w", err)
 	}
 	for _, e := range entries {
 		name := e.Name()
@@ -62,12 +66,16 @@ func packageJobs(root string) map[string]map[string]any {
 		}
 		job, err := readPackageJob(filepath.Join(dir, name))
 		if err != nil {
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) {
+				return nil, fmt.Errorf("read package job %s: %w", name, err)
+			}
 			fmt.Printf("package job %s left out: %v\n", name, err)
 			continue
 		}
 		jobs[packageJobKey+name] = job
 	}
-	return jobs
+	return jobs, nil
 }
 
 func readPackageJob(path string) (map[string]any, error) {
@@ -155,7 +163,10 @@ func syncPackageJobsRequired(root string, enable, required bool) error {
 
 	want := map[string]any{}
 	if enable {
-		found := packageJobs(root)
+		found, err := packageJobs(root)
+		if err != nil {
+			return err // A failed inventory must not revoke the last known jobs.
+		}
 		keys := make([]string, 0, len(found))
 		for key := range found {
 			keys = append(keys, key)

@@ -18,7 +18,7 @@ def main():
     panel = Path('app/src/dev/idroid/panel')
     source = panel / 'SileoBootstrap.java'
     helper = args.fwprep.resolve()
-    for variant in ('candidate', 'unchecked'):
+    for variant in ('candidate', 'unchecked', 'coupled'):
         folder = output / variant
         folder.mkdir()
         java = folder / 'SileoBootstrap.java'
@@ -27,6 +27,10 @@ def main():
             before = '            if (p.exitValue() != 0) throw new IOException("rootless jobs or filters are not current; see fwprep-rootless-on.log");'
             assert raw.count(before) == 1
             raw = raw.replace(before, '')
+        elif variant == 'coupled':
+            before = '        runActivation(fwprep, root, "enable");'
+            assert raw.count(before) == 1
+            raw = raw.replace(before, before + '\n        enableTweakDaemons(fwprep, root);')
         java.write_text(raw)
         subprocess.run(['javac', '--release', '8', '-Xlint:all', '-Xlint:-options', '-Werror',
                         '-d', str(folder), str(java), 'tests/host/SileoActivationTest.java'], check=True)
@@ -92,6 +96,28 @@ def main():
             expected = {'LaunchDaemons': {'native.keep': native, key + 'new.plist': job}, 'untouched': b'exact'}
             assert plistlib.loads(cache.read_bytes()) == expected
             assert filters.read_bytes() == b'exampled\n'
+        # Package-only startup does not depend on a dormant plugin list.
+        root = folder / 'packages-only' / 'root'
+        cache = root / 'System/Library/xpc/launchd.plist'
+        filters = root / 'System/Library/Caches/idroid/tweak-daemons'
+        cache.parent.mkdir(parents=True)
+        filters.parent.mkdir(parents=True)
+        cache.write_bytes(plistlib.dumps({'LaunchDaemons': {'native.keep': native}}))
+        filters.write_bytes(b'dormant\n')
+        filters.parent.chmod(0o555)
+        try:
+            only = subprocess.run([*command, str(root), 'false', 'packages-only'], capture_output=True, text=True, timeout=40)
+            log = only.stdout + only.stderr
+            (output / (variant + '-packages-only.log')).write_text(log)
+            if variant == 'coupled':
+                assert only.returncode != 0 and 'healthy activation failed' in log, log
+            else:
+                assert only.returncode == 0, log
+            assert filters.read_bytes() == b'dormant\n'
+            disabled = subprocess.run([str(helper), 'sileo', 'disable', str(root)], capture_output=True, text=True, timeout=40)
+            assert disabled.returncode == 0, disabled.stdout + disabled.stderr
+        finally:
+            filters.parent.chmod(0o755)
         # A requested opt-in can become unavailable during GuestFiles.install.
         # Use the real post-install decision and strict revoke, not only the pref.
         root = folder / 'runtime-unavailable' / 'root'

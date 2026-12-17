@@ -83,6 +83,7 @@ func usage() {
        fwprep wifi -root DIR [-remove]
        fwprep sileo disable ROOT
        fwprep sileo enable ROOT
+       fwprep sileo tweaks ROOT
        fwprep sileo list
        fwprep sileo tar DOWNLOADS > JB.tar`)
 	os.Exit(2)
