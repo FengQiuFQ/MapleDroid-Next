@@ -24,11 +24,6 @@
 - (void)resume;
 - (void)invalidate;
 @end
-@interface IDCTListener : NSObject
-- (id)initWithMachServiceName:(NSString *)name;
-@property(weak) id delegate;
-- (void)resume;
-@end
 @interface IDCTModel : NSObject
 + (id)telephonyDescriptorWithInstance:(NSNumber *)instance;
 + (id)contextWithServiceDescriptor:(id)descriptor;
@@ -78,7 +73,8 @@ static NSError *ct_error(int code) {
   for (NSString *name in @[@"getDescriptorsForDomain:completion:",
                            @"getCurrentDataSubscriptionContext:",
                            @"getCurrentDataServiceDescriptor:",
-                           @"registerForNotifications:completion:"]) {
+                           @"registerForNotifications:completion:",
+                           @"getDataStatus:completion:", @"sendRequest:completionHandler:"]) {
     SEL sel = NSSelectorFromString(name);
     struct objc_method_description d = ct_method(protocol, sel);
     Method handler = class_getInstanceMethod(self, sel);
@@ -228,6 +224,43 @@ static NSError *ct_error(int code) {
       [context isKindOfClass:NSClassFromString(@"CTXPCServiceSubscriptionContext")] &&
       [[(IDCTModel *)context uuid] isEqual:_context.uuid] &&
       [(IDCTModel *)context slotID] == _context.slotID;
+}
+
+// Current CT clients carry some reads in native CTXPCRequestMessage objects.
+// Let that model dispatch to these read-only handlers and wrap its own response;
+// do not invent the response class/layout or acknowledge unknown mutations.
+- (void)sendRequest:(id)request completionHandler:(void (^)(id, NSError *))reply {
+  Class requestClass = NSClassFromString(@"CTXPCRequestMessage");
+  SEL perform = NSSelectorFromString(@"performRequestWithHandler:completionHandler:");
+  NSMethodSignature *signature = [request methodSignatureForSelector:perform];
+  if (!requestClass || ![request isKindOfClass:requestClass] ||
+      signature.numberOfArguments != 4 || strcmp(signature.methodReturnType, "v") ||
+      strcmp([signature getArgumentTypeAtIndex:2], "@") ||
+      strcmp([signature getArgumentTypeAtIndex:3], "@?")) {
+    reply(nil, ct_error(ENOTSUP));
+    return;
+  }
+  @try {
+    ((void (*)(id, SEL, id, id))objc_msgSend)(request, perform, self, reply);
+  } @catch (NSException *error) {
+    (void)error;
+    reply(nil, ct_error(ENOTSUP));
+  }
+}
+
+// This is a native request-dispatch handler. On current firmware it is not
+// itself a member of the external NSXPC service protocol.
+- (void)copyRadioAccessTechnology:(id)context completion:(void (^)(id, NSError *))reply {
+  dispatch_async(_queue, ^{
+    if (![self liveLocked]) { reply(nil, ct_error(ENODATA)); return; }
+    if (![self matchesLocked:context]) { reply(nil, ct_error(ESTALE)); return; }
+    NSString *rat = nil;
+    if (self->_source.watch.current.registration == IDROID_PS_REGISTERED) {
+      if (self->_source.watch.current.technology == IDROID_RAT_LTE) rat = CTRadioAccessTechnologyLTE;
+      if (self->_source.watch.current.technology == IDROID_RAT_NR) rat = CTRadioAccessTechnologyNR;
+    }
+    reply(rat, rat ? nil : ct_error(ENODATA));
+  });
 }
 
 - (void)getDataStatus:(id)context completion:(void (^)(id, NSError *))reply {

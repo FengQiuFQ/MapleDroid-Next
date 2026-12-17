@@ -19,6 +19,7 @@
 - (void)getDescriptorsForDomain:(NSInteger)domain completion:(void (^)(id, NSError *))reply;
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply;
 - (void)getCurrentDataServiceDescriptor:(void (^)(id, NSError *))reply;
+- (void)copyRadioAccessTechnology:(id)context completion:(void (^)(id, NSError *))reply;
 @end
 @interface CTNativeTestProxy : NSObject
 - (void)getDescriptorsForDomain:(NSInteger)domain completion:(void (^)(id, NSError *))reply;
@@ -35,7 +36,7 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
 }
 
 @interface CTNativeTestDelegate : NSObject
-@property dispatch_semaphore_t signal;
+@property(strong) dispatch_semaphore_t signal;
 @property unsigned changes;
 @end
 @implementation CTNativeTestDelegate
@@ -48,6 +49,24 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
   dispatch_semaphore_signal(_signal);
 }
 - (void)activeSubscriptionsDidChange {}
+@end
+
+// Selected request metadata only, never descriptions, identifiers or payloads.
+@interface CTNativeTestService : IDroidCTService
+@end
+@implementation CTNativeTestService
+- (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
+  puts("ctpublish handler=getCurrentDataSubscriptionContext:");
+  [super getCurrentDataSubscriptionContext:reply];
+}
+- (void)sendRequest:(id)request completionHandler:(void (^)(id, NSError *))reply {
+  printf("ctpublish request_class=%s\n", class_getName([request class]));
+  [super sendRequest:request completionHandler:reply];
+}
+- (void)doesNotRecognizeSelector:(SEL)selector {
+  printf("ctpublish unsupported_selector=%s\n", sel_getName(selector));
+  [super doesNotRecognizeSelector:selector];
+}
 @end
 
 static id endpoint;
@@ -79,9 +98,11 @@ static id read_value(id peer, unsigned kind, id context, NSInteger *code) {
     case 1: [peer getCurrentDataSubscriptionContext:reply]; break;
     case 2: [peer getCurrentDataServiceDescriptor:reply]; break;
     case 3: [peer getDataStatus:context completion:reply]; break;
+    case 4: [peer copyRadioAccessTechnology:context completion:reply]; break;
   }
   if (!wait_for(done)) { *code = ETIMEDOUT; return nil; }
   *code = failure ? ([failure.domain isEqual:NSPOSIXErrorDomain] ? failure.code : EIO) : 0;
+  printf("ctpublish read_kind=%u present=%d error_code=%ld\n", kind, value != nil, (long)*code);
   return value;
 }
 
@@ -103,7 +124,7 @@ static BOOL exercise(void) {
     printf("ctpublish selector=%s encoding=%s\n", name.UTF8String, d.types ? d.types : "absent");
   }
   CHECK([IDroidCTService available]);
-  IDroidCTService *owner = [IDroidCTService new];
+  IDroidCTService *owner = [CTNativeTestService new];
   CTNativeTestListener *listener = [(id)NSClassFromString(@"NSXPCListener") anonymousListener];
   listener.delegate = owner;
   [listener resume];
@@ -152,6 +173,7 @@ static BOOL exercise(void) {
   CHECK(!code && [nativeContainer.descriptors isEqual:container.descriptors]);
   CHECK([read_value(client, 1, nil, &code) isEqual:oldContext] && !code);
   CHECK([read_value(client, 2, nil, &code) isEqual:oldDescriptor] && !code);
+  CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
   puts("ctpublish actual_coretelephony_client=accepted");
 
   struct IDroidSubscription heartbeat = first;
@@ -172,6 +194,8 @@ static BOOL exercise(void) {
   IDCTModel *newContext = read_value(proxy, 1, nil, &code);
   CHECK(!code && newContext && ![newContext isEqual:oldContext]);
   CHECK(!read_value(proxy, 3, oldContext, &code) && code == ESTALE);
+  CHECK(!read_value(client, 4, oldContext, &code) && code == ESTALE);
+  CHECK([read_value(client, 4, newContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
   CHECK(!read_value(proxy, 3, newContext, &code) && code == ENODATA);
   // Replaying the revoked positive half of the very same sample is rejected.
   struct IDroidSubscription revoked = replacement;
@@ -190,6 +214,8 @@ static BOOL exercise(void) {
   [owner updateSource:&noService];
   CHECK(wait_for(delegate.signal));
   CHECK(read_value(proxy, 1, nil, &code) && !code);
+  id noServiceContext = read_value(proxy, 1, nil, &code);
+  CHECK(!read_value(client, 4, noServiceContext, &code) && code == ENODATA);
   // Neither PS-unregistered nor an unknown RAT proves CT data attachment.
   CHECK(!read_value(proxy, 3, read_value(proxy, 1, nil, &code), &code) && code == ENODATA);
   [owner updateSource:NULL];
