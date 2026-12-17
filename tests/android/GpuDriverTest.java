@@ -98,6 +98,8 @@ public class GpuDriverTest {
         String afterTimeout = Gpu.formatRecord(smallAttempt, "current", false);
         if (!afterTimeout.equals("panvk\ncurrent\n"))
             throw new AssertionError("timeout must not persist reduced mode: " + afterTimeout);
+        if (!Gpu.formatRecord(smallAttempt, "current", false).equals("panvk\ncurrent\n"))
+            throw new AssertionError("failed cached mode must retain only driver ordering");
         List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE,
                 Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
         Gpu.promoteRemembered(recovered, Arrays.asList(afterTimeout.trim().split("\n")), "current");

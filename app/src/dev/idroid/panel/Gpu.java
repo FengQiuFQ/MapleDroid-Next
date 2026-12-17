@@ -229,7 +229,7 @@ final class Gpu {
                     return new Host(p, o);
                 }
                 capabilityOnly &= capabilityRefused(p, log, from);
-                new File(home, DRIVER).delete();
+                remember(home, a, currentStamp, false);
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
@@ -300,7 +300,7 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 if (!up) {
                     capabilityOnly &= capabilityRefused(p, log, from);
-                    new File(home, DRIVER).delete();
+                    remember(home, a, currentStamp, false);
                 }
                 boolean ended = end(p);
                 if (up) {

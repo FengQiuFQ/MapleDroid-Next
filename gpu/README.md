@@ -157,8 +157,8 @@ scripts/build-gpu.sh lib bundle host shim
 ```
 
 For a phone, setup and boot try each driver at the normal floor first (unless
-`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and graphics configuration). If none qualifies, the app retries the system driver with
+`files/gpu-driver` remembers an earlier bundled Mesa `small` winner for the current
+installation and graphics configuration). If none qualifies, the app retries the system driver with
 `M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
 The CPU compositor needs the same standard-gamut PNG snapshots in this mode
 as in services-only mode.
