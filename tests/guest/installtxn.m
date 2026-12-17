@@ -213,7 +213,8 @@ static void exerciseJBSync(void) {
                                     encoding:NSUTF8StringEncoding
                                        error:nil] isEqualToString:@"pkgclient-v1"]);
 
-  // Resource-only package update, followed by a scan of a signed destination.
+  // Resource-only update followed by a changed deployed executable: the
+  // provenance record must reject and repair bytes changed after publication.
   NSString *resource = at(at(jbApps, @"Sileo.app"), @"resource");
   assert([@"new" writeToFile:resource atomically:YES encoding:NSUTF8StringEncoding error:nil]);
   JBIsInstalled present = ^BOOL(NSString *bid, NSString *expected, NSDictionary *info) {
@@ -233,14 +234,17 @@ static void exerciseJBSync(void) {
   [signedFile writeData:[@"-signature" dataUsingEncoding:NSUTF8StringEncoding]];
   [signedFile closeFile];
   syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
-  assert(registrations == 1);
+  assert(registrations == 2);
+  assert([[NSString stringWithContentsOfFile:at(sileoInstalled, @"Sileo")
+                                    encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"sileo-bin-v1"]);
+  assert(managedSileoBundle(sileoInstalled, jbApps, tracking));
 
   // Restart after backup and again after a published replacement was registered.
   NSString *saved = at(sileoInstalled.stringByDeletingLastPathComponent, @".jb-backup");
   makeDir(saved);
   assert(moveAside(sileoInstalled, at(saved, @"Sileo.app")));
   syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
-  assert(registrations == 2 && realDirectory(sileoInstalled) && absent(saved));
+  assert(registrations == 3 && realDirectory(sileoInstalled) && absent(saved));
   makeDir(saved);
   assert([fm copyItemAtPath:sileoInstalled toPath:at(saved, @"Sileo.app") error:nil]);
   syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
@@ -388,6 +392,88 @@ static void exerciseJBSync(void) {
   assert([fm removeItemAtPath:root error:nil]);
 }
 
+// Exercise durable authority and failed reconciliation with real directories,
+// hashes, chmod, atomic owner publication and the same sync as the daemon.
+static void exerciseJBReview(void) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *root = at(NSTemporaryDirectory(), NSUUID.UUID.UUIDString);
+  NSString *sources = at(root, @"jb/Applications"), *containers = at(root, @"containers");
+  NSString *tracking = at(root, @"owners.plist"), *helper = at(root, @"pkgclient");
+  NSString *bid = @"org.coolstar.SileoStore", *source = at(sources, @"Sileo.app");
+  NSString *container = at(containers, bid), *app = at(container, @"Sileo.app");
+  makeDir(containers);
+  writeBundle(source, bid, @"Sileo", @"1", @"verified-image");
+  assert([@"verified-helper" writeToFile:helper atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+  __block int lookups = 0;
+  JBContainerLookup lookup = ^NSURL *(NSString *ident, NSError **err) {
+    (void)ident; (void)err;
+    ++lookups; makeDir(container); return [NSURL fileURLWithPath:container];
+  };
+  RegisterBundle good = ^BOOL(NSString *ident, NSString *expected, BOOL required, NSDictionary *info) {
+    (void)ident; (void)info; return !required || realDirectory(expected);
+  };
+  NSSet *blocked = [NSSet setWithObject:bid];
+  assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, blocked));
+  assert(lookups == 0 && absent(app)); // outstanding IPA recovery owns the container
+  assert(!syncJailbreakApps(sources, tracking, helper, nil, nil, good, nil, nil));
+  assert(absent(app));
+  assert(!managedSileoBundle(source, sources, tracking));
+  assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+  assert(managedSileoBundle(source, sources, tracking) && managedSileoBundle(app, sources, tracking));
+  NSString *spoof = at(root, @"unmanaged/Sileo.app");
+  assert([fm createDirectoryAtPath:spoof.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+                       attributes:nil error:nil]);
+  assert([fm copyItemAtPath:app toPath:spoof error:nil]);
+  assert(!managedSileoBundle(spoof, sources, tracking)); // same bundle id and exact bytes do not grant ownership
+  assert([@"tampered-helper" writeToFile:at(app, @"giveMeRoot") atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+  assert(!managedSileoBundle(app, sources, tracking));
+  assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+  assert(managedSileoBundle(app, sources, tracking));
+  NSDictionary *owners = installDictionary(tracking);
+  NSMutableDictionary *bad = [owners[bid] mutableCopy];
+  bad[@"container"] = @[];
+  assert(saveJBOwners(tracking, @{bid:bad}));
+  assert(!managedSileoBundle(app, sources, tracking));
+  assert(saveJBOwners(tracking, owners));
+
+  // LaunchServices failed: return a distinct failure, retain the installed v1.
+  writeBundle(source, bid, @"Sileo", @"2", @"new-image");
+  assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil,
+      ^BOOL(NSString *ident, NSString *expected, BOOL required, NSDictionary *info) {
+        (void)ident; (void)expected; (void)required;
+        return [info[@"CFBundleVersion"] isEqual:@"1"];
+      }, nil, nil));
+  assert([installDictionary(at(app, @"Info.plist"))[@"CFBundleVersion"] isEqual:@"1"]);
+  assert(installDictionary(tracking)[bid]);
+  assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+
+  if (geteuid() != 0) {
+    // A genuine lstat EACCES must preserve ownership rather than look like removal.
+    assert([fm removeItemAtPath:source error:nil]);
+    assert(chmod(containers.fileSystemRepresentation, 0000) == 0);
+    assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+    assert(installDictionary(tracking)[bid]);
+    assert(chmod(containers.fileSystemRepresentation, 0755) == 0);
+    assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+    assert(absent(app) && !installDictionary(tracking)[bid]);
+
+    // Failed first-install rollback leaves a provisional owner until removal succeeds.
+    writeBundle(source, bid, @"Sileo", @"3", @"first-rollback");
+    assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil,
+        ^BOOL(NSString *ident, NSString *expected, BOOL required, NSDictionary *info) {
+          (void)ident; (void)expected; (void)required; (void)info;
+          assert(chmod(container.fileSystemRepresentation, 0555) == 0);
+          return NO;
+        }, nil, nil));
+    assert(!absent(app) && installDictionary(tracking)[bid]);
+    assert(chmod(container.fileSystemRepresentation, 0755) == 0);
+    assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+    assert(managedSileoBundle(app, sources, tracking));
+  }
+  assert([fm removeItemAtPath:root error:nil]);
+  puts("JB review: provenance, blocked recovery, registration errors and durable rollback passed");
+}
+
 int main(void) {
   @autoreleasepool {
     NSString *root = at(NSTemporaryDirectory(),NSUUID.UUID.UUIDString);
@@ -402,6 +488,7 @@ int main(void) {
     for (int i=0;i<=9;i++) { exercise(i,NO); exercise(i,YES); }
     assert(!appName(@"../escape.app") && !appName(@"/foo.app") && !appName(@".app"));
     exerciseJBSync();
+    exerciseJBReview();
     puts("20 install cases, JB app sync rollback/scan checks, plus isolated inbox state passed");
     puts("done");
   }

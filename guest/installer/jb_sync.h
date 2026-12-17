@@ -193,7 +193,8 @@ static inline BOOL managedSileoBundle(NSString* bundle, NSString* sources, NSStr
   NSDictionary* owner = raw;
   if (![owner[@"source"] isEqual:source] || ![owner[@"app"] isEqual:@"Sileo.app"]) return NO;
   BOOL direct = [bundle isEqual:source];
-  if (!direct && ![bundle isEqual:[owner[@"container"] stringByAppendingPathComponent:@"Sileo.app"]]) return NO;
+  if (!direct && (![owner[@"container"] isKindOfClass:NSString.class] ||
+      ![bundle isEqual:[owner[@"container"] stringByAppendingPathComponent:@"Sileo.app"]])) return NO;
   NSData* image = jbDigest([NSData dataWithContentsOfFile:[bundle stringByAppendingPathComponent:@"Sileo"]]);
   NSData* helper = jbDigest([NSData dataWithContentsOfFile:[bundle stringByAppendingPathComponent:@"giveMeRoot"]]);
   return image && helper && [image isEqual:owner[direct ? @"sourceImage" : @"image"]] &&
@@ -489,7 +490,7 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
     if ([blocked containsObject:oldID]) { complete = NO; tracked[oldID] = prevTracked[oldID]; continue; }
     NSString *oldContainer = nil, *oldSource = nil, *oldApp = nil;
     extractTrackedJBEntry(prevTracked[oldID], jbAppsDir, &oldContainer, &oldSource, &oldApp);
-    if (!oldContainer.length) continue;
+    if (!oldContainer.length) { complete = NO; tracked[oldID] = prevTracked[oldID]; continue; }
 
     if (oldSource.length) {
       if ([seenSourcePaths containsObject:oldSource] || !absent(oldSource)) {
@@ -524,11 +525,13 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
     NSString* rmBackup = [oldContainer stringByAppendingPathComponent:@".jb-remove-backup"];
     if (!recoverJBBackup([oldContainer stringByAppendingPathComponent:@".jb-backup"], oldID, rebuild, isInstalled) ||
         !recoverJBBackup(rmBackup, oldID, rebuild, isInstalled)) {
+      complete = NO;
       tracked[oldID] = prevTracked[oldID];
       continue;
     }
     NSArray<NSString*>* entries = [fm contentsOfDirectoryAtPath:oldContainer error:nil];
     if (!entries) {
+      complete = NO;
       tracked[oldID] = prevTracked[oldID];
       continue;
     }
@@ -563,6 +566,7 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
             installDictionary([restored stringByAppendingPathComponent:@"Info.plist"]);
         (void)rebuild(oldID, restored, oldInfo != nil, oldInfo);
       }
+      complete = NO;
       tracked[oldID] = prevTracked[oldID];
       continue;
     }

@@ -1276,7 +1276,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const char* lookup_cwd = nullptr;
   // Resolve the admission check against the same effective CHDIR actions the
   // child will apply. This never changes the parent's process/thread cwd.
-  if (a[2] && gpath[0] != '/') {
+  if (g_sileo_enabled && a[2] && gpath[0] != '/') {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     const uint64_t actions = desc[3];
     if (actions) {

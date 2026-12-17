@@ -1202,9 +1202,9 @@ static void pkgRestartSpringBoard(void) {
 // The Android app watches this marker and uses Kernel.restartPhone to stop every guest
 // process and launch a new ikernel/launchd boot. A SpringBoard kill is not a userspace reboot.
 static BOOL pkgRestartUserspace(void) {
-  const char* tmp = "/private/var/idroid/reboot-request.tmp";
+  char tmp[] = "/private/var/idroid/reboot-request.XXXXXX";
   const char* marker = "/private/var/idroid/reboot-request";
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  int fd = mkstemp(tmp);
   if (fd < 0) return NO;
   const char request[] = "restart\n";
   BOOL written = write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
@@ -1623,7 +1623,13 @@ done:
 static void watchPkgService(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     if (!realDirectory(@"/private/var/jb")) return;
-    while (!prepBootstrapOnce()) sleep(5);
+    for (;;) {
+      if (!beginInstallActivity()) return;
+      BOOL ready = prepBootstrapOnce();
+      if (!endInstallActivity()) _exit(1);
+      if (ready) break;
+      sleep(5);
+    }
     mkdir("/private/var/idroid", 0755);
     unlink(kPkgSock);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
