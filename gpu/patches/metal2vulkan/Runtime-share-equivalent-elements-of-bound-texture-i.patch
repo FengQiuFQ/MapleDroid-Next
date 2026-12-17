@@ -19,6 +19,11 @@ pixels after backing-handle release. Adjacent paths and ten rounds pass.
 This removes vkCreateImageView, not vkAllocateMemory, and does not claim
 device time/FPS or disappearance of the historical 90-106ms peak.
 
+Follow-up: signed test correction 453833020aaa7f728a1b34c118e2397244eb43f8, Actions 50039362707.
+Honor the buffer's predicted form, retaining every pixel and lifetime
+assertion through native and forced copy-backed creation. Original source
+and proof remain at 0d56fb5ab9485eca83362e7943365b9600c2fa80 / Actions 50034180899.
+
 Refs #5, #4
 
 Upstream-Status: Pending
@@ -163,7 +168,7 @@ index 9c93b9d187ea031d5863d7de6dfa764ba0fd7b9d..4718d73cfbb7e06f43f9850a4ff027a4
      fn every_device_times_an_exported_surfaces_make_by_part() {
          each_device(Label::MakePartsSurface, |name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs b/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
-index 9372de0ce8992d17e5d029548c97dc257f5f8812..a5192cc8444a17daa857534a30bc211471f04de3 100644
+index 9372de0ce8992d17e5d029548c97dc257f5f8812..840aa57aa3959630c4e3cee41de0d5849cf175e3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
 @@ -482,6 +482,102 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
@@ -214,11 +219,11 @@ index 9372de0ce8992d17e5d029548c97dc257f5f8812..a5192cc8444a17daa857534a30bc2114
 +                            .minimum_linear_texture_alignment(d.pixel_format)
 +                            .unwrap(),
 +                    );
++                    let predicted = buffer.texture_copy_cause(&d, 0, pitch).unwrap();
 +                    let texture = buffer.new_texture(&d, Some(1), 0, pitch).unwrap();
-+                    assert!(
-+                        texture.copied_over().is_none(),
-+                        "{name}: authored linear layout"
-+                    );
++                    let actual = texture.copied_over().map(|(_, copy)| copy.kind.cause);
++                    assert_eq!(actual, predicted, "{name}: linear layout");
++                    println!("bound elements layout: {name}: Shared copy cause {actual:?}");
 +                    texture
 +                } else {
 +                    let heap = HeapRange {
