@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell macOS route word compatibility
+on:
+  push:
+    branches: [qa/russell-macnet-flags-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Check metadata and legacy route words
+        run: |
+          set -euo pipefail
+          head=f476d7c4b9b357ddc020c49689221800cd3d834f
+          old=3d3541d9da9d51681b8b50ff6bd5d24085089dde
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-macnet-flags.yml
+          git diff --check "$old" "$head"
+          python3 scripts/check-pr-hygiene.py --base 2ab86195aef763ba3857a4fb9de28423821d7c7b --head "$head"
+          test -z "$(gofmt -l tools/fwprep/macnet.go tools/fwprep/macnet_test.go)"
+          git show "$old:tools/fwprep/macnet.go" > tools/fwprep/macnet.go
+          set +e
+          (cd tools/fwprep && ./with-apfs.sh test -run 'TestReadMacIPv4PublishedFlags|TestReadMacIPv4SkipsMetadataOnlyBeforeDefault' -count=1 .) > "$RUNNER_TEMP/old.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/old.log"
+          test "$rc" -eq 1
+          grep -F 'vpn-metadata-without-default' "$RUNNER_TEMP/old.log"
+          grep -F 'metadata-only candidate displaced the published default' "$RUNNER_TEMP/old.log"
+          git show "$head:tools/fwprep/macnet.go" > tools/fwprep/macnet.go
+          cd tools/fwprep
+          ./with-apfs.sh test -run 'TestReadMacIPv4|TestSyncMacEthernet' -count=1 .
