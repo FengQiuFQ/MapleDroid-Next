@@ -1152,6 +1152,7 @@ enum ResolverFault {
   kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
 };
 static unsigned resolver_faults;
+static unsigned resolver_injected;
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
 extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t len) {
   if (resolver_fd < 0) return __real_connect(fd, addr, len);
@@ -1167,13 +1168,15 @@ extern "C" ssize_t __real_send(int, const void*, size_t, int);
 extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags) {
   if (fd == resolver_client) {
     if (resolver_faults & kSendInterrupted) {
+      resolver_injected |= kSendInterrupted;
       resolver_faults &= ~kSendInterrupted;
       errno = EINTR;
       return -1;
     }
-    if (resolver_faults & kSendZero) return 0;
-    if (resolver_faults & kSendFailed) { errno = EPIPE; return -1; }
+    if (resolver_faults & kSendZero) { resolver_injected |= kSendZero; return 0; }
+    if (resolver_faults & kSendFailed) { resolver_injected |= kSendFailed; errno = EPIPE; return -1; }
     if (resolver_faults & kSendShort) {
+      resolver_injected |= kSendShort;
       resolver_faults &= ~kSendShort;
       size = std::min<size_t>(size, 2);
     }
@@ -1185,13 +1188,15 @@ extern "C" ssize_t __real_recv(int, void*, size_t, int);
 extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   if (fd == resolver_client) {
     if (resolver_faults & kRecvInterrupted) {
+      resolver_injected |= kRecvInterrupted;
       resolver_faults &= ~kRecvInterrupted;
       errno = EINTR;
       return -1;
     }
-    if (resolver_faults & kRecvFailed) { errno = EIO; return -1; }
-    if (resolver_faults & kRecvTimeout) { errno = EAGAIN; return -1; }
+    if (resolver_faults & kRecvFailed) { resolver_injected |= kRecvFailed; errno = EIO; return -1; }
+    if (resolver_faults & kRecvTimeout) { resolver_injected |= kRecvTimeout; errno = EAGAIN; return -1; }
     if (resolver_faults & kRecvShort) {
+      resolver_injected |= kRecvShort;
       resolver_faults &= ~kRecvShort;
       size = std::min<size_t>(size, 2);
     }
@@ -1223,6 +1228,7 @@ static void dns_answers() {
         shutdown(pair[1], SHUT_WR)) abort();
     resolver_fd = pair[0];
     resolver_faults = faults;
+    resolver_injected = 0;
     constexpr char name[] = "example.invalid";
     memcpy(P<char>(kAddr), name, sizeof name);
     *P<size_t>(kLen) = cap;
@@ -1238,9 +1244,9 @@ static void dns_answers() {
                         : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
-    if (!sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
-      printf("resolver fixture: faults=%u got=%zd sent=%d err=%d bytes=%zu expected=%zu\n",
-             faults, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
+    if (resolver_injected != faults || !sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
+      printf("resolver fixture: faults=%u injected=%u got=%zd sent=%d err=%d bytes=%zu expected=%zu\n",
+             faults, resolver_injected, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
       return false;
     }
     size_t pos = kData;

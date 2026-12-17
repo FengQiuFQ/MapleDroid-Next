@@ -57,4 +57,5 @@ jobs:
           done
           cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
           build "$RUNNER_TEMP/socktest-candidate"
+          nm -u "$RUNNER_TEMP/socktest-candidate" | grep -E 'recv|send|read' || true
           timeout 90 "$RUNNER_TEMP/socktest-candidate" | tee "$RUNNER_TEMP/candidate.log"
