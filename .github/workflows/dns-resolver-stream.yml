@@ -56,6 +56,31 @@ jobs:
             grep -Fx "$check: FAILED" "$RUNNER_TEMP/base.log"
           done
           cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          # Internal EINTR retries must not hold a pending guest signal inside
+          # another socket wait. Remove only the new yield checks to reproduce.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          for result in ('written', 'received'):
+              guarded = f'if ({result} < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;'
+              unguarded = f'if ({result} < 0 && errno == EINTR) continue;'
+              assert s.count(guarded) == 1
+              s = s.replace(guarded, unguarded)
+          p.write_text(s)
+          PY
+          build "$RUNNER_TEMP/socktest-signal-base"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-signal-base" > "$RUNNER_TEMP/signal-base.log" 2>&1
+          signal_status=$?
+          set -e
+          test "$signal_status" = 1
+          for check in \
+            'dnsproxyd yields an interrupted request to a guest signal' \
+            'dnsproxyd yields an interrupted status to a guest signal'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/signal-base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
           build "$RUNNER_TEMP/socktest-candidate"
           nm -u "$RUNNER_TEMP/socktest-candidate" | grep -E 'recv|send|read' || true
           timeout 90 "$RUNNER_TEMP/socktest-candidate" | tee "$RUNNER_TEMP/candidate.log"

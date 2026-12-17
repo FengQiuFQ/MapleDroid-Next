@@ -43,6 +43,7 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "signals.h"
 #include "store_net.h"
 #include "trap.h"
 #include "vm.h"
@@ -2737,7 +2738,7 @@ Sys resolve4(const uint64_t* a) {
       const auto* p = static_cast<const uint8_t*>(data);
       while (size) {
         ssize_t written = send(fd, p, size, MSG_NOSIGNAL);
-        if (written < 0 && errno == EINTR) continue;
+        if (written < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
         if (written <= 0) return false;
         p += written;
         size -= static_cast<size_t>(written);
@@ -2748,7 +2749,7 @@ Sys resolve4(const uint64_t* a) {
       auto* p = static_cast<uint8_t*>(data);
       while (size) {
         ssize_t received = recv(fd, p, size, 0);
-        if (received < 0 && errno == EINTR) continue;
+        if (received < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
         if (received <= 0) return false;
         p += received;
         size -= static_cast<size_t>(received);
