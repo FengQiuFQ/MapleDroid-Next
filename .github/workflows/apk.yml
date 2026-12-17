@@ -344,7 +344,7 @@ jobs:
         id: apk
         run: |
           # The integration branch is not tagged. Keep component checks and release versions intact.
-          if [[ "$NEXT_QA" != true && ( "$GITHUB_BASE_REF" == Maple-iDroid-Next || "$GITHUB_REF" == refs/heads/Maple-iDroid-Next ) ]]; then
+          if [[ "$NEXT_QA" != true && ( "$GITHUB_BASE_REF" == Maple-iDroid-Next || "$GITHUB_BASE_REF" == integration/next-* || "$GITHUB_REF" == refs/heads/Maple-iDroid-Next ) ]]; then
             export VERSION_NAME="Maple-Next-$(git rev-parse --short=8 HEAD)"
           fi
           set -o pipefail

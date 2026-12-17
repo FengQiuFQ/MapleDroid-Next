@@ -457,7 +457,10 @@ int protect(uint64_t a, uint64_t size, int prot) {
   const bool ro_hit = overlaps_ro_cache(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::Region cur_reg{};
-  const bool have_private_reg = ((ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC)) || (prot & PROT_EXEC)) &&
+  // Only the bounded compatibility fallbacks below consume the old region.
+  const bool have_private_reg = (((prot & PROT_EXEC) && len <= (16ull << 20)) ||
+                                (ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) &&
+                                 len <= (4ull << 20))) &&
                                 memobj::region(addr, &cur_reg) && cur_reg.lo <= addr &&
                                 addr + len <= cur_reg.hi && !cur_reg.shared;
   const bool was_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) &&

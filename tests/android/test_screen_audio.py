@@ -117,6 +117,7 @@ class Handler {
     static BlockingQueue<Runnable> delayed = new LinkedBlockingQueue<>();
     void post(Runnable r) { queue.add(r); }
     void postDelayed(Runnable r,long ms) { if(ms<=0 || ms>500)throw new AssertionError(); delayed.add(r); }
+    void removeCallbacks(Runnable r) { queue.removeIf(x->x==r); delayed.removeIf(x->x==r); }
 }
 class Log { static void d(String t,String m,Throwable e) {} static void w(String t,String m,Throwable e) {} }
 class Build { static class VERSION { static int SDK_INT=37; } }
@@ -142,7 +143,23 @@ class AudioFocusRequest {
 }
 class AudioManager {
     static final int AUDIOFOCUS_GAIN=1, AUDIOFOCUS_REQUEST_GRANTED=1;
-    static final int MODE_NORMAL=0, MODE_IN_CALL=2;
+    static final int AUDIOFOCUS_LOSS=-1, AUDIOFOCUS_LOSS_TRANSIENT=-2, AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK=-3;
+    static final int MODE_NORMAL=0, MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3;
+    interface OnModeChangedListener { void onModeChanged(int mode); }
+    OnModeChangedListener modeListener;
+    Executor modeExecutor;
+    void addOnModeChangedListener(Executor executor,OnModeChangedListener listener){
+        Test.check(Build.VERSION.SDK_INT>=31 && modeListener==null);
+        modeExecutor=executor;modeListener=listener;
+    }
+    void removeOnModeChangedListener(OnModeChangedListener listener){
+        Test.check(listener==modeListener);modeListener=null;modeExecutor=null;
+    }
+    void changeMode(int value){
+        mode=value;
+        OnModeChangedListener listener=modeListener;
+        if(listener!=null)modeExecutor.execute(()->listener.onModeChanged(value));
+    }
     volatile int mode;
     int requests;
     boolean pauseModeRead;
@@ -160,7 +177,10 @@ class AudioManager {
     }
     static final String ACTION_AUDIO_BECOMING_NOISY="noisy";
     AudioFocusRequest held; boolean deny;
-    int requestAudioFocus(AudioFocusRequest r) { requests++; if (deny) return 0; held=r; return 1; }
+    int requestAudioFocus(AudioFocusRequest r) {
+        Test.check(Test.s.type==Test.serviceType(true)); // Promote the media FGS before focus.
+        requests++; if (deny) return 0; held=r; return 1;
+    }
     void abandonAudioFocusRequest(AudioFocusRequest r) { if (held != r) throw new AssertionError(); held=null; }
 }
 class AudioAttributes {
@@ -182,17 +202,29 @@ class AudioTrack {
     static final int MODE_STREAM=1, PERFORMANCE_MODE_LOW_LATENCY=1, SUCCESS=0;
     static final int PLAYSTATE_PLAYING=3;
     static AudioTrack current;
-    int frames, state, lastSample;
+    int frames, state, lastSample, audibleFrames, plays;
+    float volume=1;
     boolean stall,failWrite,lowLatency;
     final CountDownLatch released=new CountDownLatch(1);
+    volatile boolean inputEnded;
+    final CountDownLatch drainObserved=new CountDownLatch(1);
     AudioTrack(){current=this;}
     int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
     int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){Test.check(t==1200);}
-    int getPlaybackHeadPosition(){return stall?0:frames;} int setPlaybackRate(int r){return SUCCESS;}
+    int getPlaybackHeadPosition(){
+        if(inputEnded && stall)drainObserved.countDown();
+        return stall?0:frames;
+    } int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
-    int write(byte[] b,int o,int n){if(failWrite)return -1;frames+=n/4;lastSample=b[o];return n;}
-    void play(){state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){released.countDown();}
+    int write(byte[] b,int o,int n){
+        if(failWrite)return -1;
+        frames+=n/4;lastSample=b[o];
+        if(volume>0 && b[o]!=0)audibleFrames+=n/4;
+        return n;
+    }
+    int setVolume(float value){Test.check(released.getCount()!=0);volume=value;return SUCCESS;}
+    void play(){plays++;state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){released.countDown();}
     void pause(){state=2;} void flush(){if(state!=2)throw new AssertionError();frames=0;}
     static class Builder {
         Builder setAudioAttributes(AudioAttributes a){return this;} Builder setAudioFormat(AudioFormat f){return this;}
@@ -229,8 +261,10 @@ class HostSocket extends InputStream {
     final BlockingQueue<Integer> chunks = new LinkedBlockingQueue<>();
     final Semaphore reads = new Semaphore(0);
     final Semaphore idleObserved = new Semaphore(0), publishIdle = new Semaphore(0);
+    final CountDownLatch eofRead=new CountDownLatch(1);
     Thread idleReader;
     volatile boolean closed;
+    volatile boolean eof;
     boolean header=true;
     int nextLength;
     static HostSocket connect(File path){connections++;return current;}
@@ -244,10 +278,16 @@ class HostSocket extends InputStream {
             return 16;
         }
         reads.release();
+        if(eof)return -1;
         int value;
         try { value=chunks.take(); } catch(InterruptedException e){throw new IOException(e);}
-        if(value==-1)return -1;
-        if(value==-2)throw new SocketTimeoutException();
+        if(value==-1){
+            eof=true;
+            AudioTrack.current.inputEnded=true;
+            eofRead.countDown();
+            return -1;
+        }
+        if(value==-2){AudioTrack.current.inputEnded=true;throw new SocketTimeoutException();}
         if(value==-3){
             idleReader=Thread.currentThread();
             idleObserved.release();
@@ -287,6 +327,9 @@ class Test {
     static final MainActivity a=new MainActivity();
     static final BackgroundService s=new BackgroundService();
     static void check(boolean ok){if(!ok)throw new AssertionError();}
+    static int serviceType(boolean media){
+        return Build.VERSION.SDK_INT<29?0:(Build.VERSION.SDK_INT>=34?1:0)|(media?2:0);
+    }
     static HostSocket music(int count)throws Exception{
         return music(count,false);
     }
@@ -302,14 +345,16 @@ class Test {
         Runnable r=Handler.queue.poll(3,TimeUnit.SECONDS);check(r!=null);return r;
     }
     static void confirm(HostSocket socket)throws Exception {
-        check(!socket.closed && s.type==1 && s.audio.held==null && s.receiver!=null);
+        check(!socket.closed && s.type==serviceType(false) && s.audio.held==null && s.receiver!=null);
         int before=AudioTrack.current.frames;
         socket.chunks.add(2);
         Runnable request=event();
         check(AudioTrack.current.frames==before);
         request.run();
+        if(s.audio.held==null)throw new AssertionError("handoff callback did not acquire focus: closed="
+                +socket.closed+", receiver="+(s.receiver!=null)+", type="+s.type+", mode="+s.audio.mode);
         socket.waitForRead();
-        check(!socket.closed && s.type==3 && s.audio.held!=null && AudioTrack.current.frames>before);
+        check(!socket.closed && s.type==serviceType(true) && s.audio.held!=null && AudioTrack.current.frames>before);
     }
     static void stopped(HostSocket socket) {
         check(socket.closed && s.audio.held==null && s.receiver==null);
@@ -424,6 +469,204 @@ class Test {
         a.effects=null;
         System.out.println("Screen exit passed: no late focus, PCM, socket or guest restart in either mixer mode");
     }
+    static void notificationModes()throws Exception{
+        for(int api:new int[]{37,31,30,26}){
+            Build.VERSION.SDK_INT=api;s.startTest();
+            for(int loss:new int[]{AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK}){
+                if(api<31){
+                    HostSocket legacy=music(10);a.hide();confirm(legacy);
+                    AudioFocusRequest focus=s.audio.held;
+                    focus.listener.accept(loss);stopped(legacy);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(s.audio.modeListener==null && Handler.delayed.isEmpty());
+                    Kernel.boot++;
+                    continue;
+                }
+                for(int mode:new int[]{AudioManager.MODE_IN_CALL,AudioManager.MODE_IN_COMMUNICATION}){
+                    HostSocket socket=music(10);a.hide();confirm(socket);
+                    AudioFocusRequest focus=s.audio.held;
+                    focus.listener.accept(loss);
+                    AudioManager.OnModeChangedListener observer=s.audio.modeListener;
+                    s.audio.changeMode(mode); // No repeated focus loss is delivered.
+                    if(api>=31){
+                        s.audio.mode=AudioManager.MODE_NORMAL; // Queued events retain the call mode.
+                        focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN); // GAIN may overtake mode delivery.
+                    }
+                    Runnable change=Handler.queue.poll(100,TimeUnit.MILLISECONDS);
+                    if(change!=null)change.run();
+                    if(!socket.closed)throw new AssertionError(
+                            "communication during notification did not retire locked output: API "+api+", mode "+mode);
+                    stopped(socket);
+                    check(s.audio.modeListener==null && Handler.delayed.isEmpty());
+                    s.audio.changeMode(AudioManager.MODE_NORMAL);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(socket.closed && s.audio.held==null);
+                    Kernel.boot++;
+                    // A queued observer from the retired handoff cannot stop a replacement.
+                    HostSocket next=music(10);a.hide();confirm(next);
+                    if(observer!=null)observer.onModeChanged(mode);
+                    next.write(4,2);check(!next.closed && AudioTrack.current.volume==1);
+                    s.onTaskRemoved(new Intent(MainActivity.class));stopped(next);Kernel.boot++;
+                }
+                HostSocket normal=music(10);a.hide();confirm(normal);
+                AudioFocusRequest focus=s.audio.held;
+                focus.listener.accept(loss);
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                normal.write(4,2);check(AudioTrack.current.volume==1 && Handler.delayed.isEmpty());
+                s.onTaskRemoved(new Intent(MainActivity.class));stopped(normal);
+                check(s.audio.modeListener==null);Kernel.boot++;
+            }
+            if(api>=31){
+                HostSocket returned=music(10);AudioLink original=a.sound;a.hide();confirm(returned);
+                AudioFocusRequest focus=s.audio.held;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                s.audio.changeMode(AudioManager.MODE_IN_CALL);
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                a.enter();check(a.sound==original);
+                Runnable callMode=event(), release=event();
+                callMode.run();release.run();
+                returned.write(3,1);returned.write(-2,1);
+                check(AudioTrack.current.frames==0 && AudioTrack.current.state==2);
+                returned.write(4,1);
+                check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==4);
+                s.power.interactive=true;a.hide();stopped(returned);s.power.interactive=false;
+                Kernel.boot++;
+            }
+            check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
+        }
+        System.out.println("Notification mode passed: API 31/37 call events, queued reclaim, normal gain, stale observers and cleanup; API 26/30 retain terminal focus policy");
+    }
+    static void notification()throws Exception{
+        s.startTest();
+        s.power.interactive=true;
+        HostSocket foreground=music(10);
+        check(s.audio.held==null && AudioTrack.current.audibleFrames>0);
+        foreground.write(3,4);
+        check(AudioTrack.current.lastSample==3 && AudioTrack.current.audibleFrames>0);
+        a.hide();stopped(foreground);
+        s.power.interactive=false;
+        for(boolean effects:new boolean[]{false,true}){
+            a.effects=effects;
+            for(boolean waking:new boolean[]{false,true}){
+                for(int loss:new int[]{AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK}){
+                    HostSocket socket=music(10);
+                    AudioLink original=a.sound;
+                    AudioTrack track=AudioTrack.current;
+                    check(s.audio.held==null); // Foreground notification control owns no focus request.
+                    socket.write(2,2);check(track.volume==1 && track.lastSample==2);
+                    a.hide();confirm(socket);
+                    AudioFocusRequest focus=s.audio.held;
+                    int connections=HostSocket.connections, requests=s.audio.requests, plays=track.plays;
+                    focus.listener.accept(loss);
+                    if(socket.closed || s.audio.held!=focus || s.type!=3)
+                        throw new AssertionError("notification permanently retired the locked speaker: "+loss);
+                    check(track.volume==(loss==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                            ? 0.2f : 0f));
+                    int audible=track.audibleFrames;
+                    socket.write(3,30);
+                    if(loss==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                        check(track.audibleFrames==audible && track.lastSample==3);
+                    else
+                        check(track.audibleFrames>audible && track.lastSample==3);
+                    s.power.interactive=waking; // GAIN must also work on the secure lock screen.
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    socket.write(4,2);
+                    check(track.volume==1 && track.audibleFrames>audible && track.lastSample==4);
+                    check(AudioTrack.current==track && HostSocket.connections==connections
+                            && s.audio.requests==requests && track.plays==plays && Kernel.stops==0 && s.type==3);
+                    s.onTaskRemoved(new Intent(MainActivity.class));stopped(socket);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(socket.closed && HostSocket.connections==connections && s.type==1);
+                    s.power.interactive=false;
+                    Kernel.boot++;
+                }
+            }
+            for(int end=0;end<10;end++){
+                HostSocket socket=music(10);a.hide();confirm(socket);
+                AudioTrack track=AudioTrack.current;
+                AudioFocusRequest focus=s.audio.held;
+                int connects=HostSocket.connections, plays=track.plays;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                socket.write(3,2);
+                switch(end){
+                case 0:case 1:
+                    // User pause (aligned idle) or EOF retires the session even
+                    // when GAIN beats the posted service cleanup.
+                    socket.chunks.add(end==0?-2:-1);
+                    Runnable cleanup=event();
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(track.state==1 && track.plays==plays);
+                    cleanup.run();
+                    break;
+                case 2:focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS);break;
+                case 3:s.receiver.onReceive(s,new Intent("noisy"));break;
+                case 4:
+                    s.audio.mode=AudioManager.MODE_IN_CALL;
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    s.audio.mode=AudioManager.MODE_NORMAL;
+                    break;
+                case 5:Kernel.boot++;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);break;
+                case 6:s.power.saver=true;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);s.power.saver=false;break;
+                case 7:s.onTaskRemoved(new Intent(MainActivity.class));break;
+                case 8:case 9:
+                    track.stall=true;
+                    socket.write(3,2); // Queue frames after freezing the playback head.
+                    socket.chunks.add(end==8?-1:-2);
+                    if(end==8)check(socket.eofRead.await(2,TimeUnit.SECONDS));
+                    check(track.drainObserved.await(2,TimeUnit.SECONDS));
+                    check(track.state==AudioTrack.PLAYSTATE_PLAYING && track.volume==0
+                            && track.released.getCount()!=0);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    if(track.volume!=0)
+                        throw new AssertionError("focus gain unmuted the EOF tail before the playback head drained");
+                    check(socket.closed && s.audio.held==null);
+                    track.stall=false;
+                    break;
+                }
+                stopped(socket);
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                check(track.released.await(3,TimeUnit.SECONDS));
+                check(HostSocket.connections==connects && track.plays==plays);
+                if(!Handler.queue.isEmpty())throw new AssertionError("pending lifecycle callback after notification end "+end);
+                Kernel.boot++;
+            }
+            for(int mode:new int[]{AudioManager.MODE_IN_CALL,AudioManager.MODE_IN_COMMUNICATION}){
+                HostSocket socket=music(10);a.hide();confirm(socket);
+                AudioFocusRequest focus=s.audio.held;
+                s.audio.mode=mode;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                stopped(socket);
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                check(socket.closed);
+                Kernel.boot++;
+            }
+            HostSocket old=music(10);a.hide();confirm(old);
+            AudioFocusRequest stale=s.audio.held;
+            a.enter();event().run();
+            a.hide();confirm(old);
+            stale.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+            stale.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+            old.write(4,2);
+            check(AudioTrack.current.volume==1 && AudioTrack.current.lastSample==4);
+            s.onTaskRemoved(new Intent(MainActivity.class));stopped(old);Kernel.boot++;
+            HostSocket hidden=music(10);a.hide();confirm(hidden);
+            AudioFocusRequest interrupted=s.audio.held;
+            interrupted.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+            HostSocket panel=music(1);
+            check(hidden.closed && s.audio.held==null && AudioTrack.current.frames==0);
+            interrupted.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+            panel.write(3,1);check(AudioTrack.current.frames==0);
+            panel.write(-2,1);panel.write(4,1); // Only a new, explicit input burst rearms playback.
+            check(AudioTrack.current.lastSample==4 && AudioTrack.current.volume==1);
+            s.power.interactive=true;a.hide();stopped(panel);s.power.interactive=false;Kernel.boot++;
+        }
+        check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
+        System.out.println("Notification audio passed: foreground, transient/duck/gain, locked/waking, media FGS, both mixer modes, pause/EOF/permanent/call/power/generation/exit, stale gains and unlock during loss");
+    }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
         // Idle terminates the chain in either publishing order. A normal
@@ -506,15 +749,15 @@ class Test {
         immediate.chunks.add(-2);event().run();stopped(immediate);
         HostSocket stoppedTrack=music(1);a.hide();confirm(stoppedTrack);AudioTrack.current.stop();
         stoppedTrack.chunks.add(0);event().run();stopped(stoppedTrack);
-        HostSocket early=music(1);a.hide();confirm(early);s.audio.held.listener.accept(-2);stopped(early);
+        HostSocket early=music(1);a.hide();confirm(early);s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(early);
         s.audio.mode=AudioManager.MODE_IN_CALL;
         HostSocket idle=music(1);idle.write(-2,1);check(AudioTrack.current.frames==0);
         s.audio.mode=AudioManager.MODE_NORMAL;
         s.power.interactive=true;a.hide();stopped(idle);s.power.interactive=false;
         HostSocket fresh=music(1);check(AudioTrack.current.frames>0);
-        a.hide();confirm(fresh);s.audio.held.listener.accept(-2);stopped(fresh);
+        a.hide();confirm(fresh);s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(fresh);
         HostSocket restarted=music(1,true);check(AudioTrack.current.frames>0);
-        a.hide();confirm(restarted);s.audio.held.listener.accept(-2);stopped(restarted);
+        a.hide();confirm(restarted);s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(restarted);
         s.audio.mode=AudioManager.MODE_IN_CALL;
         HostSocket busy=music(1,true);check(AudioTrack.current.frames==0);
         busy.write(-2,1);busy.write(1,1);check(AudioTrack.current.frames==0);
@@ -563,7 +806,7 @@ class Test {
         // replacement has inherited the very same interrupted burst.
         for(int i=0;i<3;i++){
             HostSocket song=music(1);a.hide();confirm(song);
-            s.audio.held.listener.accept(-2);stopped(song);
+            s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(song);
             HostSocket previous=music(1);check(AudioTrack.current.frames==0);
             previous.chunks.add(-3);
             HostSocket replacement;
@@ -701,7 +944,11 @@ class Test {
             a.hide();confirm(socket);old.listener.accept(-1);check(!socket.closed); // stale loss after second handoff
             s.onTaskRemoved(new Intent(Context.class));check(!socket.closed);
             switch(i){
-            case 0:case 1:case 2:s.audio.held.listener.accept(-1-i);break;
+            case 0:case 1:case 2:
+                if(i!=0)s.audio.mode=AudioManager.MODE_IN_CALL;
+                s.audio.held.listener.accept(-1-i);
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                break;
             case 3:s.receiver.onReceive(s,new Intent("noisy"));break;
             case 4:s.power.saver=true;s.receiver.onReceive(s,new Intent("save"));s.power.saver=false;break;
             case 5:s.onTaskRemoved(new Intent(MainActivity.class));break;
@@ -722,6 +969,14 @@ class Test {
         System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, terminal idle, write failure recovery, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
+        if(args.length>0 && args[0].equals("notification-mode")){
+            try{notificationModes();}catch(Throwable e){e.printStackTrace();System.exit(1);}
+            return;
+        }
+        if(args.length>0 && args[0].equals("notification")){
+            notification();
+            return;
+        }
         if(args.length>0){
             s.startTest();s.optIn=true;
             s.onTaskRemoved(new Intent(MainActivity.class));Installer.tasks.remove().run();
@@ -776,6 +1031,8 @@ def main():
         import fcntl
         def run(*args):
             subprocess.run(["java", "-cp", tmp, "Test", *args], check=True, timeout=30, cwd=tmp)
+        run("notification-mode")
+        run("notification")
         gate = Path(tmp) / "guest/root/private/var/mobile/Media/iDroidInbox/.installer-lock"
         gate.parent.mkdir(parents=True)
         run("legacy installer")

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Delta against akshaynexus/OneiOS 8e4f942efdbedd21ca0b25b6224dae0656f706f8
+--- a/tools/sapd/src/service.rs
++++ b/tools/sapd/src/service.rs
+@@ -269 +269 @@
+-                break;
++                return self.respond(&mut stream, 400, b"Incomplete request body");
+@@ -273 +273 @@
+-        let body = &request[body_start..(body_start + content_length).min(request.len())];
++        let body = &request[body_start..body_start + content_length];
+@@ -329,0 +330 @@
++        400 => "Bad Request",

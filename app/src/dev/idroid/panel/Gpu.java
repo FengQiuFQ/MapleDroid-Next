@@ -247,9 +247,10 @@ final class Gpu {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                     }
+                    boolean cam = cameraEnabled(enableCamera, cmd);
                     if (a.probe == Probe.SERVICES)
-                        return new Host(p, serviceOptions(home, true, device == Device.PHONE && enableCamera));
-                    List<String> o = options(c, home, a.small, enableCamera);
+                        return new Host(p, serviceOptions(home, true, device == Device.PHONE && cam));
+                    List<String> o = options(c, home, a.small, cam);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return new Host(p, o);
                 }
@@ -267,6 +268,15 @@ final class Gpu {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return null;
+    }
+
+    static boolean cameraEnabled(boolean requested, List<String> hostCommand) {
+        if (!requested || hostCommand.contains("--adapt")) return false;
+        for (int i = 0; i + 1 < hostCommand.size(); ++i) {
+            if ("--env".equals(hostCommand.get(i))
+                    && hostCommand.get(i + 1).startsWith("IDROID_VULKAN_ADAPT=")) return false;
+        }
+        return true;
     }
 
     private static boolean hasCameraProvider(File home) {
