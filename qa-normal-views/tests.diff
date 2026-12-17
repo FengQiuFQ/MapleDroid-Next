@@ -74,13 +74,13 @@ index de58b05..babfa51 100644
      fn every_device_times_an_exported_surfaces_make_by_part() {
          each_device(Label::MakePartsSurface, |name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs b/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
-index ea6b645..1d6e025 100644
+index ea6b645..963b240 100644
 --- a/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/read_write_tier.rs
-@@ -405,6 +405,59 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
+@@ -403,6 +403,59 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
+         });
+     }
  
-     /// Float formats outside the tiers that a device may store: those whose storage reads without
-     /// a format some device lacks (ANV before Gfx12.5: the first four), and four it has.
 +    #[test]
 +    fn every_device_texture_view_elements_preserve_reads_writes_and_parent_lifetime() {
 +        let Some(library) = library() else {
@@ -134,6 +134,6 @@ index ea6b645..1d6e025 100644
 +        });
 +    }
 +
+     /// Float formats outside the tiers that a device may store: those whose storage reads without
+     /// a format some device lacks (ANV before Gfx12.5: the first four), and four it has.
      const BEYOND: [PixelFormat; 8] = [
-         PixelFormat::BGRA8Unorm,
-         PixelFormat::BGR10A2Unorm,
