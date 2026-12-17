@@ -880,6 +880,57 @@ int main() {
 
   std::string registry("\xd3\0\0\0", 4);
   encode(rootVal, true, registry);
+  // Start each GPU mode before its first registry load, with only the platform
+  // fixture. The production code, not the fixture accelerator above, publishes
+  // the renderer that EAGL discovers before a video layer can be submitted.
+  std::string discovery("\xd3\0\0\0", 4);
+  encode(Val::dictOf({
+      {"name", Val("Root")}, {"class", Val("IOResources")}, {"planes", Val(1)},
+      {"children", Val::arrOf({platform})},
+  }), true, discovery);
+  if (!write_registry(discovery)) return 2;
+  for (int mode : {0, 1, 2}) {
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = mode != 0;
+      gpu::excluded = mode == 2;
+      std::string match;
+      putCStr(match, "<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>");
+      const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+      const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+      if (mode != 1) _exit(node == ~0ull ? 0 : 1);
+      if (node == ~0ull) _exit(1);
+      for (const auto& [key, want] : {
+               std::pair{"IOGLESBundleName", "AppleMetalGLRenderer"},
+               std::pair{"IOGLESMetalBundleName", "AppleMetalGLRenderer"},
+               std::pair{"MetalPluginName", "reims-graphics"},
+               std::pair{"MetalPluginClassName", "RgfxMetalDevice"},
+               std::pair{"IOGLESDefaultUseMetal", "Yes"},
+           }) {
+        std::string request, reply;
+        putCStr(request, key);
+        put32(request, 64);
+        if (ask(2812, static_cast<uint32_t>(node), request, &reply) != 0 ||
+            inbandFrom(reply) != std::string(want, strlen(want) + 1)) {
+          fprintf(stderr, "GLES discovery: missing or incorrect %s\n", key);
+          _exit(1);
+        }
+      }
+      // CF property clients need a boolean, not the bytes/string "Yes".
+      std::string key, xml;
+      putCStr(key, "IOGLESDefaultUseMetal");
+      if (ask(2805, static_cast<uint32_t>(node), key, nullptr, mig::Kobj::kIoObject, nullptr, &xml) != 0 ||
+          xml.find("<true/>") == std::string::npos) {
+        fprintf(stderr, "GLES discovery: Metal selection is not a boolean\n");
+        _exit(1);
+      }
+      _exit(0);
+    }
+    int status = 0;
+    const char* label = mode == 0 ? "no virtual renderer without GPU" :
+                        mode == 1 ? "GLES-to-Metal properties" : "excluded process has no virtual renderer";
+    expect(label, child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
   if (!write_registry(registry)) {
     fprintf(stderr, "cannot write %s\n", file);
     return 2;
