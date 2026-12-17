@@ -119,9 +119,14 @@ bool write_all(int fd, const void* p, size_t n) {
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   pthread_setname_np(pthread_self(), "panel-input");
-  setpriority(PRIO_PROCESS, 0, -8);
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
+  // Only the private listener verifies the app UID in accept_link. TCP peers
+  // and sockets of unknown provenance keep the reader's inherited priority.
+  int domain = 0;
+  socklen_t size = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0 && domain == AF_UNIX)
+    setpriority(PRIO_PROCESS, 0, -8);
   PanelReader reader;
   auto receive = [fd](uint8_t* p, size_t n) { return recv(fd, p, n, 0); };
   uint64_t at = 0;  // when the client's touches happened, as it last said
