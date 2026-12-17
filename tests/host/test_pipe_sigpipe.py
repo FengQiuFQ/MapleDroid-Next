@@ -36,6 +36,30 @@ PRODUCTION
 
 int main(int argc, char** argv) {
   assert(argc == 2);
+  if (strcmp(argv[1], "origin") == 0) {
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    assert(pthread_sigmask(SIG_BLOCK, &set, &old) == 0);
+    int fd[2];
+    assert(pipe(fd) == 0 && close(fd[0]) == 0);
+    const char byte = 0;
+    assert(write(fd[1], &byte, 1) == -1 && errno == EPIPE);
+    timespec zero{};
+    siginfo_t generated{}, external{};
+    assert(sigtimedwait(&set, &generated, &zero) == SIGPIPE);
+    assert(kill(getpid(), SIGPIPE) == 0);
+    assert(sigtimedwait(&set, &external, &zero) == SIGPIPE);
+    // Linux's pipe-generated signal and a process-directed self signal expose
+    // the same sender metadata. A sender-code filter is not source isolation.
+    assert(generated.si_code == external.si_code && generated.si_pid == external.si_pid &&
+           generated.si_uid == external.si_uid && generated.si_errno == external.si_errno);
+    assert(close(fd[1]) == 0);
+    assert(pthread_sigmask(SIG_SETMASK, &old, nullptr) == 0);
+    printf("origin: pipe and external self-SIGPIPE share code=%d pid=%d uid=%u\n",
+           generated.si_code, generated.si_pid, static_cast<unsigned>(generated.si_uid));
+    return 0;
+  }
   struct sigaction action{};
   action.sa_handler = caught;
   sigemptyset(&action.sa_mask);
@@ -89,7 +113,7 @@ int main(int argc, char** argv) {
         subprocess.run(["c++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-pthread", str(cpp), "-o", str(executable)], check=True)
         failed = []
-        for case in ("replace", "external"):
+        for case in ("origin", "replace", "external"):
             try:
                 result = subprocess.run([str(executable), case], timeout=10, check=False)
                 if result.returncode:
