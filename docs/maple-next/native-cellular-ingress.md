@@ -121,7 +121,13 @@ older #51 Xcode/guest successes. At `3f41b9e6`, Test `50014638117` executed
 37 installed-firmware assertions and APK `50014637901` succeeded. The review
 regression at `46611d2c` then reproduced two renewal gaps in the production
 owner. Later heads must pass those additional cases before delivery; the
-37-assertion result alone is not their validation.
+37-assertion result alone is not their validation. The review-fix head
+`50a54a27` then passed full Test `50022390306`: installed-firmware guest
+`154200416186` executed 57 assertions, including both previously red renewal
+cases, same-lease state notifications, disabled native entry and observer
+renewal reconciliation. Xcode and ARM64 checks passed on that head as well.
+Subsequent base synchronization preserves those CT production/test blobs;
+its combined build/CI is tracked on the PR.
 
 The older `ctnative` test is a negative control: the real native info reader
 requests domain-1 descriptors, and its unavailable-owner control returns
