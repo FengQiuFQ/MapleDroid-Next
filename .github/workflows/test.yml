@@ -201,7 +201,8 @@ jobs:
             app/src/dev/idroid/panel/AmbientLevel.java tests/android/AmbientLevelTest.java \
             app/src/dev/idroid/panel/PenContact.java tests/android/PenContactTest.java \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
-            app/src/dev/idroid/panel/SileoBootstrap.java tests/host/SileoBootstrapTest.java \
+            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java \
+            tests/host/SileoBootstrapTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
             app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
