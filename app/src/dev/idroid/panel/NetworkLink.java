@@ -184,22 +184,27 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return Build.VERSION.SDK_INT < 33 || r.getType() == RouteInfo.RTN_UNICAST;
     }
 
-    // True when lp carries a usable IPv4 default route (0.0.0.0/0) or the standard split-default
-    // pair (0.0.0.0/1 + 128.0.0.0/1) covering the entire IPv4 address space.
+    // Usable IPv4 prefixes can describe a full default with /0, two /1s,
+    // four /2s, or a mixture. Merge their coverage rather than special-casing /1.
     private static boolean hasFullV4Default(LinkProperties lp) {
         if (lp == null) return false;
-        boolean lowHalf = false;
-        boolean highHalf = false;
+        List<long[]> ranges = new ArrayList<>();
         for (RouteInfo r : lp.getRoutes()) {
             if (!isUsableRoute(r)) continue;
             if (!(r.getDestination().getAddress() instanceof Inet4Address)) continue;
-            if (r.isDefaultRoute()) return true;
-            if (r.getDestination().getPrefixLength() == 1) {
-                int first = r.getDestination().getAddress().getAddress()[0] & 0xff;
-                if (first == 0) lowHalf = true;
-                else if (first == 128) highHalf = true;
-                if (lowHalf && highHalf) return true;
-            }
+            int prefix = r.getDestination().getPrefixLength();
+            if (prefix == 0) return true;
+            byte[] bytes = r.getDestination().getAddress().getAddress();
+            long start = 0;
+            for (byte b : bytes) start = (start << 8) | (b & 0xff);
+            ranges.add(new long[] {start, start + (1L << (32 - prefix))});
+        }
+        ranges.sort((left, right) -> Long.compare(left[0], right[0]));
+        long end = 0;
+        for (long[] range : ranges) {
+            if (range[0] > end) return false;
+            end = Math.max(end, range[1]);
+            if (end == (1L << 32)) return true;
         }
         return false;
     }

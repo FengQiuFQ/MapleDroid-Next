@@ -35,6 +35,7 @@ STUBS.update({
         }
         public Network active;
         public boolean deny;
+        public int capabilityQueries;
         public NetworkCallback primary, vpn;
         public java.util.Map<Network,LinkProperties> links = new java.util.HashMap<>();
         public java.util.Map<Network,NetworkCapabilities> caps = new java.util.HashMap<>();
@@ -42,6 +43,7 @@ STUBS.update({
         public Network[] getAllNetworks() { return new Network[0]; }
         public LinkProperties getLinkProperties(Network n) { return links.get(n); }
         public NetworkCapabilities getNetworkCapabilities(Network n) {
+            capabilityQueries++;
             if (deny) throw new SecurityException();
             return caps.get(n);
         }
@@ -55,17 +57,24 @@ STUBS.update({
         public int getPrefixLength() { return 24; }
     """,
     "android.net.IpPrefix": """
+        private String address="0.0.0.0";
+        private int prefix;
+        public IpPrefix() {}
+        public IpPrefix(String address, int prefix) { this.address=address; this.prefix=prefix; }
         public java.net.InetAddress getAddress() {
-            try { return java.net.InetAddress.getByName("0.0.0.0"); }
+            try { return java.net.InetAddress.getByName(address); }
             catch (Exception e) { throw new AssertionError(e); }
         }
-        public int getPrefixLength() { return 0; }
+        public int getPrefixLength() { return prefix; }
     """,
     "android.net.RouteInfo": """
         public static final int RTN_UNICAST=1;
         public int getType() { return RTN_UNICAST; }
-        public boolean isDefaultRoute() { return true; }
-        public IpPrefix getDestination() { return new IpPrefix(); }
+        private IpPrefix prefix=new IpPrefix();
+        public RouteInfo() {}
+        public RouteInfo(String address, int bits) { prefix=new IpPrefix(address,bits); }
+        public boolean isDefaultRoute() { return prefix.getPrefixLength()==0; }
+        public IpPrefix getDestination() { return prefix; }
         public java.net.InetAddress getGateway() { return null; }
     """,
     "android.system.Os": """
@@ -82,7 +91,8 @@ STUBS["android.net.LinkProperties"] = STUBS["android.net.LinkProperties"].replac
     "public java.util.List<LinkAddress> getLinkAddresses() { return java.util.Collections.singletonList(address); }")
 STUBS["android.net.LinkProperties"] = STUBS["android.net.LinkProperties"].replace(
     "public java.util.List<RouteInfo> getRoutes() { return java.util.Collections.emptyList(); }",
-    "public java.util.List<RouteInfo> getRoutes() { return java.util.Collections.singletonList(new RouteInfo()); }")
+    "public java.util.List<RouteInfo> routes=new java.util.ArrayList<>(java.util.Collections.singletonList(new RouteInfo())); "
+    "public java.util.List<RouteInfo> getRoutes() { return routes; }")
 STUBS["android.net.LinkProperties"] = STUBS["android.net.LinkProperties"].replace(
     "public String getInterfaceName() { return null; }", "public String getInterfaceName() { return iface; }")
 
@@ -127,18 +137,34 @@ public class TransportReplay {
         p.iface="7"; cm.primary.onLinkPropertiesChanged(a,p); expect(0x0727);
         Network v=new Network(); LinkProperties vp=link("8","198.51.100.1","198.51.100.53");
         cm.links.put(v,vp); NetworkCapabilities vpn=new NetworkCapabilities(1<<4); vpn.vpn=true;
+        // An unsorted full VPN default need not use /0 or the conventional /1 pair.
+        vp.routes=java.util.Arrays.asList(new RouteInfo("192.0.0.0",2),new RouteInfo("0.0.0.0",2),
+                new RouteInfo("128.0.0.0",2),new RouteInfo("64.0.0.0",2));
         cm.caps.put(v,vpn); cm.vpn.onAvailable(v); expect(0x0825,0x0727);
+        vp.routes=vp.routes.subList(0,3); cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x0727);
+        vp.routes=java.util.Arrays.asList(new RouteInfo("128.0.0.0",1),new RouteInfo("0.0.0.0",2),
+                new RouteInfo("64.0.0.0",2),new RouteInfo("0.0.0.0",3));
+        cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x0825,0x0727);
         if (!new String(Files.readAllBytes(home.resolve("network-dns")),"UTF-8").equals("198.51.100.53\n"))
             throw new AssertionError("VPN DNS precedence");
         vpn.metered=true; cm.vpn.onCapabilitiesChanged(v,vpn); expect(0x0865,0x0727);
         cm.vpn.onLost(v); expect(0x0727);
+        // Leave genuinely different callback capabilities cached for a before
+        // selecting another default. Reselecting a must query its new Wi-Fi value.
+        cell.temporary=false; cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
         Network next=new Network(); cm.active=next;
         cm.links.put(next,link("9","192.0.2.1","192.0.2.53")); cm.caps.put(next,wifi);
         cm.primary.onAvailable(next); expect(0x0927);
         cm.caps.put(a,cell); cm.primary.onCapabilitiesChanged(a,cell); expect(0x0927);
-        cm.deny=true; cm.primary.onCapabilitiesChanged(next,null); expect(0x0901);
-        cm.deny=false; cm.primary.onCapabilitiesChanged(next,wifi); expect(0x0927);
-        cm.active=a; cm.caps.put(a,wifi); cm.primary.onAvailable(a); expect(0x0727);
+        Network denied=new Network(); cm.active=denied;
+        cm.links.put(denied,link("10","192.0.2.1","192.0.2.53"));
+        int queries=cm.capabilityQueries;
+        cm.deny=true; cm.primary.onAvailable(denied); expect(0x0a01);
+        if (cm.capabilityQueries!=queries+1) throw new AssertionError("denial did not reach service");
+        cm.deny=false; cm.primary.onCapabilitiesChanged(denied,wifi); expect(0x0a27);
+        cm.active=a; cm.caps.put(a,wifi); queries=cm.capabilityQueries;
+        cm.primary.onAvailable(a); expect(0x0727);
+        if (cm.capabilityQueries!=queries+1) throw new AssertionError("reselection kept stale cache");
         System.out.println("transport replay: "+count+" file-backed cases ok");
     }
 }

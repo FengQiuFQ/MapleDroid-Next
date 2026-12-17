@@ -66,11 +66,13 @@ uint32_t dns_scope_id(const char* zone) {
   return ec == std::errc{} && index <= INT_MAX ? index : 0;
 }
 
+namespace { bool dns_publisher_alive(); }
+
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
 NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
-  if (!route.addr) return route;
+  if (!route.addr || !dns_publisher_alive()) return route;
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
   if (FILE* f = fopen(file, "rb")) {

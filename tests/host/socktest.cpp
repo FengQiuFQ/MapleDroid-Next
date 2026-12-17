@@ -337,6 +337,30 @@ static void necp_monitor() {
   if (!mkdtemp(dir)) { check("NECP temporary directory", false); return; }
   test_root = std::string(dir) + "/root";
   check("NECP offline network", mkdir(test_root.c_str(), 0700) == 0 && publish_route(false));
+  // F_GETLK must see a lock owned by another process, as with the Android panel.
+  int ready[2], stop[2];
+  if (pipe(ready) || pipe(stop)) abort();
+  pid_t publisher = fork();
+  if (publisher < 0) abort();
+  if (!publisher) {
+    close(ready[0]);
+    close(stop[1]);
+    int fd = open((std::string(dir) + "/network-dns.lock").c_str(), O_CREAT | O_RDWR, 0600);
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    char ok = fd >= 0 && fcntl(fd, F_SETLK, &lock) == 0;
+    if (write(ready[1], &ok, 1) != 1) _exit(1);
+    close(ready[1]);
+    char done;
+    (void)read(stop[0], &done, 1);
+    _exit(ok ? 0 : 1);
+  }
+  close(ready[1]);
+  close(stop[0]);
+  char locked = 0;
+  check("NECP publisher owns the route lock", read(ready[0], &locked, 1) == 1 && locked);
+  close(ready[0]);
   const uint8_t params[] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
   memcpy(gmem + kData, params, sizeof params);
   auto add = [](int fd) {
@@ -396,6 +420,8 @@ static void necp_monitor() {
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
   check("NECP host index alone changes", change(0x082d, true));
   check("NECP flags without default do not satisfy", change(0x082c, false) && details(first, 5, 0));
+  // 0x0825 is the real publisher's four-/2 VPN replay result, including default.
+  check("NECP four-prefix VPN remains satisfied", change(0x0825, true) && details(first, 0, 0x1400));
   check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));
   check("NECP Ethernet path", change(0x0815, true) && details(first, 2, 0x1400));
   check("NECP return to Wi-Fi", change(wifi, true, 0x0a000001) && details(first, 3, 0x1400));
@@ -448,6 +474,10 @@ static void necp_monitor() {
   close(second);
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
+  close(stop[1]);
+  int publisher_status = 0;
+  check("NECP publisher exits", waitpid(publisher, &publisher_status, 0) == publisher && publisher_status == 0);
+  unlink((std::string(dir) + "/network-dns.lock").c_str());
   unlink((std::string(dir) + "/network-v4").c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
@@ -1830,6 +1860,15 @@ int main() {
       fputs("198.18.0.2\n36.158.169.100\n", f);
       fclose(f);
     }
+    if (FILE* f = fopen(v4_file.c_str(), "wb")) {
+      uint32_t rec[4] = {active_src, htonl(0xffffff00u), htonl(0x0a0000feu), htonl(0x076du)};
+      fwrite(rec, sizeof rec, 1, f);
+      fclose(f);
+    }
+    const auto live_route = trap::network_route();
+    check("live publisher supplies matching metered cellular metadata",
+          live_route.addr == active_src && live_route.published && live_route.expensive() &&
+          live_route.functional_type() == 5 && live_route.routed());
     auto necp_fd_res = call(B_necp_open, {});
     int nfd = static_cast<int>(necp_fd_res.v0);
     const uint8_t nparams[] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
@@ -1851,6 +1890,14 @@ int main() {
     dr = trap::dns4(args);
     check("dns4 clears stale resolvers and wakes NECP when publisher exits",
           dr.err == 0 && *P<uint64_t>(kLen) == 0 && readable(nfd));
+    const auto stale_route = trap::network_route();
+    check("publisher exit keeps live reachability but discards matching metered metadata",
+          stale_route.addr == active_src && stale_route.routed() && !stale_route.published &&
+          !stale_route.flags && !stale_route.expensive() && stale_route.functional_type() == 0);
+    *P<uint32_t>(kPeer) = 4;
+    auto info = call(B_necp_client_action, {uint64_t(nfd), 9, G(kPeer), 4, G(2048), 48});
+    check("publisher exit resets NECP transport and cost without losing the live route",
+          !info.err && *P<uint32_t>(2048 + 32) == 0 && *P<uint32_t>(2048 + 40) == 0x1400);
     trap::net_fd_closed(nfd);
     close(nfd);
 
