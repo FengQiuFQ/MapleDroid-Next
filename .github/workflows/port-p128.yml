@@ -22,11 +22,11 @@ jobs:
           set -euo pipefail
           base=2ab86195aef763ba3857a4fb9de28423821d7c7b
           port=6217106e995dd19e6a1b77673edfc9101e4a685c
-          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git rev-parse HEAD~2)" = "$port"
           test "$(git rev-parse "$port^")" = "$base"
           test "$(git diff --name-only "$port" HEAD)" = .github/workflows/port-p128.yml
           git diff --check "$base" "$port"
           python3 scripts/check-pr-hygiene.py --base "$base" --head "$port"
           cd tools/fwprep
           gofmt -w dns_failure_test.go
-          go test -count=1 -run '^TestDNSOwnershipAfterCacheFailure$' -v .
+          ./with-apfs.sh test -count=1 -run '^TestDNSOwnershipAfterCacheFailure$' -v .
