@@ -1158,3 +1158,67 @@ func TestRefreshCacheRejectsShortFile(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshCacheShortSubcachePreservesOriginals(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, iosCacheDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const uuid = "00000000000000000000000000000000"
+	old, hadOld := patchesByCache[uuid]
+	restore, hadRestore := restoreForGPUByCache[uuid]
+	active := activePatches
+	defer func() {
+		activePatches = active
+		delete(patchesByCache, uuid)
+		delete(restoreForGPUByCache, uuid)
+		if hadOld {
+			patchesByCache[uuid] = old
+		}
+		if hadRestore {
+			restoreForGPUByCache[uuid] = restore
+		}
+	}()
+	patchesByCache[uuid] = []codePatch{{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0x22222222}}}
+	restoreForGPUByCache[uuid] = true
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	original := patchCacheFile(0x48)
+	for path, data := range map[string][]byte{
+		main:              original,
+		main + ".01":      make([]byte, 0x100),
+		main + ".symbols": nil, // Not a required mapped subcache.
+	} {
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := refreshCachePatches(root); err == nil || !strings.Contains(err.Error(), ".01: cache file is too small") {
+		t.Fatalf("expected the short later subcache error: %v", err)
+	}
+	if b, err := os.ReadFile(main); err != nil || !bytes.Equal(b, original) {
+		t.Fatalf("patched earlier file before the required cache set was complete: %v", err)
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatal("advanced the incomplete cache stamp")
+	}
+	if err := os.WriteFile(main+".01", original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := patchCache(dir); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, restoreFile)); err != nil ||
+			!strings.Contains(string(b), "10040 11111111\n") {
+			t.Fatalf("retry lost the original instruction: %q, %v", b, err)
+		}
+	}
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != phoneCachePatchVersion {
+		t.Fatalf("retry did not complete: %q, %v", b, err)
+	}
+}
