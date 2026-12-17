@@ -70,9 +70,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
     // beat cannot move (kernel/main.cpp baked --refresh into its environment at
     // boot, at the capped peak whether saver was on or not), only these requests.
-    // A CPU guest beats at ikernel's 60 Hz default (no --refresh is passed where
-    // the GPU's host did not start), so going back to its reported rate, never to
-    // the peak, keeps its requests at its own rate after saver leaves.
+    // CPU drawing also reports its selected boot rate (or ikernel's default for
+    // Auto), so return to the guest's report, never above it, after saver leaves.
     private final ContentObserver saverObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
         @Override
         public void onChange(boolean selfChange, Uri uri) {

@@ -799,12 +799,14 @@ final class Gpu {
     }
 
     /**
-     * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
-     * limit where it is under what the screen allows, otherwise 0, nothing to pass.
+     * ikernel's --refresh for a boot that draws on the CPU, where options() is not used.
+     * A selected limit also applies at or above the panel's rate; Auto keeps the CPU default.
      */
     static int limitedRate(Context c) {
         int limit = RefreshMode.current(c).hz;
-        return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
+        if (limit <= 0) return 0;
+        float rate = Math.min(limit, allowedRate(c, false));
+        return rate >= 10 ? Math.round(rate) : 0;
     }
 
     /**

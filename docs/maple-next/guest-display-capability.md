@@ -35,6 +35,18 @@ The missing publication was in `iokit::sync_display_timing()`:
   hardware adaptive-sync support. Existing Android dynamic-mode tracking,
   power/thermal caps and ADPF messages remain independent.
 
+The CPU-display launch path, including the services-only GPU host, calls
+`Gpu.limitedRate()` from `Kernel` instead of the hardware renderer's options.
+It previously omitted `--refresh` whenever the chosen ceiling equalled or
+exceeded the screen allowance. On a 120 Hz screen the new default 120 therefore
+fell back to ikernel's 60 Hz default; a 30 Hz screen selected at 30 did as well.
+For a selected ceiling, pass its minimum with the hardware/system allowance
+whenever known, including equality. Explicit Auto and the legacy uncapped
+choice retain the CPU path's previous default. CPU consent, safe-boot policy,
+services-only selection and custom command-line override ordering are unchanged.
+This corrects a launch parameter, not CPU rendering throughput or the reported
+game's menu: the fully GPU-rendered path did not use this faulty helper.
+
 The existing generated MobileGestalt cache policy is unchanged. An earlier
 revision included refresh in its geometric cache marker, but there is no
 runtime evidence that a cached frame-rate answer causes this report. That
@@ -77,6 +89,12 @@ reproduce the missing phone dictionary and uncapped fresh preference
 separately. The former synthetic cache-signature assertion was not evidence
 of an actual stale UIKit/MobileGestalt answer and is no longer a claimed defect.
 
+`--cpu-baseline 22e2a0e6310cde3146e1c5ed11e65e3e4661ab69` independently reproduces
+the equal-120 CPU launch omission. The candidate compiles the real limit
+helper and `Kernel` CPU-display condition/argument block, checks equal and
+lower panel limits, services-only/no-host paths and the unchanged GPU controls,
+explicit Auto/legacy choices, system caps, idle LTPO and external/missing screens.
+
 The standard firmware guest test runs `mainpanel` at the default 60 Hz and
 explicit 30/90/120 Hz. It reads the property through real guest IOKit and
 CoreFoundation, checks its types/units against `mach_timebase_info`, and also
@@ -118,6 +136,11 @@ Actions and is **not** an automatic boot job or part of normal startup.
    matched quality/thermal state. Check saver on/off, background/foreground,
    rotation, rapid reverse/lift gestures and explicit 60 Hz. Do not report
    a 120 Hz panel or repeated presents as 120 game FPS.
+5. In an already permitted CPU-display test, check no-host and services-only
+   boot commands at a 120 Hz allowance and selected 120. Verify `--refresh 120`
+   and the guest's reported beat, then repeat explicit 30 on a 30 Hz allowance,
+   explicit 60, and Auto's existing CPU default. Save/restore the user's choices
+   normally; do not clear preferences or infer 120 distinct CPU-rendered frames.
 
 Source, cloud checks, merge and device acceptance are separate records.
 Rollback the focused merge with `git revert -m 1 -s <merge>` and rebuild app

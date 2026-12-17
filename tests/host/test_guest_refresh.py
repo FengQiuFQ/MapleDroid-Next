@@ -147,12 +147,58 @@ public class GuestRefresh {
     __ENUM__
     __ALLOWED__
     __OPTIONS__
+    __LIMITED__
+    static class Gpu { static int limitedRate(Context c) { return GuestRefresh.limitedRate(c); } }
     static void check(boolean ok, String why) { if (!ok) throw new AssertionError(why); }
     static int bootRate(Context c, boolean small) {
         List<String> args = options(c, new File("unused"), small, false);
         int i=args.indexOf("--refresh"); return i < 0 ? 0 : Integer.parseInt(args.get(i+1));
     }
+    static int launchRate(Context c, List<String> gpu) {
+        List<String> cmd = new ArrayList<>(gpu);
+        __CPU_DISPLAY__
+        __CPU_OPTIONS__
+        int i=cmd.indexOf("--refresh"); return i < 0 ? 0 : Integer.parseInt(cmd.get(i+1));
+    }
+    static void cpuChecks() {
+        Context c=new Context(); c.display=new Display();
+        c.display.active=new Display.Mode(1440,3168,120);
+        c.display.modes=new Display.Mode[]{c.display.active};
+        List<String> cpu=Collections.emptyList();
+        check(launchRate(c,cpu)==120,"CPU launch omitted selected 120 Hz at equal panel rate");
+        for (int hz : new int[]{30,60,90,120,144}) {
+            c.display.active=new Display.Mode(1440,3168,hz);
+            c.display.modes=new Display.Mode[]{c.display.active};
+            for (String choice : new String[]{null,"HZ120","HZ60","HZ30"}) {
+                c.prefs.saved=choice;
+                int limit=choice==null || choice.equals("HZ120") ? 120 : choice.equals("HZ60") ? 60 : 30;
+                check(launchRate(c,cpu)==Math.min(hz,limit),"CPU launch lost a selected or hardware-bounded rate");
+            }
+        }
+        c.prefs.saved="AUTO"; check(launchRate(c,cpu)==0,"CPU Auto no longer keeps its existing default");
+        c.prefs.saved=null; c.prefs.legacy=false;
+        check(launchRate(c,cpu)==0,"legacy uncapped CPU choice changed");
+        c.prefs.legacy=true; check(launchRate(c,cpu)==60,"legacy capped CPU choice changed");
+        c.prefs.legacy=null;
+        c.display.active=new Display.Mode(1440,3168,60);
+        c.display.modes=new Display.Mode[]{c.display.active,new Display.Mode(1440,3168,120)};
+        check(launchRate(c,cpu)==120,"CPU launch latched an idle LTPO rate");
+        c.peak=90; check(launchRate(c,cpu)==60,"CPU launch ignored the system cap");
+        c.peak=0; c.mac=true; c.external=true;
+        check(launchRate(c,cpu)==60,"CPU launch overstated an external display");
+        c.display=null; check(launchRate(c,cpu)==0,"CPU launch invented an unknown display rate");
+        c.display=new Display(); c.display.active=new Display.Mode(1440,3168,120);
+        c.display.modes=new Display.Mode[]{c.display.active}; c.mac=false; c.external=false;
+        List<String> services=Arrays.asList("--gpu","socket","--gpu-only","MercuryPosterExtension");
+        check(launchRate(c,services)==120,"services-only rendering missed the selected CPU-display rate");
+        check(launchRate(c,Arrays.asList("--gpu","socket","--refresh","60"))==60,
+              "CPU fallback overwrote an active GPU's rate");
+        check(launchRate(c,Arrays.asList("--gpu","socket","--gpu-not","backboardd","--refresh","60"))==60,
+              "CPU refresh changed the apps-only GPU path");
+        java.lang.System.out.println("real CPU launch: equal/low hardware rates, limits, legacy, Auto, services-only and GPU controls passed");
+    }
     public static void main(String[] args) {
+        if (args.length==1 && args[0].equals("cpu")) { cpuChecks(); return; }
         Context c=new Context(); c.display=new Display();
         c.display.active=new Display.Mode(1440,3168,120);
         c.display.modes=new Display.Mode[]{new Display.Mode(1440,3168,60),new Display.Mode(1440,3168,90),
@@ -185,12 +231,15 @@ public class GuestRefresh {
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline")
+    revisions = parser.add_mutually_exclusive_group()
+    revisions.add_argument("--baseline")
+    revisions.add_argument("--cpu-baseline")
     args = parser.parse_args()
+    revision = args.baseline or args.cpu_baseline
 
     def read(path):
-        if args.baseline:
-            return subprocess.check_output(["git", "show", f"{args.baseline}:{path}"], cwd=ROOT, text=True)
+        if revision:
+            return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT, text=True)
         return (ROOT / path).read_text()
 
     source = read("kernel/iokit.cpp")
@@ -198,9 +247,14 @@ def main():
     functions = "\n".join(block(source, s) for s in ("Value make_num(", "void set_prop(", "void sync_display_timing("))
     native = NATIVE.replace("__VALUES__", values).replace("__FUNCTIONS__", functions)
     gpu = read("app/src/dev/idroid/panel/Gpu.java")
+    kernel = read("app/src/dev/idroid/panel/Kernel.java")
+    cpu_display = next(line.strip() for line in kernel.splitlines() if "boolean cpuDisplay =" in line)
     java = (JAVA.replace("__ENUM__", block(gpu, "enum RefreshMode {"))
             .replace("__ALLOWED__", block(gpu, "static float allowedRate("))
-            .replace("__OPTIONS__", block(gpu, "private static List<String> options(")))
+            .replace("__OPTIONS__", block(gpu, "private static List<String> options("))
+            .replace("__LIMITED__", block(gpu, "static int limitedRate("))
+            .replace("__CPU_DISPLAY__", cpu_display)
+            .replace("__CPU_OPTIONS__", block(kernel, "if (cpuDisplay) {")))
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         cpp = tmp / "refresh.cpp"
@@ -210,14 +264,20 @@ def main():
                         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I", str(ROOT), str(cpp), "-o", str(binary)], check=True)
         (tmp / "GuestRefresh.java").write_text(java)
         subprocess.run(["javac", "--release", "8", "-d", str(tmp), str(tmp / "GuestRefresh.java")], check=True)
-        for name, command, reason in (
+        cases = (
             ("registry", [str(binary)], "refresh dictionary missing"),
             ("boot", ["java", "-cp", str(tmp), "GuestRefresh"], "fresh preference must default"),
-        ):
+        )
+        cpu_case = ("cpu", ["java", "-cp", str(tmp), "GuestRefresh", "cpu"], "CPU launch omitted selected 120 Hz")
+        if args.cpu_baseline:
+            cases = (cpu_case,)
+        elif not args.baseline:
+            cases += (cpu_case,)
+        for name, command, reason in cases:
             result = subprocess.run(command, text=True, capture_output=True, timeout=30)
-            if args.baseline:
+            if revision:
                 assert result.returncode and reason in result.stderr, (name, result.stdout, result.stderr)
-                print(f"baseline {args.baseline} {name}: reproduced {reason}")
+                print(f"baseline {revision} {name}: reproduced {reason}")
             else:
                 assert result.returncode == 0, (name, result.stdout, result.stderr)
                 print(result.stdout.strip())
