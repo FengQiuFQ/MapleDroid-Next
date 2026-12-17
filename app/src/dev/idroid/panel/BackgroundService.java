@@ -82,10 +82,15 @@ public final class BackgroundService extends Service {
         return false;
     }
 
-    static AudioLink takeSpeaker(Context c) {
+    static void cancelRemoval() {
         BackgroundService s = running;
-        // Invalidate a deferred swipe even if the boot thread is waiting for Kernel.class.
         if (s != null) s.pendingRemoval.set(null);
+    }
+
+    static AudioLink takeSpeaker(Context c) {
+        // Invalidate a deferred swipe even if the boot thread is waiting for Kernel.class.
+        cancelRemoval();
+        BackgroundService s = running;
         Playback p = s != null ? s.playback : null;
         if (p != null) {
             if (p.audio.getMode() != AudioManager.MODE_NORMAL) {
@@ -275,8 +280,8 @@ public final class BackgroundService extends Service {
                         // Claim this removal against onStart under both boot locks. A
                         // task created before the claim may still be awaiting onStart,
                         // so let a fresh system snapshot veto even a successful claim.
-                        return Kernel.generation() == removed && stopOnRemoval()
-                                && pendingRemoval.compareAndSet(removal, null) && panelGone(app, panel);
+                        return Kernel.generation() == removed && pendingRemoval.compareAndSet(removal, null)
+                                && panelGone(app, panel) && stopOnRemoval();
                     });
                 });
             }
