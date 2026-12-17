@@ -613,6 +613,7 @@ class Test {
                 case 7:s.onTaskRemoved(new Intent(MainActivity.class));break;
                 case 8:case 9:
                     track.stall=true;
+                    socket.write(3,2); // Queue frames after freezing the playback head.
                     socket.chunks.add(end==8?-1:-2);
                     if(end==8)check(socket.eofRead.await(2,TimeUnit.SECONDS));
                     check(track.drainObserved.await(2,TimeUnit.SECONDS));
