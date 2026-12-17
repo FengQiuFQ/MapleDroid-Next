@@ -578,27 +578,32 @@ const char* spawn_home(const char* explicit_path, const char* const* envp) {
   return home;
 }
 
-void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
-                char** append, const char* spawn_container) {
-  char path_buf[path::kMax];
-  snprintf(path_buf, sizeof path_buf, "%s", path_in);
+struct PreparedScript {
+  char path[path::kMax];
+  std::vector<std::string> args;
+  std::vector<const char*> argv;
+};
+
+// The syscall preflight and startup share the same parser. A successful
+// preflight passes its selection to entry, rather than probing it a second time
+// after retiring the old image. The loader still validates the opened image.
+static int prepare_script(const char* input, const char* const* argv,
+                          PreparedScript& prepared, const char* cwd = nullptr) {
+  if (snprintf(prepared.path, sizeof prepared.path, "%s", input) >= static_cast<int>(sizeof prepared.path))
+    return d::ENAMETOOLONG_;
   int argc = 0;
   while (argv && argv[argc]) ++argc;
-  // Ordinary exec retains the already-owned argument snapshot. Only a script
-  // needs a replacement vector, before the old image is unmapped.
-  std::vector<std::string> script_args;
-  std::vector<const char*> script_argv;
-
   // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
-  for (int depth = 0; g_sileo_enabled && depth < 4; ++depth) {
+  for (int depth = 0; g_sileo_enabled && depth <= 4; ++depth) {
     char host_path[path::kMax];
-    if (path::resolve(path_buf, true, host_path) != 0) break;
+    if (path::resolve(prepared.path, true, host_path, nullptr, cwd) != 0) break;
     int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) break;
     char hdr[256];
     ssize_t n = read(sfd, hdr, sizeof hdr - 1);
     close(sfd);
     if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;
+    if (depth == 4) return d::ELOOP_;
     hdr[n] = '\0';
     char* nl = strpbrk(hdr, "\r\n");
     if (nl) *nl = '\0';
@@ -631,30 +636,50 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
         resolved_interp = "/var/jb/usr/bin/env";
       }
     }
-    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, X_OK) != 0) {
-      logf("ikernel: script interpreter is not executable: %s", resolved_interp);
-      on_exit(127 << 8);
-      _exit(127);
-    }
+    if (int e = path::resolve(resolved_interp, true, check_host)) return e;
+    if (access(check_host, X_OK) != 0) return d::err(errno);
     std::vector<std::string> expanded;
     expanded.emplace_back(resolved_interp);
     if (opt) expanded.emplace_back(opt);
-    expanded.emplace_back(path_buf);
+    expanded.emplace_back(prepared.path);
     for (int i = 1; i < argc; ++i) expanded.emplace_back(argv[i]);
-    script_args = std::move(expanded);
-    script_argv.clear();
-    for (const auto& value : script_args) script_argv.push_back(value.c_str());
-    script_argv.push_back(nullptr);
-    argv = script_argv.data();
-    argc = static_cast<int>(script_args.size());
-    snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
+    prepared.args = std::move(expanded);
+    prepared.argv.clear();
+    for (const auto& value : prepared.args) prepared.argv.push_back(value.c_str());
+    prepared.argv.push_back(nullptr);
+    argv = prepared.argv.data();
+    argc = static_cast<int>(prepared.args.size());
+    snprintf(prepared.path, sizeof prepared.path, "%s", resolved_interp);
   }
 
   if (g_sileo_enabled) {
-    char image_host[path::kMax], image_path[path::kMax];
-    if (!path::resolve(path_buf, true, image_host, image_path))
-      snprintf(path_buf, sizeof path_buf, "%s", image_path);
+    char host[path::kMax], canonical[path::kMax];
+    if (int e = path::resolve(prepared.path, true, host, canonical, cwd)) return e;
+    if (prepared.argv.empty() && access(host, X_OK)) return d::err(errno);
+    snprintf(prepared.path, sizeof prepared.path, "%s", canonical);
   }
+  return 0;
+}
+
+[[noreturn]] static void enter_exec(const char* path_in, const char* const* argv, const char* const* envp,
+                       char** append, const char* spawn_container);
+
+void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
+                char** append, const char* spawn_container) {
+  PreparedScript prepared;
+  if (prepare_script(path_in, argv, prepared)) {
+    on_exit(127 << 8);
+    _exit(127);
+  }
+  enter_exec(prepared.path, prepared.argv.empty() ? argv : prepared.argv.data(), envp, append, spawn_container);
+}
+
+[[noreturn]] static void enter_exec(const char* path_in, const char* const* argv, const char* const* envp,
+                       char** append, const char* spawn_container) {
+  char path_buf[path::kMax];
+  snprintf(path_buf, sizeof path_buf, "%s", path_in);
+  int argc = 0;
+  while (argv && argv[argc]) ++argc;
 
   if (append) {
     char host_path[path::kMax], canonical[path::kMax];
@@ -1271,14 +1296,29 @@ static void publish_child(int pslot, int32_t pid, pid_t host) {
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
+  char owned_path[path::kMax];
+  std::vector<uint8_t> owned_actions;
+  uint64_t file_actions = a[2] ? reinterpret_cast<const uint64_t*>(a[2])[3] : 0;
+  if (g_sileo_enabled) {
+    if (snprintf(owned_path, sizeof owned_path, "%s", gpath) >= static_cast<int>(sizeof owned_path))
+      return trap::Sys::fail(d::ENAMETOOLONG_);
+    gpath = owned_path;
+    if (file_actions) {
+      int count = 0;
+      memcpy(&count, reinterpret_cast<const uint8_t*>(file_actions) + 4, 4);
+      if (count < 0 || count > 256) return trap::Sys::fail(d::EINVAL_);
+      owned_actions.resize(8 + static_cast<size_t>(count) * 1040);
+      memcpy(owned_actions.data(), reinterpret_cast<const void*>(file_actions), owned_actions.size());
+      file_actions = reinterpret_cast<uint64_t>(owned_actions.data());
+    }
+  }
   bool resolved = false;
   char child_cwd[path::kMax];
   const char* lookup_cwd = nullptr;
   // Resolve the admission check against the same effective CHDIR actions the
   // child will apply. This never changes the parent's process/thread cwd.
   if (g_sileo_enabled && a[2] && gpath[0] != '/') {
-    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
-    const uint64_t actions = desc[3];
+    const uint64_t actions = file_actions;
     if (actions) {
       snprintf(child_cwd, sizeof child_cwd, "%s", path::cwd());
       int count = 0;
@@ -1300,6 +1340,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       }
     }
   }
+  bool rootless_spawn = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
     // (psa_flags, as below) no process is made.
@@ -1320,6 +1361,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                    !strncmp(canonical, "/private/var/jb/", 16);
       }
       if (!jb_spawn) return trap::Sys::fail(d::EPERM_);
+      rootless_spawn = true;
     }
   }
   if (!resolved) {
@@ -1340,7 +1382,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
-    fa = desc[3];
+    fa = file_actions;
     pa = desc[5];
     if (desc[8] >= 48 && desc[9] && vm::range_in_guest(desc[9], 48)) {
       // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
@@ -1402,6 +1444,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
     }
   }
+  // This exception grants execution of package tools, not a persona transition.
+  if (rootless_spawn && have_persona) return trap::Sys::fail(d::EPERM_);
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup) {
@@ -1446,12 +1490,21 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       }
     }
   }
-  const char* spawn_path = spawn_has_chdir ? gpath : canonical;
+  const char* spawn_path = g_sileo_enabled ? canonical : (spawn_has_chdir ? gpath : canonical);
   char** append;
   char** envp = copy_strings(a[4], &append);
   // Publish the caller's fallback while the child is starting. The configured
   // environment is selected only after file actions, so it may refine this.
   const char* initial_container = spawn_home(spawn_container, envp);
+  auto finish = [&](trap::Sys result) {
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+    return result;
+  };
+  PreparedScript prepared;
+  if (int e = prepare_script(spawn_path, argv, prepared, lookup_cwd)) return finish(trap::Sys::fail(e));
 
   int32_t pid;
   int slot;   // the child's task
@@ -1526,13 +1579,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  auto finish = [&](trap::Sys result) {
-    for (char** s = argv; *s; ++s) free(*s);
-    for (char** s = envp; *s; ++s) free(*s);
-    free(argv);
-    free(envp);
-    return result;
-  };
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
@@ -1579,6 +1625,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   }
+  // SETEXEC has no fork_guest() to normalize the calling thread's cwd.
+  if (setexec && g_sileo_enabled) path::fork_child();
   // File actions.
   bool keep[1025] = {};
   if (fa) {
@@ -1679,7 +1727,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp, append, spawn_container);
+  enter_exec(prepared.path, prepared.argv.empty() ? argv : prepared.argv.data(), envp, append, spawn_container);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1771,6 +1819,14 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char** argv = copy_strings(a[1]);
   char** append;
   char** envp = copy_strings(a[2], &append);
+  PreparedScript prepared;
+  if (int e = prepare_script(gpath, argv, prepared)) {
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+    return trap::Sys::fail(e);
+  }
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
@@ -1782,7 +1838,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync(/*forked=*/false);
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp, append);
+  enter_exec(prepared.path, prepared.argv.empty() ? argv : prepared.argv.data(), envp, append, nullptr);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose

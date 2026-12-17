@@ -166,7 +166,7 @@ ReclaimGuard::ReclaimGuard() = default;
 ReclaimGuard::~ReclaimGuard() = default;
 void before_fork() {} void after_fork() {}
 }
-namespace idroid::threads { void reset_after_fork() {} }
+namespace idroid::threads { void reset_after_fork() {} void kill_others() {} }
 namespace idroid::trap {
 void reset_sync(bool) {}
 void necp_before_fork() {} void necp_after_fork() {}

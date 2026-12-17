@@ -113,7 +113,11 @@ final class Kernel {
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
-        HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        try {
+            HomeReady.forget(c);  // retire the old boot's signals only after killAll
+        } catch (IOException e) {
+            return launchFailed(c, boot, "cannot prepare guest boot signals", e);
+        }
         OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
@@ -509,6 +513,26 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    static synchronized boolean restartPhone(Context c, String session) {
+        if (shuttingDown || Device.current(c) != Device.PHONE || !hasFirmware(c)) return false;
+        if (Installer.busy()) return false;
+        final boolean[] restarted = {false};
+        new InstallJobs(home(c)).whileGuestIdle(() -> {
+            synchronized (bootLock) {
+                try {
+                    if (!RootlessRestart.current(new File(home(c), "root/private/var/idroid"), session)) return;
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot validate package reboot", e);
+                    return;
+                }
+                ++generation;
+            }
+            restartPhone(c);
+            restarted[0] = true;
+        });
+        return restarted[0];
     }
 
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */

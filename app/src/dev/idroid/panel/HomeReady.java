@@ -6,6 +6,7 @@ import android.content.Context;
 import android.os.FileObserver;
 
 import java.io.File;
+import java.io.IOException;
 
 /**
  * When iOS's Home Screen is up: the app installer's daemon in iOS (guest/installer) writes
@@ -23,8 +24,9 @@ final class HomeReady {
     }
 
     /** A new system is about to boot: what the last one said goes. */
-    static void forget(Context c) {
+    static void forget(Context c) throws IOException {
         new File(dir(c), NAME).delete();
+        RootlessRestart.newBoot(dir(c));
     }
 
     /** Has the Home Screen of the system that runs been up for `ms`? */
@@ -41,6 +43,7 @@ final class HomeReady {
     private final android.app.Activity activity;
     private FileObserver observer;
     private long lastNotifiedStamp = -1L;
+    private boolean rebootInFlight;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
         this(c, panel, share, null);
@@ -82,17 +85,34 @@ final class HomeReady {
     }
 
     private synchronized void checkRebootRequest() {
-        if (observer == null || activity == null || Device.current(activity) != Device.PHONE) return;
-        if (!new File(dir, REBOOT_REQUEST).delete()) return;
+        if (observer == null || activity == null || rebootInFlight || Device.current(activity) != Device.PHONE) return;
+        final String session;
+        try {
+            session = RootlessRestart.claim(dir);
+        } catch (IOException e) {
+            android.util.Log.w("iDroid", "cannot claim package reboot", e);
+            return;
+        }
+        if (session == null) return;
+        rebootInFlight = true;
         Context app = activity.getApplicationContext();
-        new Thread(() -> {
-            // Let pkgd return the command result to Sileo before ending its guest process.
-            android.os.SystemClock.sleep(250);
-            Kernel.restartPhone(app);
-            activity.runOnUiThread(() -> {
-                if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
-            });
-        }, "package guest reboot").start();
+        Installer.afterPending(() -> {
+            try {
+                // The guest receives an acceptance result before its boot ends.
+                android.os.SystemClock.sleep(250);
+                if (Kernel.restartPhone(app, session)) activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+                });
+            } finally {
+                synchronized (HomeReady.this) {
+                    rebootInFlight = false;
+                    // A busy guest keeps its durable claim. Retry without occupying
+                    // the Android import worker or interrupting another package.
+                    if (observer != null) activity.getWindow().getDecorView()
+                            .postDelayed(this::checkRebootRequest, 500);
+                }
+            }
+        });
     }
 
     private synchronized void check() {

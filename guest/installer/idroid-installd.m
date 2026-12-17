@@ -51,6 +51,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "reboot_request.h"
 
 extern int proc_pidpath(int pid, void* buffer, uint32_t buffersize);
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buffersize);
@@ -442,30 +443,31 @@ static void openClipboard(LSApplicationWorkspace *ws) {
 
 // These bundled clients are installed by rebuilding LaunchServices. Remove the bundle
 // the same way, keeping it available for rollback until the registration is gone.
-static BOOL removeHelper(NSString *ident, NSString *appName) {
-  pthread_mutex_lock(&g_install_lock);
+static BOOL removeHelperLocked(NSString *ident, NSString *appName) {
   LSApplicationProxy *proxy = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
   NSString *path = proxy.bundleURL.path;
   if (![path.lastPathComponent isEqual:appName] || !realDirectory(path)) {
-    pthread_mutex_unlock(&g_install_lock);
     return NO;
   }
   NSDictionary *info = installDictionary([path stringByAppendingPathComponent:@"Info.plist"]);
   if (![info[@"CFBundleIdentifier"] isEqual:ident]) {
-    pthread_mutex_unlock(&g_install_lock);
     return NO;
   }
   NSString *backup = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".helper-backup"];
   if (!absent(backup) || !moveAside(path, backup)) {
-    pthread_mutex_unlock(&g_install_lock);
     return NO;
   }
   if (!rebuildRegistration(ident, nil, NO, nil)) {
     if (moveAside(backup, path)) rebuildRegistration(ident, path, YES, info);
-    pthread_mutex_unlock(&g_install_lock);
     return NO;
   }
   BOOL removed = [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
+  return removed;
+}
+
+static BOOL removeHelper(NSString *ident, NSString *appName) {
+  pthread_mutex_lock(&g_install_lock);
+  BOOL removed = removeHelperLocked(ident, appName);
   pthread_mutex_unlock(&g_install_lock);
   return removed;
 }
@@ -602,7 +604,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
     *installedID = bundleID;
     if ([bundleID isEqual:@"dev.idroid.install"] && clipboardContainer(ws, bundleID) &&
         [ws applicationIsInstalled:@"dev.idroid.clip"] &&
-        !removeHelper(@"dev.idroid.clip", @"Clip.app"))
+        !removeHelperLocked(@"dev.idroid.clip", @"Clip.app"))
       NSLog(@"Could not retire iDroid Clip");
   }
   return failure;
@@ -1218,18 +1220,7 @@ static void pkgRestartSpringBoard(void) {
 // The Android app watches this marker and uses Kernel.restartPhone to stop every guest
 // process and launch a new ikernel/launchd boot. A SpringBoard kill is not a userspace reboot.
 static BOOL pkgRestartUserspace(void) {
-  char tmp[] = "/private/var/idroid/reboot-request.XXXXXX";
-  const char* marker = "/private/var/idroid/reboot-request";
-  int fd = mkstemp(tmp);
-  if (fd < 0) return NO;
-  const char request[] = "restart\n";
-  BOOL written = write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
-  if (close(fd) != 0) written = NO;
-  if (!written || rename(tmp, marker) != 0) {
-    unlink(tmp);
-    return NO;
-  }
-  return YES;
+  return rootlessRequestRestart() == 0;
 }
 
 static void closePipePair(int p[2]) {

@@ -5,6 +5,11 @@ on:
     paths:
       - 'kernel/proc.cpp'
       - 'kernel/path.cpp'
+      - 'app/src/dev/idroid/panel/RootlessRestart.java'
+      - 'app/src/dev/idroid/panel/HomeReady.java'
+      - 'app/src/dev/idroid/panel/Kernel.java'
+      - 'tests/host/RootlessRestartTest.java'
+      - 'tests/host/test_rootless_restart.py'
       - 'tests/host/rootlessmetadatatest.cpp'
       - 'kernel/proc.h'
       - 'kernel/codesign.cpp'
@@ -57,7 +62,7 @@ jobs:
           set -euo pipefail
           cp kernel/proc.cpp "$RUNNER_TEMP/rootless-proc.cpp"
           cp kernel/codesign.cpp "$RUNNER_TEMP/rootless-codesign.cpp"
-          for control in fork status interpreter relative permission; do
+          for control in fork status interpreter relative permission persona threadcwd actions; do
             cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
             cp "$RUNNER_TEMP/rootless-codesign.cpp" kernel/codesign.cpp
             CONTROL="$control" python3 - <<'PY'
@@ -73,14 +78,23 @@ jobs:
               old = 'img.auto_dyld_inject || img.managed_tweak_inject ||'
               new = 'img.auto_dyld_inject ||'
           elif control == 'relative':
-              old = '  if (g_sileo_enabled) {\n    char image_host[path::kMax], image_path[path::kMax];'
-              new = '  if (false) {\n    char image_host[path::kMax], image_path[path::kMax];'
+              old = '  if (g_sileo_enabled) {\n    char host[path::kMax], canonical[path::kMax];'
+              new = '  if (false) {\n    char host[path::kMax], canonical[path::kMax];'
+          elif control == 'persona':
+              old = '  if (rootless_spawn && have_persona) return trap::Sys::fail(d::EPERM_);'
+              new = '  (void)rootless_spawn;'
+          elif control == 'actions':
+              old = '      file_actions = reinterpret_cast<uint64_t>(owned_actions.data());'
+              new = ''
+          elif control == 'threadcwd':
+              old = '  if (setexec && g_sileo_enabled) path::fork_child();'
+              new = ''
           elif control == 'permission':
-              old = 'if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, X_OK) != 0) {'
-              new = 'if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {'
+              old = '    if (access(check_host, X_OK) != 0) return d::err(errno);'
+              new = '    if (access(check_host, R_OK) != 0) return d::err(errno);'
           else:
-              old = 'record_exec_image(path_buf, host, &inject_libs, tweak_lib != nullptr, injected_daemon)'
-              new = 'record_exec_image(path_in, host, &inject_libs, tweak_lib != nullptr, injected_daemon)'
+              old = "    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;"
+              new = "    if (true || n < 2 || hdr[0] != '#' || hdr[1] != '!') break;"
           assert source.count(old) == 1
           path.write_text(source.replace(old, new))
           PY
@@ -99,6 +113,9 @@ jobs:
               interpreter) grep -q 'FAIL script maps interpreter inode' "$RUNNER_TEMP/rootless-$control.log" ;;
               relative) grep -q 'FAIL relative image selects the same managed injector' "$RUNNER_TEMP/rootless-$control.log" ;;
               permission) grep -q 'FAIL non-executable script interpreter is rejected' "$RUNNER_TEMP/rootless-$control.log" ;;
+              persona) grep -q 'FAIL rootless child exception retains caller credentials and creates no persona child' "$RUNNER_TEMP/rootless-$control.log" ;;
+              actions) grep -q 'FAIL owned file actions preserve admission when caller memory changes' "$RUNNER_TEMP/rootless-$control.log" ;;
+              threadcwd) grep -q 'FAIL SETEXEC consumes the thread cwd before relative CHDIR and interpreter entry' "$RUNNER_TEMP/rootless-$control.log" ;;
             esac
           done
           cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
@@ -190,6 +207,19 @@ jobs:
           path: |
             ${{ runner.temp }}/rootless-service/*.log
             ${{ runner.temp }}/rootless-installtxn.log
+
+  restart:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real restart claim IO and production session guard
+        run: python3 -B tests/host/test_rootless_restart.py --output "$RUNNER_TEMP/rootless-restart"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-restart-evidence
+          path: ${{ runner.temp }}/rootless-restart/**/*.log
 
   metadata:
     runs-on: ubuntu-24.04-arm

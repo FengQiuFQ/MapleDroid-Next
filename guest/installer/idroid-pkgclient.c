@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "reboot_request.h"
 
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize);
@@ -105,17 +106,7 @@ static void kill_userspace_as_root(void) {
 }
 
 static int request_userspace_restart(void) {
-  char temporary[] = "/private/var/idroid/reboot-request.XXXXXX";
-  int fd = mkstemp(temporary);
-  if (fd < 0) return 1;
-  const char request[] = "restart\n";
-  int failed = write_all(fd, request, sizeof request - 1) != 0;
-  if (close(fd) != 0) failed = 1;
-  if (failed || rename(temporary, "/private/var/idroid/reboot-request") != 0) {
-    unlink(temporary);
-    return 1;
-  }
-  return 0;
+  return rootlessRequestRestart();
 }
 
 static int run_direct_reboot_as_root(const char *self_real, int argc, char **argv) {

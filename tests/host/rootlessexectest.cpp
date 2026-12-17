@@ -6,6 +6,39 @@
 #undef main
 
 namespace {
+unsigned char* mutable_spawn_action;
+void mutate_spawn_action() {
+  if (mutable_spawn_action) strcpy(reinterpret_cast<char*>(mutable_spawn_action + 16), "elsewhere");
+}
+}
+
+// No unrelated descriptors, network clients or signal handlers in this fixture.
+namespace idroid {
+void guest_signals_reset_default(uint32_t) {}
+void guest_signals_set_mask(ThreadHost*, uint32_t) {}
+}
+namespace idroid::identity { bool mac() { return false; } }
+namespace idroid::fileport { bool is_endpoint(int) { return false; } }
+namespace idroid::ipc {
+int special_port_set(int, int, uint32_t) { mutate_spawn_action(); return 0; }
+int registered_set(int, int, uint32_t) { return 0; }
+}
+namespace idroid::kevent {
+void FdChange::retired() {}
+void fd_gone(int) {}
+void fd_duplicated(int, int) {}
+}
+namespace idroid::vm {
+void reset_reclaim_lock_after_fork() {}
+}
+namespace idroid::trap {
+[[noreturn]] void guest_crashed(int) { abort(); }
+void net_fd_closed(int) {}
+void necp_duplicated(int, int, bool, bool) {}
+void SpawnNetFds::snapshot() { memset(this,0,sizeof *this); }
+}
+
+namespace {
 bool want_managed;
 int entry_observations;
 constexpr const char* injector = "/var/jb/usr/lib/TweakInject.dylib";
@@ -154,6 +187,22 @@ int main() {
   // A readable interpreter without execute permission must not reach the
   // loader. Use a real host child so the production fatal-exec exit is observed.
   check(chmod((root + "/var/jb/bin/sh").c_str(), 0644) == 0, "make interpreter non-executable");
+  const char* denied_args[] = {"/var/jb/bin/script",nullptr};
+  const char* denied_env[] = {"TEST=1",nullptr};
+  uint64_t denied_call[] = {reinterpret_cast<uint64_t>(denied_args[0]),
+                          reinterpret_cast<uint64_t>(denied_args),reinterpret_cast<uint64_t>(denied_env)};
+  idroid::trap::Ctx denied_ctx{};
+  const auto old_generation = p::g_image_generation;
+  const auto old_execs = p::self().execs;
+  std::jmp_buf denied_entry;
+  entered=&denied_entry;
+  if (!setjmp(denied_entry)) {
+    const auto rejected = p::execve(denied_ctx,denied_call);
+    check(rejected.err == idroid::darwin::EACCES_ && p::g_image_generation == old_generation &&
+          p::self().execs == old_execs && mapped_path == "/private/var/jb/bin/sh",
+          "execve returns EACCES without retiring the current image");
+  } else check(false,"execve returns EACCES without retiring the current image");
+  entered=nullptr;
   const auto denied = p::fork();
   check(!denied.err, "fork interpreter permission observer");
   if (!denied.err && denied.v1) { execute("/var/jb/bin/script"); _exit(42); }
@@ -162,6 +211,58 @@ int main() {
   if (!denied.err) check(waitpid(denied_host, &denied_status, 0) == denied_host && WIFEXITED(denied_status) &&
                          WEXITSTATUS(denied_status) == 127, "non-executable script interpreter is rejected");
   check(chmod((root + "/var/jb/bin/sh").c_str(), 0755) == 0, "restore executable interpreter");
+
+  // Container-app permission exception must not grant persona changes.
+  snprintf(p::self().path,sizeof p::self().path,"/var/containers/Bundle/Application/fixture/Terminal.app/Terminal");
+  p::self().cred.ruid=p::self().cred.euid=p::self().cred.svuid=501;
+  p::self().cred.rgid=p::self().cred.egid=p::self().cred.svgid=501;
+  uint32_t persona[] = {123,0x30000,0,0};
+  uint64_t desc[12] = {};
+  desc[10]=sizeof persona; desc[11]=reinterpret_cast<uint64_t>(persona);
+  int32_t child_pid=0;
+  uint64_t spawn_call[] = {reinterpret_cast<uint64_t>(&child_pid),denied_call[0],
+                          reinterpret_cast<uint64_t>(desc),denied_call[1],denied_call[2]};
+  const auto before_pid=p::g->next_pid;
+  const auto persona_rejected=p::posix_spawn(denied_ctx,spawn_call);
+  check(persona_rejected.err==idroid::darwin::EPERM_ && p::g->next_pid==before_pid &&
+        p::self().cred.euid==501 && p::self().cred.egid==501,
+        "rootless child exception retains caller credentials and creates no persona child");
+  desc[10]=desc[11]=0;
+
+  // SETEXEC's effective thread cwd must match the CHDIR admission snapshot.
+  // Force caller memory to change after admission but before the file action.
+  std::filesystem::create_directories(root+"/var/jb/elsewhere");
+  put_file(root+"/var/jb/work/script","#!/var/jb/bin/sh\n");
+  check(idroid::path::chdir("/")==0 && idroid::path::chdir("/var/jb",true)==0,
+        "setexec starts with distinct process and thread cwd");
+  unsigned char actions[1048] = {};
+  int count=1,type=5;
+  memcpy(actions+4,&count,4); memcpy(actions+8,&type,4); strcpy(reinterpret_cast<char*>(actions+16),"work");
+  short spawn_flags=0x40;
+  desc[1]=reinterpret_cast<uint64_t>(&spawn_flags);
+  desc[3]=reinterpret_cast<uint64_t>(actions);
+  unsigned char port_actions[32] = {};
+  memcpy(port_actions+4,&count,4);
+  desc[5]=reinterpret_cast<uint64_t>(port_actions);
+  mutable_spawn_action=actions;
+  const char* relative_args[]={"script",nullptr};
+  spawn_call[1]=reinterpret_cast<uint64_t>("script"); spawn_call[3]=reinterpret_cast<uint64_t>(relative_args);
+  std::jmp_buf setexec_entry;
+  entered=&setexec_entry;
+  if (!setjmp(setexec_entry)) {
+    auto result=p::posix_spawn(denied_ctx,spawn_call);
+    (void)result; check(false,"SETEXEC reaches the admitted interpreter");
+  }
+  entered=nullptr;
+  mutable_spawn_action=nullptr;
+  check(!strcmp(reinterpret_cast<char*>(actions+16),"elsewhere") &&
+        !strcmp(idroid::path::cwd(),"/private/var/jb/work"),
+        "owned file actions preserve admission when caller memory changes");
+  check(mapped_path=="/private/var/jb/bin/sh" &&
+        !strcmp(idroid::path::cwd(),"/private/var/jb/work") &&
+        !strcmp(idroid::path::cwd(),idroid::path::process_cwd()),
+        "SETEXEC consumes the thread cwd before relative CHDIR and interpreter entry");
+  check(idroid::path::chdir("/")==0,"restore cwd after real SETEXEC");
 
   p::g_tweaks_enabled = false;
   execute(app);

@@ -101,6 +101,15 @@ int main(void) {
       need(claimBlocked==!claimRetires,"failed retirement publishes blocked ID before releasing package registration");
     }
     claimHook=NULL;
+    pid_t cleanup=fork(); need(cleanup>=0,"create Assistant cleanup observer");
+    if (!cleanup) {
+      alarm(2); helperCleanup=YES; claimRetires=YES;
+      processClaim(@"synthetic-entry",[NSMutableSet set]);
+      _exit(0);
+    }
+    int cleaned=0;
+    need(waitpid(cleanup,&cleaned,0)==cleanup && WIFEXITED(cleaned) && !WEXITSTATUS(cleaned),
+         "Assistant cleanup retains the transaction without recursive locking");
     put(loc(".gate"),@""); g_activity_gate=open(loc(".gate").fileSystemRepresentation,O_RDWR);
     need(g_activity_gate>=0 && can_lock(),"idle installer permits Android stop check");
     need(beginInstallActivity(),"begin main inbox activity");
@@ -170,8 +179,11 @@ int main(void) {
 
     put(loc("idroid/.keep"),@"");
     char *args[]={(char *)"ldrestart",NULL};
+    need(run_direct_reboot_as_root("/var/jb/usr/bin/ldrestart",1,args)!=0,
+         "restart without a boot session cannot acknowledge publication");
+    put(loc("idroid/boot-session"),@"12345678-1234-1234-1234-123456789abc\n");
     need(run_direct_reboot_as_root("/var/jb/usr/bin/ldrestart",1,args)==0 &&
-         [[NSString stringWithContentsOfFile:loc("idroid/reboot-request") encoding:NSUTF8StringEncoding error:nil] isEqual:@"restart\n"] &&
+         [[NSString stringWithContentsOfFile:loc("idroid/reboot-request") encoding:NSUTF8StringEncoding error:nil] isEqual:@"12345678-1234-1234-1234-123456789abc\n"] &&
          resprings==0,"root helper must request a complete userspace restart");
     unlink(loc("idroid/reboot-request").fileSystemRepresentation);
     need(run_direct_reboot_as_root("/var/jb/usr/bin/sbreload",1,args)==0 && resprings==1 &&

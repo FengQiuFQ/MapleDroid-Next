@@ -40,9 +40,15 @@ def main():
     repo = Path.cwd()
     source = (repo / 'guest/installer/idroid-installd.m').read_text()
     helper = (repo / 'guest/installer/idroid-pkgclient.c').read_text()
+    restart = (repo / 'guest/installer/reboot_request.h').read_text()
     # Exact function/range boundaries; no second implementation of these paths.
     activity = between(source, 'static bool installLock(', '// ---- Rootless bootstrap')
     claim = between(source, 'static void processClaim(', 'static BOOL scan(')
+    helper_wrapper = between(source, 'static BOOL removeHelper(', 'static BOOL canRetireInstall(')
+    cleanup_anchor = source.index('    if ([bundleID isEqual:@"dev.idroid.install"] && clipboardContainer(ws, bundleID) &&')
+    cleanup_call = source[cleanup_anchor:source.index('      NSLog(', cleanup_anchor)]
+    assert '!removeHelperLocked(@"dev.idroid.clip", @"Clip.app"))' in cleanup_call
+
     preparation = between(source, 'static BOOL prepBootstrapOnce(void) {', '// ---- Scoped, peer-authenticated')
     framing = between(source, 'static const char kPkgSock[]', 'static BOOL pkgVerifySileoBundleDir(')
     paths = between(source, 'static BOOL pkgHasDotDot(', 'static void pkgKillByExactPath(')
@@ -77,13 +83,15 @@ static unsigned g_activity_count;
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSSet *g_packageBlocked;
 static int claimPhase, claimAttempted;
-static BOOL claimRetires, claimDeferred;
+static BOOL claimRetires, claimDeferred, helperCleanup;
+static BOOL assistantCleanup(void);
 static void (*claimHook)(void);
 static NSDictionary *installDictionary(NSString *p) { (void)p; return @{@"id":@"synthetic.claim"}; }
 static NSString *installAndReport(NSString *p, NSString **name, NSSet *blocked, BOOL *deferred) {
   (void)p; (void)name; (void)blocked; *deferred=claimDeferred;
   __atomic_store_n(&claimPhase,1,__ATOMIC_RELEASE);
   if (claimHook) claimHook();
+  if (helperCleanup && !assistantCleanup()) abort();
   return nil;
 }
 static BOOL retireInstall(NSString *p) { (void)p; __atomic_store_n(&claimPhase,2,__ATOMIC_RELEASE); return claimRetires; }
@@ -106,8 +114,9 @@ static void kill_userspace_as_root(void) { ++resprings; }
         'sigpipe': 'disconnected client must not terminate installer',
         'registration': 'package result must include independent app registration status',
         'mv': 'mv must not remove a merely readable source',
-        'reboot': 'root helper must request a complete userspace restart',
+        'reboot': 'restart without a boot session cannot acknowledge publication',
         'ipa-window': 'package registration waits through IPA journal retirement',
+        'helper-lock': 'Assistant cleanup retains the transaction without recursive locking',
     }
     with tempfile.TemporaryDirectory(prefix='rl-', dir='/tmp') as temporary:
         for control in ('candidate', *failures):
@@ -120,6 +129,7 @@ static void kill_userspace_as_root(void) { ++resprings; }
             setup = socket_setup
             reboot = direct
             transaction = claim
+            cleanup_name = 'removeHelperLocked'
             if control == 'gate':
                 lease = lease.replace('--g_activity_count == 0', '(--g_activity_count, 1)')
             elif control == 'prep':
@@ -139,10 +149,16 @@ static void kill_userspace_as_root(void) { ++resprings; }
                 wire = wire.replace(anchor, 'pkgIsReadableSourcePath(argv[posIdx[k]], sourceRoot)')
             elif control == 'reboot':
                 reboot = reboot.replace('return request_userspace_restart();', 'kill_userspace_as_root(); return 0;')
+            elif control == 'helper-lock':
+                cleanup_name = 'removeHelper'
             elif control == 'ipa-window':
                 transaction = transaction.replace('  pthread_mutex_lock(&g_install_lock);', '').replace(
                     '  pthread_mutex_unlock(&g_install_lock);', '')
-            code = '\n'.join((prelude, lease, prep, framing, paths, wire, write, reboot, transaction,
+            cleanup = ('static BOOL removeHelperLocked(NSString *ident, NSString *name) { '
+                       '(void)ident; (void)name; return YES; }\n' + helper_wrapper +
+                       'static BOOL assistantCleanup(void) { return ' + cleanup_name +
+                       '(@"dev.idroid.clip", @"Clip.app"); }\n')
+            code = '\n'.join((prelude, restart, cleanup, lease, prep, framing, paths, wire, write, reboot, transaction,
                                'static void prepare_socket(int cfd) {\n' + setup + '\n}', body))
             # Keep literal guest paths matched together; no operation reaches a
             # developer or runner rootless tree. /tmp is still the read-only source class.
