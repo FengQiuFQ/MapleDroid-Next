@@ -48,12 +48,23 @@ int main() {
     return 1;
   }
 
+  child.host_pid = -7;
+  if (send(0) || send(kContinue) != idroid::darwin::ESRCH_ || calls ||
+      child.suspend_count != 1 || child.suspend_seq.load()) return 1;
+  child.used = false;
+  if (send(0) != idroid::darwin::ESRCH_ ||
+      send(kContinue) != idroid::darwin::ESRCH_ || calls) return 1;
+  child.used = true;
+
   child.host_pid = getpid();
   if (send(kContinue) || calls != 1 || target != child.host_pid || signo != SIGCONT ||
       child.suspend_count || !child.suspend_seq.load()) {
     fprintf(stderr, "published child did not resume\n");
     return 1;
   }
+  child.suspend_count = 2;
+  if (send(15) || calls != 2 || target != child.host_pid || signo != SIGTERM ||
+      child.suspend_count != 2) return 1;
   puts("ok reserved and published child signals");
   return 0;
 }
