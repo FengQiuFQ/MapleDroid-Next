@@ -21,7 +21,7 @@ jobs:
         run: |
           set -euo pipefail
           build() {
-            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread "${@:2}" \
               -Wl,--wrap=unlink,--wrap=connect,--wrap=send,--wrap=recv,--wrap=__recv_chk \
               tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp \
               kernel/counter.cpp kernel/darwin.cpp -o "$1"
@@ -103,6 +103,31 @@ jobs:
             grep -Fx "$check: FAILED" "$RUNNER_TEMP/short-signal-base.log"
           done
           cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          # After a positive short read, the fixture stalls for 30 ms against
+          # a test-only 20 ms budget. A per-recv timeout would start over and
+          # accept the remaining bytes; the absolute deadline must stop.
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp"
+          build "$RUNNER_TEMP/socktest-deadline-candidate" -DIDROID_RESOLVER_TIMEOUT_MS=20
+          timeout 90 "$RUNNER_TEMP/socktest-deadline-candidate" | tee "$RUNNER_TEMP/deadline-candidate.log"
+          grep -Fx 'dnsproxyd keeps one deadline across a short status: ok' "$RUNNER_TEMP/deadline-candidate.log"
+          cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          start = s.index('      timespec start{};', s.index('auto recv_exact ='))
+          end = s.index('        ssize_t received = recv(', start)
+          s = s[:start] + '      while (size) {\n' + s[end:]
+          p.write_text(s)
+          PY
+          build "$RUNNER_TEMP/socktest-deadline-base" -DIDROID_RESOLVER_TIMEOUT_MS=20
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-deadline-base" > "$RUNNER_TEMP/deadline-base.log" 2>&1
+          deadline_status=$?
+          set -e
+          test "$deadline_status" = 1
+          grep -Fx 'dnsproxyd keeps one deadline across a short status: FAILED' "$RUNNER_TEMP/deadline-base.log"
+          cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
           build "$RUNNER_TEMP/socktest-candidate"
           nm -u "$RUNNER_TEMP/socktest-candidate" | grep -E 'recv|send|read' || true
           timeout 90 "$RUNNER_TEMP/socktest-candidate" | tee "$RUNNER_TEMP/candidate.log"

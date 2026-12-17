@@ -1154,7 +1154,7 @@ static int resolver_client = -1;
 enum ResolverFault {
   kSendInterrupted = 1, kSendShort = 2, kRecvInterrupted = 4, kRecvShort = 8,
   kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
-  kGuestSignal = 256,
+  kGuestSignal = 256, kRecvDeadline = 512,
 };
 static unsigned resolver_faults;
 static unsigned resolver_injected;
@@ -1200,6 +1200,7 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   // The resolver is the only receive path while resolve4 is active. Keep the
   // injected fault independent of the host descriptor number: dup2 may give
   // the test socket a different number on another runner.
+  bool delayed = false;
   if (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout)) {
     if (resolver_faults & kRecvInterrupted) {
       resolver_inject(kRecvInterrupted);
@@ -1211,10 +1212,17 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
     if (resolver_faults & kRecvShort) {
       resolver_inject(kRecvShort);
       size = std::min<size_t>(size, 2);
+      if (resolver_faults & kRecvDeadline) {
+        resolver_injected |= kRecvDeadline;
+        delayed = true;
+      }
     }
   }
-  return __real_recv(fd, data, size, flags);
+  ssize_t received = __real_recv(fd, data, size, flags);
+  if (delayed) usleep(30000);
+  return received;
 }
+
 extern "C" ssize_t __wrap___recv_chk(int fd, void* data, size_t size, size_t object_size,
                                       int flags) {
   if (size > object_size) abort();
@@ -1310,6 +1318,10 @@ static void dns_answers() {
         query(ok + plain + end, 8, {}, kSendShort | kGuestSignal));
   check("dnsproxyd yields a short status to a guest signal",
         query(ok + plain + end, 8, {}, kRecvShort | kGuestSignal));
+#if defined(IDROID_RESOLVER_TIMEOUT_MS) && IDROID_RESOLVER_TIMEOUT_MS == 20
+  check("dnsproxyd keeps one deadline across a short status",
+        query(ok + plain + end, 8, {}, kRecvShort | kRecvDeadline));
+#endif
 }
 
 int main() {

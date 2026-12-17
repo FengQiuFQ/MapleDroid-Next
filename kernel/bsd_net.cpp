@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/tcp.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -28,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <time.h>
 #include <vector>
 
 #include "commpage.h"
@@ -49,6 +51,10 @@
 #include "vm.h"
 
 namespace idroid::trap {
+#ifndef IDROID_RESOLVER_TIMEOUT_MS
+#define IDROID_RESOLVER_TIMEOUT_MS 5000
+#endif
+
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
@@ -2748,8 +2754,27 @@ Sys resolve4(const uint64_t* a) {
     };
     auto recv_exact = [fd](void* data, size_t size) {
       auto* p = static_cast<uint8_t*>(data);
+      timespec start{};
+      if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
+      const uint64_t deadline = static_cast<uint64_t>(start.tv_sec) * 1000000000ull +
+                                static_cast<uint64_t>(start.tv_nsec) +
+                                static_cast<uint64_t>(IDROID_RESOLVER_TIMEOUT_MS) * 1000000ull;
       while (size) {
-        ssize_t received = recv(fd, p, size, 0);
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+        const uint64_t current = static_cast<uint64_t>(now.tv_sec) * 1000000000ull +
+                                 static_cast<uint64_t>(now.tv_nsec);
+        if (current >= deadline) return false;
+        const uint64_t remaining_ns = deadline - current;
+        const uint64_t timeout_ms = (remaining_ns + 999999ull) / 1000000ull;
+        pollfd wait{fd, POLLIN, 0};
+        int ready = poll(&wait, 1, timeout_ms > INT_MAX ? INT_MAX : static_cast<int>(timeout_ms));
+        if (ready < 0) {
+          if (errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+          return false;
+        }
+        if (!ready) return false;
+        ssize_t received = recv(fd, p, size, MSG_DONTWAIT);
         if (received < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
         if (received <= 0) return false;
         p += received;
