@@ -584,7 +584,7 @@ bool is_fairplay_daemon(const char* base) {
 bool is_appleid_target(const char* base) {
   static const char* const kTargets[] = {
       "akd", "adid", "accountsd", "appstored", "appstored.real", "itunesstored",
-      "amsaccountsd", "AppStore", "appleaccountd", "Preferences",
+      "amsaccountsd", "AppStore", "Music", "appleaccountd", "Preferences",
   };
   for (const char* t : kTargets) {
     if (strcmp(base, t) == 0) return true;

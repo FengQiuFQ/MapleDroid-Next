@@ -175,6 +175,12 @@ int main(int argc, char **argv) {
         [NSURLProtocol registerClass:FixtureProtocol.class];
         Method factory = class_getClassMethod(NSURLSessionConfiguration.class, @selector(ephemeralSessionConfiguration));
         originalConfiguration = method_setImplementation(factory, (IMP)fixtureConfiguration);
+        if ([scenario isEqual:@"music-role"]) {
+            require(oneios_appleid_roles_for_process("Music") == (1u << 4), "REGRESSION Music has no mescal-only role");
+            require(oneios_appleid_roles_for_process("MusicWidgets") == kOneiOSAppleIDRoleNone, "unrequested process gained a role");
+            require((oneios_appleid_roles_for_process("AppStore") & kOneiOSAppleIDRoleStore) != 0, "existing store role lost");
+            puts("PASS music-role"); return 0;
+        }
         if ([scenario isEqual:@"partial-error"]) { partialError(); puts("PASS partial-error"); return 0; }
         if ([scenario isEqual:@"late-load"]) oneios_appleid_activate_store_signing(Nil, NULL);
         registerClasses();

@@ -10,8 +10,9 @@ PIN = "8e4f942efdbedd21ca0b25b6224dae0656f706f8"
 ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS = ["session-error", "class-error", "session-success", "class-success", "empty",
              "http-503", "partial-error", "invalid-input", "unknown-type", "missing-promise",
-             "bad-promise", "bad-session-abi", "bad-type-abi", "late-load"]
-CONTROLS = {"session-error": "REGRESSION missing mutable Promise consumer",
+             "bad-promise", "bad-session-abi", "bad-type-abi", "late-load", "music-role"]
+CONTROLS = {"music-role": "REGRESSION Music has no mescal-only role",
+            "session-error": "REGRESSION missing mutable Promise consumer",
             "class-error": "REGRESSION missing mutable Promise consumer",
             "partial-error": "REGRESSION partial response accepted despite transport error"}
 

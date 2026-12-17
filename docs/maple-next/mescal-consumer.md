@@ -45,8 +45,9 @@ At Next `d63bf543c7b656847e390afd3e83936c24986012`, the path is:
    error. They do not restart native signing. Invalid data, unknown modes or a
    missing/incompatible Promise preserve the original call and arguments.
 
-No changes to the builder, its workflow, APK packaging, GuestFiles, kernel
-injection, service registration or protected paths are part of this PR.
+The production loader adds only Music to its existing AppleID target helper.
+No changes to the builder, its workflow, APK packaging, GuestFiles, service
+registration or protected paths are part of this PR.
 The existing #279 packaging will pick up the changed actual library when the
 release owner builds the next unified candidate.
 
@@ -61,13 +62,14 @@ ships no empty library. Signed-out catalogue success still needs a real page
 and a terminal request result on the same candidate.
 
 The current OneiOS store-role list covers AppStore/appstored/itunesstored and
-associated existing targets. **Direct Music-process injection and a Music role
-are still absent** from this library's activation path; a Music request handled
-by one of those daemons is different from a request made in Music itself.
-Choosing a Music-only injection role is a separate source change after the
-actual consumer/process is identified. No mode other than the public SAP mode
-`1`, Mescal initialization/readiness override, Unix selector provider, account
-login, acquisition, download or protected playback is added or accepted here.
+associated existing targets. Music receives a separate **Mescal-only role** and
+uses the same real deployed library via the existing opt-in injection gate.
+It does not gain account/keychain/bag/User-Agent/device-type overrides. Other
+processes, including MusicWidgets and Weather, retain their existing roles and
+loader behavior. The original dyld callback installs compatible methods even
+when AppleMediaServices loads later. No mode other than the public SAP class
+mode `1`, Mescal initialization/readiness override, Unix selector provider,
+account login, acquisition, download or protected playback is accepted here.
 HTTP SAP `/sign`, OneiOS IOKit and Next's Unix relay remain separate protocols.
 
 The shared scratch observation of passive health 200/readiness 503 and the
@@ -81,8 +83,10 @@ The main line owns that DNS investigation and the only device window.
 original and patched, with macOS Foundation. Synthetic classes and NSURLProtocol
 exercise delayed success/error completion, status 503, empty output, partial
 200 plus transport error, rejected input, unknown modes, missing/bad Promise,
-changed session/integer ABI, independent activation, repeated activation and
-late class loading. Original controls must fail their exact assertions; a
+changed session/integer ABI, independent activation, repeated activation,
+late class loading and the dedicated Music role. The Linux job compiles the
+actual production target helper and preserves an original missing-Music
+negative control; it does not replace the helper with a mirrored algorithm. Original controls must fail their exact assertions; a
 compile failure or unrelated crash is not a valid control. The separate
 production step builds and ad-hoc signs the patched arm64e iOS library.
 These fixtures are not signatures usable by a service or page acceptance.
