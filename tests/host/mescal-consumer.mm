@@ -26,6 +26,30 @@ static NSInteger expectedNativeType;
 static NSData *input(void) { return [@"synthetic-request" dataUsingEncoding:NSUTF8StringEncoding]; }
 static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8StringEncoding]; }
 
+static void checkReentrantCompletion(void) {
+    if (![scenario containsString:@"reentrant"]) return;
+    // A native continuation can synchronously wait for another request on the
+    // shared session. Do not occupy that session's serial completion queue.
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    __block NSData *nestedResult;
+    __block NSError *nestedError;
+    __block unsigned finishes = 0;
+    oneios_sapd_sign_async(input(), 20, ^(NSData *signature, NSError *error) {
+        nestedResult = signature;
+        nestedError = error;
+        ++finishes;
+        dispatch_semaphore_signal(completed);
+    });
+    dispatch_semaphore_signal(releaseReply);
+    require(dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
+            "REGRESSION reentrant Promise finish blocks SAP HTTP completion");
+    require(finishes == 1, "reentrant HTTP completion repeated");
+    if ([scenario hasSuffix:@"error"])
+        require(nestedResult == nil && nestedError == transportError, "reentrant error changed");
+    else
+        require([nestedResult isEqual:reply()] && nestedError == nil, "reentrant result changed");
+}
+
 @interface AMSPromise : NSObject
 @property(atomic) unsigned finishes;
 @property(atomic, strong) id result;
@@ -44,10 +68,12 @@ static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8Str
 @implementation FixtureMutable
 - (BOOL)finishWithResult:(id)result {
     if ([scenario isEqual:@"trace-rejected-finish"]) { dispatch_semaphore_signal(self.done); return NO; }
+    checkReentrantCompletion();
     @synchronized(self) { if (self.finishes) return NO; self.result = result; self.finishes++; }
     dispatch_semaphore_signal(self.done); return YES;
 }
 - (BOOL)finishWithError:(NSError *)error {
+    checkReentrantCompletion();
     @synchronized(self) { if (self.finishes) return NO; self.error = error; self.finishes++; }
     dispatch_semaphore_signal(self.done); return YES;
 }
@@ -247,6 +273,7 @@ int main(int argc, char **argv) {
             dispatch_semaphore_signal(releaseReply);
             require(dispatch_semaphore_wait(promise.done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0, "Promise never completed");
             require(promise.finishes == ([scenario isEqual:@"trace-rejected-finish"] ? 0 : 1) && nativeCalls == 0, "completion fell back to native signing");
+            require(requests == ([scenario containsString:@"reentrant"] ? 2 : 1), "unexpected completion request count");
             if ([scenario hasSuffix:@"error"]) require(promise.error.code == transportError.code && [promise.error.domain isEqual:transportError.domain] && promise.result == nil, "native error domain/code lost");
             else if ([scenario hasSuffix:@"empty"] || [scenario hasSuffix:@"http-503"])
                 require(promise.result == nil && promise.error != nil && promise.error.code == ([scenario hasSuffix:@"empty"] ? 200 : 503), "HTTP failure completed successfully");
