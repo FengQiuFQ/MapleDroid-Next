@@ -22,6 +22,10 @@ int mutate_at_stack;
 int replace_at_stack;
 int failures;
 int drained_readers;
+void (*exec_observer)();
+std::string mapped_path;
+uint64_t mapped_inode;
+std::vector<std::string> stack_args;
 idroid::ThreadHost host_thread{};
 
 void check(bool ok, const char* what) {
@@ -70,10 +74,19 @@ namespace idroid::loader {
 uint32_t g_platform = 2;
 const char* shared_cache_dir() { return "/synthetic/cache"; }
 void reset_and_map_shared_cache(const char*) {}
-int map_executable(int fd, const char*, const char*, Image*, bool) { close(fd); return 0; }
+int map_executable(int fd, const char*, const char* path, Image*, bool) {
+  struct stat st{};
+  if (fstat(fd, &st)) abort();
+  mapped_inode = st.st_ino;
+  mapped_path = path;
+  close(fd);
+  return 0;
+}
 int map_dylinker(const char*, Image* out) { out->entry = 1; return 0; }
-uint64_t build_stack(const Image&, const char*, int, const char* const*, const char* const* envp,
+uint64_t build_stack(const Image&, const char*, int argc, const char* const* argv, const char* const* envp,
                      uint64_t* lo, uint64_t* hi, uint32_t) {
+  stack_args.clear();
+  for (int i = 0; i < argc; ++i) stack_args.emplace_back(argv[i]);
   inserted.clear();
   for (auto p = envp; p && *p; ++p)
     if (!strncmp(*p, "DYLD_INSERT_LIBRARIES=", 22)) inserted = *p + 22;
@@ -95,8 +108,9 @@ uint64_t build_stack(const Image&, const char*, int, const char* const*, const c
 
 namespace idroid::ipc {
 void set_reclaim_buffer(uint64_t, uint64_t) {
-  check(::relaxed() == (access(shim.c_str(), F_OK) == 0),
-        "image and selection are published together");
+  if (exec_observer) exec_observer();
+  else check(::relaxed() == (access(shim.c_str(), F_OK) == 0),
+             "image and selection are published together");
 }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }

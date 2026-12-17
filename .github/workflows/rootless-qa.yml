@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Rootless opt-in QA
+on:
+  pull_request:
+    paths:
+      - 'kernel/proc.cpp'
+      - 'kernel/proc.h'
+      - 'kernel/codesign.cpp'
+      - 'tests/host/execinjecttest.cpp'
+      - 'tests/host/rootlessexectest.cpp'
+      - 'app/src/dev/idroid/panel/Sileo*.java'
+      - 'tools/fwprep/pkgjobs*.go'
+      - 'tools/fwprep/sileo*.go'
+      - '.github/workflows/rootless-qa.yml'
+permissions:
+  contents: read
+concurrency:
+  group: rootless-opt-in-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  exec:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Record source and compile the actual exec paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show -s --format='checkout %H%nparents %P' | tee "$RUNNER_TEMP/rootless-source.log"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread -Wl,--gc-sections \
+            tests/host/rootlessexectest.cpp kernel/fairplay.cpp kernel/path.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+            -o "$RUNNER_TEMP/rootlessexectest"
+      - name: Default, opt-in, scripts, safe mode and real fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 30 "$RUNNER_TEMP/rootlessexectest" | tee "$RUNNER_TEMP/rootless-exec.log"
+      - name: Compiled behavior-specific negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp kernel/proc.cpp "$RUNNER_TEMP/rootless-proc.cpp"
+          cp kernel/codesign.cpp "$RUNNER_TEMP/rootless-codesign.cpp"
+          for control in fork status interpreter; do
+            cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
+            cp "$RUNNER_TEMP/rootless-codesign.cpp" kernel/codesign.cpp
+            CONTROL="$control" python3 - <<'PY'
+          from pathlib import Path
+          import os
+          control = os.environ['CONTROL']
+          path = Path('kernel/codesign.cpp' if control == 'status' else 'kernel/proc.cpp')
+          source = path.read_text()
+          if control == 'fork':
+              old = '    p.tweak_injected = self().tweak_injected;\n    p.tweak_daemon = self().tweak_daemon;\n'
+              new = ''
+          elif control == 'status':
+              old = 'img.auto_dyld_inject || img.managed_tweak_inject ||'
+              new = 'img.auto_dyld_inject ||'
+          else:
+              old = 'record_exec_image(path_buf, host, &inject_libs, tweak_lib != nullptr, injected_daemon)'
+              new = 'record_exec_image(path_in, host, &inject_libs, tweak_lib != nullptr, injected_daemon)'
+          assert source.count(old) == 1
+          path.write_text(source.replace(old, new))
+          PY
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread -Wl,--gc-sections \
+              tests/host/rootlessexectest.cpp kernel/fairplay.cpp kernel/path.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+              -o "$RUNNER_TEMP/rootless-$control"
+            if timeout 30 "$RUNNER_TEMP/rootless-$control" > "$RUNNER_TEMP/rootless-$control.log" 2>&1; then
+              cat "$RUNNER_TEMP/rootless-$control.log"
+              echo 'Negative control unexpectedly passed'
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/rootless-$control.log"
+            case "$control" in
+              fork) grep -q 'FAIL real fork retains managed injector and daemon crash identity' "$RUNNER_TEMP/rootless-$control.log" ;;
+              status) grep -q 'FAIL managed injection and STATUS are published before reset' "$RUNNER_TEMP/rootless-$control.log" ;;
+              interpreter) grep -q 'FAIL script maps interpreter inode' "$RUNNER_TEMP/rootless-$control.log" ;;
+            esac
+          done
+          cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
+          cp "$RUNNER_TEMP/rootless-codesign.cpp" kernel/codesign.cpp
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-exec-evidence
+          path: ${{ runner.temp }}/rootless-*.log
