@@ -67,6 +67,7 @@ struct ExecImage {
   int64_t mtime_ns;
   int32_t host_pid;
   int32_t fd;
+  bool auto_dyld_inject;  // selected for this image, not the current files at its path
 };
 // The guest path and the image of a process's executable (false: no such process).
 bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);

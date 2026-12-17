@@ -581,6 +581,7 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   guest_signals_on_exec(th);
 
   uint64_t lo, hi, sp;
+  bool auto_dyld_inject = false;
   {
     // Only after mapping do we know which file and slice will actually run.
     // Filter the full snapshot, including entries inherited across another exec.
@@ -589,7 +590,8 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     std::string inject_libs;
     std::vector<std::string> injected_strings;
     std::vector<const char*> injected_env;
-    if (fairplay::find_dyld_inject(resolved, &inject_libs)) {
+    auto_dyld_inject = fairplay::find_dyld_inject(resolved, &inject_libs);
+    if (auto_dyld_inject) {
       const char* b = strrchr(resolved, '/');
       logf("ikernel: dyld-inject pid=%d (%s) -> %s", self().pid, b ? b + 1 : resolved, inject_libs.c_str());
       size_t nenv = 0;
@@ -629,6 +631,7 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   {
     shm::Hold h(g->lock);
     self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
+    self().image.auto_dyld_inject = auto_dyld_inject;
   }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
