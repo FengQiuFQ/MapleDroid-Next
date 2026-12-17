@@ -187,6 +187,8 @@
     <string name="location_access">Android 定位權限</string>
     <string name="location_allowed">已允許。仍需在客體系統中為各 App 授權。</string>
     <string name="location_denied">未允許。如需在地圖中定位，請點一下此處，前往「權限 → 位置」，允許僅在使用 iDroid 時存取。</string>
+    <string name="settings_audio_effects">系統音效</string>
+    <string name="settings_audio_effects_detail">允許支援的裝置為新建音軌套用系統音效。若聲音與震動不同步，請關閉以使用預設的低延遲模式。</string>
     <string name="settings_camera">iPhone 相機</string>
     <string name="settings_camera_detail">不使用相機時可關閉此功能，減少記憶體和 GPU 佔用。下次啟動 iOS 時生效。</string>
     <string name="camera_permission_off">請在 Android 的 iDroid 應用程式設定中允許使用相機。</string>
