@@ -5,6 +5,24 @@
 #define main existing_memobjtest_main
 #include "memobjtest.cpp"
 #undef main
+#include "../../kernel/lock.h"
+
+// Observe the extracting thread's real lock acquisitions only in this translation
+// unit. The production futex Lock deliberately exposes no lock-state accessor.
+namespace idroid::memobj {
+namespace {
+thread_local idroid::Lock* g_test_held_lock = nullptr;
+struct Hold {
+  idroid::Hold real;
+  idroid::Lock* previous;
+  explicit Hold(idroid::Lock& lock) : real(lock), previous(g_test_held_lock) {
+    g_test_held_lock = &lock;
+  }
+  ~Hold() { g_test_held_lock = previous; }
+};
+}  // namespace
+}  // namespace idroid::memobj
+
 static void* shared_handoff_mmap(void*, size_t, int, int, int, off_t);
 #define mmap shared_handoff_mmap
 #ifndef MEMOBJ_SNAPSHOT_SOURCE
@@ -77,7 +95,7 @@ static void* shared_handoff_mmap(void* addr, size_t len, int prot, int flags, in
   close(replacement_fd);
   // No observer exists yet: this samples the extracting thread's guard, not
   // a lock the new peer might itself acquire just after pthread_create.
-  const bool remap_guarded = memobj::g_local_lock.test(std::memory_order_acquire);
+  const bool remap_guarded = memobj::g_test_held_lock == &memobj::g_local_lock;
   if (pthread_create(&g_observer, nullptr, observe_shared, nullptr))
     fatal("start shared handoff observer");
   // The old implementation leaves lookup unlocked here: finish the observer
