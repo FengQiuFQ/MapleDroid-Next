@@ -103,7 +103,8 @@ inline void begin_call_writeback(ThreadHost* th) {
 // A context replacement is complete. Keep it readable through return logging,
 // then close it again before any subsequent register write.
 inline void publish_call_snapshot(ThreadHost* th) {
-  if (th) __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+  if (th) __atomic_store_n(&th->call_state,
+      __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST) > 0 ? 2 : 1, __ATOMIC_SEQ_CST);
 }
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
