@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: C008 host-wrapper contract
+on:
+  push:
+    branches: [qa/iokit-direct-method-replies-1217-wrapper-contract]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Exact wrapper contract and unchanged serialization
+        env:
+          PORT_HEAD: 0d2673f7c7af672a334340abf47e566193ac7c15
+          PORT_BASE: 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+          SERIALIZER_TESTED: cfca5d39ae0d5223d4feaeba3b4858a1a459f44b
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$PORT_HEAD"
+          test "$(git rev-parse "$PORT_HEAD^")" = "$SERIALIZER_TESTED"
+          git merge-base --is-ancestor "$PORT_BASE" "$PORT_HEAD"
+          test "$(git diff --name-only "$PORT_HEAD" HEAD)" = .github/workflows/qa-iokit-direct-method.yml
+          test "$(git diff --name-only "$SERIALIZER_TESTED" "$PORT_HEAD")" = scripts/test_host_wrapper.py
+          test "$(git ls-tree "$PORT_HEAD" scripts/test-host.sh | awk '{print $1}')" = 100755
+          test "$(git ls-tree "$PORT_HEAD" scripts/test_host_wrapper.py | awk '{print $1}')" = 100644
+          git diff --check "$PORT_BASE" "$PORT_HEAD"
+          python3 scripts/check-pr-hygiene.py --base "$PORT_BASE" --head "$PORT_HEAD"
+          CXX_HOST=/bin/false python3 scripts/test_host_wrapper.py
+          git restore --source="$SERIALIZER_TESTED" -- scripts/test_host_wrapper.py
+          set +e
+          CXX_HOST=/bin/false python3 scripts/test_host_wrapper.py > "$RUNNER_TEMP/prior-wrapper.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/prior-wrapper.log"
+          test "$status" = 1
+          grep -F 'FAILED (failures=1)' "$RUNNER_TEMP/prior-wrapper.log"
+          git restore --source="$PORT_HEAD" -- scripts/test_host_wrapper.py
