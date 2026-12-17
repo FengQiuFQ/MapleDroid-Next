@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell launchd upgrade source guard
+on:
+  push:
+    branches: [qa/russell-launchd-source-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/fwprep/go.mod
+      - name: Format check and real source controls
+        run: |
+          set -euo pipefail
+          head=79daaed6b00c57633016200385ef3aa0aeeb104b
+          base=10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-launchd-source.yml
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          gofmt -w tools/fwprep/launchd.go tools/fwprep/launchd_source_test.go
+          # Source artifacts are prepared on Windows; report any format-only delta.
+          git diff -- tools/fwprep/launchd.go tools/fwprep/launchd_source_test.go
+          git show "$base:tools/fwprep/launchd.go" > tools/fwprep/launchd.go
+          # Keep candidate helper declarations solely for test compilation, so the
+          # production baseline's pruneLaunchdCache behavior is the negative control.
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          p=Path('tools/fwprep/launchd.go');s=p.read_text();c=subprocess.check_output(['git','show','79daaed6b00c57633016200385ef3aa0aeeb104b:tools/fwprep/launchd.go'],text=True)
+          a=c.index('// A pruned cache may contain only our jobs.');b=c.index('// pruneLaunchdCache rewrites',a)
+          s=s.replace('// pruneLaunchdCache rewrites',c[a:b]+'// pruneLaunchdCache rewrites',1)
+          if '\n\t"strings"' not in s:s=s.replace('\n\t"reflect"','\n\t"reflect"\n\t"strings"',1)
+          p.write_text(s)
+          PY
+          set +e
+          (cd tools/fwprep && go test -run '^TestUpgradeLaunchdSource$' -count=1 .) > "$RUNNER_TEMP/base.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/base.log"
+          test "$rc" -eq 1
+          grep -F 'stamped incomplete cache did not rebuild from original' "$RUNNER_TEMP/base.log"
+          grep -F 'invalid upgrade source accepted' "$RUNNER_TEMP/base.log"
+          git show "$head:tools/fwprep/launchd.go" > tools/fwprep/launchd.go
+          cd tools/fwprep
+          go test -run 'TestUpgradeLaunchdSource|TestPrune' -count=1 .
