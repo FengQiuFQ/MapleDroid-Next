@@ -83,3 +83,4 @@ Runtime-stop-a-missed-take-before-reserving-a-fresh-.patch
 Runtime-reuse-whole-texture-blocks-returned-during-b.patch
 Runtime-recheck-idle-retirement-after-its-unlocked-w.patch
 Runtime-share-identical-elements-of-texture-views.patch
+Runtime-share-equivalent-elements-of-bound-texture-i.patch
