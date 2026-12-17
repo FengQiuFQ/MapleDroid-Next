@@ -2735,8 +2735,30 @@ Sys resolve4(const uint64_t* a) {
   bool used_android_dns = false;
   if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
     used_android_dns = true;
-    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-        !memcmp(status, "222", 4)) {
+    auto send_exact = [fd](const void* data, size_t size) {
+      const auto* p = static_cast<const uint8_t*>(data);
+      while (size) {
+        ssize_t written = send(fd, p, size, MSG_NOSIGNAL);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        p += written;
+        size -= static_cast<size_t>(written);
+      }
+      return true;
+    };
+    auto recv_exact = [fd](void* data, size_t size) {
+      auto* p = static_cast<uint8_t*>(data);
+      while (size) {
+        ssize_t received = recv(fd, p, size, 0);
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0) return false;
+        p += received;
+        size -= static_cast<size_t>(received);
+      }
+      return true;
+    };
+    if (send_exact(query, n) && recv_exact(status, sizeof status) &&
+        !memcmp(status, "222", sizeof status)) {
       *len = read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap);
     }
   }

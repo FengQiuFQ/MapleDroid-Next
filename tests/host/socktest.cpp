@@ -1016,12 +1016,57 @@ static void ipv4_metadata() {
 
 // Exercise the real sysctl handler against a local byte stream only.
 static int resolver_fd = -1;
+static int resolver_client = -1;
+enum ResolverFault {
+  kSendInterrupted = 1, kSendShort = 2, kRecvInterrupted = 4, kRecvShort = 8,
+  kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
+};
+static unsigned resolver_faults;
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
 extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t len) {
   if (resolver_fd < 0) return __real_connect(fd, addr, len);
   if (len != sizeof(sockaddr_un) || addr->sa_family != AF_UNIX ||
       strcmp(reinterpret_cast<const sockaddr_un*>(addr)->sun_path, "/dev/socket/dnsproxyd")) abort();
+  resolver_client = fd;
   return dup2(resolver_fd, fd) < 0 ? -1 : 0;
+}
+
+// Only the resolver's private stream is faulted; the actual bytes still use
+// socketpair. A short status is permitted even with MSG_WAITALL (recv(2)).
+extern "C" ssize_t __real_send(int, const void*, size_t, int);
+extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags) {
+  if (fd == resolver_client) {
+    if (resolver_faults & kSendInterrupted) {
+      resolver_faults &= ~kSendInterrupted;
+      errno = EINTR;
+      return -1;
+    }
+    if (resolver_faults & kSendZero) return 0;
+    if (resolver_faults & kSendFailed) { errno = EPIPE; return -1; }
+    if (resolver_faults & kSendShort) {
+      resolver_faults &= ~kSendShort;
+      size = std::min<size_t>(size, 2);
+    }
+  }
+  return __real_send(fd, data, size, flags);
+}
+
+extern "C" ssize_t __real_recv(int, void*, size_t, int);
+extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
+  if (fd == resolver_client) {
+    if (resolver_faults & kRecvInterrupted) {
+      resolver_faults &= ~kRecvInterrupted;
+      errno = EINTR;
+      return -1;
+    }
+    if (resolver_faults & kRecvFailed) { errno = EIO; return -1; }
+    if (resolver_faults & kRecvTimeout) { errno = EAGAIN; return -1; }
+    if (resolver_faults & kRecvShort) {
+      resolver_faults &= ~kRecvShort;
+      size = std::min<size_t>(size, 2);
+    }
+  }
+  return __real_recv(fd, data, size, flags);
 }
 
 static void dns_answers() {
@@ -1040,22 +1085,30 @@ static void dns_answers() {
     uint32_t n = htonl(canon.size());
     return row.append(reinterpret_cast<char*>(&n), sizeof n) + canon;
   };
-  auto query = [](const std::string& wire, size_t cap, std::initializer_list<uint32_t> expected) {
+  auto query = [](const std::string& wire, size_t cap, std::initializer_list<uint32_t> expected,
+                  unsigned faults = 0, bool sent = true) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) ||
         write(pair[1], wire.data(), wire.size()) != static_cast<ssize_t>(wire.size()) ||
         shutdown(pair[1], SHUT_WR)) abort();
     resolver_fd = pair[0];
+    resolver_faults = faults;
     constexpr char name[] = "example.invalid";
     memcpy(P<char>(kAddr), name, sizeof name);
     *P<size_t>(kLen) = cap;
     memset(P<char>(kData), 0xa5, 16);
     uint64_t args[] = {0, 0, G(kData), G(kLen), G(kAddr), sizeof name - 1};
     auto result = trap::resolve4(args);
+    resolver_client = -1;
     resolver_fd = -1;
+    constexpr char request[] = "getaddrinfo example.invalid ^ 0 2 1 6 0";
+    char received[sizeof request + 1];
+    ssize_t got = recv(pair[1], received, sizeof received, MSG_DONTWAIT);
+    bool sent_ok = sent ? got == sizeof request && !memcmp(request, received, sizeof request)
+                        : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
-    if (result.err || *P<size_t>(kLen) != expected.size() * 4) return false;
+    if (!sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) return false;
     size_t pos = kData;
     for (uint32_t ip : expected) {
       if (*P<uint32_t>(pos) != htonl(ip)) return false;
@@ -1071,6 +1124,19 @@ static void dns_answers() {
   check("dnsproxyd respects short capacity", query(ok + alias + plain + end, 7, {a}));
   check("dnsproxyd drops a truncated name", query(ok + alias.substr(0, alias.size() - 1), 8, {}));
   check("dnsproxyd preserves a negative answer", query(std::string("401", 4), 8, {}));
+  check("dnsproxyd retries an interrupted request", query(ok + plain + end, 8, {b}, kSendInterrupted));
+  check("dnsproxyd completes a short request", query(ok + plain + end, 8, {b}, kSendShort));
+  check("dnsproxyd retries an interrupted status", query(ok + plain + end, 8, {b}, kRecvInterrupted));
+  check("dnsproxyd completes a short status", query(ok + plain + end, 8, {b}, kRecvShort));
+  check("dnsproxyd completes interrupted short I/O", query(ok + alias + plain + end, 8, {a, b},
+        kSendInterrupted | kSendShort | kRecvInterrupted | kRecvShort));
+  check("dnsproxyd fragmented negative stays negative", query(std::string("401", 4), 8, {}, kRecvShort));
+  check("dnsproxyd truncated status stays empty", query("22", 8, {}));
+  check("dnsproxyd malformed status stays empty", query("222x" + plain + end, 8, {}));
+  check("dnsproxyd stops on zero send", query(ok + plain + end, 8, {}, kSendZero, false));
+  check("dnsproxyd stops on send failure", query(ok + plain + end, 8, {}, kSendFailed, false));
+  check("dnsproxyd stops on receive failure", query(ok + plain + end, 8, {}, kRecvFailed));
+  check("dnsproxyd stops on receive timeout", query(ok + plain + end, 8, {}, kRecvTimeout));
 }
 
 int main() {

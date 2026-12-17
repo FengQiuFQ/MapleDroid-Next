@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: DNS resolver stream I/O
+on:
+  pull_request:
+    paths:
+      - 'kernel/bsd_net.cpp'
+      - 'tests/host/socktest.cpp'
+      - '.github/workflows/dns-resolver-stream.yml'
+permissions:
+  contents: read
+jobs:
+  resolver-stream:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Reproduce against PR base and verify the candidate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+              -Wl,--wrap=unlink,--wrap=connect,--wrap=send,--wrap=recv \
+              tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp \
+              kernel/counter.cpp kernel/darwin.cpp -o "$1"
+          }
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
+          git show "$BASE_SHA:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build "$RUNNER_TEMP/socktest-base"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-base" > "$RUNNER_TEMP/base.log" 2>&1
+          base_status=$?
+          set -e
+          if [[ "$base_status" == 0 ]]; then
+            echo 'The PR base unexpectedly passes the short-I/O regressions'
+            exit 1
+          fi
+          for check in \
+            'dnsproxyd retries an interrupted request' \
+            'dnsproxyd completes a short request' \
+            'dnsproxyd retries an interrupted status' \
+            'dnsproxyd completes a short status' \
+            'dnsproxyd completes interrupted short I/O'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          build "$RUNNER_TEMP/socktest-candidate"
+          timeout 90 "$RUNNER_TEMP/socktest-candidate" | tee "$RUNNER_TEMP/candidate.log"
