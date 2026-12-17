@@ -1942,6 +1942,15 @@ void start_route_watch() {
   g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
   if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    // Don't spend the last slot on a retry watch. The live IPv4 probe
+    // needs one temporary socket even in polling mode.
+    if (fd >= 0 && g_poll_route_reads) {
+      int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (spare < 0) {
+        close(fd);
+        fd = -1;
+      } else close(spare);
+    }
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
