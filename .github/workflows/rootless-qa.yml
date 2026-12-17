@@ -15,6 +15,12 @@ on:
       - 'tests/host/SileoPayloadTest.java'
       - 'tests/host/SileoRefreshReviewTest.java'
       - 'tests/host/test_rootless_refresh.py'
+      - 'guest/installer/**'
+      - 'tests/guest/installtxn.m'
+      - 'tests/host/test_rootless_service.py'
+      - 'tests/host/rootlessservice-main.inc'
+      - 'tests/host/test_rootless_activation.py'
+      - 'tests/host/SileoActivationTest.java'
       - 'tests/host/test_rootless_off.py'
       - '.github/workflows/rootless-qa.yml'
 permissions:
@@ -47,7 +53,7 @@ jobs:
           set -euo pipefail
           cp kernel/proc.cpp "$RUNNER_TEMP/rootless-proc.cpp"
           cp kernel/codesign.cpp "$RUNNER_TEMP/rootless-codesign.cpp"
-          for control in fork status interpreter; do
+          for control in fork status interpreter relative permission; do
             cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
             cp "$RUNNER_TEMP/rootless-codesign.cpp" kernel/codesign.cpp
             CONTROL="$control" python3 - <<'PY'
@@ -62,6 +68,12 @@ jobs:
           elif control == 'status':
               old = 'img.auto_dyld_inject || img.managed_tweak_inject ||'
               new = 'img.auto_dyld_inject ||'
+          elif control == 'relative':
+              old = '  if (g_sileo_enabled) {\n    char image_host[path::kMax], image_path[path::kMax];'
+              new = '  if (false) {\n    char image_host[path::kMax], image_path[path::kMax];'
+          elif control == 'permission':
+              old = 'if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, X_OK) != 0) {'
+              new = 'if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {'
           else:
               old = 'record_exec_image(path_buf, host, &inject_libs, tweak_lib != nullptr, injected_daemon)'
               new = 'record_exec_image(path_in, host, &inject_libs, tweak_lib != nullptr, injected_daemon)'
@@ -81,6 +93,8 @@ jobs:
               fork) grep -q 'FAIL real fork retains managed injector and daemon crash identity' "$RUNNER_TEMP/rootless-$control.log" ;;
               status) grep -q 'FAIL managed injection and STATUS are published before reset' "$RUNNER_TEMP/rootless-$control.log" ;;
               interpreter) grep -q 'FAIL script maps interpreter inode' "$RUNNER_TEMP/rootless-$control.log" ;;
+              relative) grep -q 'FAIL relative image selects the same managed injector' "$RUNNER_TEMP/rootless-$control.log" ;;
+              permission) grep -q 'FAIL non-executable script interpreter is rejected' "$RUNNER_TEMP/rootless-$control.log" ;;
             esac
           done
           cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
@@ -106,6 +120,8 @@ jobs:
       - name: Real disabled boot preflight, native jobs and user payload preservation
         run: |
           python3 -B tests/host/test_rootless_off.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off" | tee "$RUNNER_TEMP/rootless-off.log"
+      - name: Post-migration activation rejects stale jobs and filters
+        run: python3 -B tests/host/test_rootless_activation.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-activation"
       - name: Verify real pinned Procursus and Sileo payload installation
         shell: bash
         run: |
@@ -149,3 +165,22 @@ jobs:
         with:
           name: rootless-refresh-evidence
           path: ${{ runner.temp }}/rootless-refresh/*.log
+
+  service:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real package service sockets, child retries and activity leases
+        run: python3 -B tests/host/test_rootless_service.py --output "$RUNNER_TEMP/rootless-service"
+      - name: Real app ownership, rollback and registration
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -fblocks tests/guest/installtxn.m -framework Foundation -o "$RUNNER_TEMP/rootless-installtxn"
+          "$RUNNER_TEMP/rootless-installtxn" 2>&1 | tee "$RUNNER_TEMP/rootless-installtxn.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-service-evidence
+          path: |
+            ${{ runner.temp }}/rootless-service/*.log
+            ${{ runner.temp }}/rootless-installtxn.log

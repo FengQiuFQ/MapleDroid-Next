@@ -100,6 +100,10 @@ int main() {
         "both opt-ins merge injector and preserve explicit library");
   execute(app, {"DYLD_INSERT_LIBRARIES=/var/jb/usr/lib/TweakInject.dylib:/explicit.dylib"});
   check(inserted == std::string(injector) + ":/explicit.dylib", "existing injector is not duplicated");
+  check(idroid::path::chdir("/Applications/AppStore.app") == 0, "relative-image fixture changes guest directory");
+  execute("AppStore");
+  check(inserted == injector && p::tweak_injected(100), "relative image selects the same managed injector");
+  check(idroid::path::chdir("/") == 0, "restore guest directory");
   execute(springboard);
   check(inserted == injector, "SpringBoard is a managed target");
   crash_child();
@@ -146,6 +150,18 @@ int main() {
   check(mapped_path == "/private/var/jb/bin/sh", "script image path is canonical interpreter");
   check(stack_args == std::vector<std::string>{"/var/jb/bin/sh", "-e", "/var/jb/bin/script", "tail"},
         "script preserves optional interpreter argument and original tail");
+
+  // A readable interpreter without execute permission must not reach the
+  // loader. Use a real host child so the production fatal-exec exit is observed.
+  check(chmod((root + "/var/jb/bin/sh").c_str(), 0644) == 0, "make interpreter non-executable");
+  const auto denied = p::fork();
+  check(!denied.err, "fork interpreter permission observer");
+  if (!denied.err && denied.v1) { execute("/var/jb/bin/script"); _exit(42); }
+  int denied_status = 0;
+  const auto denied_host = p::host_pid_of(static_cast<int32_t>(denied.v0));
+  if (!denied.err) check(waitpid(denied_host, &denied_status, 0) == denied_host && WIFEXITED(denied_status) &&
+                         WEXITSTATUS(denied_status) == 127, "non-executable script interpreter is rejected");
+  check(chmod((root + "/var/jb/bin/sh").c_str(), 0755) == 0, "restore executable interpreter");
 
   p::g_tweaks_enabled = false;
   execute(app);
