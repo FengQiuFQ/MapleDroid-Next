@@ -1190,6 +1190,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       bool copy = arg<int32_t>(rq, 36) != 0;
       int cur = 0, max = 0;
       int target_task = static_cast<int>(rq.kobj_data);
+      if (rq.id == gen::MIG_vm_remap) {
+        uint64_t source = 0;
+        if (kind != Kobj::kTask || rq.data_size < 44 || rq.nports != 1 ||
+            target_task != ipc::current_task() || rq.kobj_pid != proc::self_pid() ||
+            ipc::kobject_of(rq.ports[0], &source) != Kobj::kTask || source != rq.kobj_data ||
+            !size || !vm::range_in_guest(src, size)) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        // remap may fall back to a private copy. Do not offer that fallback
+        // as a shared mapping through the new legacy interface.
+        if (!copy) {
+          n = r.simple(KERN_NOT_SUPPORTED);
+          return 0;
+        }
+      }
       int kr = (target_task != ipc::current_task())
                    ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
                    : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
@@ -1390,7 +1406,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t addr = arg<uint64_t>(rq, 0);
       uint64_t size = arg<uint64_t>(rq, 8);
       uint64_t dst = arg<uint64_t>(rq, 16);
-      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      const int32_t hp = rq.kobj_pid > 0 ? proc::host_pid_of(rq.kobj_pid) : -1;
       if (hp <= 0 || (size && (!vm::range_in_guest(addr, size) || !vm::range_in_guest(dst, size)))) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
@@ -1403,6 +1419,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (size > (64u << 20)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
+      }
+      // A short process_vm_writev can already have changed the prefix. Check
+      // all destination regions first, including logically writable CoW pages.
+      for (uint64_t pos = dst; pos < dst + size;) {
+        memobj::Region region{};
+        if (!memobj::region(pos, &region) || region.lo > pos || region.hi <= pos ||
+            !(memobj::logical_prot(pos, region.prot) & PROT_WRITE)) {
+          n = r.simple(1);
+          return 0;
+        }
+        pos = region.hi;
       }
       // Stage the entire source read before touching `dst`, so a short read across an
       // unmapped page leaves `dst` unmodified and overlapping same-task ranges do not alias.
@@ -1426,8 +1453,11 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_read: {
       // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
-      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
-      if (hp < 0 || !size || size > (64u << 20)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      const int32_t hp = rq.kobj_pid > 0 ? proc::host_pid_of(rq.kobj_pid) : -1;
+      if (kind != Kobj::kTask || hp <= 0 || !size || size > (64u << 20) || !vm::range_in_guest(addr, size)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       static thread_local std::vector<uint8_t> buf;
       buf.assign(size, 0);
       struct iovec l{buf.data(), size}, rm{reinterpret_cast<void*>(addr), size};

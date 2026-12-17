@@ -590,21 +590,24 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     *count = kExcWords;
     return 0;
   }
-  ucontext_t* uc = nullptr;
-  bool temp_suspended = false;
-  if (th == g_tls_th) {
-    uc = th->in_call;
-  } else {
-    if (load(&th->suspend_count) <= 0) {
-      if (thread_suspend_port(port) != 0) return 5;
-      temp_suspended = true;
-    }
-    uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
+  // Each reader takes its own hold. A concurrent reader may release its
+  // hold while we are still copying the frame.
+  struct Resume {
+    uint32_t port = 0;
+    ~Resume() { if (port) thread_resume_port(port); }
+  } resume;
+  if (th != g_tls_th) {
+    if (thread_suspend_port(port) != 0) return 5;
+    resume.port = port;
+    // call_state == 2 is a promise to park at call_leave, not a snapshot.
+    // A blocking syscall may itself depend on this reader, so bound the wait.
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
   }
-  if (!uc) {
-    if (temp_suspended) thread_resume_port(port);
-    return 5;
-  }
+  RetiredHold lock;
+  if (live_find(port) != th) return 4;
+  ucontext_t* uc = th == g_tls_th ? th->in_call : load(&th->stopped) ? th->stopped_uc : nullptr;
+  if (!uc) return 5;
   auto& m = uc->uc_mcontext;
   if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
     fpsimd_context* fp = find_fpsimd(m);
@@ -615,14 +618,12 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       out[128] = th->fast_fpsr;
       out[129] = th->fast_fpcr;
     } else if (!fp) {
-      if (temp_suspended) thread_resume_port(port);
       return 5;
     } else {
       memcpy(out, fp->vregs, sizeof fp->vregs);
       out[128] = fp->fpsr;
       out[129] = fp->fpcr;
     }
-    if (temp_suspended) thread_resume_port(port);
     out[130] = out[131] = 0;
     *count = 132;
     return 0;
@@ -636,7 +637,6 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   st[32] = m.pc;
   uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), 1};
   memcpy(&st[33], tail, 8);
-  if (temp_suspended) thread_resume_port(port);
   if (head) {
     out[0] = 6;  // ARM_THREAD_STATE64
     out[1] = kWords;
@@ -1225,16 +1225,13 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
   if ((pc & 3) || !vm::range_in_guest(pc, 4)) return false;
   uint32_t insn = 0;
   if (!read_guest(pc, &insn, sizeof insn)) return false;
-  const bool is_mem = (insn & 0x0a000000u) == 0x08000000u ||
-                      (insn & 0x3b000000u) == 0x39000000u ||
-                      (insn & 0x3a000000u) == 0x28000000u;
-  if (!is_mem) return false;
+  // Accept only an integer LDR/STR with an unsigned immediate and the
+  // reported effective address. Pair, literal and writeback forms differ.
+  if ((insn & 0x3f800000u) != 0x39000000u) return false;
   const uint32_t rn = (insn >> 5) & 31;
-  if (rn >= 31) return false;
-  if (rn == 18) {
-    uc->uc_mcontext.regs[18] = tsd;
-    return true;
-  }
+  if (rn == 31 || rn == 18) return false;
+  const uint64_t offset = static_cast<uint64_t>((insn >> 10) & 0xfff) << (insn >> 30);
+  if (offset > faddr || uc->uc_mcontext.regs[rn] != faddr - offset) return false;
   uint32_t cur_reg = rn;
   uint64_t expected_val = 0;
   bool masked_low3 = false;
@@ -1242,11 +1239,6 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
     if (pc < vm::kGuestLo + 4ull * k || !vm::range_in_guest(pc - 4ull * k, 4)) break;
     uint32_t prev = 0;
     if (!read_guest(pc - 4ull * k, &prev, sizeof prev)) break;
-    if ((prev & 0x7c000000u) == 0x14000000u || (prev & 0xfe000000u) == 0x54000000u ||
-        (prev & 0x7e000000u) == 0x34000000u || (prev & 0x7e000000u) == 0x36000000u ||
-        (prev & 0xfe1ffc1fu) == 0xd61f0000u) {
-      break;
-    }
     if (prev == (0xAA1203E0u | cur_reg)) {  // mov x<cur_reg>, x18 (rewritten mrs tpidrro_el0)
       if (uc->uc_mcontext.regs[rn] != expected_val) return false;
       uc->uc_mcontext.regs[18] = tsd;
@@ -1257,17 +1249,19 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
       if (expected_val != 0) break;
       masked_low3 = true;
       cur_reg = (prev >> 5) & 31;
-      if (cur_reg >= 31) break;
+      if (cur_reg == 31 || cur_reg == 18) break;
       continue;
     }
     if ((prev & 0xFF800000u) == 0x91000000u && (prev & 31) == cur_reg) {  // add xD, xS, #imm12
       uint32_t sh = ((prev >> 22) & 1) ? 12u : 0u;
       expected_val += static_cast<uint64_t>((prev >> 10) & 0xfffu) << sh;
       cur_reg = (prev >> 5) & 31;
-      if (cur_reg >= 31) break;
+      if (cur_reg == 31 || cur_reg == 18 || masked_low3) break;
       continue;
     }
-    if ((prev & 31) == cur_reg) break;
+    // Only follow an unbroken chain. Unknown instructions may write Rt2
+    // or a writeback base even when the low register field differs.
+    break;
   }
   return false;
 }
