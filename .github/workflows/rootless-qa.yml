@@ -13,6 +13,8 @@ on:
       - 'tools/fwprep/sileo*.go'
       - 'tests/host/SileoDisableTest.java'
       - 'tests/host/SileoPayloadTest.java'
+      - 'tests/host/SileoRefreshReviewTest.java'
+      - 'tests/host/test_rootless_refresh.py'
       - 'tests/host/test_rootless_off.py'
       - '.github/workflows/rootless-qa.yml'
 permissions:
@@ -132,3 +134,18 @@ jobs:
           path: |
             ${{ runner.temp }}/rootless-off*
             ${{ runner.temp }}/rootless-real-payloads.log
+
+  refresh:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Exact pre-fix source for compiled negative controls
+        run: git fetch --no-tags --depth=1 origin 6dd92ebac6878d9c8e14bd0d325df637e8490551
+      - name: Production bootstrap staging, modes and cancelled single-flight downloads
+        run: python3 -B tests/host/test_rootless_refresh.py --output "$RUNNER_TEMP/rootless-refresh"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-refresh-evidence
+          path: ${{ runner.temp }}/rootless-refresh/*.log

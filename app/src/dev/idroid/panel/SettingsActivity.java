@@ -321,10 +321,10 @@ public final class SettingsActivity extends Activity {
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 progress.dismiss();
-                if (failure == null) {
+                if (failure == null && !cancelled.get()) {
                     prefs.edit().putBoolean(key, true).apply();
                     render();
-                } else if (!cancelled.get()) {
+                } else if (failure != null && !cancelled.get()) {
                     Dialogs.builder(this)
                             .setTitle(R.string.settings_sileo)
                             .setMessage(getString(R.string.settings_sileo_download_failed, failure))

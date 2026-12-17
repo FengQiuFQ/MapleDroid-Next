@@ -76,7 +76,7 @@ def main():
         assert not filters.exists(), 'disabled boot retained daemon filter list'
         assert backup.read_bytes() == b'preserve independent source, even when invalid'
         assert stamp.read_bytes() == b'preserve independent stamp'
-        if payload.exists():
+        if name not in ('ordinary', 'wide-stale'):
             assert payload.read_bytes() == b'user payload, never removed'
         print('PASS rootless-off ' + name)
     print('rootless disabled cleanup passed')

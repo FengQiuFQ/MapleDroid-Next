@@ -17,6 +17,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -160,7 +162,7 @@ final class SileoBootstrap {
         for (String rel : mobileCacheDirs) {
             File dir = new File(jb, rel);
             if (!dir.isDirectory()) dir.mkdirs();
-            if (dir.isDirectory()) modes.setMode(dir, 0777, true);
+            if (dir.isDirectory()) modes.setMode(dir, rel.equals("tmp") ? 01777 : 0777, true);
         }
         File marker = new File(jb, ".installed_dopamine");
         if (!marker.exists()) {
@@ -303,12 +305,14 @@ final class SileoBootstrap {
             updated += add.toString();
         }
         if (!updated.equals(raw)) {
-            File tmp = new File(statusFile.getPath() + ".new");
-            try (OutputStream out = new FileOutputStream(tmp)) {
-                out.write(updated.getBytes(StandardCharsets.UTF_8));
-            }
-            if (!tmp.renameTo(statusFile)) {
-                Files.move(tmp.toPath(), statusFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            Path tmp = Files.createTempFile(statusFile.getParentFile().toPath(), "status-", ".new");
+            try {
+                try (OutputStream out = Files.newOutputStream(tmp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                    out.write(updated.getBytes(StandardCharsets.UTF_8));
+                }
+                Files.move(tmp, statusFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
             }
         }
     }
@@ -323,14 +327,15 @@ final class SileoBootstrap {
                 return;
             }
         }
-        File tmp = new File(file.getPath() + ".new");
-        try (OutputStream out = new FileOutputStream(tmp)) {
-            out.write(wrapper);
-        }
-        modes.setMode(tmp, 0755, false);
-        Files.deleteIfExists(p);
-        if (!tmp.renameTo(file)) {
-            Files.move(tmp.toPath(), p, StandardCopyOption.REPLACE_EXISTING);
+        Path tmp = Files.createTempFile(parent.toPath(), file.getName() + "-", ".new");
+        try {
+            try (OutputStream out = Files.newOutputStream(tmp, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                out.write(wrapper);
+            }
+            modes.setMode(tmp.toFile(), 0755, false);
+            Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(tmp);
         }
     }
 
@@ -343,11 +348,13 @@ final class SileoBootstrap {
 
     private static void mkdirs0755(File dir, File stopAt, ModeSetter modes) throws IOException {
         if (dir == null) return;
-        if (!dir.isDirectory()) dir.mkdirs();
-        for (File d = dir; d != null; d = d.getParentFile()) {
-            if (d.isDirectory()) modes.setMode(d, 0755, true);
+        ArrayDeque<File> created = new ArrayDeque<>();
+        for (File d = dir; d != null && !d.isDirectory(); d = d.getParentFile()) {
+            created.push(d);
             if (d.equals(stopAt)) break;
         }
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        for (File d : created) modes.setMode(d, 0755, true);
     }
 
     static void extractTar(InputStream in, File destRoot, ModeSetter modes) throws IOException {

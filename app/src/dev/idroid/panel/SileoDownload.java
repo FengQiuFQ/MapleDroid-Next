@@ -50,6 +50,8 @@ final class SileoDownload {
         InputStream open(String url) throws IOException;
     }
 
+    private static final AtomicBoolean downloading = new AtomicBoolean();
+
     private SileoDownload() { }
 
     static File dir(File home) {
@@ -139,6 +141,16 @@ final class SileoDownload {
      */
     static void fetch(List<Item> items, File dir, Fetcher fetcher, Progress progress, AtomicBoolean cancelled)
             throws IOException {
+        if (!downloading.compareAndSet(false, true)) throw new IOException("a rootless download is still active");
+        try {
+            fetchInputs(items, dir, fetcher, progress, cancelled);
+        } finally {
+            downloading.set(false);
+        }
+    }
+
+    private static void fetchInputs(List<Item> items, File dir, Fetcher fetcher, Progress progress,
+                                    AtomicBoolean cancelled) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
         File ready = new File(dir, "ready");
         Files.deleteIfExists(ready.toPath());
@@ -169,7 +181,12 @@ final class SileoDownload {
             Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
             done += item.size;
         }
-        if (!ready.createNewFile()) throw new IOException("cannot create " + ready);
+        if (cancelled.get()) throw new InterruptedIOException("cancelled");
+        if (!ready.createNewFile()) throw new IOException("cannot publish verified downloads");
+        if (cancelled.get()) {
+            Files.deleteIfExists(ready.toPath());
+            throw new InterruptedIOException("cancelled");
+        }
     }
 
     /** Reads exactly {@code size} bytes to the end of the stream, for their SHA-256 in hex. */
