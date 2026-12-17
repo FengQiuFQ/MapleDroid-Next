@@ -1,8 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // On macOS: clang tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia
 //   -framework CoreVideo -framework Accelerate -o /tmp/camera-outputs && /tmp/camera-outputs
-#import "../../guest/camera/provider.m"
+#import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <assert.h>
+
+// Exercise the real start_stream, but pause its queue between publishing the
+// session and entering the pump so either half of a Fig update can intervene.
+static int inputFD = -1;
+static dispatch_block_t queuedPump;
+static int fixture_open(const char *path, int flags, ...);
+static void fixture_dispatch(dispatch_queue_t queue, dispatch_block_t block);
+#define open fixture_open
+#define dispatch_async fixture_dispatch
+#import "../../guest/camera/provider.m"
+#undef open
+#undef dispatch_async
 
 // Stand in for the private object factory. The pump and pixel pools are real.
 static struct StreamState state;
@@ -10,6 +25,45 @@ void *CMBaseObjectGetDerivedStorage(CFTypeRef stream) { return &state; }
 const void *FigCaptureDeviceGetClassID(void) { abort(); }
 const void *FigCaptureStreamGetClassID(void) { abort(); }
 int CMDerivedObjectCreate(CFAllocatorRef a, const void *b, const void *c, CFTypeRef *d) { abort(); }
+
+static int fixture_open(const char *path, int flags, ...) {
+  if (!strcmp(path, "/camera-test")) {
+    assert(inputFD >= 0);
+    return dup(inputFD);
+  }
+  return open(path, flags);
+}
+
+static void fixture_dispatch(dispatch_queue_t queue, dispatch_block_t block) {
+  assert(!queuedPump);
+  queuedPump = [block copy];
+}
+
+static void init_stream(void) {
+  assert(!state.lockInit && !state.properties && !queuedPump);
+  pthread_mutex_init(&state.lock, NULL);
+  pthread_cond_init(&state.done, NULL);
+  state.lockInit = true;
+  state.device = "/camera-test";
+  state.port = CFRetain(CFSTR("PortTypeFront"));
+}
+
+static void start_input(CFTypeRef stream, FILE *input) {
+  rewind(input);
+  inputFD = fileno(input);
+  assert(!start_stream(stream));
+  inputFD = -1;
+  assert(state.pumping && state.control && queuedPump);
+}
+
+static void finish_input(FILE *input) {
+  dispatch_block_t block = queuedPump;
+  queuedPump = nil;
+  block();
+  [block release];
+  fclose(input);
+  assert(!state.control && !state.pumping && !state.hasPumpThread);
+}
 
 static NSDictionary *configuration(int width, int height) {
   NSDictionary *attrs = @{(id)kCVPixelBufferWidthKey: @(width),
@@ -25,9 +79,7 @@ static NSDictionary *configuration(int width, int height) {
 static void test_dynamic_outputs(void) {
   @autoreleasepool {
     CFTypeRef stream = CFSTR("test");
-    pthread_mutex_init(&state.lock, NULL);
-    pthread_cond_init(&state.done, NULL);
-    state.lockInit = true;
+    init_stream();
     __block int previews = 0, frames = 0, photos = 0;
     __block CMTime previewTime = kCMTimeInvalid;
     NSDictionary *previewOnly = @{@"PrimaryScaler": @YES, @"StillImage": @YES, @"Extra": @NO};
@@ -71,17 +123,14 @@ static void test_dynamic_outputs(void) {
       assert(fwrite(pixels, sizes[tag].width * sizes[tag].height * 3 / 2, 1, input) == 1);
     }
     free(pixels);
-    rewind(input);
-    state.control = dup(fileno(input)) + 1;
-    state.pumping = true;
-    pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeFront"));
-    fclose(input);
+    start_input(stream, input);
+    finish_input(input);
     assert(previews == 4 && frames == 2 && photos == 1);
     stream_dispose(stream);
   }
 }
 
-static void run_small_frames(CFTypeRef stream, bool zeroTimestamps) {
+static FILE *small_frames(bool zeroTimestamps) {
   FILE *input = tmpfile();
   assert(input);
   struct FrameSize sizes[] = {{16, 16}, {16, 16}};
@@ -96,19 +145,13 @@ static void run_small_frames(CFTypeRef stream, bool zeroTimestamps) {
     assert(fwrite(&ts, sizeof ts, 1, input) == 1);
     assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
   }
-  rewind(input);
-  state.control = dup(fileno(input)) + 1;
-  state.pumping = true;
-  pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeFront"));
-  fclose(input);
-  assert(!state.control && !state.pumping && !state.hasPumpThread);
+  return input;
 }
 
-static void init_stream(void) {
-  assert(!state.lockInit && !state.properties);
-  pthread_mutex_init(&state.lock, NULL);
-  pthread_cond_init(&state.done, NULL);
-  state.lockInit = true;
+static void run_small_frames(CFTypeRef stream, bool zeroTimestamps) {
+  FILE *input = small_frames(zeroTimestamps);
+  start_input(stream, input);
+  finish_input(input);
 }
 
 static void test_zero_timestamps(void) {
@@ -169,6 +212,40 @@ static void test_reconfigure(bool handlerFirst) {
   stream_dispose(stream);
 }
 
+static void test_startup_pair(bool handlerFirst) {
+  init_stream();
+  CFTypeRef stream = CFSTR("startup-pair");
+  __block int before = 0, after = 0;
+  FrameHandler replacement = ^(CVPixelBufferRef pixel, CMTime pts) {
+    assert(CVPixelBufferGetWidth(pixel) == 8 && CVPixelBufferGetHeight(pixel) == 8);
+    after++;
+  };
+  NSDictionary *handlers = @{@"Extra": @{@"PixelBufferHandler": [[replacement copy] autorelease]}};
+  NSDictionary *configs = @{@"Extra": configuration(8, 8)};
+  FrameHandler original = ^(CVPixelBufferRef pixel, CMTime pts) {
+    assert(CVPixelBufferGetWidth(pixel) == 16);
+    before++;
+    if (handlerFirst)
+      set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)configs);
+    else
+      set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)handlers);
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"Extra": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"),
+      (CFTypeRef)@{@"Extra": @{@"PixelBufferHandler": [[original copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"Extra": configuration(16, 16)});
+  FILE *input = small_frames(false);
+  start_input(stream, input);
+  // This update is after pumping=true but before the first pump instruction.
+  if (handlerFirst)
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)handlers);
+  else
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)configs);
+  finish_input(input);
+  assert(before == 1 && after == 2);
+  stream_dispose(stream);
+}
+
 static void test_shutter_ownership(void) {
   init_stream();
   CFTypeRef stream = CFSTR("pending-shutter");
@@ -214,13 +291,68 @@ static void test_shutter_ownership(void) {
     assert(fwrite(&ts, sizeof ts, 1, input) == 1);
     assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
   }
-  rewind(input);
+  start_input(stream, input);
+  close(state.control - 1);
   state.control = control[0] + 1;
-  state.pumping = true;
-  pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeFront"));
-  fclose(input);
+  finish_input(input);
   close(control[1]);
-  assert(previews == 1 && photos == 1 && state.pendingStills == nil);
+  assert(previews == 1 && photos == 1);
+  stream_dispose(stream);
+}
+
+static void test_missing_shutter_response(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("missing-shutter-response");
+  int control[2];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+  const int commandFD = control[1];
+  __block int photos = 0;
+  FrameHandler replacement = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(!"still recipient must remain session-scoped without correlated replies");
+  };
+  FrameHandler photo = ^(CVPixelBufferRef image, CMTime pts) {
+    assert(CVPixelBufferGetWidth(image) == 16);
+    if (++photos == 1) {
+      assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
+      uint8_t command = 0;
+      assert(read(commandFD, &command, 1) == 1 && command == 1);
+    }
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"StillImage": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"StillImage": @{@"PixelBufferHandler": [[photo copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"StillImage": configuration(16, 16)});
+  FILE *input = tmpfile();
+  assert(input);
+  struct FrameSize sizes[] = {{16, 16}, {16, 16}};
+  assert(fwrite(sizes, sizeof sizes, 1, input) == 1);
+  uint8_t pixels[16 * 16 * 3 / 2];
+  memset(pixels, 42, sizeof pixels);
+  const uint8_t tags[] = {1, 1};
+  for (unsigned i = 0; i < sizeof tags; ++i) {
+    int64_t ts = 1000000000LL + i * 33333333LL;
+    assert(fwrite(&tags[i], 1, 1, input) == 1);
+    assert(fwrite(&ts, sizeof ts, 1, input) == 1);
+    assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
+  }
+  start_input(stream, input);
+  close(state.control - 1);
+  state.control = control[0] + 1;
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
+  uint8_t command = 0;
+  assert(read(commandFD, &command, 1) == 1 && command == 1);
+  // Android can drop this first request while session==null without closing
+  // the socket. Its missing reply must not shift any later frame's recipient.
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"StillImage": @{@"PixelBufferHandler": [[replacement copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"StillImage": configuration(8, 8)});
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
+  assert(read(commandFD, &command, 1) == 1 && command == 1);
+  finish_input(input);
+  close(control[1]);
+  assert(photos == 2);
   stream_dispose(stream);
 }
 
@@ -266,14 +398,30 @@ static void test_non_nv12_pool(void) {
   stream_dispose(stream);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   @autoreleasepool {
+    if (argc == 2 && !strcmp(argv[1], "--startup-pair")) {
+      test_startup_pair(true);
+      test_startup_pair(false);
+      puts("camera startup pair: both publication orders: OK");
+      return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--still-session")) {
+      test_missing_shutter_response();
+      puts("camera still session: missing response does not shift recipients: OK");
+      return 0;
+    }
     test_dynamic_outputs();
     test_dynamic_outputs();  // Reopen after the old handler/pool snapshot is released.
     test_zero_timestamps();
     test_reconfigure(true);
     test_reconfigure(false);
+    test_startup_pair(true);
+    test_startup_pair(false);
+    puts("camera startup pair: both publication orders: OK");
     test_shutter_ownership();
+    test_missing_shutter_response();
+    puts("camera still session: missing response does not shift recipients: OK");
     test_callback_stop();
     test_non_nv12_pool();
     puts("camera outputs: dynamic enable/disable, restart, reconfigure, stop, format: OK");

@@ -33,8 +33,16 @@ the two Android streams and reopen the first available lens.
 During a live output replacement, the provider retains the previous complete
 handler/pool pair until both `VideoOutputHandlers` and
 `VideoOutputConfigurations` have been supplied, in either order. Enable/disable
-changes apply independently; restarting takes the latest configured pair. A
-successfully accepted shutter retains its original still handler and pool until
-its tagged frame arrives or the stream stops. Disabling StillImage prevents a
-new shutter immediately. Every consumer of one incoming frame receives one
-shared PTS, including an initial zero camera timestamp.
+changes apply independently. The initial retained pair is published under the
+stream lock before the pump is queued, so a partial update in that interval is
+not mistaken for a complete replacement. Restarting takes the latest configured
+pair.
+
+StillImage keeps its startup handler and pool for the whole session, as before;
+live still-recipient replacement requires a restart. The current bridge has no
+shutter request IDs or failure replies, so it does not infer a recipient FIFO
+from uncorrelated tagged frames. A missing shutter response therefore creates
+no stale recipient for a later capture. Disabling StillImage prevents a new
+shutter immediately without losing a previously accepted frame. Every consumer
+of one incoming frame receives one shared PTS, including an initial zero camera
+timestamp.

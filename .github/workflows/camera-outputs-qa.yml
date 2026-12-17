@@ -42,6 +42,26 @@ jobs:
             -framework CoreVideo -framework Accelerate -o "$RUNNER_TEMP/camera-outputs"
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
             "$RUNNER_TEMP/camera-outputs" 2>&1 | tee build/camera/outputs.log
+      - name: The reviewed startup race and shutter FIFO must fail independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp guest/camera/provider.m "$RUNNER_TEMP/camera-provider.good.m"
+          trap 'cp "$RUNNER_TEMP/camera-provider.good.m" guest/camera/provider.m' EXIT
+          git fetch --no-tags --depth=1 origin 172b246f03c027e1f133a1087ace886d361192da
+          git show FETCH_HEAD:guest/camera/provider.m > guest/camera/provider.m
+          xcrun --sdk macosx clang -O1 -g -Wall -Werror -fno-objc-arc \
+            tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia \
+            -framework CoreVideo -framework Accelerate -o "$RUNNER_TEMP/camera-reviewed"
+          ulimit -c 0
+          for mode in startup-pair still-session; do
+            if "$RUNNER_TEMP/camera-reviewed" "--$mode" > "build/camera/old-$mode.log" 2>&1; then
+              cat "build/camera/old-$mode.log"
+              echo "the reviewed $mode regression unexpectedly passed"; exit 1
+            fi
+          done
+          grep -F 'CVPixelBufferGetWidth(pixel) == 8' build/camera/old-startup-pair.log
+          grep -F 'still recipient must remain session-scoped' build/camera/old-still-session.log
       - name: The old stale snapshot must fail the dynamic-output regression
         shell: bash
         run: |
