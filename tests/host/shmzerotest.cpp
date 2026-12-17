@@ -156,6 +156,42 @@ int main() {
       }
     }
   }
+  // A kernel collapse can repopulate a correctly punched hole without any
+  // userspace read of it. Make that ordering explicit instead of depending
+  // on whether khugepaged happens to run between zero() and mincore().
+  for (int policy = 0; policy < 2; ++policy) {
+    current_fd = static_cast<int>(syscall(SYS_memfd_create, "shm-collapse-control", 1));
+    if (current_fd < 0 || ftruncate(current_fd, span)) std::abort();
+    void* reservation = mmap(nullptr, 2 * span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reservation == MAP_FAILED) std::abort();
+    auto* bytes = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(reservation) + span - 1) & ~(span - 1));
+    if (mmap(bytes, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, current_fd, 0) != bytes)
+      std::abort();
+    if (__real_madvise(bytes, span, policy ? MADV_NOHUGEPAGE : MADV_HUGEPAGE)) std::abort();
+    memset(bytes, 0x5a, span);
+    interior = bytes + host_page;
+    interior_len = host_page;
+    idroid::shm::g_page = host_page;
+    refuse_remove = false;
+    observe_remove = true;
+    idroid::shm::zero(interior, host_page + host_page / 2);
+    const size_t punched = resident(interior, host_page);
+    const blkcnt_t punched_blocks = blocks();
+    const int rc = __real_madvise(bytes, span, MADV_COLLAPSE);
+    const int error = rc ? errno : 0;
+    const size_t collapsed = resident(interior, host_page);
+    const blkcnt_t collapsed_blocks = blocks();
+    printf("collapse_control nohuge=%d remove_error=%d punched=%zu collapse_rc=%d "
+           "collapse_errno=%d final=%zu block_delta=%lld\n", policy, remove_error,
+           punched, rc, error, collapsed, static_cast<long long>(collapsed_blocks - punched_blocks));
+    if (remove_error || punched || (!rc && !collapsed) || (policy && !rc)) ++failures;
+    // No content read before the two residency observations.
+    for (size_t i = 0; i < span; ++i) {
+      const uint8_t want = i >= host_page && i < 2 * host_page + host_page / 2 ? 0 : 0x5a;
+      if (bytes[i] != want) { ++failures; break; }
+    }
+    if (munmap(reservation, 2 * span) || close(current_fd)) std::abort();
+  }
   printf("shmzerotest: failures=%d require_release=%d\n", failures, REQUIRE_RELEASE);
   return failures ? 1 : 0;
 }
