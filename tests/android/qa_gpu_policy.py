@@ -185,11 +185,11 @@ class PolicyReplay {
                     run(probe,Device.PHONE,DriverMode.SYSTEM,true);
                     count+=2;
                 }
-        if(HAS_CAMERA)for(List<String> args:Arrays.asList(
+        if(HAS_CAMERA)for(List<String> hostArgs:Arrays.asList(
                 Arrays.asList("--adapt"),Arrays.asList("--env","IDROID_VULKAN_ADAPT=1"),
                 Arrays.asList("--env","IDROID_VULKAN_ADAPT="),Arrays.asList("--env","IDROID_VULKAN_ADAPT=0"))){
             reset(root,TurnipMode.SAFE,false,false,0);
-            Files.write(new File(home,"gpu-host.args").toPath(),args);
+            Files.write(new File(home,"gpu-host.args").toPath(),hostArgs);
             customArgs=true;
             run(false,Device.WATCH,DriverMode.AUTO,false);
             count++;
