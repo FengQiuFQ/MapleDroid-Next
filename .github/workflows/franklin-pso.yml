@@ -490,3 +490,66 @@ jobs:
           Path("/tmp/AttemptLife.java").write_text(fixture)
           subprocess.run(["java","-ea","/tmp/AttemptLife.java"],check=True)
           PY
+      - name: Prove unused-policy recovery red and green with actual source
+        run: |
+          python3 - <<'PY'
+          
+          from pathlib import Path
+          import subprocess,urllib.request
+          src=Path("app/src/dev/idroid/panel/Gpu.java").read_text()
+          old=urllib.request.urlopen("https://raw.githubusercontent.com/FengQiuFQ/MapleDroid-Next/4c50d3064713892a45dfe9f35758fc8e742df00f/app/src/dev/idroid/panel/Gpu.java",timeout=30).read().decode()
+          def method(s,prefix):
+              i=s.index("    "+prefix)
+              return s[i:s.index("\n    }",i)+6]
+          body=r"""
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+          class LostPolicy {
+              static final String DRIVER="gpu-driver";
+              static class Build {static final String UNKNOWN="unknown";}
+              enum Device {MAC,PHONE}
+              enum DriverMode {AUTO,SYSTEM}
+              enum TurnipMode {SAFE,UBWC}
+              static class Kernel {
+                  static List<String> lines(File f){
+                      try{return Files.readAllLines(f.toPath());}catch(IOException e){return Collections.emptyList();}
+                  }
+              }
+              static boolean says(File f,long from,String what){
+                  try{return new String(Files.readAllBytes(f.toPath())).contains(what);}catch(IOException e){return false;}
+              }
+              METHODS
+              public static void main(String[]args)throws Exception{
+                  File home=Files.createTempDirectory("lost-policy").toFile();
+                  Files.write(new File(home,"gpu-host.log").toPath(),Arrays.asList("(rt-device-lost)"));
+                  String saved=attemptStamp("apk","system","soc|board",Device.MAC,DriverMode.AUTO,TurnipMode.SAFE,false);
+                  Files.write(new File(home,DRIVER).toPath(),Arrays.asList("system",saved));
+                  for(TurnipMode mode:TurnipMode.values()){
+                      String next=attemptStamp("apk","system","soc|board",Device.MAC,DriverMode.AUTO,mode,false);
+                      if(!preferTurnip(home,next,Device.MAC,false))throw new AssertionError("unused policy lost recovery");
+                  }
+                  for(String next:Arrays.asList("",attemptStamp("other-apk","system","soc|board",Device.MAC,
+                          DriverMode.AUTO,TurnipMode.SAFE,false),attemptStamp("apk","other-system","soc|board",
+                          Device.MAC,DriverMode.AUTO,TurnipMode.SAFE,false),attemptStamp("apk","system","other-board",
+                          Device.MAC,DriverMode.AUTO,TurnipMode.SAFE,false))){
+                      if(preferTurnip(home,next,Device.MAC,false))throw new AssertionError("another stack accepted");
+                  }
+                  System.out.println("PASS actual system-loss decision ignores only unused policy");
+              }
+          }
+          """
+          for name,s in [("before",old),("candidate",src)]:
+              ms=[method(s,"static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc)"),
+                  method(s,"static String attemptStamp(")]
+              if "    private static String driverIdentity(" in s:ms.append(method(s,"private static String driverIdentity("))
+              code=body.replace("METHODS","\n".join(ms))
+              path=Path("/tmp")/name;path.mkdir(exist_ok=True);f=path/"LostPolicy.java";f.write_text(code)
+              got=subprocess.run(["java","-ea",str(f)],capture_output=True,text=True)
+              if name=="before":
+                  assert got.returncode!=0 and "AssertionError: unused policy lost recovery" in got.stderr,(got.stdout,got.stderr)
+                  print("PASS negative control: 4c50d306 reproduces the changed-policy recovery regression")
+              else:
+                  assert got.returncode==0,(got.stdout,got.stderr)
+                  print(got.stdout,end="")
+          PY
