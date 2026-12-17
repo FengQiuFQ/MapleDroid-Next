@@ -67,7 +67,7 @@ func sileoCmd(args []string) error {
 		if isWatch(args[1]) {
 			return errors.New("rootless packages require the phone guest")
 		}
-		return errors.Join(syncPackageJobs(args[1], true), syncTweakDaemons(args[1], true))
+		return errors.Join(syncPackageJobsRequired(args[1], true, true), syncTweakDaemons(args[1], true))
 	case len(args) == 1 && args[0] == "list":
 		for _, in := range sileoInputs {
 			fmt.Printf("%s\t%d\t%s\t%s\n", in.name, in.size, in.sha256, in.url)

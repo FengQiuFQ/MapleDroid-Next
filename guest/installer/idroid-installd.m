@@ -503,9 +503,7 @@ static NSString* recoverInstall(NSString* entry, NSString** name, ReportInstall 
     BOOL existed = NO;
     NSURL* dir = [[NSClassFromString(@"MCMAppContainer") containerWithIdentifier:ident
                       createIfNecessary:NO existed:&existed error:nil] url];
-    pthread_mutex_lock(&g_install_lock);
     BOOL ok = dir && restoreInstall(entry, j, dir.path, rebuildRegistration) && markInstall(entry, @".rolled-back");
-    pthread_mutex_unlock(&g_install_lock);
     if (!ok) {
       report(@"recovery", nil);
       return @"Interrupted install. The installer will retry recovery on restart.";
@@ -598,10 +596,8 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
       NSLog(@"Cannot register the Android folder group with ContainerManager.");
   }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  pthread_mutex_lock(&g_install_lock);
   NSString* failure = replaceIPA(kJBRegisteredApps, entry, bundle.path, bundleID, apps[0],
                                 [ws applicationIsInstalled:bundleID], info, rebuildRegistration, report);
-  pthread_mutex_unlock(&g_install_lock);
   if (!failure) {
     *installedID = bundleID;
     if ([bundleID isEqual:@"dev.idroid.install"] && clipboardContainer(ws, bundleID) &&
@@ -701,13 +697,23 @@ static NSString* installAndReport(NSString* entry, NSString** name, NSSet* block
 static void processClaim(NSString* entry, NSMutableSet* blocked) {
   NSString* name = entry.lastPathComponent;
   BOOL deferred = NO;
+  // Keep package registration out from recovery through durable retirement,
+  // not just during the rename. A failed rollback must publish its blocked ID
+  // before a package worker can observe the now-empty bundle container.
+  pthread_mutex_lock(&g_install_lock);
   NSString* why = installAndReport(entry, &name, blocked, &deferred);
-  if (deferred) return;
-  if (!retireInstall(entry)) {
+  if (!deferred && !retireInstall(entry)) {
     NSString* journal = [entry stringByAppendingPathComponent:@".install.plist"];
     NSString* ident = installDictionary(journal)[@"id"];
     if ([ident isKindOfClass:NSString.class]) [blocked addObject:ident];
   }
+  if (g_packageBlocked) {
+    NSMutableSet* pending = [g_packageBlocked mutableCopy];
+    [pending unionSet:blocked];
+    g_packageBlocked = [pending copy];
+  }
+  pthread_mutex_unlock(&g_install_lock);
+  if (deferred) return;
   if (why) alert([NSString stringWithFormat:@"Cannot install “%@”", name], why);
 }
 
@@ -1005,8 +1011,9 @@ static BOOL pkgIsDirectRebootHelperPath(const char* peerReal) {
          strcmp(peerReal, "/private/var/jb/sbin/reboot") == 0;
 }
 
-static BOOL authenticatePkgPeer(int cfd, BOOL* outRebootOnly) {
+static BOOL authenticatePkgPeer(int cfd, BOOL* outRebootOnly, NSString** outSourceRoot) {
   if (outRebootOnly) *outRebootOnly = NO;
+  if (outSourceRoot) *outSourceRoot = nil;
   int32_t peerPid = 0;
   socklen_t plen = sizeof peerPid;
   if (getsockopt(cfd, 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peerPid, &plen) != 0 ||
@@ -1062,7 +1069,13 @@ static BOOL authenticatePkgPeer(int cfd, BOOL* outRebootOnly) {
   if (!pkgVerifySileoBundleDir(bundleDir)) return NO;
 
   NSString* expectedParent = [bundleDir stringByAppendingPathComponent:@"Sileo"];
-  return strcmp(parentReal, expectedParent.fileSystemRepresentation) == 0;
+  if (strcmp(parentReal, expectedParent.fileSystemRepresentation) != 0) return NO;
+  BOOL existed = NO;
+  NSURL* data = [[NSClassFromString(@"MCMAppDataContainer")
+      containerWithIdentifier:@"org.coolstar.SileoStore" createIfNecessary:NO existed:&existed error:nil] url];
+  if (!data || !realDirectory(data.path)) return NO;
+  if (outSourceRoot) *outSourceRoot = data.path;
+  return YES;
 }
 
 static BOOL pkgHasDotDot(const char* p) {
@@ -1119,12 +1132,15 @@ static BOOL pkgIsWritablePath(const char* p) {
          pkgMatchesDir(rn, "/var/jb/tmp");
 }
 
-static BOOL pkgIsReadableSourcePath(const char* p) {
+static BOOL pkgIsReadableSourcePath(const char* p, NSString* sourceRoot) {
   if (pkgIsWritablePath(p)) return YES;
-  if (pkgHasDotDot(p)) return NO;
-  const char* n = pkgNormalizePath(p);
-  return pkgMatchesDir(n, "/var/mobile/Containers/Data/Application") ||
-         pkgMatchesDir(n, "/tmp");
+  if (pkgHasDotDot(p) || !sourceRoot.length) return NO;
+  char resolved[PATH_MAX], owner[PATH_MAX];
+  struct stat st;
+  // Only the authenticated app's own regular source files. Root cp must not
+  // follow a symlink into another application's data, or recurse through one.
+  return realpath(p, resolved) && realpath(sourceRoot.fileSystemRepresentation, owner) &&
+         pkgMatchesDir(resolved, owner) && stat(resolved, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static BOOL pkgIsValidChmodMode(const char* m) {
@@ -1381,7 +1397,8 @@ static void handlePkgClient(int cfd) {
   }
 
   BOOL rebootOnly = NO;
-  if (!authenticatePkgPeer(cfd, &rebootOnly)) {
+  NSString* sourceRoot = nil;
+  if (!authenticatePkgPeer(cfd, &rebootOnly, &sourceRoot)) {
     NSLog(@"pkgd: rejected unauthorized peer");
     pkgSendError(cfd, "idroid-pkgd: unauthorized caller\n");
     close(cfd);
@@ -1567,7 +1584,7 @@ static void handlePkgClient(int cfd) {
         allowed = YES;
         for (uint32_t k = 0; k + 1 < nPos; ++k) {
           if (!(strcmp(cmd, "mv") == 0 ? pkgIsWritablePath(argv[posIdx[k]]) :
-                pkgIsReadableSourcePath(argv[posIdx[k]]))) { allowed = NO; break; }
+                pkgIsReadableSourcePath(argv[posIdx[k]], sourceRoot))) { allowed = NO; break; }
         }
       }
     } else if (strcmp(cmd, "ln") == 0) {

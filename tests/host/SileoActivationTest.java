@@ -9,7 +9,10 @@ public final class SileoActivationTest {
     public static void main(String[] args) throws Exception {
         boolean failed = false;
         try {
-            SileoBootstrap.enablePackageJobs(new File(args[0]), new File(args[1]));
+            if (args.length > 3) {
+                if (SileoBootstrap.syncBootPackageJobs(new File(args[0]), new File(args[1]), true))
+                    throw new AssertionError("unavailable runtime remained active");
+            } else SileoBootstrap.enablePackageJobs(new File(args[0]), new File(args[1]));
         } catch (IOException expected) {
             failed = true;
             System.out.println("activation rejected: " + expected.getMessage());

@@ -109,9 +109,15 @@ func readPackageJob(path string) (map[string]any, error) {
 // syncPackageJobs makes the package jobs of launchd's cache the ones packages have
 // installed (enable), or none. The cache is written only when that changes it.
 func syncPackageJobs(root string, enable bool) error {
+	return syncPackageJobsRequired(root, enable, false)
+}
+
+// Explicit activation must not succeed without the cache launchd will read.
+// General migration still permits a root whose cache has not been prepared yet.
+func syncPackageJobsRequired(root string, enable, required bool) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) && !required {
 		return nil
 	}
 	if err != nil {

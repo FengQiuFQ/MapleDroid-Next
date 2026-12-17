@@ -53,9 +53,13 @@ public class BootStatsTest {
     public static void main(String[] args) {
         slowBoot();
         if (!BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
-                "--avc-decoder", "--sileo", "--avc-software-decoder", "--tweaks"))
-                .equals(java.util.Arrays.asList("--avc-decoder", "--avc-software-decoder")))
+                "--avc-decoder", "--sileo", "--hevc-decoder", "--tweaks"))
+                .equals(java.util.Arrays.asList("--avc-decoder", "--hevc-decoder")))
             throw new AssertionError("decoder flags cannot carry phone-only flags as values");
+        if (!BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--hevc-decoder", "--sileo", "--serial", "ABC"))
+                .equals(java.util.Arrays.asList("--hevc-decoder", "--serial", "ABC")))
+            throw new AssertionError("HEVC must not retain a phone flag as its value");
         java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                 "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
                 "/bin/example", "--sileo"));

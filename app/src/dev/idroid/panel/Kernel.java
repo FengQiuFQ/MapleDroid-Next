@@ -156,13 +156,11 @@ final class Kernel {
             }
         }
         GuestFiles.install(c, root, camera, sileo);
-        sileo = sileo && SileoBootstrap.isInstalled(root);
-        if (sileo) {
-            try {
-                SileoBootstrap.enablePackageJobs(new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"), root);
-            } catch (IOException e) {
-                return launchFailed(c, boot, "cannot activate rootless package jobs", e);
-            }
+        try {
+            sileo = SileoBootstrap.syncBootPackageJobs(
+                    new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"), root, sileo);
+        } catch (IOException e) {
+            return launchFailed(c, boot, "cannot prepare rootless package jobs", e);
         }
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");

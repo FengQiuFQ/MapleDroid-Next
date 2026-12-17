@@ -65,8 +65,42 @@ static int frames_before(NSArray *frames, int first, int last) {
   for (NSArray *frame in frames) { if ([frame[0] intValue]==first) a=i; if ([frame[0] intValue]==last) b=i; ++i; }
   return a>=0 && b>a;
 }
+static pthread_t packageReader;
+static BOOL claimProtected, claimBlocked;
+static void *read_claim(void *unused) {
+  (void)unused;
+  int result=pthread_mutex_trylock(&g_install_lock);
+  if (result == 0) {
+    claimProtected=__atomic_load_n(&claimPhase,__ATOMIC_ACQUIRE)==2;
+    claimBlocked=[g_packageBlocked containsObject:@"synthetic.claim"];
+    __atomic_store_n(&claimAttempted,1,__ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_install_lock);
+    return NULL;
+  }
+  __atomic_store_n(&claimAttempted,1,__ATOMIC_RELEASE);
+  need(result==EBUSY,"package registration observes held IPA mutex");
+  pthread_mutex_lock(&g_install_lock);
+  claimProtected=__atomic_load_n(&claimPhase,__ATOMIC_ACQUIRE)==2;
+  claimBlocked=[g_packageBlocked containsObject:@"synthetic.claim"];
+  pthread_mutex_unlock(&g_install_lock);
+  return NULL;
+}
+static void interleave_claim(void) {
+  __atomic_store_n(&claimAttempted,0,__ATOMIC_RELEASE);
+  need(pthread_create(&packageReader,NULL,read_claim,NULL)==0,"start package reconciliation inside IPA transaction");
+  while (!__atomic_load_n(&claimAttempted,__ATOMIC_ACQUIRE)) usleep(100);
+}
 int main(void) {
   @autoreleasepool {
+    claimHook=interleave_claim;
+    for (int pass=0;pass<2;++pass) {
+      g_packageBlocked=[NSSet set]; claimRetires=pass==0;
+      processClaim(@"synthetic-entry",[NSMutableSet set]);
+      need(pthread_join(packageReader,NULL)==0,"reconciliation completes after claim");
+      need(claimProtected,"package registration waits through IPA journal retirement");
+      need(claimBlocked==!claimRetires,"failed retirement publishes blocked ID before releasing package registration");
+    }
+    claimHook=NULL;
     put(loc(".gate"),@""); g_activity_gate=open(loc(".gate").fileSystemRepresentation,O_RDWR);
     need(g_activity_gate>=0 && can_lock(),"idle installer permits Android stop check");
     need(beginInstallActivity(),"begin main inbox activity");
@@ -88,11 +122,12 @@ int main(void) {
     need(prepBootstrapOnce() && repaired==1 && helpers==1,"successful preparation is cached");
 
     int sockets[2]; need(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0,"disconnect socketpair");
+    prepare_socket(sockets[0]); // the accept path prepares a live socket, before a peer can disappear
     close(sockets[1]); // genuine peer disconnect, before either process can send
     // No Foundation work runs in this child; use SIG_DFL to catch the old fatal write.
     pid_t child=fork(); need(child>=0,"create disconnect writer");
     if (!child) {
-      signal(SIGPIPE,SIG_DFL); prepare_socket(sockets[0]);
+      signal(SIGPIPE,SIG_DFL);
       _exit(pkgWriteAll(sockets[0],"reply",5) ? 2 : 0);
     }
     close(sockets[0]); int result=0;
@@ -114,8 +149,8 @@ int main(void) {
     need([[NSString stringWithContentsOfFile:loc("transactions") encoding:NSUTF8StringEncoding error:nil] isEqual:@"done"],
          "registration retry does not replay the package transaction");
 
-    put(loc("outside-readable"),@"preserve source"); put(loc("jb/tmp/.keep"),@"");
-    NSString *outside=loc("outside-readable"), *destination=loc("jb/tmp/copied");
+    put(loc("caller-data/readable"),@"preserve source"); put(loc("jb/tmp/.keep"),@"");
+    NSString *outside=loc("caller-data/readable"), *destination=loc("jb/tmp/copied");
     // The real helpers run; only their absolute guest prefix is fixture-local.
     unlink(loc("jb/usr/bin/cp").fileSystemRepresentation); unlink(loc("jb/usr/bin/mv").fileSystemRepresentation);
     need(symlink("/bin/cp",loc("jb/usr/bin/cp").fileSystemRepresentation)==0 &&
@@ -125,6 +160,13 @@ int main(void) {
     need(status(request(@[@"cp",outside,destination]),'X')==0 && access(outside.fileSystemRepresentation,F_OK)==0 &&
          [[NSData dataWithContentsOfFile:outside] isEqual:[NSData dataWithContentsOfFile:destination]],
          "cp preserves readable source and publishes in writable package scope");
+    put(loc("other-app/private"),@"other app data");
+    NSString *link=loc("caller-data/escape"), *denied=loc("jb/tmp/denied");
+    need(symlink(loc("other-app/private").fileSystemRepresentation,link.fileSystemRepresentation)==0,
+         "cross-container symlink fixture");
+    need(status(request(@[@"cp",loc("other-app/private"),denied]),'X')==1 &&
+         status(request(@[@"cp",link,denied]),'X')==1 && absent(denied),
+         "copy source is bound to the authenticated container, including symlinks");
 
     put(loc("idroid/.keep"),@"");
     char *args[]={(char *)"ldrestart",NULL};

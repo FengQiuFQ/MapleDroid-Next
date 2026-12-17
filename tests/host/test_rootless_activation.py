@@ -31,7 +31,7 @@ def main():
         subprocess.run(['javac', '--release', '8', '-Xlint:all', '-Xlint:-options', '-Werror',
                         '-d', str(folder), str(java), 'tests/host/SileoActivationTest.java'], check=True)
         command = ['java', '-ea', '-cp', str(folder), 'dev.idroid.panel.SileoActivationTest', str(helper)]
-        for case in ('healthy', 'cache-denied', 'filter-denied', 'watch'):
+        for case in ('healthy', 'cache-denied', 'cache-missing', 'filter-denied', 'watch'):
             root = folder / case / 'root'
             cache = root / 'System/Library/xpc/launchd.plist'
             jobs = root / 'private/var/jb/Library/LaunchDaemons'
@@ -46,6 +46,8 @@ def main():
             original = {'LaunchDaemons': {'native.keep': native, key + 'old.plist': old}, 'untouched': b'exact'}
             cache.write_bytes(plistlib.dumps(original, fmt=plistlib.FMT_BINARY))
             before = cache.read_bytes()
+            if case == 'cache-missing':
+                cache.unlink()
             job = {'Label': 'new.package', 'Program': '/var/jb/usr/bin/new'}
             (jobs / 'new.plist').write_bytes(plistlib.dumps(job))
             tweak.write_bytes(plistlib.dumps({'Filter': {'Executables': ['exampled']}}))
@@ -73,6 +75,8 @@ def main():
                     assert result.returncode == 0, log
                 if case in ('cache-denied', 'watch'):
                     assert cache.read_bytes() == before
+                if case == 'cache-missing':
+                    assert not cache.exists()
                 assert backup.read_bytes() == b'independent original'
                 assert stamp.read_bytes() == b'independent marker'
             finally:
@@ -80,12 +84,34 @@ def main():
                     denied.chmod(0o755)
             if case == 'watch':
                 continue
+            if case == 'cache-missing':
+                cache.write_bytes(before)
             retry = subprocess.run([*command, str(root), 'false'], capture_output=True, text=True, timeout=40)
             (output / (variant + '-' + case + '-retry.log')).write_text(retry.stdout + retry.stderr)
             assert retry.returncode == 0, retry.stdout + retry.stderr
             expected = {'LaunchDaemons': {'native.keep': native, key + 'new.plist': job}, 'untouched': b'exact'}
             assert plistlib.loads(cache.read_bytes()) == expected
             assert filters.read_bytes() == b'exampled\n'
+        # A requested opt-in can become unavailable during GuestFiles.install.
+        # Use the real post-install decision and strict revoke, not only the pref.
+        root = folder / 'runtime-unavailable' / 'root'
+        cache = root / 'System/Library/xpc/launchd.plist'
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(plistlib.dumps({'LaunchDaemons': {key + 'old.plist': old}}))
+        filters = root / 'System/Library/Caches/idroid/tweak-daemons'
+        filters.parent.mkdir(parents=True)
+        filters.write_bytes(b'stale-daemon\n')
+        cache.parent.chmod(0o555)
+        try:
+            rejected = subprocess.run([*command, str(root), 'true', 'final'], capture_output=True, text=True, timeout=40)
+            assert rejected.returncode == 0, rejected.stdout + rejected.stderr
+        finally:
+            cache.parent.chmod(0o755)
+        recovered = subprocess.run([*command, str(root), 'false', 'final'], capture_output=True, text=True, timeout=40)
+        (output / (variant + '-runtime-unavailable.log')).write_text(rejected.stdout + rejected.stderr + recovered.stdout + recovered.stderr)
+        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        assert plistlib.loads(cache.read_bytes()) == {'LaunchDaemons': {}}
+        assert not filters.exists()
     print('activation uses current jobs and filters; failures block boot and remain retryable')
 
 

@@ -469,6 +469,33 @@ static void exerciseJBReview(void) {
     assert(chmod(container.fileSystemRepresentation, 0755) == 0);
     assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
     assert(managedSileoBundle(app, sources, tracking));
+
+    // A legacy owner whose container cannot be enumerated is not a successful sync.
+    assert(saveJBOwners(tracking, @{bid:container}));
+    assert([fm removeItemAtPath:source error:nil]);
+    assert(chmod(container.fileSystemRepresentation, 0000) == 0);
+    assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil, good, nil, nil));
+    assert([installDictionary(tracking)[bid] isEqual:container]);
+    assert(chmod(container.fileSystemRepresentation, 0755) == 0);
+
+    // Once LS unregistered the bundle, failed backup deletion must not re-register it.
+    __block int unregisters = 0, reregisters = 0;
+    NSString* removed = at(container, @".jb-remove-backup/Sileo.app");
+    RegisterBundle remove = ^BOOL(NSString *ident, NSString *expected, BOOL required, NSDictionary *info) {
+      (void)ident; (void)expected; (void)info;
+      if (required) { ++reregisters; return YES; }
+      ++unregisters;
+      assert(chmod(removed.fileSystemRepresentation, 0555) == 0);
+      return YES;
+    };
+    assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil, remove, nil, nil));
+    assert(installDictionary(tracking)[bid] && regularMarker(at(container, @".jb-unregistered")));
+    assert(!syncJailbreakApps(sources, tracking, helper, lookup, nil, remove, nil, nil));
+    assert(unregisters == 1 && reregisters == 0 && realDirectory(removed));
+    assert(chmod(removed.fileSystemRepresentation, 0755) == 0);
+    assert(syncJailbreakApps(sources, tracking, helper, lookup, nil, remove, nil, nil));
+    assert(unregisters == 1 && reregisters == 0 && absent(app) && absent(removed));
+    assert(!installDictionary(tracking)[bid] && absent(at(container, @".jb-unregistered")));
   }
   assert([fm removeItemAtPath:root error:nil]);
   puts("JB review: provenance, blocked recovery, registration errors and durable rollback passed");

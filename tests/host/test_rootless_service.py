@@ -42,6 +42,7 @@ def main():
     helper = (repo / 'guest/installer/idroid-pkgclient.c').read_text()
     # Exact function/range boundaries; no second implementation of these paths.
     activity = between(source, 'static bool installLock(', '// ---- Rootless bootstrap')
+    claim = between(source, 'static void processClaim(', 'static BOOL scan(')
     preparation = between(source, 'static BOOL prepBootstrapOnce(void) {', '// ---- Scoped, peer-authenticated')
     framing = between(source, 'static const char kPkgSock[]', 'static BOOL pkgVerifySileoBundleDir(')
     paths = between(source, 'static BOOL pkgHasDotDot(', 'static void pkgKillByExactPath(')
@@ -73,13 +74,28 @@ def main():
 static int g_activity_gate = -1;
 static pthread_mutex_t g_activity_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_activity_count;
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSSet *g_packageBlocked;
+static int claimPhase, claimAttempted;
+static BOOL claimRetires, claimDeferred;
+static void (*claimHook)(void);
+static NSDictionary *installDictionary(NSString *p) { (void)p; return @{@"id":@"synthetic.claim"}; }
+static NSString *installAndReport(NSString *p, NSString **name, NSSet *blocked, BOOL *deferred) {
+  (void)p; (void)name; (void)blocked; *deferred=claimDeferred;
+  __atomic_store_n(&claimPhase,1,__ATOMIC_RELEASE);
+  if (claimHook) claimHook();
+  return nil;
+}
+static BOOL retireInstall(NSString *p) { (void)p; __atomic_store_n(&claimPhase,2,__ATOMIC_RELEASE); return claimRetires; }
+static void alert(NSString *title, NSString *detail) { (void)title; (void)detail; }
 static int repaired, helpers, registrations, resprings;
 static BOOL registrationOK;
 static BOOL realDirectory(NSString *p) { struct stat st; return !lstat(p.fileSystemRepresentation,&st) && S_ISDIR(st.st_mode); }
+static BOOL absent(NSString *p) { struct stat st; return lstat(p.fileSystemRepresentation,&st) && errno==ENOENT; }
 static void repairDpkgStatusVirtualPackages(void) { ++repaired; }
 static void ensureManagedHelpers(void) { ++helpers; }
 static BOOL registerJBApps(void) { ++registrations; return registrationOK; }
-static BOOL authenticatePkgPeer(int fd, BOOL *reboot) { (void)fd; *reboot=NO; return YES; }
+static BOOL authenticatePkgPeer(int fd, BOOL *reboot, NSString **root) { (void)fd; *reboot=NO; *root=@"ROOTLESS_FIXTURE_ROOT/caller-data"; return YES; }
 static void pkgRestartSpringBoard(void) { ++resprings; }
 static void kill_userspace_as_root(void) { ++resprings; }
 '''
@@ -91,6 +107,7 @@ static void kill_userspace_as_root(void) { ++resprings; }
         'registration': 'package result must include independent app registration status',
         'mv': 'mv must not remove a merely readable source',
         'reboot': 'root helper must request a complete userspace restart',
+        'ipa-window': 'package registration waits through IPA journal retirement',
     }
     with tempfile.TemporaryDirectory(prefix='rl-', dir='/tmp') as temporary:
         for control in ('candidate', *failures):
@@ -102,6 +119,7 @@ static void kill_userspace_as_root(void) { ++resprings; }
             wire = execution
             setup = socket_setup
             reboot = direct
+            transaction = claim
             if control == 'gate':
                 lease = lease.replace('--g_activity_count == 0', '(--g_activity_count, 1)')
             elif control == 'prep':
@@ -116,12 +134,15 @@ static void kill_userspace_as_root(void) { ++resprings; }
                 wire = wire.replace(anchor, '      (void)syncStatus;')
             elif control == 'mv':
                 anchor = '''strcmp(cmd, "mv") == 0 ? pkgIsWritablePath(argv[posIdx[k]]) :
-                pkgIsReadableSourcePath(argv[posIdx[k]])'''
+                pkgIsReadableSourcePath(argv[posIdx[k]], sourceRoot)'''
                 assert wire.count(anchor) == 1
-                wire = wire.replace(anchor, 'pkgIsReadableSourcePath(argv[posIdx[k]])')
+                wire = wire.replace(anchor, 'pkgIsReadableSourcePath(argv[posIdx[k]], sourceRoot)')
             elif control == 'reboot':
                 reboot = reboot.replace('return request_userspace_restart();', 'kill_userspace_as_root(); return 0;')
-            code = '\n'.join((prelude, lease, prep, framing, paths, wire, write, reboot,
+            elif control == 'ipa-window':
+                transaction = transaction.replace('  pthread_mutex_lock(&g_install_lock);', '').replace(
+                    '  pthread_mutex_unlock(&g_install_lock);', '')
+            code = '\n'.join((prelude, lease, prep, framing, paths, wire, write, reboot, transaction,
                                'static void prepare_socket(int cfd) {\n' + setup + '\n}', body))
             # Keep literal guest paths matched together; no operation reaches a
             # developer or runner rootless tree. /tmp is still the read-only source class.

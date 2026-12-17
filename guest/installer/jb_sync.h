@@ -183,6 +183,17 @@ static BOOL recoverJBBackup(NSString* dir, NSString* bundleID, RegisterBundle re
   return rmdir(dir.fileSystemRepresentation) == 0;
 }
 
+// Unregistration succeeded before deletion. Keep that durable distinction so a
+// permission failure retries only deletion, never restores/registers the app.
+static BOOL finishJBRemoval(NSString* container) {
+  NSString* marker = [container stringByAppendingPathComponent:@".jb-unregistered"];
+  if (absent(marker)) return YES;
+  if (!regularMarker(marker)) return NO;
+  NSString* backup = [container stringByAppendingPathComponent:@".jb-remove-backup"];
+  if (!absent(backup) && ![NSFileManager.defaultManager removeItemAtPath:backup error:nil]) return NO;
+  return unlink(marker.fileSystemRepresentation) == 0;
+}
+
 // Bundle metadata from an IPA is not an authority to run package commands.
 // Only the durable rootless owner and the exact deployed image/helper grant access.
 static inline BOOL managedSileoBundle(NSString* bundle, NSString* sources, NSString* tracking) {
@@ -292,7 +303,8 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
 
       NSString* backupDir = [bundle.path stringByAppendingPathComponent:@".jb-backup"];
       NSString* removeDir = [bundle.path stringByAppendingPathComponent:@".jb-remove-backup"];
-      if (!recoverJBBackup(backupDir, bundleID, rebuild, isInstalled) ||
+      if (!finishJBRemoval(bundle.path) ||
+          !recoverJBBackup(backupDir, bundleID, rebuild, isInstalled) ||
           !recoverJBBackup(removeDir, bundleID, rebuild, isInstalled)) {
         preservePrevious();
         continue;
@@ -502,6 +514,7 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
       // .app leaf was installed and check <jbAppsDir>/<leaf> via lstat before removing.
       NSArray<NSString*>* existing = [fm contentsOfDirectoryAtPath:oldContainer error:nil];
       if (!existing) {
+        complete = NO;
         tracked[oldID] = prevTracked[oldID];
         continue;
       }
@@ -523,6 +536,13 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
       continue;
     }
     NSString* rmBackup = [oldContainer stringByAppendingPathComponent:@".jb-remove-backup"];
+    if (!absent([oldContainer stringByAppendingPathComponent:@".jb-unregistered"])) {
+      if (!finishJBRemoval(oldContainer)) {
+        complete = NO;
+        tracked[oldID] = prevTracked[oldID];
+      }
+      continue;
+    }
     if (!recoverJBBackup([oldContainer stringByAppendingPathComponent:@".jb-backup"], oldID, rebuild, isInstalled) ||
         !recoverJBBackup(rmBackup, oldID, rebuild, isInstalled)) {
       complete = NO;
@@ -570,7 +590,11 @@ static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
       tracked[oldID] = prevTracked[oldID];
       continue;
     }
-    [fm removeItemAtPath:rmBackup error:nil];
+    if (!markInstall(oldContainer, @".jb-unregistered") || !finishJBRemoval(oldContainer)) {
+      complete = NO;
+      tracked[oldID] = prevTracked[oldID];
+      continue;
+    }
     NSLog(@"JB app %@ unregistered and removed from %@", oldID, oldContainer);
   }
 

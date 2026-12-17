@@ -178,7 +178,9 @@ jobs:
       - name: Real package service sockets, child retries and activity leases
         run: python3 -B tests/host/test_rootless_service.py --output "$RUNNER_TEMP/rootless-service"
       - name: Real app ownership, rollback and registration
+        shell: bash
         run: |
+          set -euo pipefail
           xcrun --sdk macosx clang -fobjc-arc -fblocks tests/guest/installtxn.m -framework Foundation -o "$RUNNER_TEMP/rootless-installtxn"
           "$RUNNER_TEMP/rootless-installtxn" 2>&1 | tee "$RUNNER_TEMP/rootless-installtxn.log"
       - uses: actions/upload-artifact@v7

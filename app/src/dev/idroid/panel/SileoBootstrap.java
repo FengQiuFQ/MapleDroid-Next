@@ -95,6 +95,13 @@ final class SileoBootstrap {
         }
     }
 
+    static boolean syncBootPackageJobs(File fwprep, File root, boolean requested) throws IOException {
+        boolean active = requested && isInstalled(root);
+        if (active) enablePackageJobs(fwprep, root);
+        else disablePackageJobs(fwprep, root);
+        return active;
+    }
+
     static void enablePackageJobs(File fwprep, File root) throws IOException {
         Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "enable", root.getPath())
                 .redirectErrorStream(true)
