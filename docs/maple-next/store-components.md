@@ -110,6 +110,20 @@ The full #2294 Next integration expects optional libraries under `/usr/libexec`,
 not OneiOS's extension directory. It must remain possible for missing libraries
 to remain missing. A reference path is not an installed component.
 
+## Next resolver adaptation
+
+The SAP iOS component calls the existing `net.idroid.resolve4` ABI for its
+outbound asset and setup requests. The original source selected that path only
+for OneiOS's native cache directory; Next uses `/private/var/tmp/sapd-home`.
+Using that original path test in Next instead selected libc/mDNS. A real,
+isolated guest request returned HTTP 503 with a name-resolution error before
+any signer result. This port selects the native resolver for this Next iOS kit
+and keeps host-side tools on their system resolver. It does not change DNS
+answers, cache failures, or replace TLS verification. Each applied source patch
+and its digest travel in the corresponding-source archive and manifest.
+The original iOS binary starting and serving health checks is verified; actual
+signing, native page and account results need the adapted component on device.
+
 ## Actual relay difference
 
 Next's `kernel/fairplay.cpp::try_userspace_relay` uses

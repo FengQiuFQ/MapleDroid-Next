@@ -7,15 +7,22 @@ import unittest
 
 PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel"
 
-# Keep these outside the app source path. Only the platform and the Wi-Fi
-# refresh notification are substituted. The files and their renames are real.
+# Keep platform and transport fixtures outside the app. The route files and
+# their renames are real; capture the encoded phone records before socket I/O.
 STUBS = {
     "android.content.Context": """
         public final android.net.ConnectivityManager cm = new android.net.ConnectivityManager();
         public Context getApplicationContext() { return this; }
+        public ContentResolver getContentResolver() { return new ContentResolver(); }
         public java.io.File files;
         public java.io.File getFilesDir() { return files; }
-        public java.util.concurrent.Executor getMainExecutor() { return Runnable::run; }
+        public java.util.ArrayDeque<Runnable> pending;
+        public java.util.concurrent.Executor getMainExecutor() {
+            return task -> {
+                if (pending == null) task.run();
+                else pending.add(task);
+            };
+        }
         public android.net.wifi.WifiManager wifi = new android.net.wifi.WifiManager();
         public <T> T getSystemService(Class<T> type) {
             if (type == android.telephony.TelephonyManager.class)
@@ -23,10 +30,31 @@ STUBS = {
             return type.cast(type == android.net.wifi.WifiManager.class ? wifi : cm);
         }
     """,
+    "android.content.ContentResolver": "",
+    "android.provider.Settings": """
+        public static class Global {
+            public static final String AIRPLANE_MODE_ON = "airplane_mode_on";
+            public static int airplane;
+            public static boolean denied;
+            public static int getInt(android.content.ContentResolver resolver, String key, int fallback) {
+                if (!AIRPLANE_MODE_ON.equals(key)) throw new AssertionError();
+                if (denied) throw new SecurityException();
+                return airplane < 0 ? fallback : airplane;
+            }
+        }
+    """,
     "android.telephony.AccessNetworkConstants": "public static final int TRANSPORT_TYPE_WWAN = 1;",
     "android.telephony.SubscriptionManager": """
         public static int active = -1;
-        public static int getActiveDataSubscriptionId() { return active; }
+        public static final int INVALID_SUBSCRIPTION_ID = -1;
+        public static Integer preferred;
+        public static int getDefaultDataSubscriptionId() { return preferred == null ? active : preferred; }
+        public static Runnable afterRead;
+        public static int getActiveDataSubscriptionId() {
+            int id = active;
+            if (afterRead != null) afterRead.run();
+            return id;
+        }
         public static boolean isUsableSubscriptionId(int id) { return id >= 0; }
     """,
     "android.telephony.TelephonyCallback": """
@@ -35,8 +63,21 @@ STUBS = {
     "android.telephony.TelephonyManager": """
         public static final int INCLUDE_LOCATION_DATA_NONE = 0;
         public static TelephonyCallback.ServiceStateListener listener;
+        private static java.util.concurrent.Executor executor;
+        public static void dispatch(ServiceState state) {
+            TelephonyCallback.ServiceStateListener target = listener;
+            executor.execute(() -> target.onServiceStateChanged(state));
+        }
         public static boolean denied;
+        public static boolean detached;
+        public static final int NETWORK_TYPE_LTE = 13, NETWORK_TYPE_NR = 20;
         private int bound = -1;
+        public static int bindingDelayMs;
+        public int getSubscriptionId() {
+            android.os.SystemClock.now += bindingDelayMs;
+            bindingDelayMs = 0;
+            return detached ? -1 : bound;
+        }
         public TelephonyManager createForSubscriptionId(int id) {
             TelephonyManager manager = new TelephonyManager();
             manager.bound = id;
@@ -47,6 +88,7 @@ STUBS = {
                     listener != null) throw new AssertionError("wrong binding or leaked listener");
             if (denied) throw new SecurityException();
             listener = (TelephonyCallback.ServiceStateListener) cb;
+            executor = ex;
         }
         public void unregisterTelephonyCallback(TelephonyCallback cb) {
             if (listener == cb) listener = null;
@@ -71,6 +113,8 @@ STUBS = {
         public NetworkRegistrationInfo(int d, int t, boolean r) { domain = d; transport = t; registered = r; }
         public int getDomain() { return domain; }
         public int getTransportType() { return transport; }
+        public int rat;
+        public int getAccessNetworkTechnology() { return rat; }
         public boolean isRegistered() {
             if (android.os.Build.VERSION.SDK_INT >= 34) throw new AssertionError("legacy registration");
             return registered;
@@ -80,12 +124,29 @@ STUBS = {
         static java.io.File dir;
         static java.io.File home(android.content.Context c) { return dir; }
     """,
+    "android.os.SystemClock": """
+        public static long now = 1000;
+        public static long elapsedRealtime() { return now; }
+    """,
+    "dev.idroid.panel.BatteryLink": """
+        static byte[] last;
+        static void post(android.content.Context app, byte[] report) {
+            if (android.os.Build.VERSION.SDK_INT < 34) throw new AssertionError("old Android");
+            last = report;
+        }
+    """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
-        public static Runnable next, expiry, withdrawal;
+        public static Runnable next, expiry, withdrawal, line;
         public Handler(Looper looper) {}
+        public boolean hasCallbacks(Runnable r) { return line == r; }
         public boolean post(Runnable r) { next = r; return true; }
         public boolean postDelayed(Runnable r, long ms) {
+            if (ms == 2000) {
+                if (line != null) throw new AssertionError("duplicate line recheck");
+                line = r;
+                return true;
+            }
             if (ms == 5000 && withdrawal == null) {
                 withdrawal = r;
                 return true;
@@ -95,6 +156,7 @@ STUBS = {
             return true;
         }
         public void removeCallbacks(Runnable r) {
+            if (line == r) line = null;
             if (expiry == r) expiry = null;
             if (withdrawal == r) withdrawal = null;
         }
@@ -102,6 +164,12 @@ STUBS = {
             if (withdrawal == null) throw new AssertionError("no pending withdrawal");
             Runnable task = withdrawal;
             withdrawal = null;
+            task.run();
+        }
+        public static void checkLine() {
+            if (line == null) throw new AssertionError("no line recheck");
+            Runnable task = line;
+            line = null;
             task.run();
         }
     """,
@@ -183,6 +251,7 @@ STUBS = {
     "android.net.LinkProperties": """
         public String name = "7";
         public boolean routed = true, strict;
+        public Runnable onDns;
         public String getInterfaceName() { return name; }
         public final LinkAddress local = new LinkAddress();
         public LinkAddress secondary;
@@ -193,6 +262,7 @@ STUBS = {
             return routed ? java.util.Arrays.asList(new RouteInfo()) : java.util.Collections.emptyList();
         }
         public java.util.List<java.net.InetAddress> getDnsServers() {
+            if (onDns != null) onDns.run();
             byte[] addr = new byte[16];
             addr[0] = (byte)0xfe; addr[1] = (byte)0x80; addr[15] = 1;
             try {
@@ -218,6 +288,7 @@ import android.content.Context;
 import android.net.*;
 import android.os.FileObserver;
 import android.os.Handler;
+import android.provider.Settings;
 import android.telephony.*;
 import static android.telephony.TelephonyManager.listener;
 import static android.net.NetworkCapabilities.*;
@@ -240,7 +311,48 @@ public class Replay {
         Files.write(v4.resolveSibling(step + ".bin"), raw);
         System.out.printf("%s %08x%n", step, flags);
     }
+    // Fresh JVM per case so the production lease counter and clock start alike.
+    // A new lease fences the old observation but conveys no subscriber identity.
+    static void ownership(String transition) throws Exception {
+        SubscriptionManager.active = 1;
+        PacketRegistration source = new PacketRegistration(new Context(), () -> {});
+        NetworkRegistrationInfo ps = new NetworkRegistrationInfo(2, 1, true);
+        ps.rat = TelephonyManager.NETWORK_TYPE_LTE;
+        source.refresh();
+        TelephonyManager.dispatch(new ServiceState(ps));
+        int first = line(2, 1);
+        System.out.write(BatteryLink.last);
+        if (transition.equals("publish-expiry")) {
+            // A route write/retry can outlast the registration refresh. The
+            // final publication must not renew that expired observation.
+            android.os.SystemClock.now += 5000;
+            source.publish();
+            line(0, 0);
+            if (listener != null) throw new AssertionError("expired publication stayed bound");
+            System.out.write(BatteryLink.last);
+            return;
+        }
+
+        android.os.SystemClock.now += 200;
+        if (!transition.equals("direct")) source.close();
+        if (!transition.equals("same")) SubscriptionManager.active++;
+        source.refresh();
+        line(0, 0);
+        System.out.write(BatteryLink.last);
+
+        android.os.SystemClock.now += 200;
+        if (transition.equals("rat")) ps.rat = TelephonyManager.NETWORK_TYPE_NR;
+        TelephonyManager.dispatch(new ServiceState(ps));
+        if (line(2, transition.equals("rat") ? 2 : 1) == first) throw new AssertionError("retained lease");
+        System.out.write(BatteryLink.last);
+        System.out.flush();
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 2) {
+            ownership(args[1]);
+            return;
+        }
         Path home = Paths.get(args[0]);
         Kernel.dir = home.toFile();
         v4 = home.resolve("network-v4");
@@ -404,6 +516,18 @@ public class Replay {
         registration(context, cb, b, cell);
     }
 
+    static int line(int ps, int rat) {
+        byte[] raw = BatteryLink.last;
+        if (raw == null || raw.length != 20) throw new AssertionError("missing phone service");
+        ByteBuffer b = ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        if (b.getInt() != 0x53504449 || b.getLong() != android.os.SystemClock.now)
+            throw new AssertionError("tag or lease");
+        int generation = b.getInt();
+        if ((generation != 0) != (ps != 0) || b.getShort() != ps || b.getShort() != rat)
+            throw new AssertionError("wrong service");
+        return generation;
+    }
+
     static void registration(Context context, ConnectivityManager.NetworkCallback cb,
                              Network network, NetworkCapabilities cell) throws Exception {
         if (listener != null) throw new AssertionError("no active data subscription");
@@ -430,6 +554,84 @@ public class Replay {
         expect("withdrawn", 0x076d, "via gateway");
         listener.onServiceStateChanged(registered);
         expect("restored", 0x07ed, "via gateway");
+        // The default route and active ID can outlive the binding. Do not
+        // preserve a previous positive or let a queued callback restore it.
+        TelephonyCallback.ServiceStateListener oldWatch = listener;
+        TelephonyManager.detached = true;
+        cb.onCapabilitiesChanged(network, cell);
+        expect("detached", 0x076d, "via gateway");
+        cb.onCapabilitiesChanged(network, cell);  // No fresh binding available yet.
+        if (listener != null) throw new AssertionError("detached manager");
+        TelephonyManager.detached = false;
+        cb.onCapabilitiesChanged(network, cell);
+        oldWatch.onServiceStateChanged(registered);
+        expect("old-watch", 0x076d, "via gateway");
+        listener.onServiceStateChanged(registered);
+        expect("rebound", 0x07ed, "via gateway");
+
+        int oldLine = SDK >= 34 ? line(2, 0) : 0;
+        // A temporary data switch can preserve the default network, preferred
+        // SIM and the previous SIM's service state. Only the active owner counts.
+        oldWatch = listener;
+        SubscriptionManager.preferred = 1;
+        SubscriptionManager.active = 2;
+        Handler.checkLine();
+        expect("silent-switch", 0x076d, "via gateway");
+        if (listener == null || listener == oldWatch) throw new AssertionError("missed active line");
+        oldWatch.onServiceStateChanged(registered);
+        expect("active-retired", 0x076d, "via gateway");
+        if (SDK >= 34) line(0, 0);
+        listener.onServiceStateChanged(registered);
+        if (SDK >= 34 && oldLine == line(2, 0)) throw new AssertionError("reused retired lease");
+        expect("active-bound", 0x07ed, "via gateway");
+        Path stable = Files.createLink(v4.resolveSibling("stable-active"), v4);
+        oldWatch = listener;
+        Handler.checkLine();
+        if (listener != oldWatch || !Files.isSameFile(stable, v4))
+            throw new AssertionError("recheck replaced stable watch or route");
+        SubscriptionManager.active = -1;
+        Handler.checkLine();
+        expect("active-gone", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("retained old line");
+        SubscriptionManager.preferred = null;
+        SubscriptionManager.active = 1;
+        Handler.checkLine();
+        listener.onServiceStateChanged(registered);
+        oldWatch = listener;
+        ServiceState revoked = new ServiceState(ps);
+        revoked.onRead = () -> { throw new SecurityException(); };
+        oldWatch.onServiceStateChanged(revoked);
+        oldWatch.onServiceStateChanged(registered);
+        expect("revoked-watch", 0x076d, "via gateway");
+        if (SDK >= 34) line(0, 0);
+        if (listener != null) throw new AssertionError("revoked watch still bound");
+        Handler.checkLine();
+        listener.onServiceStateChanged(registered);
+        Settings.Global.denied = true;
+        Handler.checkLine();
+        expect("silent-denial", 0x076d, "via gateway");
+        Settings.Global.denied = false;
+        Handler.checkLine();
+        listener.onServiceStateChanged(registered);
+        expect("silent-recovery", 0x07ed, "via gateway");
+
+        // A radio-off callback may be delayed. Require a fresh sample
+        // after airplane mode or an unreadable setting, even on the same ID.
+        for (int mode : new int[] {1, -1, 0}) {
+            oldWatch = listener;
+            Settings.Global.airplane = mode;
+            Settings.Global.denied = mode == 0;
+            oldWatch.onServiceStateChanged(registered);
+            expect("flight-withdraw-" + mode, 0x076d, "via gateway");
+            if (listener != null) throw new AssertionError("watch survived withdrawal");
+            Settings.Global.airplane = 0;
+            Settings.Global.denied = false;
+            cb.onCapabilitiesChanged(network, cell);
+            oldWatch.onServiceStateChanged(registered);
+            expect("flight-stale-" + mode, 0x076d, "via gateway");
+            listener.onServiceStateChanged(registered);
+            expect("flight-recover-" + mode, 0x07ed, "via gateway");
+        }
         // A powered-down radio cannot corroborate a lingering WWAN entry.
         ServiceState off = new ServiceState(ps);
         off.state = ServiceState.STATE_POWER_OFF;
@@ -470,6 +672,15 @@ public class Replay {
         if (!Files.isSameFile(savedDns, dns) || WifiLink.refreshes != refreshes)
             throw new AssertionError("PS callback changed DNS or refreshed Wi-Fi");
 
+        // Losing the line after the callback checked it must not commit a
+        // stale positive on the PS-only path, even with no next route event.
+        SubscriptionManager.afterRead = () -> SubscriptionManager.active = -1;
+        listener.onServiceStateChanged(registered);
+        SubscriptionManager.afterRead = null;
+        expect("line-lost-before-ps-rename", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("published without a line");
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
         TelephonyCallback.ServiceStateListener retired = listener;
         listener.onServiceStateChanged(registered);
         SubscriptionManager.active = 2;
@@ -506,7 +717,7 @@ public class Replay {
             throw new AssertionError("rebind touched DNS or Wi-Fi");
         NetworkLink.panel(null);
         expect("paused", 0x076d, "via gateway");
-        if (listener != null) throw new AssertionError("background");
+        if (listener != null || Handler.line != null) throw new AssertionError("background");
         // The iPad panel may resume before boot switches the route writer.
         Kernel.dir = v4.getParent().resolve("pad").toFile();
         NetworkLink.panel(context);
@@ -580,13 +791,28 @@ public class Replay {
         cb.onLinkPropertiesChanged(network, new LinkProperties());
         listener.onServiceStateChanged(registered);
         expect("after-full-retry", 0x07ed, "via gateway");
+        // A failed withdrawal leaves the last positive on disk. The old
+        // line can recover and disappear again before the pending retry.
+        Files.createDirectory(blocked);
+        busy = Files.createFile(blocked.resolve("busy"));
+        listener.onServiceStateChanged(null);
+        listener.onServiceStateChanged(registered);
+        Files.delete(busy);
+        Files.delete(blocked);
+        SubscriptionManager.active = -1;
+        Handler.retry();
+        expect("line-lost-before-retry", 0x076d, "via gateway");
+        if (listener != null) throw new AssertionError("retry kept a lost line");
+        SubscriptionManager.active = 1;
+        cb.onCapabilitiesChanged(network, cell);
+        listener.onServiceStateChanged(registered);
         retired = listener;
         NetworkCapabilities vpn = new NetworkCapabilities(TRANSPORT_CELLULAR, -1);
         vpn.vpn = true;
         cb.onCapabilitiesChanged(network, vpn);
         retired.onServiceStateChanged(registered);
         expect("overlaid-vpn", 0x0765, "via gateway");
-        if (listener != null) throw new AssertionError("VPN");
+        if (SDK < 34 && (listener != null || Handler.line != null)) throw new AssertionError("VPN");
         cb.onCapabilitiesChanged(network, cell);
         LinkProperties two = new LinkProperties();
         two.secondary = new LinkAddress();
@@ -595,6 +821,28 @@ public class Replay {
         listener.onServiceStateChanged(registered);
         ByteBuffer both = ByteBuffer.wrap(Files.readAllBytes(v4));
         if (both.getInt(12) != 0x07ed || both.getInt(28) != 0x07ed) throw new AssertionError("second address");
+        // Same default Network, addresses and cost. Only the active line
+        // changes while DNS is prepared, before the route wakes the guest.
+        retired = listener;
+        two.onDns = () -> SubscriptionManager.active = 2;
+        cb.onLinkPropertiesChanged(network, two);
+        two.onDns = null;
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (both.getInt(12) != 0x076d || both.getInt(28) != 0x076d ||
+                listener == null || listener == retired) throw new AssertionError("line changed before rename");
+        retired.onServiceStateChanged(registered);
+        if (!java.util.Arrays.equals(both.array(), Files.readAllBytes(v4)))
+            throw new AssertionError("retired line republished");
+        listener.onServiceStateChanged(registered);
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (both.getInt(12) != 0x07ed || both.getInt(28) != 0x07ed) throw new AssertionError("new line");
+        two.onDns = () -> Settings.Global.airplane = 1;
+        cb.onLinkPropertiesChanged(network, two);
+        two.onDns = null;
+        both = ByteBuffer.wrap(Files.readAllBytes(v4));
+        if (listener != null || both.getInt(12) != 0x076d || both.getInt(28) != 0x076d)
+            throw new AssertionError("flight before rename");
+        Settings.Global.airplane = 0;
         SubscriptionManager.active = -1;
         cb.onCapabilitiesChanged(network, cell);
         both = ByteBuffer.wrap(Files.readAllBytes(v4));
@@ -603,9 +851,142 @@ public class Replay {
         SubscriptionManager.active = 2;
         cb.onCapabilitiesChanged(network, cell);
         if (listener == null) throw new AssertionError("did not rebind");
+        // A main-loop timer may already have been dequeued when the
+        // connectivity thread replaces a route and arms a new check.
+        Runnable inFlight = Handler.line;
+        Handler.line = null;
+        cb.onCapabilitiesChanged(network, new NetworkCapabilities(TRANSPORT_ETHERNET, -1));
+        cb.onCapabilitiesChanged(network, cell);
+        inFlight.run();
+        Handler.checkLine();
         cb.onLost(network);
         expect("lost", 0, "no IPv4 records");
-        if (listener != null) throw new AssertionError("lost route");
+        if (SDK >= 34) {
+            // Voice service, en0 and the active data subscription are independent.
+            ps.rat = TelephonyManager.NETWORK_TYPE_NR;
+            listener.onServiceStateChanged(registered);
+            int owner = line(2, 2);
+            cb.onAvailable(network);
+            cb.onCapabilitiesChanged(network, new NetworkCapabilities(TRANSPORT_WIFI, NET_CAPABILITY_NOT_METERED));
+            cb.onLinkPropertiesChanged(network, context.cm.links);
+            Path snapshot = Files.createLink(v4.resolveSibling("wifi-control"), v4);
+            android.os.SystemClock.now += 2000;
+            Handler.checkLine();
+            if (owner != line(2, 2)) throw new AssertionError("Wi-Fi replaced data line");
+            // Wi-Fi has no cellular route rename to recheck ownership. A switch
+            // during either a callback or a heartbeat must withdraw the old IDPS.
+            for (boolean heartbeat : new boolean[] {false, true}) {
+                android.os.SystemClock.now += 2000;
+                retired = listener;
+                SubscriptionManager.afterRead = () -> {
+                    SubscriptionManager.afterRead = null;
+                    SubscriptionManager.active++;
+                };
+                if (heartbeat) Handler.checkLine();
+                else retired.onServiceStateChanged(registered);
+                line(0, 0);
+                retired.onServiceStateChanged(registered);
+                Handler.checkLine();
+                line(0, 0);
+                listener.onServiceStateChanged(registered);
+                int rebound = line(2, 2);
+                if (owner == rebound) throw new AssertionError("old owner after mid-check switch");
+                owner = rebound;
+            }
+            retired = listener;
+            SubscriptionManager.active++;
+            Handler.checkLine();
+            retired.onServiceStateChanged(registered);
+            line(0, 0);
+            listener.onServiceStateChanged(registered);
+            if (owner == line(2, 2)) throw new AssertionError("same RAT, different line");
+            owner = line(2, 2);
+            ps.rat = TelephonyManager.NETWORK_TYPE_LTE;
+            listener.onServiceStateChanged(registered);
+            if (line(2, 1) != owner) throw new AssertionError("RAT switch changed line");
+            NetworkRegistrationInfo no = new NetworkRegistrationInfo(2, 1, false);
+            no.rat = TelephonyManager.NETWORK_TYPE_NR;
+            listener.onServiceStateChanged(new ServiceState(no));
+            if (line(1, 0) == owner) throw new AssertionError("retained positive lease");
+            listener.onServiceStateChanged(registered);
+            // A lease can expire while checking the pinned manager, not
+            // just before the timer starts. Require a new radio callback.
+            for (int delay : new int[] {0, 5000}) {
+                owner = line(2, 1);
+                android.os.SystemClock.now += 5000 - delay;
+                TelephonyManager.bindingDelayMs = delay;
+                retired = listener;
+                Handler.checkLine();
+                retired.onServiceStateChanged(registered);
+                line(0, 0);
+                listener.onServiceStateChanged(registered);
+                if (owner == line(2, 1)) throw new AssertionError("resurrected expired watch");
+            }
+            owner = line(2, 1);
+            listener.onServiceStateChanged(new ServiceState(ps, ps));
+            line(0, 0);
+            listener.onServiceStateChanged(registered);
+            if (line(2, 1) == owner) throw new AssertionError("reused invalidated lease");
+            retired = listener;
+            NetworkLink.lineDisconnected();
+            retired.onServiceStateChanged(registered);
+            line(0, 0);
+            Handler.checkLine();
+            line(0, 0);
+            // No prior lease exists on reconnect. Even the first callback
+            // must finish reading the state and checking ownership in time.
+            for (int delay : new int[] {0, 2500, 5000}) {
+                byte[] withdrawal = BatteryLink.last;
+                retired = listener;
+                registered.onRead = () -> android.os.SystemClock.now += 5000 - delay;
+                TelephonyManager.bindingDelayMs = delay;
+                retired.onServiceStateChanged(registered);
+                registered.onRead = null;
+                if (withdrawal != BatteryLink.last) throw new AssertionError("published stale first callback");
+                Handler.checkLine();
+                if (listener == null || listener == retired) throw new AssertionError("did not rebind");
+                retired.onServiceStateChanged(registered);
+                if (withdrawal != BatteryLink.last) throw new AssertionError("replayed old callback");
+            }
+            // Include time waiting on the main looper. An old queued event
+            // must neither publish nor retire a replacement listener.
+            context.pending = new java.util.ArrayDeque<>();
+            for (int queued : new int[] {5000, 2500}) {
+                byte[] withdrawal = BatteryLink.last;
+                retired = listener;
+                TelephonyManager.dispatch(registered);
+                android.os.SystemClock.now += queued;
+                TelephonyManager.dispatch(registered);
+                TelephonyManager.bindingDelayMs = 5000 - queued;
+                context.pending.remove().run();
+                if (withdrawal != BatteryLink.last) throw new AssertionError("published queued callback");
+                Handler.checkLine();
+                if (listener == null || listener == retired) throw new AssertionError("queued rebind");
+                TelephonyCallback.ServiceStateListener replacement = listener;
+                context.pending.remove().run();
+                if (replacement != listener || withdrawal != BatteryLink.last)
+                    throw new AssertionError("old queue affected replacement");
+            }
+            TelephonyManager.dispatch(registered);
+            android.os.SystemClock.now += 4999;
+            context.pending.remove().run();
+            context.pending = null;
+            owner = line(2, 1);
+            TelephonyManager.bindingDelayMs = 4999;
+            listener.onServiceStateChanged(registered);
+            if (owner != line(2, 1)) throw new AssertionError("retired fresh callback");
+            if (!Files.isSameFile(snapshot, v4)) throw new AssertionError("rewrote Wi-Fi");
+            retired = listener;
+            NetworkLink.panel(null);
+            retired.onServiceStateChanged(registered);
+            line(0, 0);
+            NetworkLink.panel(context);
+            line(0, 0);
+            listener.onServiceStateChanged(registered);
+            line(2, 1);
+            NetworkLink.panel(null);
+        }
+        if (listener != null || Handler.line != null) throw new AssertionError("inactive panel");
     }
 }
 """
@@ -621,7 +1002,22 @@ def replay(folder, sdk):
     (folder / "Replay.java").write_text(DRIVER)
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", folder, *folder.glob("*.java"),
                     PANEL / "NetworkLink.java", PANEL / "NetworkSummary.java", PANEL / "MdnsWindow.java",
-                    PANEL / "PacketRegistration.java"], check=True)
+                    PANEL / "PacketRegistration.java", PANEL / "PacketLine.java"], check=True)
+    if sdk == 34:
+        def trace(transition):
+            return subprocess.check_output(["java", "-Dsdk=34", "-cp", folder, "dev.idroid.panel.Replay",
+                                            folder, transition])
+
+        same = trace("same")
+        if len(same) != 60 or same != trace("other") or same != trace("direct"):
+            raise AssertionError("same-RAT reacquisition leaked a stable line distinction")
+        expired = trace("publish-expiry")
+        if len(expired) != 40 or expired[:20] != same[:20] or expired[32:] != bytes(8):
+            raise AssertionError("expired final publication renewed a stale line")
+        changed = trace("rat")
+        if same[:-2] != changed[:-2] or same == changed:
+            raise AssertionError("radio technology control")
+        print("IDPS: 60 identical bytes on reattach and same-RAT switch, different RAT detected")
     if sdk == 33:
         # Compile against the modern SDK, then run with the actual API 33 method set.
         source = folder / "NetworkRegistrationInfo.java"

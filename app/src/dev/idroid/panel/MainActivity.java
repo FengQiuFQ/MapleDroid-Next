@@ -660,6 +660,7 @@ public final class MainActivity extends Activity {
     static final String PIP = "picture-in-picture";
     private boolean resumed;
     private final WindowBrightness.Ambient ambient = new WindowBrightness.Ambient();
+    private final PacketSource packets = new PacketSource();
 
     static boolean hasPip(android.content.Context c) {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
@@ -746,6 +747,7 @@ public final class MainActivity extends Activity {
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
         applyPanelBrightness();
         if (panel == null) return;
+        packets.active(this, resumed && !small);
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
@@ -801,6 +803,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        packets.active(this, panel != null && !isInPictureInPictureMode());
         if (!mac && !watch) getSystemService(InputManager.class).registerInputDeviceListener(guestKeyboard, null);
         BluetoothLink.checkPermission(this);
         syncMacDisplay();
@@ -822,6 +825,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        packets.active(this, false);
         if (!mac && !watch) getSystemService(InputManager.class).unregisterInputDeviceListener(guestKeyboard);
         guestKeyboard.release();
         NetworkLink.panel(null);
