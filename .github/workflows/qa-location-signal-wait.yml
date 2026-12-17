@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Location signal wait regression
+on:
+  push:
+    branches: [qa/location-wait-signal-sequence-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact wait handoff, deadline and signal integration
+        env:
+          PORT_HEAD: 6af489b62167405a91ad55e36f29f8ca3bc1546a
+          PORT_BASE: 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$PORT_HEAD"
+          test "$(git rev-parse "$PORT_HEAD^")" = "$PORT_BASE"
+          test "$(git diff --name-only "$PORT_HEAD" HEAD)" = .github/workflows/qa-location-signal-wait.yml
+          git diff --check "$PORT_BASE" "$PORT_HEAD"
+          python3 scripts/check-pr-hygiene.py --base "$PORT_BASE" --head "$PORT_HEAD"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp -o "$RUNNER_TEMP/sensors"
+          TMPDIR=/dev/shm timeout 25 "$RUNNER_TEMP/sensors"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -c kernel/bsd_sysctl.cpp -o "$RUNNER_TEMP/sysctl.o"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -c kernel/signals.cpp -o "$RUNNER_TEMP/signals.o"
+          c++ "${flags[@]}" tests/host/threadinfotest.cpp kernel/mig.cpp kernel/signals.cpp -include signal.h -o "$RUNNER_TEMP/threadinfo"
+          timeout 30 "$RUNNER_TEMP/threadinfo"
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          p = pathlib.Path('kernel/sensors.cpp')
+          current = p.read_text()
+          old = subprocess.check_output(['git', 'show', os.environ['PORT_BASE'] + ':kernel/sensors.cpp'], text=True)
+          start = old.index('bool wait_location(')
+          end = old.index('\n}  // namespace idroid::sensors', start)
+          body = old[start:end].replace('int64_t* age_ms) {', 'int64_t* age_ms, ThreadHost*) {')
+          a = current.index('bool wait_location(')
+          b = current.index('\n}  // namespace idroid::sensors', a)
+          p.write_text(current[:a] + body + current[b:])
+          PY
+          c++ "${flags[@]}" tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp -o "$RUNNER_TEMP/negative"
+          set +e
+          TMPDIR=/dev/shm timeout 25 "$RUNNER_TEMP/negative" > "$RUNNER_TEMP/negative.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/negative.log"
+          test "$status" = 1
+          grep -F 'signal between pending check and sleep invalidates the wait: FAILED' "$RUNNER_TEMP/negative.log"
+          echo 'Same fixture rejects the prior wait loop (only an ignored ThreadHost argument was added for linkage).'
