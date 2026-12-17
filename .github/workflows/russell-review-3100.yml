@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell PR 3100 route review regressions
+on:
+  push:
+    branches: [qa/russell-review-3100-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Check exact repair and targeted old-head controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=5dd80c669eee450c4a45ecc1284771d6d9452b4e
+          old=b0273aa64a7ec3dc87ebe26a575a414dd0581f4b
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-review-3100.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Wl,--wrap=unlink               tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp               -o "$RUNNER_TEMP/socktest-$1"
+          }
+          git show "$old:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build old
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-old" > "$RUNNER_TEMP/old.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -Fx 'publisher exit keeps live reachability but discards matching metered metadata: FAILED' "$RUNNER_TEMP/old.log"
+          grep -Fx 'publisher exit resets NECP transport and cost without losing the live route: FAILED' "$RUNNER_TEMP/old.log"
+          git show "$old:app/src/dev/idroid/panel/NetworkLink.java" > app/src/dev/idroid/panel/NetworkLink.java
+          set +e
+          python3 -m unittest discover -s tests/host -p test_network_transport.py > "$RUNNER_TEMP/producer-old.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -F 'java.lang.AssertionError: record count' "$RUNNER_TEMP/producer-old.log"
+          git show "$head:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          git show "$head:app/src/dev/idroid/panel/NetworkLink.java" > app/src/dev/idroid/panel/NetworkLink.java
+          build fixed
+          timeout 90 "$RUNNER_TEMP/socktest-fixed" > "$RUNNER_TEMP/fixed.log" 2>&1
+          grep -E '^NECP |publisher|^socktest: all ok$' "$RUNNER_TEMP/fixed.log"
+          grep -Fx 'socktest: all ok' "$RUNNER_TEMP/fixed.log"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -c kernel/bsd_if.cpp -o "$RUNNER_TEMP/bsd_if.o"
+          javac -d "$RUNNER_TEMP/summary" app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
+          java -cp "$RUNNER_TEMP/summary" dev.idroid.panel.NetworkSummaryTest
+          python3 -m unittest discover -s tests/host -p 'test_network_*.py' -v 2>&1 | tee "$RUNNER_TEMP/producer-fixed.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: russell-route-review-regressions
+          path: |
+            ${{ runner.temp }}/old.log
+            ${{ runner.temp }}/fixed.log
+            ${{ runner.temp }}/producer-*.log
+          if-no-files-found: ignore
