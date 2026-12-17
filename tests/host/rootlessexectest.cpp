@@ -39,6 +39,16 @@ void execute(const char* target, std::initializer_list<const char*> entries = {"
   entered = old;
 }
 
+void crash_child() {
+  const auto r = p::fork();
+  check(!r.err, "SpringBoard crash fixture forks");
+  if (r.err) return;
+  if (r.v1) { p::on_exit(11); _exit(0); }
+  int status = 0;
+  const int32_t host = p::host_pid_of(static_cast<int32_t>(r.v0));
+  check(waitpid(host, &status, 0) == host && WIFEXITED(status), "actual child exit completes");
+}
+
 void inherited_fork() {
   const auto r = p::fork();
   check(!r.err, "managed real fork succeeds");
@@ -92,6 +102,14 @@ int main() {
   check(inserted == std::string(injector) + ":/explicit.dylib", "existing injector is not duplicated");
   execute(springboard);
   check(inserted == injector, "SpringBoard is a managed target");
+  crash_child();
+  crash_child();
+  check(p::g->sb_tweak_crashes.load() == 2, "real injected crashes record safe-mode threshold");
+  want_managed = false;
+  execute(springboard);
+  check(inserted.empty() && std::filesystem::is_regular_file(root + "/private/var/idroid/safe-mode.txt"),
+        "actual crash threshold enters recoverable safe mode");
+  p::g->sb_tweak_crashes.store(0);
 
   want_managed = false;
   for (const char* safe : {"_SafeMode=1", "_MSSafeMode=1"}) {

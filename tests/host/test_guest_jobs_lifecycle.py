@@ -271,6 +271,7 @@ final class ProcessBuilder {
     List<String> command() { return arguments; }
     ProcessBuilder redirectErrorStream(boolean merge) { return this; }
     ProcessBuilder redirectOutput(File file) { output = file; return this; }
+    ProcessBuilder redirectError(File file) { return this; }
     Process start() throws IOException {
         GuestJobsLifecycleTest.starts++;
         if (arguments.size() != 4 || !arguments.get(0).endsWith("libfwprep.so")
