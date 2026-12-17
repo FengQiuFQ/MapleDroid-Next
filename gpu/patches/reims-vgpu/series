@@ -40,3 +40,4 @@ bundle-preserve-cross-queue-waits-across-failed-post.patch
 bundle-seed-packed-texture-upload-stages-at-creation.patch
 kext-skip-the-free-suffix-of-deferred-pipeline-answe.patch
 bundle-use-a-built-in-surface-turn-library-when-avai.patch
+vulkan-opt-into-numerical-pool-events-on-the-trace-c.patch
