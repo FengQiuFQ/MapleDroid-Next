@@ -16,10 +16,10 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  1 file changed, 53 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 9166a9f686252e90207f68e706ee45ca3c7d8834..dadc2d27b54125f8f20d13b074c0321d3de85018 100644
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..133b5f130d0fa21fdf2e382a520de6d8d715f29d 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -2284,6 +2284,11 @@ impl Pool {
+@@ -2284,6 +2284,11 @@
      /// is never given a device, and its takes land in them ([`land_for_test`](Self::land_for_test)).
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fn stock_for_test(&self, class: MemoryClass, count: u64) {
@@ -31,7 +31,7 @@ index 9166a9f686252e90207f68e706ee45ca3c7d8834..dadc2d27b54125f8f20d13b074c0321d
          use ash::vk::Handle;
          let mut state = self.lock();
          for _ in 0..count {
-@@ -2293,12 +2298,12 @@ impl Pool {
+@@ -2293,12 +2298,12 @@
                  class,
                  memory: vk::DeviceMemory::from_raw(id.0),
                  buffer: vk::Buffer::from_raw(id.0),
@@ -47,7 +47,7 @@ index 9166a9f686252e90207f68e706ee45ca3c7d8834..dadc2d27b54125f8f20d13b074c0321d
                  live: 0,
                  placed: 0,
                  texture: false,
-@@ -2687,6 +2692,47 @@ impl Pool {
+@@ -2683,6 +2688,47 @@
      }
  }
  
@@ -95,7 +95,7 @@ index 9166a9f686252e90207f68e706ee45ca3c7d8834..dadc2d27b54125f8f20d13b074c0321d
  impl State {
      /// Notes `behind` entries of the queue at `slot` ([`HELD`], [`OWNED`]) waiting behind a
      /// command buffer committed and not yet submitted, moving the gauge by the difference.
-@@ -2832,6 +2878,10 @@ impl State {
+@@ -2824,6 +2870,10 @@
      /// Where the idle long allocations of `class`, each longer than [`ALLOCATION_LEN`], hold more
      /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
      fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
