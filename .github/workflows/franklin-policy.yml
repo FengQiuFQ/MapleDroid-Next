@@ -17,7 +17,7 @@ jobs:
       - name: Fix candidate identity and capture the camera composition patch
         run: |
           set -euo pipefail
-          git fetch --depth=1 origin 5705586a6c97e344aaf8437ced60b6cb70005eaf 2039d6287ca8b152c604ec5c21e151f1cbfd9910
+          git fetch --depth=1 origin 5705586a6c97e344aaf8437ced60b6cb70005eaf 2039d6287ca8b152c604ec5c21e151f1cbfd9910 f364766ef71d84f452a1dd249d46b3f7c59e7d92
           test "$(git rev-parse HEAD:app/src/dev/idroid/panel/Gpu.java)" = "$(git rev-parse f364766ef71d84f452a1dd249d46b3f7c59e7d92:app/src/dev/idroid/panel/Gpu.java)"
           git diff 5705586a6c97e344aaf8437ced60b6cb70005eaf 2039d6287ca8b152c604ec5c21e151f1cbfd9910 -- app/src/dev/idroid/panel/Gpu.java tests/android/GpuDriverTest.java > "$RUNNER_TEMP/camera.patch"
       - name: Compile real panel resources and six existing JVM tests
