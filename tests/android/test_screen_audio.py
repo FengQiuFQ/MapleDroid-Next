@@ -320,6 +320,14 @@ class Test {
         Kernel.beforeClaim=a::enter;
         s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
         check(a.sound!=null && Kernel.stops==0);a.hide();
+        // Disabling and re-enabling in Settings does not reauthorize a pending swipe.
+        Kernel.beforeClaim=()->{BackgroundService.cancelRemoval();s.optIn=false;s.optIn=true;};
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(Kernel.stops==0);
+        // A disable during the last task query also vetoes the stop.
+        Kernel.beforeClaim=()->s.tasks.afterSnapshot=()->s.optIn=false;
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(!s.optIn && Kernel.stops==0);s.optIn=true;
         File home=Device.PHONE.home(s);
         InstallJobs jobs=new InstallJobs(home);
         File source=new File(jobs.inbox,InstallJobs.newId());
@@ -633,6 +641,9 @@ class Test {
 
 
 def main():
+    settings = (PANEL / "SettingsActivity.java").read_text(encoding="utf-8")
+    cancel = settings.index("if (!checked) BackgroundService.cancelRemoval();")
+    assert cancel < settings.index("prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked)")
     activity = (PANEL / "MainActivity.java").read_text(encoding="utf-8")
     begin = activity.index("final AudioLink startSound")
     start = activity[begin:activity.index("sound = startSound;", begin) + len("sound = startSound;")]
