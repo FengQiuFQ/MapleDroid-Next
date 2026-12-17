@@ -48,6 +48,14 @@ class PendingRequests {
     return true;
   }
 
+  unsigned size() const { return count_; }
+
+  // Immediately after a successful constrained push, still under g_wq_lock.
+  // The runnable-cap recheck admitted this request; no fence observed it.
+  void undo_constrained_push() {
+    if (--count_) --limited_tail_;
+  }
+
   bool pop(bool allow_constrained, Request& out) {
     if (!count_) return false;
     if (!allow_constrained && front_.constrained()) {
@@ -97,6 +105,8 @@ class PendingRequests {
 template <unsigned MaxWorkloops>
 class EventOverflow {
  public:
+  unsigned size() const { return count_; }
+
   bool push(PendingRequests& queue, const Request& rq) {
     const bool workq = (rq.upcall_flags & kFlagKevent) && !(rq.upcall_flags & kFlagWorkloop);
     const bool manager = rq.upcall_flags & kFlagManager;

@@ -63,6 +63,23 @@ void test_pending() {
     check(queue.pop(allow, b) == expected);
     check(a.upcall_flags == b.upcall_flags && a.wl_id == b.wl_id);
   };
+  // The runnable limit can open during the post-push admission recheck.
+  // Undo both a singleton and a tail behind an older unrestricted fence.
+  auto recheck = [&] {
+    check(queue.push({0, 99}));
+    queue.undo_constrained_push();
+    check(queue.size() == old.count);
+  };
+  recheck();
+  push({0, 1});
+  push({kFlagOvercommit, 2});
+  recheck();
+  push({0, 3});
+  pop(false);
+  pop(true);
+  pop(true);
+  pop(true);
+
   // Full backlog, forced bypass of waiting regular requests, shared limit
   // and repeated reuse of the same ring slots, including across clear().
   for (uint32_t flags : {0u, kFlagKevent, kFlagManager, kFlagWorkloop, kFlagOvercommit}) {
@@ -79,6 +96,7 @@ void test_pending() {
   // bypassing the front to take an unrestricted request early.
   for (unsigned i = 0; i < 12; ++i) push({(i & 1) ? kFlagKevent : 0, i});
   for (unsigned i = 0; i < 140000; ++i) {
+    recheck();
     push({(i & 1) ? kFlagWorkloop : 0, i + 12});
     pop(i % 5 != 0);
   }
@@ -114,10 +132,12 @@ void test_event_overflow() {
   check(events.push(q, {wl, 41}));
   check(events.push(q, {kFlagKevent | kFlagManager}));
   check(events.push(q, {wl, 42}));
+  check(q.size() == kCapacity && events.size() == 4);
   check(pop(false) && r.upcall_flags == kFlagKevent);
   check(pop(false) && r.upcall_flags == wl && r.wl_id == 41);
   check(pop(false) && (r.upcall_flags & kFlagManager));
   check(pop(false) && r.wl_id == 42 && !pop(false));
+  check(q.size() == kCapacity && events.size() == 0);
 
   // A returning servicer rescan can spend a reservation before or
   // after a slot opens. No stale request should displace new work.
