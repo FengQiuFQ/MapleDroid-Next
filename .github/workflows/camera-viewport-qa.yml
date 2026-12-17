@@ -52,6 +52,7 @@ jobs:
           make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests" "$out/serializer_tests"
           "$out/serializer_tests" 2>&1 | tee build/camera-viewport-qa/serializer.log
           "$out/shell_tests" --viewport-transform 2>&1 | tee build/camera-viewport-qa/current.log
+          "$out/shell_tests" --alpha-test-reference 2>&1 | tee build/camera-viewport-qa/alpha.log
           cp "$bundle/src/RgfxCommandObjects.mm" "$RUNNER_TEMP/camera-viewport.good.mm"
       - name: Removing the selector must reproduce the actual camera exception
         shell: bash
@@ -75,6 +76,43 @@ jobs:
           fi
           grep -F 'setViewportTransformEnabled:' build/camera-viewport-qa/missing-selector.log
           grep -F 'unrecognized selector' build/camera-viewport-qa/missing-selector.log
+      - name: The camera alpha selector must exist and forward its actual float
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-viewport"
+          trap 'cp "$RUNNER_TEMP/camera-viewport.good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = Path(os.environ['RUNNER_TEMP'], 'camera-viewport.good.mm').read_text()
+          start = s.index('- (void)setAlphaTestReferenceValue:(float)referenceValue\n{')
+          end = s.index('- (void)setViewport:(MTLViewport)viewport', start)
+          p.write_text(s[:start] + s[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --alpha-test-reference > build/camera-viewport-qa/missing-alpha.log 2>&1; then
+            echo 'missing alpha selector unexpectedly passed'; exit 1
+          fi
+          grep -F 'setAlphaTestReferenceValue:' build/camera-viewport-qa/missing-alpha.log
+          grep -F 'unrecognized selector' build/camera-viewport-qa/missing-alpha.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = Path(os.environ['RUNNER_TEMP'], 'camera-viewport.good.mm').read_text()
+          call = '_enc->renderSetAlphaTestReferenceValue(referenceValue);'
+          assert s.count(call) == 1
+          p.write_text(s.replace(call, '_enc->renderSetAlphaTestReferenceValue(0.0f);'))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          if "$out/shell_tests" --alpha-test-reference > build/camera-viewport-qa/constant-alpha.log 2>&1; then
+            echo 'replacing alpha with zero unexpectedly passed'; exit 1
+          fi
+          grep -F 'op.reference_value_bits == values[references]' build/camera-viewport-qa/constant-alpha.log
       - name: Logging NO and retaining the default transform must fail before any host submission
         shell: bash
         run: |
@@ -127,7 +165,7 @@ jobs:
           if-no-files-found: error
   viewport-pixels:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/build/gpu-patches/target-reims-vgpu
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -152,7 +190,9 @@ jobs:
           set -euo pipefail
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends llvm mesa-vulkan-drivers vulkan-tools vulkan-validationlayers libvulkan1
+          sudo apt-get install -y --no-install-recommends llvm mesa-vulkan-drivers vulkan-tools vulkan-validationlayers libvulkan1 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libwayland-bin libdecor-0-dev libegl-dev libgl-dev libdrm-dev libgbm-dev
           command -v llvm-as
           driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
           test -f "$driver"
@@ -174,6 +214,36 @@ jobs:
             ../../../build/camera-viewport-pixels/pixels.log
           grep -E '^test result: ok\. 1 passed; 0 failed;' \
             ../../../build/camera-viewport-pixels/pixels.log
+      - name: Decode the raw alpha reference and reject every truncated body
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work/src/reims-vgpu
+          cargo test -p reims-vgpu --features testkit --lib \
+            graphics::decode::render::tests::an_alpha_test_reference_keeps_its_float_bits_and_requires_its_whole_body \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-decode.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-decode.log
+      - name: A dynamic reference must not enable testing on a normal pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          cd work/src/reims-vgpu
+          cargo test -p reims-vgpu-vulkan --lib \
+            rt_platform::render::tests::an_alpha_reference_does_not_enable_testing_on_an_ordinary_pipeline_on_vulkan \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-pixels.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-pixels.log
+      - name: The existing enabled alpha-test comparison and encoder defaults must still draw correctly
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          cd work/src/metal2vulkan
+          cargo test -p metal2vulkan-runtime --lib \
+            tests::alpha_test::on_device::every_device_alpha_tests_against_the_encoder_s_reference \
+            -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-compare.log
+          grep -F 'alpha_test:' ../../../build/camera-viewport-pixels/alpha-compare.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-compare.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:

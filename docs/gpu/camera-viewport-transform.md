@@ -59,3 +59,36 @@ transfer failure and accepted-but-black layer are distinct failure classes.
 Rollback this change by reverting its focused integration commits and rebuilding
 the matching bundle in the next unified package. It changes no guest data or saved
 profile and needs no new optional configuration. Keep the last installed APK.
+
+## Next pixel-transfer selector: alpha-test reference
+
+The same-b97-host, Actions `670a83f0` bundle experiment progressed past the missing
+viewport selector but then raised `setAlphaTestReferenceValue:` eight times. The
+preview remained black while the native UI stayed visible. This is evidence of
+the next fatal interface, not evidence that the complete preview is repaired.
+
+Forward the real Objective-C `float` to the existing serializer. Op `0x102b` is
+already understood by the b97 host: eight payload bytes, the reference's raw f32
+bits and zero padding. No new host binary, wire revision, format or family is
+required. Setting this reference does not enable alpha testing or change its
+pipeline comparison. The host default and pixel semantics are checked separately
+from the Objective-C entry point; no fixed-zero or logging-only implementation is
+used. A one-time per-process diagnostic records the actual reference and bits,
+without image content. AArch64 passes this argument in `s0` (low 32 bits of `v0`),
+not `x2`.
+
+The real Objective-C regression calls the selector without a presence guard, for
+ordinary and parallel-child render encoders, and checks positive/negative zero,
+nonzero values and a quiet-NaN payload bit-for-bit on the ring, interleaved with
+draws. Actions must reject both removing the selector and replacing its argument
+with zero. The existing viewport YES/NO completion, no-present and pixel tests
+remain in the same job. Actual camera preview and Bilibili playback are still
+separate device acceptance items.
+
+Franklin's paired host tests pin the decoder's eight raw reference values and all
+0–7-byte truncations, plus a normal pipeline's sixteen texels at the untouched
+reference and 0/0.25/0.75/1, before and after pipeline binds. The existing private
+alpha-test GREATER pixel test separately exercises enabled comparisons and each
+encoder's default reference. Runtime reference starts at 1; a normal pipeline
+leaves testing disabled, independent of this setter. No claim is made that this
+bundle entry point enables otherwise-unmapped private pipeline descriptor fields.
