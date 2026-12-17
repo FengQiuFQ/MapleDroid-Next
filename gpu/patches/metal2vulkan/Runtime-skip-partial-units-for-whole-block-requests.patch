@@ -18,10 +18,10 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  1 file changed, 37 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index dadc2d27b54125f8f20d13b074c0321d3de85018..28c4b97bf573e850e187008e1b580958d110f798 100644
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..877f0d539f16352f1ec7e2071c0674f76e768ad4 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -907,10 +907,44 @@ impl Allocation {
+@@ -907,10 +907,44 @@
          self.len <= ALLOCATION_LEN
      }
  
