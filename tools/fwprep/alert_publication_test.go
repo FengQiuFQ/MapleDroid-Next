@@ -122,6 +122,9 @@ func TestAlertStartupSapdPublication(t *testing.T) {
 					root := t.TempDir()
 					writeJobProduct(t, root, product)
 					xpc := filepath.Join(root, "System/Library/xpc")
+					if err := os.MkdirAll(xpc, 0o755); err != nil {
+						t.Fatal(err)
+					}
 					live := filepath.Join(xpc, "launchd.plist")
 					stamp := filepath.Join(xpc, ".launchd.pruned")
 					firmware := map[string]any{"LaunchDaemons": map[string]any{
