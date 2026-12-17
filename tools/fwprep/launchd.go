@@ -928,6 +928,7 @@ func jobCmd(args []string) (result error) {
 	}
 	source, recoverable := jobErr.(launchdSourceError)
 	product := productName(*root)
+	legacyTableReady := false
 	if jobErr != nil && product == "iPhone OS" {
 		// The v23 phone already used the same guest registrations. Whether
 		// overrides or pruning failed, check those jobs on a decoded copy.
@@ -936,8 +937,12 @@ func jobCmd(args []string) (result error) {
 		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == "p1-2-v23\n" {
 			live := filepath.Join(xpc, "launchd.plist")
 			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
-				recoverable = true
-				if _, err := os.Stat(live + ".orig"); err == nil && !ownJobs(*root, jobs) {
+				// ownJobs only mutates the decoded copy. A false result means
+				// the v23 table already has the guest registrations, so cache
+				// maintenance does not need a successful launchd write.
+				legacyTableReady = !ownJobs(*root, jobs)
+				recoverable = recoverable || legacyTableReady
+				if _, err := os.Stat(live + ".orig"); err == nil && !legacyTableReady {
 					source.stagingDir = xpc
 				}
 			}
@@ -955,7 +960,7 @@ func jobCmd(args []string) (result error) {
 	}
 	// Only verified registrations and writable staging permit in-place
 	// cache work after a source error. Otherwise check the overlay only.
-	inPlace := jobErr == nil
+	inPlace := jobErr == nil || legacyTableReady
 	if source.stagingDir != "" {
 		// An already correct installer makes ensureOwnJobs a no-op. Check
 		// staging for both missing and invalid originals without replacing either.
@@ -963,7 +968,9 @@ func jobCmd(args []string) (result error) {
 		if err == nil {
 			err = errors.Join(tmp.Close(), os.Remove(tmp.Name()))
 		}
-		inPlace = err == nil
+		if !legacyTableReady {
+			inPlace = err == nil
+		}
 		if err != nil {
 			jobErr = errors.Join(jobErr, err)
 		}
