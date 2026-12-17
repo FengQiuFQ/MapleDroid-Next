@@ -1109,7 +1109,6 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      bool completed = false;
       std::vector<std::string> deferred_logs;
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -1121,7 +1120,6 @@ class Host {
             if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             const bool moved = note_completed(*c, q, complete, producer, &deferred_logs);
-            completed |= moved;
             if (moved) queue_waiters_.completed(q.create.obj_id, q.completed);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
@@ -1132,7 +1130,6 @@ class Host {
           if (client_woke) c->wakes_changed.notify_all();
         }
       }
-      if (completed) queues_changed_.notify_all();
       for (const std::string& line : deferred_logs) say("%s", line.c_str());
     }
   }
@@ -2052,7 +2049,7 @@ class Host {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
           constexpr uint32_t kShaderRead = 1;
-          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, fd, texture.iosurface_id))
+          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, texture.iosurface_id, gone))
             return kIOReturnAborted;  // no view was posted
         }
         bool deferred = false, shared_hit = false;
@@ -2957,7 +2954,8 @@ class Host {
 
   // A read-only IOSurface view can reach the compositor before another context's
   // render pass finishes. The two queues do not order the first sample after that write.
-  bool wait_for_surface_writers(const Client& c, int fd, uint32_t surface) {
+  template <typename Gone>
+  bool wait_for_surface_writers(const Client& c, uint32_t surface, Gone gone) {
     SurfaceWrites::Targets targets;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
@@ -2975,16 +2973,18 @@ class Host {
     for (;;) {
       if (c.closed) return false;
       auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
-      if (!pending) return true;
-      if (std::chrono::steady_clock::now() >= deadline) {
-        VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
-        return true;
+      if (!pending || std::chrono::steady_clock::now() >= deadline) {
+        if (pending) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+        // Completion can beat detach and the periodic peer check. Honor the
+        // dispatch's watched peer before posting a view for a blocked reader.
+        queues.unlock();
+        return !gone();
       }
       queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_check), c.id);
       // If all connections are busy, no sibling may have reached detach yet.
       if (std::chrono::steady_clock::now() >= next_check) {
         queues.unlock();
-        if (peer_gone(fd)) return false;
+        if (gone()) return false;
         queues.lock();
         next_check = std::chrono::steady_clock::now() + kPeerCheck;
       }
@@ -3720,7 +3720,6 @@ class Host {
 
   std::mutex lock_;  // all below, and every Client
   std::unordered_map<uint64_t, Client*> conn_clients_;  // peer watch id -> attached client
-  std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   QueueWaiters queue_waiters_;  // CPU locks and cross-context reads
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::condition_variable deferred_changed_;
