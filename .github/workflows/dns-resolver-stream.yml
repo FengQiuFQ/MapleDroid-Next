@@ -115,7 +115,7 @@ jobs:
           from pathlib import Path
           p = Path('kernel/bsd_net.cpp')
           s = p.read_text()
-          start = s.index('      timespec start{};', s.index('auto recv_exact ='))
+          start = s.index('      if (!deadline) {', s.index('auto recv_exact ='))
           end = s.index('        ssize_t received = recv(', start)
           s = s[:start] + '      while (size) {\n' + s[end:]
           p.write_text(s)
@@ -127,6 +127,49 @@ jobs:
           set -e
           test "$deadline_status" = 1
           grep -Fx 'dnsproxyd keeps one deadline across a short status: FAILED' "$RUNNER_TEMP/deadline-base.log"
+          cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
+          # Restore only the old answer reader, keeping the bounded status
+          # reader and every unrelated network change from this candidate.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          fixed = """template <class ReadExact>
+          static size_t read_dnsproxyd_answers(ReadExact&& read_exact, uint8_t* out, size_t cap) {
+          """
+          old = """static size_t read_dnsproxyd_answers(int fd, uint8_t* out, size_t cap) {
+            auto read_exact = [fd](void* dst, size_t size) {
+              auto* p = static_cast<uint8_t*>(dst);
+              while (size) {
+                ssize_t n = recv(fd, p, size, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return false;
+                p += n;
+                size -= n;
+              }
+              return true;
+            };
+          """
+          assert s.count(fixed) == 1
+          s = s.replace(fixed, old)
+          fixed_call = 'read_dnsproxyd_answers(recv_exact, gp<uint8_t>(a[2]), cap)'
+          assert s.count(fixed_call) == 1
+          p.write_text(s.replace(fixed_call, 'read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap)'))
+          PY
+          build "$RUNNER_TEMP/socktest-answer-base" -DIDROID_RESOLVER_TIMEOUT_MS=20
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-answer-base" > "$RUNNER_TEMP/answer-base.log" 2>&1
+          answer_status=$?
+          set -e
+          test "$answer_status" = 1
+          for check in \
+            'dnsproxyd yields an interrupted answer to a guest signal' \
+            'dnsproxyd yields a short answer to a guest signal' \
+            'dnsproxyd retains only complete answers before a guest signal' \
+            'dnsproxyd keeps one deadline across a short answer' \
+            'dnsproxyd keeps one deadline across answer fields'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/answer-base.log"
+          done
           cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
           build "$RUNNER_TEMP/socktest-candidate"
           nm -u "$RUNNER_TEMP/socktest-candidate" | grep -E 'recv|send|read' || true
