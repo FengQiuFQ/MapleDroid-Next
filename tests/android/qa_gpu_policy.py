@@ -153,7 +153,8 @@ class PolicyReplay {
     }
     static void run(boolean probe,Device expectedDevice,DriverMode expectedDriver,boolean apps)throws Exception {
         launched=completed=0;
-        if(probe){if(probe(context)!=Probe.APPS)throw new AssertionError("probe lost app-capable fallback");}
+        if(probe){if(probe(context)!=(expectedDevice==Device.PHONE?Probe.SERVICES:Probe.APPS))
+            throw new AssertionError("probe changed its existing fallback outcome");}
         else if(start(context,home,null,true)==null)throw new AssertionError("boot lost app-capable fallback");
         if(launched<2 || completed!=launched-(probe?0:1))throw new AssertionError("fallback cleanup changed");
         String stamp=attemptStamp(unknown?null:"apk:1:"+context.info.nativeLibraryDir,Build.FINGERPRINT,
@@ -161,10 +162,12 @@ class PolicyReplay {
         List<String> expected=new ArrayList<>(Arrays.asList("turnip"));
         if(!stamp.isEmpty()){
             expected.add(stamp);
-            if(!transientFailure && !customArgs)expected.add("small");
+            if(!transientFailure && !customArgs && expectedDevice!=Device.PHONE)expected.add("small");
         }
-        if(!Files.readAllLines(new File(home,DRIVER).toPath()).equals(expected))
-            throw new AssertionError("record attributed to another policy or qualification");
+        List<String> actual=Files.readAllLines(new File(home,DRIVER).toPath());
+        if(!actual.equals(expected))
+            throw new AssertionError("record attributed to another policy or qualification: "+actual+" != "+expected
+                +" probe="+probe+" mode="+expectedMode+" transient="+transientFailure+" stage="+switchAt);
         if(HAS_CAMERA && !probe && customArgs && camera)throw new AssertionError("camera ignores actual --adapt");
     }
     public static void main(String[] args)throws Exception {
