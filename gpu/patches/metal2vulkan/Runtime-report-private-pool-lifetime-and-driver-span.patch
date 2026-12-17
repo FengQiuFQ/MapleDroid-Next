@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Thu, 17 Dec 2026 00:55:40 +0000
+Subject: [PATCH] Runtime: report private pool lifetime and driver spans on
+ request
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Match the last return to reuse or verified removal, then separate vkFreeMemory, vkAllocateMemory, pressure cleanup and waiting. Only report the unit and 24,248,320 byte lengths. Reuse the host clock and serial numbers. Invoke the optional sink outside the pool lock.
+
+Refs #5
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/lib.rs     |   1 +
+ crates/metal2vulkan-runtime/src/memory.rs  | 229 +++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs |   1 +
+ 3 files changed, 219 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a1918655d7c01a7b76611aafce7d6e4621eebe7e..b8cfa73efddbe38e004bf02d9efcdd97ec113ef0 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -115,6 +115,7 @@ pub use host_bytes::HostBytes;
+ pub use import::ImportHandle;
+ pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
+ pub use instance::{Instance, PhysicalDevice};
++pub use memory::install_pool_trace;
+ pub use memory::{AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, MemoryClass};
+ /// `MTLLibrary`: the translator's, read from AIR or a metallib.
+ /// `MTLSamplerDescriptor`: the translator's.
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 6eb39e9ec565c9e23d88e784edc35a1fc4e7b122..c2a9abd08da3aa3ccd3f278e7dfe30e7583b98f7 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1135,6 +1135,7 @@ impl Share {
+ /// its retry ([`allocate_spilling`]); a submission or a recording that failed so asks the
+ /// thread to ([`Pool::free_idle_now`]).
+ pub(crate) struct Pool {
++    trace: Option<(u64, PoolSink)>,
+     state: Mutex<State>,
+     /// Signalled whenever the state changes, for the block-maker thread and for takers waiting
+     /// on it.
+@@ -1588,12 +1589,154 @@ pub(crate) fn maker_call<R>(call: impl FnOnce() -> R) -> R {
+ ///
+ /// As `vkFreeMemory`: `memory` is `device`'s, and nothing uses it.
+ pub(crate) unsafe fn free(device: &ash::Device, memory: vk::DeviceMemory) {
+-    MAKER.with_borrow(|maker| match maker {
+-        // SAFETY: the caller's.
+-        Some(calls) => calls.free(|| unsafe { device.free_memory(memory, None) }),
++    // SAFETY: the caller's.
++    unsafe { free_logged(device, memory, None) };
++}
++
++// SAFETY: as for free. Separate pacing from driver time.
++unsafe fn free_logged(device: &ash::Device, memory: vk::DeviceMemory, watch: Option<Watch>) {
++    let queued = watch.map(|_| crate::host_time());
++    let mut times = None;
++    let mut release = || {
++        let start = watch.map(|_| crate::host_time());
+         // SAFETY: the caller's.
+-        None => unsafe { device.free_memory(memory, None) },
++        unsafe { device.free_memory(memory, None) };
++        times = start.map(|at| (at, crate::host_time()));
++    };
++    MAKER.with_borrow(|maker| match maker {
++        Some(calls) => calls.free(release),
++        None => release(),
+     });
++    if let (Some(watch), Some(queued), Some((at, end))) = (watch, queued, times) {
++        watch.emit(at, "vrfree", [end.saturating_sub(at), queued, 0]);
++    }
++}
++
++// Trace only the two Private pool lengths under investigation. The sink is the
++// platform's existing buffered trace. Never invoke it under the pool lock.
++type PoolSink = fn(u64, &str, &[u64]);
++static POOL_SINK: std::sync::OnceLock<PoolSink> = std::sync::OnceLock::new();
++
++/// Install the process's numerical pool diagnostic before creating devices.
++#[doc(hidden)]
++pub fn install_pool_trace(sink: fn(u64, &str, &[u64])) {
++    let _ = POOL_SINK.set(sink);
++}
++
++fn trace_pool() -> Option<(u64, PoolSink)> {
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    POOL_SINK.get().map(|&sink| (NEXT.fetch_add(1, Ordering::Relaxed), sink))
++}
++
++#[derive(Clone, Copy)]
++struct Watch {
++    sink: PoolSink,
++    pool: u64,
++    id: AllocationId,
++    len: u64,
++}
++
++impl Pool {
++    fn watch(&self, class: MemoryClass, id: AllocationId, len: u64) -> Option<Watch> {
++        let (pool, sink) = self.trace?;
++        (class == MemoryClass::Private && matches!(len, ALLOCATION_LEN | 24_248_320))
++            .then_some(Watch { sink, pool, id, len })
++    }
++}
++
++impl Watch {
++    fn emit(self, at: u64, kind: &str, values: [u64; 3]) {
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
++        let [a, b, c] = values;
++        (self.sink)(at, kind, &[seq, self.pool, self.id.0, self.len, a, b, c]);
++    }
++}
++
++/// Use the same stock and carve path as the concurrency tests. Keep the sink
++/// private to this pool so other tests and the process trace are unaffected.
++#[cfg(any(m2v_cpu_icd, m2v_gpu))]
++#[test]
++fn private_pool_trace_follows_idle_periods() {
++    use ash::vk::Handle;
++    static ROWS: Mutex<Vec<(u64, String, Vec<u64>)>> = Mutex::new(Vec::new());
++    let mut pool = Pool::new(None, Counters::new(), 1, 16);
++    let class = MemoryClass::Private;
++    let long = 24_248_320;
++    assert!(pool.watch(class, AllocationId(1), long).is_none());
++    pool.trace = Some((7, |at, kind, row| {
++        lock(&ROWS).push((at, kind.into(), row.to_vec()));
++    }));
++    assert!(pool.watch(MemoryClass::Shared, AllocationId(1), long).is_none());
++    assert!(pool.watch(class, AllocationId(1), long * 2).is_none());
++    for len in [ALLOCATION_LEN, long] {
++        pool.stock_sized_for_test(class, 1, len);
++        let first = pool.land_for_test(class, len).unwrap();
++        let id = first.allocation;
++        pool.give_back(first);
++        let next = pool.land_for_test(class, len).unwrap();
++        assert_eq!(next.allocation, id);
++        pool.give_back(next);
++        let mut rows = lock(&ROWS);
++        assert_eq!(rows.len(), 4);
++        for (_, _, row) in rows.iter() {
++            assert_eq!(row[1..4], [7, id.get(), len]);
++        }
++        assert_eq!(rows[1].1, "vridle");
++        assert_eq!(rows[2].1, "vrhit");
++        assert_eq!(rows[1].0, rows[2].2[4]);
++        assert_ne!(rows[1].2[6], rows[2].2[6]);
++        rows.clear();
++    }
++
++    unsafe extern "system" fn make(
++        _: vk::Device,
++        info: *const vk::MemoryAllocateInfo<'_>,
++        _: *const vk::AllocationCallbacks<'_>,
++        out: *mut vk::DeviceMemory,
++    ) -> vk::Result {
++        // SAFETY: ash passes its live allocation info and output slot.
++        unsafe {
++            if (*info).memory_type_index == 0 {
++                return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
++            }
++            *out = vk::DeviceMemory::from_raw(77);
++        }
++        vk::Result::SUCCESS
++    }
++    unsafe extern "system" fn release(
++        _: vk::Device,
++        _: vk::DeviceMemory,
++        _: *const vk::AllocationCallbacks<'_>,
++    ) {}
++    // SAFETY: only the two stubbed Vulkan commands are called, with the matching ABI.
++    let device = unsafe {
++        ash::Device::load_with(
++            |name| match name.to_bytes() {
++                b"vkAllocateMemory" => make as *const _,
++                b"vkFreeMemory" => release as *const _,
++                _ => std::ptr::null(),
++            },
++            vk::Device::null(),
++        )
++    };
++    let watch = pool.watch(class, AllocationId(3), long);
++    let counters = Counters::new();
++    let mut info = vk::MemoryAllocateInfo::default().allocation_size(long);
++    // SAFETY: only the above stubs consume these arguments.
++    unsafe {
++        assert!(allocate_logged(&device, &counters, 1, &info, None, watch, false).is_err());
++        info.memory_type_index = 1;
++        let m = allocate_logged(&device, &counters, 1, &info, None, watch, true).unwrap();
++        free_logged(&device, m, watch);
++    }
++    let rows = lock(&ROWS);
++    assert_eq!(rows.len(), 3);
++    assert_eq!(rows[0].1, "vralloc");
++    assert_eq!(rows[0].2[5..], [long, 1]);
++    assert_eq!(rows[1].2[5..], [long, 2]);
++    assert_eq!(rows[2].1, "vrfree");
++    assert!(rows[2].2[5] <= rows[2].0);
+ }
+ 
+ /// Reserved under the pool lock, immediately before a foreground make.
+@@ -1654,6 +1797,7 @@ impl Pool {
+         alignment: u64,
+     ) -> Pool {
+         Pool {
++            trace: trace_pool(),
+             state: Mutex::new(State {
+                 allocations: [Vec::new(), Vec::new()],
+                 owned: VecDeque::new(),
+@@ -2420,7 +2564,15 @@ impl Pool {
+             if idle_since.is_some() || cleared || due || quiet {
+                 self.wake(&mut state);
+             }
++            // The first carve out of an idle unit can itself be smaller than a unit.
++            let hit = idle_since.and_then(|since| {
++                self.watch(class, carve.allocation, len.max(ALLOCATION_LEN))
++                    .map(|watch| (watch, since, crate::host_time()))
++            });
+             drop(state);
++            if let Some((watch, since, at)) = hit {
++                watch.emit(at, "vrhit", [since.at, len, id.0]);
++            }
+             return Ok(Ok(self.took(
+                 class,
+                 carve.block(id, class, len),
+@@ -2718,6 +2870,7 @@ impl Pool {
+         let cleared = state.failed[index] || state.limited[index].is_some();
+         state.failed[index] = false;
+         state.limited[index] = None;
++        let mut returned = None;
+         let moved = (state.find(class, memory.memory)).map(|allocation| {
+             let out = Share::of(allocation);
+             allocation.free.give(memory.base, memory.len);
+@@ -2733,6 +2886,8 @@ impl Pool {
+                 allocation.wait = self.noted();
+                 allocation.retiring = allocation.spilled;
+                 allocation.reused = false;
++                returned = self.watch(class, allocation.id, allocation.len)
++                    .map(|watch| (watch, allocation.idle_since, allocation.retiring));
+             }
+             (out, Share::of(allocation), allocation.live == 0)
+         });
+@@ -2749,6 +2904,10 @@ impl Pool {
+         if idle || cleared {
+             self.wake(&mut state);
+         }
++        drop(state);
++        if let Some((watch, since, retiring)) = returned {
++            watch.emit(since.at, "vridle", [since.events, retiring as u64, memory.id.0]);
++        }
+     }
+ 
+     /// Takes back an imported or exported block, for the block-maker thread to free, and then to
+@@ -3731,7 +3890,11 @@ fn idle_step<'a>(
+                     // dropped: a later idle time, whose own wait stays and the next pass weighs.
+                     Some(_) | None => continue,
+                 }
+-                gone = (state.take_out(class, memory)).map(|allocation| (allocation, cause));
++                gone = state.take_out(class, memory).map(|allocation| {
++                    let removal = pool.watch(class, allocation.id, allocation.len)
++                        .map(|watch| (watch, pool.stamp()));
++                    (allocation, cause, removal)
++                });
+                 pool.settle(&mut state, class);
+                 break;
+             }
+@@ -3740,7 +3903,7 @@ fn idle_step<'a>(
+         };
+         wake = wake.min(due);
+     }
+-    let Some((allocation, cause)) = gone else {
++    let Some((allocation, cause, removal)) = gone else {
+         // The first staging region goes only once the device is quiet and holds no block of the
+         // pool, read under the pool's lock.
+         let first = pass == Pass::Quiet && !state.holds_blocks();
+@@ -3766,6 +3929,11 @@ fn idle_step<'a>(
+     pool.changed.notify_all();
+     drop(state);
+     let class = allocation.class;
++    if let Some((watch, at)) = removal {
++        // Cause uses the same order as Metrics::idle_frees_by_cause.
++        let since = allocation.idle_since;
++        watch.emit(at.at, "vrout", [since.at, at.events.saturating_sub(since.events), cause as u64]);
++    }
+     free_idle(core, allocation, cause);
+     free.ended();
+     let mut state = pool.lock();
+@@ -3939,7 +4107,9 @@ pub(crate) unsafe fn allocate_spilling(
+     info: &vk::MemoryAllocateInfo<'_>,
+     bytes: u64,
+     site: Option<Site>,
++    allocation: Option<AllocationId>,
+ ) -> Result<(vk::DeviceMemory, bool), Error> {
++    let watch = allocation.and_then(|id| core.pool.watch(class, id, bytes));
+     let out = |result: &Result<vk::DeviceMemory, Error>| {
+         result.as_ref().is_err_and(Error::is_out_of_device_memory)
+     };
+@@ -3965,7 +4135,9 @@ pub(crate) unsafe fn allocate_spilling(
+         let made = match failed {
+             Some(error) => Err(error),
+             // SAFETY: the caller's, for every type `bits` allows.
+-            None => unsafe { allocate(&core.device, &core.counters, max, info, site) },
++            None => unsafe {
++                allocate_logged(&core.device, &core.counters, max, info, site, watch, spill)
++            },
+         };
+         if made.is_err() {
+             core.counters.fall_by(Gauge::HostBytes, charge);
+@@ -3979,8 +4151,14 @@ pub(crate) unsafe fn allocate_spilling(
+         // The device tests' gate between the failure and the pass, where they set one.
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         meet(&core.pool.failed);
++        let began = watch.map(|_| crate::host_time());
+         free_idle_inline(core);
+-        if core.pool.await_frees(done) {
++        let waited = watch.map(|_| crate::host_time());
++        let retry = core.pool.await_frees(done);
++        if let (Some(watch), Some(began), Some(waited)) = (watch, began, waited) {
++            watch.emit(began, "vrshort", [waited, crate::host_time(), retry as u64]);
++        }
++        if retry {
+             core.counters.count(Metric::AllocationRetries);
+             result = call(info, false);
+             if result.is_ok() {
+@@ -4020,16 +4198,34 @@ pub(crate) unsafe fn allocate(
+     max: u32,
+     info: &vk::MemoryAllocateInfo<'_>,
+     site: Option<Site>,
++) -> Result<vk::DeviceMemory, Error> {
++    // SAFETY: the caller's.
++    unsafe { allocate_logged(device, counters, max, info, site, None, false) }
++}
++
++// SAFETY: as for allocate.
++unsafe fn allocate_logged(
++    device: &ash::Device,
++    counters: &Counters,
++    max: u32,
++    info: &vk::MemoryAllocateInfo<'_>,
++    site: Option<Site>,
++    watch: Option<Watch>,
++    spill: bool,
+ ) -> Result<vk::DeviceMemory, Error> {
+     if !counters.rise_below(Gauge::Blocks, u64::from(max)) {
+         return Err(Error::Limit(Limit::MemoryAllocations { max }));
+     }
+-    let (allocated, nanos) = maker_call(|| {
++    let (allocated, start, nanos) = maker_call(|| {
+         let start = crate::host_time();
+         // SAFETY: the caller's.
+         let allocated = unsafe { device.allocate_memory(info, None) };
+-        (allocated, crate::host_time().saturating_sub(start))
++        (allocated, start, crate::host_time().saturating_sub(start))
+     });
++    if let Some(watch) = watch {
++        let flags = u64::from(allocated.is_err()) | (u64::from(spill) << 1);
++        watch.emit(start, "vralloc", [nanos, info.allocation_size, flags]);
++    }
+     let maker = on_maker();
+     counters.allocation_time(nanos, maker);
+     if let (false, Some(site)) = (maker, site) {
+@@ -4060,6 +4256,14 @@ fn make_allocation(
+     id: AllocationId,
+     freed_at: u64,
+ ) -> Result<Allocation, Error> {
++    if let Some(watch) = core.pool.watch(class, id, len) {
++        let source = match site {
++            None => 0,
++            Some(Site::TextureBlock) => 1,
++            Some(_) => 2,
++        };
++        watch.emit(crate::host_time(), "vrmake", [source, 0, 0]);
++    }
+     let device = &core.device;
+     let info = vk::BufferCreateInfo::default()
+         .size(len)
+@@ -4081,7 +4285,7 @@ fn make_allocation(
+     // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
+     // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
+     let (memory, spilled) =
+-        match unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) } {
++        match unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site, Some(id)) } {
+             Ok(made) => made,
+             Err(error) => {
+                 // SAFETY: the buffer is unused.
+@@ -4937,7 +5141,8 @@ fn free_allocation(core: &Core, allocation: Allocation) {
+     // block holds it until it retires.
+     unsafe {
+         core.device.destroy_buffer(allocation.buffer, None);
+-        free(&core.device, allocation.memory);
++        let watch = core.pool.watch(allocation.class, allocation.id, allocation.len);
++        free_logged(&core.device, allocation.memory, watch);
+     }
+     core.counters.fall(Gauge::Blocks);
+     (core.counters).fall_by(allocation.class.allocation_gauge(), allocation.len);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 013561818a1e295eee9a9294608429e300194ddf..17ff328ab5de539e12ea9f0873eb390b820ded3f 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6034,6 +6034,7 @@ impl Made {
+                     &allocate,
+                     requirements.size,
+                     Some(Site::Texture),
++                    None,
+                 )
+             }?;
+             let spilled = match spilled {
