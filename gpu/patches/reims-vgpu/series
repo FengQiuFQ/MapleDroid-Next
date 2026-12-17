@@ -47,3 +47,4 @@ bundle-size-a-function-s-bitcode-from-its-wrapper-wh.patch
 bundle-unify-separate-depth-and-stencil-attachments-.patch
 bundle-fail-required-separate-depth-stencil-transfer.patch
 bug-Map-CoreVideo-matrix-code-5-to-the-BT.601-coeffi.patch
+bundle-accept-the-camera-s-viewport-transform-select.patch
