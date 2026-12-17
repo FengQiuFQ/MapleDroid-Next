@@ -24,8 +24,8 @@ Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
  crates/metal2vulkan-runtime/src/memory.rs     | 78 +++++++++++++++----
- .../metal2vulkan-runtime/src/tests/memory.rs  |  7 ++
- 2 files changed, 70 insertions(+), 15 deletions(-)
+ .../metal2vulkan-runtime/src/tests/memory.rs  |  9 +++
+ 2 files changed, 72 insertions(+), 15 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
 index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..f2b1cdcb80bf91535feb7724dc38c0fab421e7c3 100644
@@ -153,13 +153,15 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..f2b1cdcb80bf91535feb7724dc38c0fa
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
-index 614139a8dee8bb569b4e7149219d743140c0820a..836fe02df90a6d63ccc57a91800d2281f568bdc9 100644
+index 614139a8dee8bb569b4e7149219d743140c0820a..2725c01f486f46eea18792e69ccfd88b7f88e788 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
-@@ -1997,6 +1997,13 @@
+@@ -1997,6 +1997,15 @@
              for class in CLASSES {
                  assert_eq!(whole(class), 4, "{name}: {class:?}: four wholly free units");
              }
++            // Main publishes age gauges on the maker, not in give_back.
++            core.pool.await_pass();
 +            // Both classes returned their three units at the held time. The older
 +            // reserve in each class must not contribute to the age gauge.
 +            let before = crate::host_time() - clock.at();
