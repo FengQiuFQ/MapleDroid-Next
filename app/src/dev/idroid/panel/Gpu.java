@@ -785,7 +785,10 @@ final class Gpu {
         static RefreshMode current(Context c) {
             android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
             String saved = prefs.getString(PREF, null);
-            if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : HZ120;
+            if (saved == null) {
+                if (prefs.contains(LEGACY_CAP_60)) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
+                return HZ120;
+            }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }

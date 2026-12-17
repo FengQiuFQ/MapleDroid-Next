@@ -152,13 +152,14 @@ import java.io.File;
 import java.util.*;
 public class GuestRefresh {
     static class android { static class content {
-        interface SharedPreferences { String getString(String k, String v); boolean getBoolean(String k, boolean v); Editor edit(); }
+        interface SharedPreferences { String getString(String k, String v); boolean getBoolean(String k, boolean v); boolean contains(String k); Editor edit(); }
         interface Editor { Editor putString(String k, String v); void apply(); }
     } }
     static class Prefs implements android.content.SharedPreferences, android.content.Editor {
-        String saved; boolean legacy;
+        String saved; Boolean legacy;
         public String getString(String k, String v) { return saved == null ? v : saved; }
-        public boolean getBoolean(String k, boolean v) { return legacy; }
+        public boolean getBoolean(String k, boolean v) { return legacy == null ? v : legacy; }
+        public boolean contains(String k) { return legacy != null; }
         public android.content.Editor edit() { return this; }
         public android.content.Editor putString(String k, String v) { saved = v; return this; }
         public void apply() {}
@@ -213,7 +214,8 @@ public class GuestRefresh {
         c.prefs.saved="HZ60"; check(bootRate(c,false)==60,"explicit 60 Hz lost");
         c.prefs.saved="HZ30"; check(bootRate(c,false)==30,"explicit 30 Hz lost");
         c.prefs.saved=null; c.prefs.legacy=true; check(bootRate(c,false)==60,"legacy 60 Hz choice lost");
-        c.prefs.legacy=false;
+        c.prefs.legacy=false; check(bootRate(c,false)==144,"explicit legacy uncapped choice lost");
+        c.prefs.legacy=null;
         for (int hz : new int[]{30,60,90,120,144}) {
             c.display.modes=new Display.Mode[]{new Display.Mode(1440,3168,hz)};
             c.display.active=c.display.modes[0];
