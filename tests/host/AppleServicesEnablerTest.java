@@ -191,13 +191,15 @@ public final class AppleServicesEnablerTest {
             }
             case "explicit_binary":
             case "explicit_xml": explicitDisabled(); break;
-            case "legacy_pruned_override":
+            case "unowned_override":
+                byte[] deny = Files.readAllBytes(disabled);
                 enable();
-                check(!dict(read(disabled)).containsKey(LABEL), "legacy prune override not migrated");
+                check(Arrays.equals(deny, Files.readAllBytes(disabled)), "Java claimed an unowned override");
                 check(dict(read(disabled)).get("example.unrelated").equals(Boolean.TRUE),
                         "unrelated disable was cleared");
                 restored();
                 break;
+            case "enable": enable(); break;
             case "malformed_reference":
             case "malformed_offset":
             case "malformed_count": malformed(test); break;
@@ -207,6 +209,12 @@ public final class AppleServicesEnablerTest {
 
     public static void main(String[] args) throws IOException {
         check(args.length == 2, "usage: test-name disposable-root");
+        if ("labels".equals(args[0])) {
+            for (String label : new java.util.TreeSet<>(AppleServicesEnabler.ENABLE_LABELS)) {
+                System.out.println(label);
+            }
+            return;
+        }
         new AppleServicesEnablerTest(new File(args[1]).toPath()).run(args[0]);
         System.out.println("PASS " + args[0]);
     }
