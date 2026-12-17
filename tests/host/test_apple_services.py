@@ -248,10 +248,14 @@ def main():
     chmod.parent.mkdir(parents=True, exist_ok=True)
     chmod.write_text("package dev.idroid.panel; final class GuestFiles { "
                      "static void chmod(java.io.File f,int m){} }\n", encoding="utf-8")
+    # Keep javac's auxiliaryclass lint strict even when --source has a control filename.
+    staged_source = stage / "source/AppleServicesEnabler.java"
+    staged_source.parent.mkdir()
+    staged_source.write_bytes(source.read_bytes())
     classes = stage / "classes"
     classes.mkdir(exist_ok=True)
     subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-Werror",
-                    "-d", str(classes), str(source), str(JAVA), str(log), str(chmod)], check=True)
+                    "-d", str(classes), str(staged_source), str(JAVA), str(log), str(chmod)], check=True)
     results = []
     selected = list(BOOT_TESTS) if args.suite == "boot" else [t for t in TESTS if args.suite == "all" or (t in OBSERVATIONS) == (args.suite == "observations")]
     if args.case:
