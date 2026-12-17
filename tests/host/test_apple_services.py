@@ -145,6 +145,7 @@ def boot_check(root, test, fwprep, java):
         dump(flags, {"example.unrelated": True})
     missing = test in ("boot_missing_original", "boot_missing_live")
     before = {p: p.read_bytes() if p.exists() else None for p in (cache, original, flags, stamp)}
+    native_before = plistlib.loads(before[cache])["LaunchDaemons"] if before[cache] else None
     log = []
 
     def boot():
@@ -159,7 +160,15 @@ def boot_check(root, test, fwprep, java):
     for cycle in range(2):
         boot()
         if missing:
-            assert all((p.read_bytes() if p.exists() else None) == b for p, b in before.items() if p != flags), "ambiguous migration changed source/cache/stamp"
+            assert all((p.read_bytes() if p.exists() else None) == before[p] for p in (original, stamp)), "ambiguous migration changed original/stamp"
+            if native_before is None:
+                assert not cache.exists(), "invented missing live table"
+            else:
+                # #241 may repair Next's own registration without trusting live as firmware.
+                live = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
+                assert all(live.get(k) == v for k, v in native_before.items()), "changed existing native jobs"
+                assert all(k in native_before or k.startswith('/System/Library/LaunchDaemons/dev.idroid.')
+                           for k in live), "restored native job without original evidence"
             got = plistlib.loads(flags.read_bytes())
             assert all(got.get(k) == v for k, v in choices.items()), "ambiguous migration cleared a choice"
             continue
