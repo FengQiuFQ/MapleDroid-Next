@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #ifndef IDROID_FAIRPLAY_HOST_TEST
+#include "identity.h"
+#include "loader.h"
 #include "log.h"
 #include "path.h"
 #endif
@@ -305,7 +307,12 @@ bool try_userspace_relay(uint32_t selector, const std::vector<uint8_t>& inband,
     return false;
   }
   uint32_t rlen = rhdr[1];
-  if (rlen > out_cap) rlen = out_cap;
+  if (rhdr[0] != kIOReturnSuccess || rlen > out_cap) {
+    close(fd);
+    obytes->clear();
+    *out_ret = rhdr[0] != kIOReturnSuccess ? rhdr[0] : kIOReturnNoSpace;
+    return true;
+  }
   obytes->assign(rlen, 0);
   if (rlen > 0 && recv(fd, obytes->data(), rlen, MSG_WAITALL) != static_cast<ssize_t>(rlen)) {
     close(fd);
@@ -373,6 +380,9 @@ bool self_test() {
 
 bool init(const char* model) {
   if (g_inited.load(std::memory_order_acquire)) return g_dev.keyed;
+#ifndef IDROID_FAIRPLAY_HOST_TEST
+  if (!model || !model[0]) model = loader::is_macos() ? "MacBookAir10,1" : identity::get().machine;
+#endif
   if (model && model[0]) {
     snprintf(g_model, sizeof g_model, "%s", model);
     g_model_valid = true;

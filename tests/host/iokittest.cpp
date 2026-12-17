@@ -5,6 +5,8 @@
 //   scripts/test-host.sh
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,13 +65,15 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 
 static bool g_test_mac = false;
 
+namespace loader {
+uint32_t g_platform = 2;
+}  // namespace loader
+
 namespace identity {
+static Identity g_test_identity;
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
-const Identity& get() {
-  static Identity i;
-  return i;
-}
+const Identity& get() { return g_test_identity; }
 }  // namespace identity
 
 namespace proc {
@@ -649,6 +653,106 @@ static void gpu_replies() {
   }
 }
 
+// Init and lazy calls must use the same product as hw.product, including Mac guests.
+static void fairplay_models() {
+  for (bool eager : {false, true}) {
+    for (const char* model : {"iPhone14,7", "iPad13,8", "MacBookAir10,1"}) {
+      const pid_t child = fork();
+      if (child == 0) {
+        loader::g_platform = !strcmp(model, "MacBookAir10,1") ? 1 : 2;
+        snprintf(identity::g_test_identity.machine, sizeof identity::g_test_identity.machine, "%s", model);
+        if (eager) fairplay::init();
+        uint32_t room = fairplay::kDeviceTypeWireSize;
+        std::vector<uint8_t> bytes;
+        if (fairplay::call(26, {}, &room, &bytes) || room != fairplay::kDeviceTypeWireSize ||
+            bytes.size() != room) _exit(1);
+        std::string want(model);
+        want.resize(fairplay::kDeviceTypeWireSize - 4, 0);
+        if (memcmp(bytes.data() + 4, want.data(), want.size())) _exit(2);
+        const std::vector<uint8_t> full = bytes;
+        room = fairplay::kStatusWordSize;
+        if (fairplay::call(26, {}, &room, &bytes) || room != fairplay::kStatusWordSize ||
+            bytes.size() != room || memcmp(full.data(), bytes.data(), room)) _exit(3);
+        _exit(0);
+      }
+      int status = 0;
+      expect(eager ? "FairPlay eager product matches hw.product" : "FairPlay lazy product matches hw.product",
+             child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    }
+  }
+}
+
+// Exercise actual Unix relay framing, not a substitute for its production size checks.
+static void fairplay_relay(const char* root) {
+  const std::string var = std::string(root) + "/var";
+  expect("create relay guest var symlink", symlink("private/var", var.c_str()), 0);
+  const std::string run = std::string(root) + "/private/var/run";
+  expect("create relay fixture directory", mkdir(run.c_str(), 0700), 0);
+  char socket_path[path::kMax]{};
+  expect("resolve relay fixture path", path::resolve("/var/run/idroid-fairplay.sock", true, socket_path), 0);
+  struct Case {
+    uint32_t status, length, room, expected;
+    bool body;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0, 3, 8, 0, true, "relay preserves in-range success"},
+      {0, 9, 8, fairplay::kIOReturnNoSpace, true, "relay rejects oversized success instead of truncating"},
+      {0, 9, 8, fairplay::kIOReturnNoSpace, false, "relay rejects oversized header without waiting for body"},
+      {fairplay::kIOReturnBadArgument, UINT32_MAX, 8, fairplay::kIOReturnBadArgument, false,
+       "relay preserves errors without reading oversized bodies"},
+      {fairplay::kIOReturnUnsupported, 0, 8, fairplay::kIOReturnUnsupported, false,
+       "relay preserves empty error status"},
+      {0, 0, 0, 0, false, "relay accepts empty success"},
+  };
+  for (const auto& c : cases) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (strlen(socket_path) >= sizeof addr.sun_path) {
+      expect("relay fixture path fits Unix socket", false, 1);
+      if (fd >= 0) close(fd);
+      return;
+    }
+    memcpy(addr.sun_path, socket_path, strlen(socket_path) + 1);
+    if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) || listen(fd, 1)) {
+      expect("listen relay fixture", false, 1);
+      if (fd >= 0) close(fd);
+      unlink(socket_path);
+      return;
+    }
+    const pid_t child = fork();
+    if (child == 0) {
+      alarm(3);
+      const int client = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+      uint32_t request[3]{};
+      if (client < 0 || recv(client, request, sizeof request, MSG_WAITALL) != sizeof request ||
+          request[0] != 21 || request[1] != 1 || request[2] != c.room) _exit(1);
+      uint8_t input;
+      if (recv(client, &input, 1, MSG_WAITALL) != 1 || input != 0xff) _exit(2);
+      const uint32_t header[] = {c.status, c.length};
+      if (send(client, header, sizeof header, MSG_NOSIGNAL) != sizeof header) _exit(3);
+      const uint8_t body[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+      if (c.body) (void)send(client, body, c.length, MSG_NOSIGNAL);
+      close(client);
+      close(fd);
+      _exit(0);
+    }
+    close(fd);
+    std::vector<uint8_t> bytes{0xa5};
+    uint32_t room = c.room;
+    const uint32_t ret = fairplay::call(21, {0xff}, &room, &bytes);
+    const bool output_ok = c.expected == 0
+        ? room == c.length && bytes.size() == c.length &&
+              (bytes.empty() || (bytes.size() == 3 && bytes[0] == 1 && bytes[1] == 2 && bytes[2] == 3))
+        : room == 0 && bytes.empty();
+    int status = 0;
+    const bool reaped = child > 0 && waitpid(child, &status, 0) == child;
+    expect(c.name, ret == c.expected && output_ok && reaped && status == 0, 1);
+    unlink(socket_path);
+  }
+}
+
 // Struct output uses either MIG inline bytes or the caller's out-of-line buffer.
 static void fairplay_replies() {
   const auto conn = ask_port(2862, mig::Kobj::kIoObject, service_node("FairPlayIOKit"), std::string(4, 0));
@@ -741,6 +845,7 @@ static void test_swap() {
 }
 
 int main() {
+  fairplay_models();
   test_swap();
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -1043,6 +1148,7 @@ int main() {
   test_touch_startup();
   gpu_replies();
   fairplay_replies();
+  fairplay_relay(root);
   test_method_fallbacks();
 
   // Battery interest registration must succeed when the battery link is enabled even

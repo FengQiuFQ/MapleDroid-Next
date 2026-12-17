@@ -250,7 +250,12 @@ final class Gpu {
     }
 
     static boolean cameraEnabled(boolean requested, List<String> hostCommand) {
-        return requested && !hostCommand.contains("--adapt");
+        if (!requested || hostCommand.contains("--adapt")) return false;
+        for (int i = 0; i + 1 < hostCommand.size(); ++i) {
+            if ("--env".equals(hostCommand.get(i))
+                    && hostCommand.get(i + 1).startsWith("IDROID_VULKAN_ADAPT=")) return false;
+        }
+        return true;
     }
 
     private static boolean hasCameraProvider(File home) {

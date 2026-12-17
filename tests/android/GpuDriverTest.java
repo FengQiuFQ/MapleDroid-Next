@@ -293,6 +293,11 @@ public class GpuDriverTest {
     public static void main(String[] args) throws Exception {
         if (!Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--driver", "turnip"))
                 || Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--adapt"))
+                || Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--env", "IDROID_VULKAN_ADAPT=1"))
+                || Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--env", "IDROID_VULKAN_ADAPT="))
+                || Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--env", "IDROID_VULKAN_ADAPT=0"))
+                || !Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--env", "OTHER=1"))
+                || !Gpu.cameraEnabled(true, Arrays.asList("gpu-host", "--env", "IDROID_VULKAN_ADAPT_OTHER=1"))
                 || Gpu.cameraEnabled(false, Arrays.asList("gpu-host")))
             throw new AssertionError("camera follows effective host adaptation");
         if (Gpu.RefreshMode.AUTO.cap(144) != 144 || Gpu.RefreshMode.HZ120.cap(144) != 120
