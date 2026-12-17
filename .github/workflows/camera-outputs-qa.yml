@@ -16,9 +16,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   outputs:
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    # This provider uses public CoreVideo/Accelerate APIs available on the
+    # standard macOS image; leave the Xcode 27 pool for the unified package.
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -26,6 +26,8 @@ jobs:
           persist-credentials: false
       - name: Compile the real arm64e camera provider
         run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           scripts/build-camera.sh
           git rev-parse HEAD > build/camera/SOURCE_SHA
           shasum -a 256 build/camera/ISP.mediacapture > build/camera/SHA256SUMS
