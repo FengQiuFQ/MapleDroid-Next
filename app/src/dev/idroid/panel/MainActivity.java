@@ -916,7 +916,12 @@ public final class MainActivity extends Activity {
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
             TorchLink.start(app);  // normal panel boot only, outside the kernel monitor
-            Kernel.State state = Kernel.boot(app);
+            final Kernel.State state;
+            final int bootAttempt;
+            synchronized (Kernel.class) {
+                state = Kernel.boot(app);
+                bootAttempt = Kernel.generation();
+            }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
                 runOnUiThread(() -> {
@@ -953,8 +958,10 @@ public final class MainActivity extends Activity {
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
-            else BackgroundService.stop();
+            Kernel.report(bootAttempt, () -> {
+                if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
+                else BackgroundService.stop();
+            });
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();

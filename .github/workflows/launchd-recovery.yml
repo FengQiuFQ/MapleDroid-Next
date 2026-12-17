@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Launchd recovery
+on:
+  pull_request:
+    paths:
+      - 'app/src/dev/idroid/panel/Kernel.java'
+      - 'tests/android/test_launchd_recovery.py'
+      - '.github/workflows/launchd-recovery.yml'
+      - 'tests/android/test_boot_service.py'
+      - 'tests/android/test_recovery_probe.py'
+      - 'app/src/dev/idroid/panel/MainActivity.java'
+  push:
+    branches: ['integration/next-launchd-recovery']
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Known dead launchd must reject a stale panel
+        run: |
+          git fetch --no-tags --depth=1 origin 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d
+          git show 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-before.java"
+          if python3 tests/android/test_launchd_recovery.py --source "$RUNNER_TEMP/Kernel-before.java" --case dead-stale-panel > "$RUNNER_TEMP/launchd-before.log" 2>&1; then
+            echo "Baseline unexpectedly rejected the stale panel"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/launchd-before.log"
+          grep -q 'AssertionError: dead-stale-panel: RUNNING != FRESH_BOOT' "$RUNNER_TEMP/launchd-before.log"
+      - name: Exit intent, panel handoff and watcher race negative controls
+        run: |
+          git fetch --no-tags --depth=1 origin 1d4d7fcd9dd4027e4b5f0c76b6e3cdbc1342c70d
+          git show 1d4d7fcd9dd4027e4b5f0c76b6e3cdbc1342c70d:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-naive.java"
+          for case in panel-stuck intent-halt-marker watcher-halt-handoff; do
+            if python3 tests/android/test_launchd_recovery.py --source "$RUNNER_TEMP/Kernel-naive.java" --case "$case" > "$RUNNER_TEMP/launchd-$case.log" 2>&1; then
+              echo "Negative control unexpectedly passed: $case"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/launchd-$case.log"
+            case "$case" in
+              panel-stuck) grep -q 'AssertionError: panel-stuck: FRESH_BOOT != FAILED' "$RUNNER_TEMP/launchd-$case.log" ;;
+              intent-halt-marker) grep -q 'AssertionError: intent-halt-marker: boot stole requested exit' "$RUNNER_TEMP/launchd-$case.log" ;;
+              watcher-halt-handoff) grep -q 'AssertionError: watcher-halt-handoff: accepted watcher killed successor' "$RUNNER_TEMP/launchd-$case.log" ;;
+            esac
+          done
+          python3 tests/android/test_launchd_recovery.py
+      - name: Rejected watcher, independent speaker and stale service results
+        run: |
+          git fetch --no-tags --depth=1 origin 6f12f66f4412d7544158ca6b114016e16ed86f1f
+          git show 6f12f66f4412d7544158ca6b114016e16ed86f1f:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-handoff.java"
+          git show 6f12f66f4412d7544158ca6b114016e16ed86f1f:app/src/dev/idroid/panel/MainActivity.java > "$RUNNER_TEMP/Activity-before.java"
+          for case in audio-stuck rejected-restart-marker; do
+            if python3 tests/android/test_launchd_recovery.py --source "$RUNNER_TEMP/Kernel-handoff.java" --case "$case" > "$RUNNER_TEMP/launchd-$case.log" 2>&1; then
+              echo "Negative control unexpectedly passed: $case"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/launchd-$case.log"
+            case "$case" in
+              audio-stuck) grep -q 'AssertionError: audio-stuck: FRESH_BOOT != FAILED' "$RUNNER_TEMP/launchd-$case.log" ;;
+              rejected-restart-marker) grep -q 'AssertionError: rejected-restart-marker: recovery deferred to a finished watcher' "$RUNNER_TEMP/launchd-$case.log" ;;
+            esac
+          done
+          if python3 tests/android/test_boot_service.py --activity "$RUNNER_TEMP/Activity-before.java" --kernel "$RUNNER_TEMP/Kernel-handoff.java" --case late-failure > "$RUNNER_TEMP/service-before.log" 2>&1; then
+            echo 'Retired failed worker unexpectedly preserved the new service'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/service-before.log"
+          grep -q 'AssertionError: late-failure: retired attempt changed keepalive' "$RUNNER_TEMP/service-before.log"
+          python3 tests/android/test_boot_service.py
+      - name: Recovery probe must not block when native display library is absent
+        run: |
+          git fetch --no-tags --depth=1 origin 3a95bfc503d53ebdd680f807f8a496d6dbc2c744
+          git show 3a95bfc503d53ebdd680f807f8a496d6dbc2c744:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-blocking.java"
+          if python3 tests/android/test_recovery_probe.py --source "$RUNNER_TEMP/Kernel-blocking.java" > "$RUNNER_TEMP/probe-before.log" 2>&1; then
+            echo 'The blocking probe unexpectedly stayed bounded'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/probe-before.log"
+          grep -q 'AssertionError: blocking recovery connect' "$RUNNER_TEMP/probe-before.log"
+          python3 tests/android/test_recovery_probe.py
+      - name: Retain screen-off audio handoff and focus behavior
+        run: python3 tests/android/test_screen_audio.py
