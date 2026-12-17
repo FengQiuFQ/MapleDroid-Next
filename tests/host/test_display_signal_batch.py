@@ -298,6 +298,8 @@ def harness(source):
     return PREAMBLE + HOST + methods + '\n};\n' + TESTS
 
 
+@unittest.skipUnless(os.environ.get('DISPLAY_SIGNAL_RVG'),
+                     'requires prepared pinned GPU headers; run focused GPU Host QA')
 class DisplaySignalBatch(unittest.TestCase):
     def run_harness(self, source, name, mode='all', symptom=None):
         OUT.mkdir(parents=True, exist_ok=True)
@@ -328,6 +330,7 @@ class DisplaySignalBatch(unittest.TestCase):
         self.run_harness(SOURCE, 'candidate')
         self.run_harness(SOURCE, 'candidate-work', 'work')
 
+    @unittest.skipUnless(os.environ.get('DISPLAY_SIGNAL_BASELINE'), 'requires fixed baseline source')
     def test_fixed_baseline_correctness_and_redundant_work(self):
         baseline = Path(os.environ['DISPLAY_SIGNAL_BASELINE']).read_text()
         self.run_harness(baseline, 'baseline')

@@ -317,6 +317,8 @@ def harness(source):
                           'std::lock_guard<ObservedMutex> hold(h.lock_);')
 
 
+@unittest.skipUnless(os.environ.get('DISPLAY_SIGNAL_RVG'),
+                     'requires prepared pinned GPU headers; run focused GPU Host QA')
 class EventSignalLifetime(unittest.TestCase):
     def run_harness(self, source, name, negative=False, mode=None, assertion=None):
         OUT.mkdir(parents=True, exist_ok=True)
@@ -361,6 +363,7 @@ class EventSignalLifetime(unittest.TestCase):
         self.run_harness(mutated, 'missing-snapshot-identity', negative=True, mode='replaced',
                          assertion='a replaced snapshot must not signal either imported object')
 
+    @unittest.skipUnless(os.environ.get('DISPLAY_SIGNAL_BASELINE'), 'requires fixed baseline source')
     def test_real_old_signal_rejects_the_same_interleaving(self):
         baseline = Path(os.environ['DISPLAY_SIGNAL_BASELINE']).read_text()
         self.run_harness(baseline, 'before', negative=True)
