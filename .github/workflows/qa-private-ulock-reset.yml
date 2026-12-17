@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Private ulock reset count review
+on:
+  push:
+    branches: [qa/private-ulock-reset-counts-1217-sentinel]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Distinguish zero counts from cleared slots with real reset
+        env:
+          FIX: ba3f654bb41c597a2aa74e54442f0c32c5c6a8ae
+          PARENT: 1ef397b5b35ca01e91576e9f26358e8aa2329d47
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-private-ulock-reset.yml
+          test "$(git diff --name-only "$PARENT" "$FIX")" = tests/host/ulockresettest.cpp
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=syscall)
+          c++ "${flags[@]}" tests/host/ulockresettest.cpp -o "$RUNNER_TEMP/fixed"
+          timeout 15 "$RUNNER_TEMP/fixed"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/bsd.cpp')
+          s=p.read_text()
+          needle='    g_ulock_waiters.clear();'
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,'    // Negative control: reset preserved old waiter entries.'))
+          PY
+          c++ "${flags[@]}" tests/host/ulockresettest.cpp -o "$RUNNER_TEMP/uncleared"
+          set +e
+          timeout 15 "$RUNNER_TEMP/uncleared" > "$RUNNER_TEMP/uncleared.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/uncleared.log"
+          test "$status" = 1
+          grep -F 'FAIL reset clears and reuses packed waiter counts' "$RUNNER_TEMP/uncleared.log"
+          grep -F 'FAIL fork-child reset replaces only its inherited held lock' "$RUNNER_TEMP/uncleared.log"
