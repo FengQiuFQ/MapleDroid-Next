@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: VM protection lookup bounds
+on:
+  pull_request:
+    paths:
+      - 'kernel/vm.cpp'
+      - 'tests/host/shareabletest.cpp'
+      - '.github/workflows/vm-protect-bounds.yml'
+permissions:
+  contents: read
+jobs:
+  bounds:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Reproduce the unused queries and check both fallback boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=5fd6c081e1b9a73cca9b1583e8b728ddad423b09
+          git fetch --no-tags --depth=1 origin "$base"
+          git show "$base:kernel/vm.cpp" > "$RUNNER_TEMP/vm-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          for variant in base candidate; do
+            src=kernel/vm.cpp
+            [ "$variant" != base ] || src="$RUNNER_TEMP/vm-base.cpp"
+            c++ "${flags[@]}" tests/host/shareabletest.cpp "$src" \
+              kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/protect-$variant"
+          done
+          if timeout 60 "$RUNNER_TEMP/protect-base" > "$RUNNER_TEMP/protect-base.log"; then
+            echo '::error::the old implementation did not reproduce the two unused lookups'
+            exit 1
+          fi
+          test "$(grep -c ' FAIL$' "$RUNNER_TEMP/protect-base.log")" = 2
+          grep 'EXEC beyond 16 MiB skips an unused region lookup.*FAIL$' "$RUNNER_TEMP/protect-base.log"
+          grep 'cache write beyond 4 MiB skips an unused region lookup.*FAIL$' "$RUNNER_TEMP/protect-base.log"
+          timeout 60 "$RUNNER_TEMP/protect-candidate" | tee "$RUNNER_TEMP/protect-candidate.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: vm-protect-bounds
+          path: ${{ runner.temp }}/protect-*.log
+          retention-days: 7
