@@ -3535,7 +3535,16 @@ class Host {
   }
 
   int32_t display_signal(uint64_t name, uint64_t value) {
-    const uint64_t obj = display_event(name);
+    uint64_t obj = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported) return kIOReturnNotReady;
+      // A ready import needs no second display-lock round trip. The snapshot
+      // still has to pass the lifetime check below before anything is posted.
+      if (it->second.display_ready) obj = it->second.display_obj;
+    }
+    if (!obj) obj = display_event(name);
     if (!obj) return kIOReturnNotReady;
     // The port can be unnamed after the lookup releases display_lock_. Keep its
     // imported object alive until the set is posted, in the same order as destroy.

@@ -76,8 +76,10 @@ struct Gate {
 // the publication owns it; a contended lock then waits on that same mutex.
 struct ObservedMutex {
   std::mutex mutex;
+  std::atomic<unsigned> locks{0};
   std::function<void(bool)> attempt;
   void lock() {
+    ++locks;
     const bool acquired = mutex.try_lock();
     if (attempt) attempt(acquired);
     if (!acquired) mutex.lock();
@@ -87,8 +89,8 @@ struct ObservedMutex {
 
 class Host {
  public:
-  std::mutex lock_, device_lock;
-  ObservedMutex display_lock_;
+  std::mutex device_lock;
+  ObservedMutex lock_, display_lock_;
   std::condition_variable events_changed_;
   DisplayEvents display_events_;
   std::map<uint64_t, EventPort> events_;
@@ -96,7 +98,7 @@ class Host {
   uint64_t display_ids_ = 100, display_queue_ = 7;
   std::set<uint64_t> live;
   std::vector<uint32_t> operations;
-  unsigned sets = 0, stale_sets = 0;
+  unsigned sets = 0, stale_sets = 0, imports = 0;
   std::function<void()> after_lookup, before_set, before_start, before_import_reply;
   bool display_start() { if (before_start) before_start(); return true; }
   void ready(uint64_t name, uint64_t object, uint64_t value = 0) {
@@ -108,6 +110,7 @@ class Host {
     RgfxMsgHeader header = {}; memcpy(&header, message.data, sizeof header);
     if (expected) {
       assert(expected == RGFX_EVT_SHARED_EVENT_VALUE && reply);
+      ++imports;
       RgfxSharedEventImport imported = {}; memcpy(&imported, message.data, sizeof imported);
       { std::lock_guard<std::mutex> hold(device_lock); live.insert(imported.obj_id); }
       if (before_import_reply) before_import_reply();
@@ -144,6 +147,38 @@ void cancelled_lookup() {
   assert(h.events_.count(1) == 0 && h.events_.at(2).value == 4);
   h.after_lookup = {};
   assert(h.display_signal(2, 8) == kIOReturnSuccess && h.events_.at(2).value == 8);
+}
+void replaced_lookup() {
+  Host h; h.ready(1, 101);
+  Gate lookup;
+  h.after_lookup = [&] { lookup.stop(); };
+  auto signal = std::async(std::launch::async, [&] { return h.display_signal(1, 9); });
+  lookup.await();
+  h.event_unname(1);
+  h.ready(1, 303, 2);  // the same port name now names a different imported object
+  lookup.release();
+  assert(signal.get() == kIOReturnNotReady && h.sets == 0 && h.stale_sets == 0 &&
+         "a replaced snapshot must not signal either imported object");
+  assert(h.events_.at(1).value == 2 && h.live.count(303));
+  h.after_lookup = {};
+  assert(h.display_signal(1, 10) == kIOReturnSuccess && h.sets == 1);
+}
+void ready_release_work() {
+  Host h; h.ready(1, 101);
+  h.lock_.locks = 0;
+  for (unsigned value = 1; value <= 128; ++value)
+    assert(h.display_signal(1, value) == kIOReturnSuccess);
+  printf("ready releases=128 display locks=%u host locks=%u SETs=%u imports=%u\n",
+         h.display_lock_.locks.load(), h.lock_.locks.load(), h.sets, h.imports); fflush(stdout);
+  assert(h.display_lock_.locks == 128 && "ready release must acquire display lifetime lock only once");
+  assert(h.lock_.locks == 384 && "ready release must not repeat its host registry lookup");
+  assert(h.sets == 128 && h.imports == 0 && h.stale_sets == 0 && h.events_.at(1).value == 128);
+}
+void cold_release() {
+  Host h; h.events_[1].exported = true;
+  assert(h.display_signal(1, 4) == kIOReturnSuccess && h.imports == 1 && h.sets == 1);
+  assert(h.events_.at(1).display_ready && h.events_.at(1).value == 4);
+  assert(h.display_signal(1, 5) == kIOReturnSuccess && h.imports == 1 && h.sets == 2);
 }
 void ordered_destroy() {
   Host h; h.ready(1, 101);
@@ -246,13 +281,16 @@ void ordinary_signals() {
 }
 int main(int argc, char** argv) {
   if (argc > 1) {
-    if (std::string(argv[1]) == "publication") ordered_destroy();
+    if (std::string(argv[1]) == "work") ready_release_work();
+    else if (std::string(argv[1]) == "replaced") replaced_lookup();
+    else if (std::string(argv[1]) == "publication") ordered_destroy();
     else if (std::string(argv[1]) == "local-lookup") host_only_lookup(false);
     else if (std::string(argv[1]) == "local-unname") host_only_unname();
     else cancelled_lookup();
     return 0;
   }
-  ordinary_signals(); cancelled_lookup(); ordered_destroy(); unrelated_invalidation();
+  ordinary_signals(); cancelled_lookup(); replaced_lookup(); cold_release();
+  ordered_destroy(); unrelated_invalidation();
   cancelled_import(false); cancelled_import(true);
   host_only_lookup(false); host_only_lookup(true); host_only_unname();
   puts("actual signal/unname: ordinary, monotonic, cancelled lookup and publication lifetime passed");
@@ -264,17 +302,23 @@ def harness(source):
     methods = '\n'.join(function(source, signature) for signature in (
         'uint64_t display_event(', 'void event_unname(', 'int32_t display_signal('))
     # Same gate in the parent and candidate: precisely after lookup releases its lock.
-    lookup = '    const uint64_t obj = display_event(name);'
+    lookup = ('    if (!obj) obj = display_event(name);' if
+              '    if (!obj) obj = display_event(name);' in methods else
+              '    const uint64_t obj = display_event(name);')
     assert methods.count(lookup) == 1
     methods = methods.replace(lookup, lookup + '\n    if (after_lookup) after_lookup();', 1)
-    # Only the display-lifetime mutex is observed; it still uses a real std::mutex.
+    # Observe the real display/registry mutex attempts; neither becomes a fake lock.
     methods = methods.replace('std::lock_guard<std::mutex> display(display_lock_);',
                               'std::lock_guard<ObservedMutex> display(display_lock_);')
-    return PREAMBLE + methods + '\n};\n' + TESTS
+    result = PREAMBLE + methods + '\n};\n' + TESTS
+    result = result.replace('std::lock_guard<std::mutex> hold(lock_);',
+                            'std::lock_guard<ObservedMutex> hold(lock_);')
+    return result.replace('std::lock_guard<std::mutex> hold(h.lock_);',
+                          'std::lock_guard<ObservedMutex> hold(h.lock_);')
 
 
 class EventSignalLifetime(unittest.TestCase):
-    def run_harness(self, source, name, negative=False, mode='cancelled', assertion=None):
+    def run_harness(self, source, name, negative=False, mode=None, assertion=None):
         OUT.mkdir(parents=True, exist_ok=True)
         rvg = Path(os.environ['DISPLAY_SIGNAL_RVG'])
         cpp, binary = OUT / f'{name}.cpp', OUT / name
@@ -285,7 +329,7 @@ class EventSignalLifetime(unittest.TestCase):
                         '-I', str(rvg / 'crates/reims-vgpu-graphics/include'),
                         '-I', str(rvg / 'guest/kext/src'), str(cpp), '-o', str(binary)],
                        check=True, timeout=90)
-        run = subprocess.run([str(binary)] + ([mode] if negative else []),
+        run = subprocess.run([str(binary)] + ([mode or 'cancelled'] if negative or mode else []),
                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
         (OUT / f'{name}.log').write_text(run.stdout)
         print(f'{name}: exit={run.returncode}\n{run.stdout[:1500]}', flush=True)
@@ -298,6 +342,24 @@ class EventSignalLifetime(unittest.TestCase):
 
     def test_real_lifecycle(self):
         self.run_harness(SOURCE, 'candidate')
+
+    def test_ready_release_has_one_lifetime_lock_and_no_import(self):
+        self.run_harness(SOURCE, 'ready-release', mode='work')
+        original = function(SOURCE, 'int32_t display_signal(')
+        start = original.index('    uint64_t obj = 0;')
+        end = original.index('    if (!obj) return kIOReturnNotReady;')
+        redundant = original[:start] + '    const uint64_t obj = display_event(name);\n' + original[end:]
+        self.run_harness(SOURCE.replace(original, redundant, 1), 'duplicate-release-lock',
+                         negative=True, mode='work',
+                         assertion='ready release must acquire display lifetime lock only once')
+
+    def test_replaced_snapshot_identity_is_required(self):
+        original = function(SOURCE, 'int32_t display_signal(')
+        check = ' || it->second.display_obj != obj'
+        self.assertEqual(original.count(check), 1)
+        mutated = SOURCE.replace(original, original.replace(check, '', 1), 1)
+        self.run_harness(mutated, 'missing-snapshot-identity', negative=True, mode='replaced',
+                         assertion='a replaced snapshot must not signal either imported object')
 
     def test_real_old_signal_rejects_the_same_interleaving(self):
         baseline = Path(os.environ['DISPLAY_SIGNAL_BASELINE']).read_text()
