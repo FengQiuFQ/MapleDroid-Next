@@ -690,11 +690,13 @@ bool find_snapshot_locked(uint64_t addr, uint64_t len, int* id, uint64_t* offset
 }
 
 bool find_local_snapshot(uint64_t addr, uint64_t len, SnapshotBacking* out) {
-  if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
   int id = 0;
   uint64_t offset = 0;
   {
     LocalGuard lg;
+    // Shared replacement can temporarily remove the final CoW record before
+    // its mmap. Wait for that transition even when the count looks empty.
+    if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
     if (!find_snapshot_locked(addr, len, &id, &offset)) return false;
   }
   // Never wait for the cross-process table while holding the write-fault lock.

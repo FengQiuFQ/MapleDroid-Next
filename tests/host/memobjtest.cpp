@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -148,6 +149,29 @@ static void check(bool ok, const char* msg) {
     ++g_fail;
     fprintf(stderr, "FAIL %s\n", msg);
   }
+}
+
+// Check the real VMA's backing identity and relative file offset, not just bytes.
+static bool maps_snapshot(uint64_t addr, uint64_t id, uint64_t offset) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/mem-%llu", path::shm_dir(), static_cast<unsigned long long>(id));
+  struct stat st{};
+  if (stat(path, &st)) return false;
+  FILE* maps = fopen("/proc/self/maps", "r");
+  if (!maps) return false;
+  char line[1024], prot[5];
+  unsigned long long lo, hi, off, inode;
+  unsigned device_major, device_minor;
+  bool match = false;
+  while (fgets(line, sizeof line, maps)) {
+    if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu", &lo, &hi, prot, &off,
+               &device_major, &device_minor, &inode) != 7 || addr < lo || addr >= hi) continue;
+    match = inode == st.st_ino && device_major == major(st.st_dev) && device_minor == minor(st.st_dev) &&
+        off + (addr - lo) == offset;
+    break;
+  }
+  fclose(maps);
+  return match;
 }
 
 static uint32_t make_4page_entry(uint8_t base_tag, uint64_t* entry_id_out) {
@@ -1223,9 +1247,10 @@ int main() {
     if (memobj::make_entry(&size, src, PROT_READ | 0x200000u, 0, &first) ||
         ipc::kobject_of(first, &id) != mig::Kobj::kMemEntry)
       fatal("name snapshot sub-range root failed");
-    memobj::on_protect(src + 3 * vm::kPage, vm::kPage, PROT_READ);
+    // Splitting the earlier range second exercises swap-on-erase table ordering.
     memobj::on_protect(src + 5 * vm::kPage, vm::kPage, PROT_READ);
-    check(memobj::vm_copy(src + off, span, dst) == 0 &&
+    memobj::on_protect(src + 3 * vm::kPage, vm::kPage, PROT_READ);
+    check(memobj::vm_copy(src + off, span, dst) == 0 && maps_snapshot(dst, id, off) &&
               memcmp(reinterpret_cast<void*>(src + off), reinterpret_cast<void*>(dst), span) == 0,
           "split snapshot sub-range vm_copy keeps its file offset");
     size = span;
@@ -1233,7 +1258,7 @@ int main() {
     if (memobj::make_entry(&size, src + off, PROT_READ | 0x200000u, 0, &sub) ||
         ipc::kobject_of(sub, &sub_id) != mig::Kobj::kMemEntry)
       fatal("name snapshot sub-range failed");
-    check(memobj::map_entry(sub_id, &mapped, span, 0, 0, 0, true, PROT_READ) == 0 &&
+    check(memobj::map_entry(sub_id, &mapped, span, 0, 0, 0, true, PROT_READ) == 0 && maps_snapshot(peer, id, off) &&
               memcmp(reinterpret_cast<void*>(src + off), reinterpret_cast<void*>(peer), span) == 0,
           "split snapshot sub-range entry keeps its file offset");
     vm::release(src, len);

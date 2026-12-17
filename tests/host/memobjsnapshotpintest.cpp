@@ -11,7 +11,10 @@
 #include MEMOBJ_SNAPSHOT_SOURCE
 
 int main() {
-  char root[] = "/tmp/memobj-pin.XXXXXX";
+  const char* base = getenv("TMPDIR");
+  if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char root[256];
+  snprintf(root, sizeof root, "%s/memobj-pin.XXXXXX", base);
   if (!mkdtemp(root)) fatal("make snapshot pin directory");
   snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/shm", root);
   shm::init();
