@@ -1155,6 +1155,7 @@ enum ResolverFault {
   kSendInterrupted = 1, kSendShort = 2, kRecvInterrupted = 4, kRecvShort = 8,
   kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
   kGuestSignal = 256, kRecvDeadline = 512, kAnswerPhase = 1024, kFieldDelay = 2048,
+  kRecvCompleteSignal = 4096,
 };
 static unsigned resolver_faults;
 static unsigned resolver_injected;
@@ -1206,6 +1207,7 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   const bool phase = !(resolver_faults & kAnswerPhase) || resolver_received >= resolver_fault_after;
   if (phase && (resolver_faults & kAnswerPhase)) resolver_injected |= kAnswerPhase;
   bool delayed = false;
+  if (phase && (resolver_faults & kRecvCompleteSignal)) resolver_inject(kRecvCompleteSignal);
   if (phase && (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout))) {
     if (resolver_faults & kRecvInterrupted) {
       resolver_inject(kRecvInterrupted);
@@ -1337,6 +1339,9 @@ static void dns_answers() {
         query(ok + plain + end, 8, {}, kAnswerPhase | kRecvInterrupted | kGuestSignal));
   check("dnsproxyd yields a short answer to a guest signal",
         query(ok + plain + end, 8, {}, kAnswerPhase | kRecvShort | kGuestSignal));
+  check("dnsproxyd retains a complete nameless answer before a guest signal",
+        query(ok + plain + end, 8, {b}, kAnswerPhase | kRecvCompleteSignal | kGuestSignal,
+              true, ok.size() + plain.size() - 4));
   check("dnsproxyd retains only complete answers before a guest signal",
         query(ok + alias + plain + end, 8, {a}, kAnswerPhase | kRecvInterrupted | kGuestSignal,
               true, ok.size() + alias.size()));

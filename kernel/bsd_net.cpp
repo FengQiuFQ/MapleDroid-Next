@@ -2747,7 +2747,7 @@ Sys resolve4(const uint64_t* a) {
     uint64_t deadline = 0;
     auto recv_exact = [fd, &deadline](void* data, size_t size) {
       auto* p = static_cast<uint8_t*>(data);
-      if (guest_signal_has_pending(current_thread())) return false;
+      if (size && guest_signal_has_pending(current_thread())) return false;
       if (!deadline) {
         timespec start{};
         if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
