@@ -1186,7 +1186,10 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags)
 
 extern "C" ssize_t __real_recv(int, void*, size_t, int);
 extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
-  if (fd == resolver_client) {
+  // The resolver is the only receive path while resolve4 is active. Keep the
+  // injected fault independent of the host descriptor number: dup2 may give
+  // the test socket a different number on another runner.
+  if (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout)) {
     if (resolver_faults & kRecvInterrupted) {
       resolver_injected |= kRecvInterrupted;
       resolver_faults &= ~kRecvInterrupted;
@@ -1235,6 +1238,8 @@ static void dns_answers() {
     memset(P<char>(kData), 0xa5, 16);
     uint64_t args[] = {0, 0, G(kData), G(kLen), G(kAddr), sizeof name - 1};
     auto result = trap::resolve4(args);
+    unsigned injected = resolver_injected;
+    resolver_faults = 0;
     resolver_client = -1;
     resolver_fd = -1;
     constexpr char request[] = "getaddrinfo example.invalid ^ 0 2 1 6 0";
@@ -1244,9 +1249,9 @@ static void dns_answers() {
                         : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
-    if (resolver_injected != faults || !sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
+    if (injected != faults || !sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
       printf("resolver fixture: faults=%u injected=%u got=%zd sent=%d err=%d bytes=%zu expected=%zu\n",
-             faults, resolver_injected, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
+             faults, injected, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
       return false;
     }
     size_t pos = kData;
