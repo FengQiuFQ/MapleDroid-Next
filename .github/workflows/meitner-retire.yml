@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner current retirement rule
+on:
+  push:
+    branches: ['qa/meitner-retire-rule-18dfb06b']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      RUSTFLAGS: --cfg m2v_cpu_icd
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      METAL2VULKAN_TEST_UNVALIDATED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Replay the unchanged 83-entry GPU series
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 18dfb06bbe9ce62256f966b31c2b6bc9c4b445a3 HEAD
+          test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 879485d4b12e6735806b97c16235b6c6e6018ff4
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = 31e4a14ad86b1f25b0cb7edb897a5477cd56face
+          rustup toolchain install
+          rustfmt --edition 2024 "$GITHUB_WORKSPACE/qa-retire/test.rs"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path('crates/metal2vulkan-runtime/src/memory.rs')
+          t=Path(os.environ['GITHUB_WORKSPACE'])/'qa-retire/test.rs'
+          s=p.read_bytes()
+          assert b'mod retirement_recheck {' not in s
+          p.write_bytes(s.rstrip(b'\n')+b'\n\n'+t.read_bytes().rstrip(b'\n')+b'\n')
+          PY
+      - name: Install the CPU Vulkan driver
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$driver" vulkaninfo --summary
+      - name: Old behavior must expose both stale frees and keep both valid-free controls
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/retire-proof"
+          cp "$GITHUB_WORKSPACE/qa-retire/test.rs" "$RUNNER_TEMP/retire-proof/test.rs"
+          set +e
+          timeout 240 cargo test -p metal2vulkan-runtime --lib retirement_recheck -- --test-threads=1 --nocapture \
+            > "$RUNNER_TEMP/retire-proof/before.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/retire-proof/before.txt"
+          test "$code" -eq 101
+          grep -F 'test result: FAILED. 2 passed; 2 failed' "$RUNNER_TEMP/retire-proof/before.txt"
+          test "$(grep -c 'changed=true freed=true same=false driver_calls=1 reuse_hits=0' "$RUNNER_TEMP/retire-proof/before.txt")" -eq 2
+      - name: Recheck only the current rule before removal
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/qa-retire/fix.py"
+          timeout 180 cargo test -p metal2vulkan-runtime --lib retirement_recheck -- --test-threads=1 --nocapture \
+            | tee "$RUNNER_TEMP/retire-proof/after.txt"
+          grep -F '4 passed; 0 failed' "$RUNNER_TEMP/retire-proof/after.txt"
+          test "$(grep -c 'changed=true freed=false same=true driver_calls=0 reuse_hits=1' "$RUNNER_TEMP/retire-proof/after.txt")" -eq 2
+          test "$(grep -c 'changed=false freed=true same=false driver_calls=1 reuse_hits=0' "$RUNNER_TEMP/retire-proof/after.txt")" -eq 2
+          cp crates/metal2vulkan-runtime/src/memory.rs "$RUNNER_TEMP/retire-proof/memory.rs"
+          git diff --check
+          git diff --binary > "$RUNNER_TEMP/retire-proof/runtime.diff"
+      - name: Adjacent pool rules and repeatable actual-driver boundaries
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          cargo test -p metal2vulkan-runtime --lib -- --exact \
+            memory::idle_selection_preserves_stamp_ties_and_reserve \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            memory::whole_takes_need_enough_idle_bytes_in_their_class \
+            memory::a_texture_return_after_buffer_preparation_uses_the_original_take \
+            memory::a_late_texture_check_keeps_the_existing_reuse_boundaries \
+            memory::a_stocked_unit_can_replace_a_prepared_texture_make_without_a_wake \
+            memory::a_pool_stop_in_the_miss_window_prevents_a_foreground_make \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            memory::whole_takes_skip_partial_units \
+            places::whole_ranges_need_no_heap_slots \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            | tee "$RUNNER_TEMP/retire-proof/adjacent.txt"
+          grep -F '13 passed; 0 failed' "$RUNNER_TEMP/retire-proof/adjacent.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          for i in {1..10}; do
+            timeout 60 "$exe" retirement_recheck --test-threads=1 --nocapture > "$RUNNER_TEMP/retire-proof/round-$i.txt"
+            grep -q '4 passed; 0 failed' "$RUNNER_TEMP/retire-proof/round-$i.txt"
+          done
+          echo '10/10 actual Vulkan rounds: changed-rule reuse and still-valid retirement passed'
+      - name: Export the small proof bundle
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retirement-rule-proof
+          path: ${{ runner.temp }}/retire-proof
+          if-no-files-found: ignore
+          retention-days: 7
