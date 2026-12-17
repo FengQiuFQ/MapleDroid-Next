@@ -1,21 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU deterministic pending-copy negative diagnostic
+name: DeliveryGPU retire front before recovery
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  pending-copy:
+  recovery-order:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 04a69eb63017bdfb2baab4123a9165dc8cdcfcac
+          ref: bf6b462907f0311930b949a6d34cbff52cbd32b0
           fetch-depth: 1
-      - name: Exact refined source fixture only
+      - name: Same-front recovery reads and reference failure cases
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 04a69eb63017bdfb2baab4123a9165dc8cdcfcac
+          test "$(git rev-parse HEAD)" = bf6b462907f0311930b949a6d34cbff52cbd32b0
           ulimit -c 0
-          python3 -B tests/host/test_gpu_present_waiters.py PresentWaiters.test_successful_complete_is_not_a_copy_notice
+          python3 -B tests/host/test_gpu_unconfirmed_swap.py UnconfirmedSwap.test_lost_missing_invalid_reply_never_exposes_source UnconfirmedSwap.test_ignoring_unconfirmed_result_exposes_source UnconfirmedSwap.test_recovery_before_front_retirement_is_detected UnconfirmedSwap.test_source_unheld_before_recovery_is_detected
+      - name: Only changed Android ARM64 kernel objects
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+          export ANDROID_NDK="$NDK"
+          cmake -S . -B build/android -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33
+          ninja -C build/android CMakeFiles/ikernel.dir/kernel/gpu.cpp.o CMakeFiles/ikernel.dir/kernel/iokit.cpp.o
+          sha256sum build/android/CMakeFiles/ikernel.dir/kernel/{gpu,iokit}.cpp.o
