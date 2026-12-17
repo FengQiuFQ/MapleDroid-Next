@@ -29,6 +29,10 @@
 - (void)resume;
 - (void)invalidate;
 @end
+@interface CTTestClient : NSObject
+- (instancetype)initWithQueue:(dispatch_queue_t)queue;
+- (id)getInternetDataStatus:(NSError **)error;
+@end
 
 static id local_endpoint;
 static IMP original_connect;
@@ -53,6 +57,9 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
 @property unsigned reads;
 @property unsigned descriptorRequests;
 @property unsigned notificationRequests;
+@property unsigned dataRequests;
+@property unsigned dataWithContext;
+@property unsigned requestEnvelopes;
 @property unsigned unsupported;
 @end
 
@@ -90,6 +97,29 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
   @synchronized(self) { ++self.notificationRequests; }
   reply([NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
 }
+- (void)getDataStatus:(id)context completion:(void (^)(id, NSError *))reply {
+  // Record presence, never inspect a descriptor or identifier. This error
+  // distinguishes a missing source mapping from a successful empty status.
+  @synchronized(self) {
+    ++self.dataRequests;
+    self.dataWithContext += context != nil;
+  }
+  reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
+}
+- (void)sendRequest:(id)request completionHandler:(void (^)(id, NSError *))reply {
+  // The native client may use its own typed request envelope. Dispatch that
+  // through the runtime's public method shape, not a copied request payload.
+  SEL selector = NSSelectorFromString(@"performRequestWithHandler:completionHandler:");
+  NSMethodSignature *sig = [request methodSignatureForSelector:selector];
+  @synchronized(self) { ++self.requestEnvelopes; }
+  if (sig.numberOfArguments != 4 || strcmp(sig.methodReturnType, "v") ||
+      strcmp([sig getArgumentTypeAtIndex:2], "@") ||
+      strcmp([sig getArgumentTypeAtIndex:3], "@?")) {
+    reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
+    return;
+  }
+  ((void (*)(id, SEL, id, id))objc_msgSend)(request, selector, self, reply);
+}
 - (void)doesNotRecognizeSelector:(SEL)selector {
   // Selector names only. Never print invocation arguments, descriptions or data.
   @synchronized(self) { ++self.unsupported; }
@@ -97,6 +127,8 @@ static id local_connect(id self, SEL selector, NSString *name, NSUInteger option
   [super doesNotRecognizeSelector:selector];
 }
 @end
+
+static BOOL native_data_boundary(CTMissingContext *owner);
 
 static BOOL native_context_boundary(Protocol *protocol) {
   Class connection = NSClassFromString(@"NSXPCConnection");
@@ -112,6 +144,7 @@ static BOOL native_context_boundary(Protocol *protocol) {
   [listener resume];
   original_connect = method_setImplementation(constructor, (IMP)local_connect);
   BOOL empty = NO;
+  BOOL data = NO;
   @try {
     // Exercise the real SDK consumer, not a handcrafted NSXPC request. It must
     // observe an explicit source-mapping failure rather than a synthetic SIM.
@@ -125,6 +158,7 @@ static BOOL native_context_boundary(Protocol *protocol) {
     NSString *active = info.dataServiceIdentifier;
     NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
     empty = active.length == 0 && rats.count == 0;
+    data = native_data_boundary(owner);
   } @catch (id exception) {
     (void)exception;
     puts("ctnative consumer=exception");
@@ -140,10 +174,32 @@ static BOOL native_context_boundary(Protocol *protocol) {
     printf("ctnative actual_consumer_redirects=%u descriptor_requests=%u context_requests=%u notification_requests=%u empty=%d unsupported=%u\n",
            redirects, owner.descriptorRequests, owner.reads, owner.notificationRequests, empty,
            owner.unsupported);
-    reached = redirects && owner.descriptorRequests && empty && !owner.unsupported;
+    reached = redirects && owner.descriptorRequests && empty && data && !owner.unsupported;
   }
   local_endpoint = nil;
   return reached;
+}
+
+static BOOL native_data_boundary(CTMissingContext *owner) {
+  Class clientClass = NSClassFromString(@"CoreTelephonyClient");
+  SEL selector = @selector(getInternetDataStatus:);
+  Method getter = class_getInstanceMethod(clientClass, selector);
+  NSMethodSignature *sig = getter ?
+      [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(getter)] : nil;
+  printf("ctnative client_selector=getInternetDataStatus: encoding=%s\n",
+         getter ? method_getTypeEncoding(getter) : "absent");
+  if (!sig || sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "@") ||
+      strcmp([sig getArgumentTypeAtIndex:2], "^@")) return NO;
+  dispatch_queue_t queue = dispatch_queue_create("dev.idroid.tests.ctdata", NULL);
+  CTTestClient *client = [(CTTestClient *)[clientClass alloc] initWithQueue:queue];
+  NSError *error = nil;
+  id status = [client getInternetDataStatus:&error];
+  @synchronized(owner) {
+    BOOL missing = !status && [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODATA;
+    printf("ctnative actual_data_requests=%u context_present=%u envelopes=%u missing_mapping_error=%d\n",
+           owner.dataRequests, owner.dataWithContext, owner.requestEnvelopes, missing);
+    return owner.dataRequests && !owner.unsupported && missing;
+  }
 }
 
 static struct objc_method_description method(Protocol *protocol, SEL selector) {
@@ -162,6 +218,14 @@ static BOOL reply_method(Protocol *protocol, const char *name, NSUInteger count)
   NSMethodSignature *sig = d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : nil;
   BOOL valid = sig && sig.numberOfArguments == count && !strcmp(sig.methodReturnType, "v") &&
                !strcmp([sig getArgumentTypeAtIndex:count - 1], "@?");
+  Method handler = class_getInstanceMethod(CTMissingContext.class, sel_registerName(name));
+  NSMethodSignature *implementation = handler ?
+      [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(handler)] : nil;
+  valid &= implementation.numberOfArguments == count;
+  // Argument count alone missed the integer descriptor-domain argument.
+  // Fail before crossing NSXPC if any selected handler disagrees with its ABI.
+  for (NSUInteger i = 0; valid && i < count; ++i)
+    valid &= !strcmp([sig getArgumentTypeAtIndex:i], [implementation getArgumentTypeAtIndex:i]);
   printf("ctnative selector=%s encoding=%s\n", name, d.types ? d.types : "absent");
   printf("ctnative selector=%s block_reply=%d\n", name, valid);
   return valid;
@@ -186,6 +250,8 @@ int main(void) {
     valid &= reply_method(protocol, "getCurrentDataSubscriptionContext:", 3);
     valid &= reply_method(protocol, "getActiveContexts:", 3);
     valid &= reply_method(protocol, "registerForNotifications:completion:", 4);
+    valid &= reply_method(protocol, "getDataStatus:completion:", 4);
+    valid &= reply_method(protocol, "sendRequest:completionHandler:", 4);
     Class client = NSClassFromString(@"CoreTelephonyClient");
     for (NSString *name in @[@"initWithQueue:", @"initWithQueue:connection:", @"setConnection:",
                              @"getCurrentDataSubscriptionContext:", @"registerForNotifications:"])
