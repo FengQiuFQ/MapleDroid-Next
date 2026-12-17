@@ -541,6 +541,7 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
+  begin_call_writeback(th);  // retire the old image's frame before publishing the new port
   th->host_tid = static_cast<int32_t>(gettid());
   if (th->thread_port && ipc::kobject_of(th->thread_port) == mig::Kobj::kThread) {
     ipc::kobject_destroy(th->thread_port);
@@ -550,7 +551,6 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
-  th->call_state = 0;
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);

@@ -37,7 +37,7 @@ struct ThreadHost {
   // thread stands still for suspends, with the guest registers it stands with. Futex words.
   int32_t stopped;
   ucontext_t* stopped_uc;
-  int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
+  int32_t call_state;  // 1 readable call frame, 2 claimed by suspend, 0 outside or writing back
   // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
   uint32_t sigsuspend_restore_mask;
   uint32_t sigsuspend_temp_mask;
@@ -92,6 +92,21 @@ void thread_retire();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 
+// Close publication before the first write to the guest register frame. Only a
+// call claimed by thread_suspend can have a peer copying its entry registers.
+void drain_call_reader();
+inline void begin_call_writeback(ThreadHost* th) {
+  if (th && __builtin_expect(__atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST) == 2, 0))
+    drain_call_reader();
+}
+
+// A context replacement is complete. Keep it readable through return logging,
+// then close it again before any subsequent register write.
+inline void publish_call_snapshot(ThreadHost* th) {
+  if (th) __atomic_store_n(&th->call_state,
+      __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST) > 0 ? 2 : 1, __ATOMIC_SEQ_CST);
+}
+
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
 // For a system that has stopped doing something: what each thread waits in.
@@ -119,6 +134,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
+void set_dispatchqueue_offset(uint64_t off);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
