@@ -948,15 +948,8 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
                                                        wait_value, timeout_ms, signal_name, signal_value}, &out);
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
-  const auto reply = gpulink::swap_reply(result == 0, out);
-  if (reply == gpulink::SwapResult::Unconfirmed) {
-    // Order the hide after the producer, but do not give this source to the panel.
-    // We cannot tell whether the host already signalled the compositor.
-    event_wait(wait_name, wait_value, timeout_ms);
-    // A completed swap can leave the host layer covering the panel.
-    present_surface(0);
-  }
-  return reply;
+  // The caller must retire its registered front before any recovery RPC.
+  return gpulink::swap_reply(result == 0, out);
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {

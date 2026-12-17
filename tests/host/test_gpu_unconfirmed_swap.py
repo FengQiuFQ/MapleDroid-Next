@@ -23,14 +23,18 @@ def function(source, signature):
 
 
 def kernel_program(iokit):
-    return KERNEL_SETUP + function(GPU, 'gpulink::SwapResult swap_surface(') + KERNEL_END + function(
-        iokit, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)') + KERNEL_TESTS
+    return (KERNEL_SETUP + function(GPU, 'gpulink::SwapResult swap_surface(') + KERNEL_END
+            + function(iokit, 'bool front_lock(hostlink::Picture* out)')
+            + function(iokit, 'void front_unlock()')
+            + function(iokit, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)')
+            + KERNEL_TESTS)
 
 
 KERNEL_SETUP = r"""
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <mutex>
@@ -42,6 +46,8 @@ constexpr unsigned kSwapWaitMs=100;
 static int32_t answer_status=0;
 static uint64_t answer_value=0;
 static unsigned waits=0,hides=0,view_posts=0,scans=0,scanouts=0;
+static bool wait_ok=true,hide_ok=true;
+static std::function<void()> recovery_probe;
 namespace hostlink {
 struct Picture { unsigned surface=0; };
 int g_refresh_hz=120;
@@ -49,18 +55,23 @@ void changed(){++scans;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
 }
 namespace iosurface {
+struct Props{};
 std::map<unsigned,int> holds;
+bool hold(unsigned id,Props*,void** base){++holds[id];*base=nullptr;return true;}
 void unhold(unsigned id){assert(holds[id]>0);--holds[id];}
+void cpu_reads(unsigned){}
 }
 namespace gpu {
 int32_t display_call(uint32_t op,std::initializer_list<uint64_t>,uint64_t* out){
  assert(op==gpulink::kSwap);*out=answer_value;return answer_status;
 }
-bool event_wait(uint64_t,uint64_t,uint32_t){++waits;return true;}
+bool event_wait(uint64_t,uint64_t,uint32_t){
+ ++waits;if(recovery_probe)recovery_probe();return wait_ok;
+}
 bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0){
  if(copied)*copied=false;
- if(surface)++view_posts;else ++hides;
- return false;
+ if(surface){++view_posts;return false;}
+ ++hides;if(recovery_probe)recovery_probe();return hide_ok;
 }
 """
 KERNEL_END = r"""
@@ -69,30 +80,47 @@ struct SwapEvent{uint64_t name,value;};
 struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; }g_front;
 std::atomic<bool> g_front_on_host{false};
+thread_local uint32_t t_front_read=0;
 bool prepare_picture(uint32_t,uint32_t surface,hostlink::Picture* picture){
  ++iosurface::holds[surface];picture->surface=surface;return true;
 }
-void front_lock(){}
-void front_unlock(){}
 void wait_failed(uint32_t,const SwapEvent&){}
 #define ILOG(...) ((void)0)
 """
 KERNEL_TESTS = r"""
 int main(){
  using Result=gpulink::SwapResult;
- for(unsigned old:{0u,7u,8u}) for(unsigned kind=0;kind<3;++kind){
+ unsigned cases=0;
+ for(unsigned old:{0u,7u,8u}) for(unsigned kind=0;kind<3;++kind)
+ for(bool producer_ok:{false,true}) for(bool hidden:{false,true}){
   g_front.id=old;g_front.picture.surface=old;
   iosurface::holds.clear();if(old)iosurface::holds[old]=1;
+  auto pinned=iosurface::holds;if(old!=7)++pinned[7];
   waits=hides=view_posts=scans=scanouts=0;
+  wait_ok=producer_ok;hide_ok=hidden;
   answer_status=kind==0 ? -2 : 0;
   answer_value=kind==0 ? static_cast<uint64_t>(Result::Released) : kind==1 ? 0 : 999;
+  unsigned probes=0;
+  recovery_probe=[&]{
+    ++probes;
+    hostlink::Picture picture{};
+    const bool exposed=front_lock(&picture);
+    if(exposed)front_unlock();
+    assert(!exposed && !picture.surface && t_front_read==0 &&
+           "front must be retired before every recovery RPC");
+    assert(iosurface::holds==pinned && "source holds must remain live through recovery RPCs");
+    assert(scans==0 && scanouts==0 && view_posts==0);
+  };
   Swap swap;
   const bool copied=present(1,7,&swap,true);
-  assert(!copied && waits==1 && hides==1 && view_posts==0);
+  assert(!copied);
   assert(g_front.id==0 && g_front.picture.surface==0 && scans==0 && scanouts==0 &&
          "an unconfirmed source must not become panel scanout");
+  assert(waits==1 && hides==1 && probes==2 && view_posts==0);
   for(auto [id,holds]:iosurface::holds){(void)id;assert(holds==0);}
-  assert(swap.signals.size()==1); // normal pending-release path retains ownership
+  assert(swap.signals.size()==1);
+  recovery_probe={};
+  ++cases;
  }
  for(uint64_t value=1;value<=static_cast<uint64_t>(Result::Released);++value){
   answer_status=0;answer_value=value;waits=hides=0;
@@ -102,6 +130,7 @@ int main(){
  answer_status=kIOReturnUnsupported;answer_value=0;waits=hides=0;
  assert(gpu::swap_surface(7,0,0,1,2,100,3,4)==Result::Separate);
  assert(waits==0 && hides==0);
+ assert(cases==36);
 }
 """
 HOST_SETUP = r"""
@@ -189,6 +218,28 @@ class UnconfirmedSwap(unittest.TestCase):
         self.assertEqual(IOKIT.count(needle), 1)
         self.run_fixture(kernel_program(IOKIT.replace(needle, '    if (false) {', 1)),
                          negative='an unconfirmed source must not become panel scanout')
+
+    def test_recovery_before_front_retirement_is_detected(self):
+        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)')
+        calls = '      gpu::event_wait(w.name, w.value, kSwapWaitMs);\n      gpu::present_surface(0);\n'
+        self.assertEqual(original.count(calls), 1)
+        late = original.replace(calls, '', 1)
+        marker = '      uint32_t old;\n'
+        self.assertEqual(late.count(marker), 1)
+        late = late.replace(marker, calls + marker, 1)
+        self.run_fixture(kernel_program(IOKIT.replace(original, late, 1)),
+                         negative='front must be retired before every recovery RPC')
+
+    def test_source_unheld_before_recovery_is_detected(self):
+        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)')
+        releases = '      if (old) iosurface::unhold(old);\n      if (changed) iosurface::unhold(surface_id);\n'
+        self.assertEqual(original.count(releases), 1)
+        early = original.replace(releases, '', 1)
+        marker = '      gpu::event_wait(w.name, w.value, kSwapWaitMs);\n'
+        self.assertEqual(early.count(marker), 1)
+        early = early.replace(marker, releases + marker, 1)
+        self.run_fixture(kernel_program(IOKIT.replace(original, early, 1)),
+                         negative='source holds must remain live through recovery RPCs')
 
     def test_host_hides_and_rejects_pre_hide_requests(self):
         self.run_fixture(host_program(HOST))

@@ -1692,6 +1692,11 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
         g_front.id = 0;
         g_front.picture = {};
       }
+      // A panel reader can arrive during either synchronous recovery call.
+      // Retire the front first, but pin both surfaces until recovery returns,
+      // including failure: uncertainty never grants the panel a new read.
+      gpu::event_wait(w.name, w.value, kSwapWaitMs);
+      gpu::present_surface(0);
       if (old) iosurface::unhold(old);
       if (changed) iosurface::unhold(surface_id);
       return false;
