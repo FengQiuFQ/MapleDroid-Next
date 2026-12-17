@@ -479,8 +479,22 @@ final class Gpu {
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
         return home != null && device == Device.MAC
-                && stamped && "system".equals(record.get(0))
+                && record.size() >= 2 && !stamp.isEmpty()
+                && driverIdentity(stamp).equals(driverIdentity(record.get(1)))
+                && "system".equals(record.get(0))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
+    }
+
+    /** A system-driver loss is not invalidated by the next boot's unused Turnip policy. */
+    private static String driverIdentity(String stamp) {
+        if (!stamp.startsWith("v2|")) return stamp;
+        int end = stamp.length();
+        // The mode stamp ends in DriverMode, TurnipMode and apps-only.
+        for (int i = 0; i < 3; ++i) {
+            end = stamp.lastIndexOf('|', end - 1);
+            if (end < 0) return stamp;
+        }
+        return stamp.substring(0, end);
     }
 
     static boolean carriesTurnip(Context c) {

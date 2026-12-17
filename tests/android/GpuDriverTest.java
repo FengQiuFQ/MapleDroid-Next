@@ -341,6 +341,27 @@ public class GpuDriverTest {
             if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered small");
             Files.write(driver.toPath(), Arrays.asList("system", "current", "adapt"));
             if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost adapted GPU");
+            String stack = Gpu.attemptStamp("install", "system", "soc|board", Device.MAC,
+                    Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false);
+            Files.write(driver.toPath(), Arrays.asList("system", stack));
+            for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+                String next = Gpu.attemptStamp("install", "system", "soc|board", Device.MAC,
+                        Gpu.DriverMode.AUTO, mode, false);
+                if (!Gpu.preferTurnip(home, next, Device.MAC, false))
+                    throw new AssertionError("unused next-boot Turnip policy discarded system loss");
+            }
+            for (String next : Arrays.asList(
+                    Gpu.attemptStamp("new-install", "system", "soc|board", Device.MAC,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                    Gpu.attemptStamp("install", "new-system", "soc|board", Device.MAC,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                    Gpu.attemptStamp("install", "system", "new-soc|board", Device.MAC,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                    Gpu.attemptStamp("install", "system", "soc|board", Device.PHONE,
+                            Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false), "")) {
+                if (Gpu.preferTurnip(home, next, Device.MAC, false))
+                    throw new AssertionError("device loss reused across another actual stack");
+            }
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
         } finally {
