@@ -112,7 +112,6 @@ HOST_SETUP = r"""
 #include <mutex>
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnSuccess=0;
 constexpr unsigned kHiddenPresentWaitMs=100;
-static bool g_verbose=false;
 static unsigned posts=0,shows=0;
 struct FrameTrace{};
 struct PresentStage{
@@ -147,8 +146,9 @@ int main(){
  assert(h.present(0,&copied,1,8333333,old)==kIOReturnSuccess);
  const unsigned after_hide=posts;
  assert(after_hide==1 && !h.out.visible);
- assert(h.present(7,&copied,1,8333333,old)==kIOReturnUnsupported);
- assert(posts==after_hide && shows==0 && "pre-hide requests must never re-show the old source");
+ const auto stale=h.present(7,&copied,1,8333333,old);
+ assert(stale==kIOReturnUnsupported && posts==after_hide && shows==0 &&
+        "pre-hide requests must never re-show the old source");
  assert(h.present(8,&copied,1,8333333,h.hide_epoch_.load())==kIOReturnSuccess);
  assert(posts==after_hide+1 && shows==1);
 }
