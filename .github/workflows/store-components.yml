@@ -19,7 +19,7 @@ jobs:
       - run: python3 -m unittest discover -s tests/host -p test_store_components.py -v
       - uses: actions/checkout@v7
         with:
-          ref: dc616af243cf63da1f7887db25eb45172f4a6c50
+          ref: 50757dbc598e2598efa28e590e80f66346774eaa
           path: build/store-relay-reference
           sparse-checkout: kernel
           persist-credentials: false

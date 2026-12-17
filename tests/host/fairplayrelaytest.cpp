@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Real Next relay transport, synthetic bytes and error replies only. The pinned
-// reference is #258 until it is merged; no identity or cryptographic call runs.
+// reference is the production #258 fix; no identity or cryptographic call runs.
 #ifndef IDROID_RELAY_SOURCE
 #define IDROID_RELAY_SOURCE "../../kernel/fairplay.cpp"
 #endif
@@ -58,9 +58,11 @@ int main() {
   // 0xe00002d8 (NotReady), native little-endian status and byte count.
   bool ok = exchange({0xd8,0x02,0x00,0xe0, 0,0,0,0}, 0, true, 0xe00002d8, {});
   ok = exchange({0xc7,0x02,0x00,0xe0, 3,0,0,0, 7,8,9}, 0,
-                true, 0xe00002c7, {7,8,9}) && ok;
-  ok = exchange({0xc7,0x02,0x00,0xe0, 8,0,0,0, 1,2,3,4,5,6,7,8}, 0,
-                true, 0xe00002c7, {1,2,3,4}) && ok;
+                true, 0xe00002c7, {}) && ok;
+  ok = exchange({0x00,0x00,0x00,0x00, 8,0,0,0}, 0,
+                true, idroid::fairplay::kIOReturnNoSpace, {}) && ok;
+  ok = exchange({0xc2,0x02,0x00,0xe0, 0xff,0xff,0xff,0xff}, 0,
+                true, idroid::fairplay::kIOReturnBadArgument, {}) && ok;
   ok = exchange({}, 0, false, 0, {}) && ok;
   ok = exchange({0xd8,0x02,0x00,0xe0}, 0, false, 0, {}) && ok;
   ok = exchange({0xc7,0x02,0x00,0xe0, 4,0,0,0, 7,8}, 0, false, 0, {}) && ok;

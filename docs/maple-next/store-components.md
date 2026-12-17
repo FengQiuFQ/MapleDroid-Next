@@ -101,10 +101,11 @@ license data. Transport-only tests would not establish native semantics.
 
 `tests/host/fairplayrelaytest.cpp` invokes the real
 `try_userspace_relay` implementation, not a duplicate parser, against a local
-Unix listener with synthetic bytes. The cloud fixture pins the #258 source
-`dc616af243cf63da1f7887db25eb45172f4a6c50` until its normal Next integration. It
-checks the exact 12-byte request (no id), 8-byte reply header, unchanged error
-status, output-capacity clamp, disconnect, truncated header/body and silent-peer
-timeout. No identity initialization, signing, account or native service is
-invoked. These transport checks establish Next's ABI, not a working selector
-handler: **neither built binary is a Next Unix relay provider**.
+Unix listener with synthetic bytes. The cloud fixture pins the production #258
+source commit `50757dbc598e2598efa28e590e80f66346774eaa`. It checks the exact
+12-byte request (no id), 8-byte reply header, unchanged error status with no
+error-body read, `kIOReturnNoSpace` for an oversized success without reading its
+body, disconnect, truncated header/body and silent-peer timeout. No identity
+initialization, signing, account or native service is invoked. These transport
+checks establish Next's ABI, not a working selector handler: **neither built
+binary is a Next Unix relay provider**.
