@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner startup GPU
+on:
+  push:
+    branches: [qa/meitner-start-1ba497c2]
+permissions:
+  contents: read
+jobs:
+  startup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: 1ba497c22710dc9e81c37dfd2c2f3e456c5536bc
+          fetch-depth: 2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: bff41b76b19d238590f219f759c2861ed72a3653
+          path: entry
+          sparse-checkout: |
+            gpu/host
+            tests/host
+      - name: Idle sockets with concurrent bursts
+        run: |
+          set -euo pipefail
+          git show HEAD^:kernel/gpu.cpp > /tmp/before.cpp
+          for pair in '/tmp/before.cpp 4' 'kernel/gpu.cpp 1'; do
+            set -- $pair
+            python3 - "$1" <<'PY' > /tmp/socket.cpp
+          from pathlib import Path
+          import sys
+          s=Path(sys.argv[1]).read_text()
+          print("""
+          #include <algorithm>
+          #include <cassert>
+          #include <cstdio>
+          #include <cstdint>
+          #include <mutex>
+          #include <thread>
+          #include <vector>
+          #include <fcntl.h>
+          #include <sys/socket.h>
+          #include <unistd.h>
+          namespace fileport { constexpr int kPrivate=64; }
+          std::mutex g_lock,g_plain_lock;
+          std::vector<int> g_plain,g_plain_all,g_busy,g_idle;
+          uint32_t g_generation=8;
+          """)
+          print(s[s.index('void give_connection('):s.index('// The client\'s end here')])
+          print(s[s.index('void close_plain('):s.index('int take_plain()')])
+          PY
+            cat >> /tmp/socket.cpp <<'CPP'
+          static int pair_fd(std::vector<int>& peers) {
+            int fds[2];
+            assert(socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,fds)==0);
+            int fd=fcntl(fds[0], F_DUPFD_CLOEXEC, 64);
+            assert(fd>=64);
+            close(fds[0]);
+            peers.push_back(fds[1]);
+            return fd;
+          }
+          int main(){
+            for(int k=0;k<100;k++){
+              std::vector<int> peers;
+              for(int j=0;j<12;j++) g_plain_all.push_back(pair_fd(peers));
+              auto all=g_plain_all;
+              std::vector<std::thread> workers;
+              for(int fd:all) workers.emplace_back([fd]{give_plain(fd,true);});
+              for(auto& w:workers)w.join();
+              assert(g_plain.size()==CAP && g_plain_all.size()==CAP);
+              int open=0;
+              for(int fd:all)open+=fcntl(fd,F_GETFD)>=0;
+              assert(open==CAP);
+              int bad=pair_fd(peers);g_plain_all.push_back(bad);give_plain(bad,false);
+              assert(fcntl(bad,F_GETFD)<0 && g_plain.size()==CAP);
+              close_plain();
+              for(int fd:all)assert(fcntl(fd,F_GETFD)<0);
+              for(int j=0;j<4;j++){
+                int fd=pair_fd(peers);g_busy.push_back(fd);give_connection(fd,8,true);
+              }
+              assert(g_idle.size()==4 && g_busy.empty());
+              for(int fd:g_idle)close(fd);
+              g_idle.clear();
+              for(int fd:peers)close(fd);
+            }
+            printf("100 bursts of 12 -> %d plain, 4 attached, broken and cleanup OK\n",CAP);
+          }
+          CPP
+            c++ -std=c++20 -DCAP="$2" -pthread -Wall -Werror /tmp/socket.cpp -o /tmp/socket
+            /tmp/socket
+          done
+      - name: Vulkan adaptation native and arm64
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libvulkan-dev qemu-user
+          ndk=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)
+          cxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang++"
+          "$cxx" -std=c++20 -O2 -Ikernel -c kernel/gpu.cpp -o /tmp/gpu.o
+          cd entry
+          cc -std=gnu11 -pthread tests/host/vulkanadapttest.c -o /tmp/vktest
+          /tmp/vktest
+          "${cxx%++}" -std=gnu11 -static tests/host/vulkanadapttest.c -o /tmp/vkarm
+          qemu-aarch64 /tmp/vkarm
