@@ -42,6 +42,7 @@
 #include "../../kernel/vm.h"
 
 static std::string test_root = "/";
+static int panel_gate = -1;
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
 static bool limited_probe, lazy_epoll;
@@ -76,7 +77,17 @@ void logf(const char* fmt, ...) {
   abort();
 }
 namespace path {
-const char* root() { return test_root.c_str(); }
+const char* root() {
+  if (panel_gate >= 0) {
+    int fd = panel_gate;
+    panel_gate = -1;
+    char ack;
+    pollfd wake{fd, POLLIN, 0};
+    if (send(fd, "p", 1, MSG_NOSIGNAL) != 1 || poll(&wake, 1, 3000) != 1 ||
+        read(fd, &ack, 1) != 1) abort();
+  }
+  return test_root.c_str();
+}
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
 size_t root_len() { return 1; }
 int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
@@ -572,6 +583,34 @@ static void necp_monitor() {
   route_addr = htonl(ip);
   trap::necp_route_tick();
   check("NECP parent live probe agrees with child recovery", !readable(first) && !readable(second));
+  // Stop the parent at the panel lookup. The child withdraws PS on
+  // the shared alias, drains it and restores only the panel file.
+  int gate[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate)) abort();
+  route_addr = 0;
+  trap::necp_before_fork();
+  pid_t racing = fork();
+  trap::necp_after_fork();
+  if (racing < 0) abort();
+  if (racing == 0) {
+    close(gate[0]);
+    trap::necp_reset(trap::NecpReset::Fork);
+    char request;
+    _exit(read(gate[1], &request, 1) == 1 && publish_route(false) &&
+          consume(alias, true) && consume(alias, true) &&
+          publish_route(true, ip, registered, 0, false) && !readable(alias) &&
+          send(gate[1], "a", 1, MSG_NOSIGNAL) == 1 ? 0 : 1);
+  }
+  close(gate[1]);
+  panel_gate = gate[0];
+  trap::necp_route_tick();
+  close(gate[0]);
+  check("NECP child withdraws during parent sampling", panel_gate == -1 &&
+        waitpid(racing, &switched, 0) == racing && WIFEXITED(switched) && WEXITSTATUS(switched) == 0);
+  trap::necp_route_event();
+  check("NECP concurrent withdrawal reaches private descriptor without restoring shared PS",
+        !readable(first) && consume(second, true, &after) && details(first, 5, 0x1401, after));
+  check("NECP live recovery after concurrent withdrawal", change(registered, true));
   // A stale panel source must not lend the live route its transport or gateway.
   route_addr = htonl(ip + 1);
   trap::necp_route_tick();
