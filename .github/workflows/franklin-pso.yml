@@ -13,20 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 596f11055b87cac72b308d6944f563f9e997721e
+          ref: d9d0e434a927a85873f4a2fd9ae95dadc1d940e9
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: d4c927d5aebcdf8a5ca25dd5d4961502eae34c8d
+          ref: cb1544fa38ddfdc97276aa27225e1fb4eee47881
           fetch-depth: 12
           path: candidate
           persist-credentials: false
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "596f11055b87cac72b308d6944f563f9e997721e"
-          test "$(git -C candidate rev-parse HEAD)" = "d4c927d5aebcdf8a5ca25dd5d4961502eae34c8d"
+          test "$(git rev-parse HEAD)" = "d9d0e434a927a85873f4a2fd9ae95dadc1d940e9"
+          test "$(git -C candidate rev-parse HEAD)" = "cb1544fa38ddfdc97276aa27225e1fb4eee47881"
           git -C candidate diff --binary bea520ab843ca85a6c92871d0815dff020253c25 HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
           git apply --3way --index "$RUNNER_TEMP/mode.patch"
@@ -35,7 +35,7 @@ jobs:
           git write-tree
           git rev-parse :app/src/dev/idroid/panel/MainActivity.java
           python3 -B tests/android/test_screen_audio.py
-          echo 'Next 596f11055b87cac72b308d6944f563f9e997721e + topic d4c927d5aebcdf8a5ca25dd5d4961502eae34c8d'
+          echo 'Next d9d0e434a927a85873f4a2fd9ae95dadc1d940e9 + topic cb1544fa38ddfdc97276aa27225e1fb4eee47881'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -62,3 +62,149 @@ jobs:
           python3 -B scripts/check-translations.py
           python3 -B tests/android/test_window_brightness.py
           python3 -B tests/android/test_panel_input.py
+      - name: Exercise safe recovery and guide consent with virtual time
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          panel=Path("app/src/dev/idroid/panel")
+          def method(cls,prefix):
+              s=(panel/(cls+".java")).read_text()
+              i=s.index("    "+prefix)
+              return s[i:s.index("\n    }",i)+6]
+          dialog=method("Dialogs","static void confirmCpu").replace("android.R.string.cancel","0")
+          ds=(panel/"Dialogs.java").read_text()
+          dialog=next(line for line in ds.splitlines() if "private static final int CPU_CONFIRM_SECONDS" in line)+"\n"+dialog
+          safe=method("Kernel","static synchronized State safeBoot")
+          prefs=method("SetupActivity","private void chooseCpu")
+          start=method("SettingsActivity","private void startSafeBoot").replace("android.content.Context","Context").replace("android.widget.Toast","Toast")
+          s="""
+          import java.io.IOException;
+          class Context {
+              String getString(int id){return "reason";}
+              String getString(int id,int n){return Integer.toString(n);}
+              String getText(int id){return "detail";}
+          }
+          class Recovery extends Context {
+              static class R {static class string {static int gpu_cpu_title, gpu_cpu_detail,gpu_cpu_wait,gpu_cpu_confirm,
+                  safe_failed,safe_setup,settings_device_busy,settings_delete_system_installing;}}
+              static class Device {
+                  static Device PHONE=new Device();
+                  static Device current(Context c){return PHONE;}
+                  String words(String s){return s;}
+              }
+              static class DownloadService {static boolean running(){return false;}}
+              static class Installer {static boolean running;static boolean busy(){return running;}}
+              static class Setup {static boolean needed(Context c){return false;}}
+              static class Gpu {
+                  static int probes,writes;
+                  static boolean granted,missing=true;
+                  static boolean cpuAllowed(Context c,Object h){return granted;}
+                  static void chooseCpu(Context c,boolean on){writes++;granted=on;}
+                  static Gpu probe(Context c){probes++;return new Gpu();}
+                  boolean cpuRendering(){return missing;}
+              }
+              static class Kernel {
+                  enum State {RUNNING,FAILED,GPU_REQUIRED}
+                  static int stops,boots;
+                  static boolean hasFirmware(Context c){return true;}
+                  static Object home(Context c){return c;}
+                  static void offline(Context c){stops++;}
+                  static State boot(Context c,boolean safe){assert safe;boots++;return State.RUNNING;}
+                  SAFE
+              }
+              static class Toast {
+                  static int errors,LENGTH_LONG;
+                  static Toast makeText(Context c,String s,int n){errors++;return new Toast();}
+                  void show(){}
+              }
+              static class DialogInterface {static int BUTTON_POSITIVE;}
+              interface Listener {void onClick(AlertDialog d,int which);}
+              static class Button {
+                  boolean enabled=true;
+                  String label;
+                  Runnable task;
+                  void setEnabled(boolean b){enabled=b;}
+                  void setAlpha(float f){}
+                  void setText(Object text){label=""+text;}
+                  void postDelayed(Runnable r,int ms){assert ms==1000 && task==null;task=r;}
+                  void tick(){Runnable next=task;task=null;next.run();}
+              }
+              static class AlertDialog {
+                  Button button=new Button();
+                  boolean open;
+                  Listener positive;
+                  AlertDialog setTitle(int id){return this;}
+                  AlertDialog setMessage(String msg){return this;}
+                  AlertDialog setNegativeButton(int id,Listener cb){assert cb==null;return this;}
+                  AlertDialog setPositiveButton(int id,Listener cb){positive=cb;return this;}
+                  AlertDialog show(){open=true;return this;}
+                  boolean isShowing(){return open;}
+                  Button getButton(int id){return button;}
+                  void confirm(){
+                      for(int i=8;i>=1;i--){
+                          assert !button.enabled && button.label.equals(Integer.toString(i));
+                          button.tick();
+                      }
+                      assert button.enabled && button.task==null;
+                      positive.onClick(this,1);
+                  }
+              }
+              static class Dialogs {
+                  static AlertDialog last;
+                  static AlertDialog builder(Context c){return last=new AlertDialog();}
+                  static AlertDialog danger(AlertDialog d){return d;}
+                  DIALOG
+              }
+              static class Thread {
+                  Runnable r;
+                  Thread(Runnable r,String name){this.r=r;}
+                  void start(){r.run();}
+              }
+              boolean startingSafe,deleting,probing;
+              int starts,renders;
+              Object gpu=new Object();
+              boolean isDestroyed(){return false;}
+              boolean isFinishing(){return false;}
+              Context getApplicationContext(){return this;}
+              void runOnUiThread(Runnable r){r.run();}
+              void reopenMainActivityAfterRestart(){starts++;}
+              void render(){renders++;}
+              START
+              PREFS
+              public static void main(String[] args){
+                  Recovery c=new Recovery();
+                  c.startSafeBoot(false);
+                  AlertDialog d=Dialogs.last;
+                  assert Gpu.probes==1 && !d.button.enabled && Kernel.stops==0;
+                  d.open=false;d.button.tick();
+                  assert d.button.task==null && Gpu.writes==0 && Kernel.stops==0 && c.starts==0;
+                  c.startSafeBoot(false);
+                  Installer.running=true;
+                  Dialogs.last.confirm();
+                  assert Kernel.stops==0 && Toast.errors==1 && Gpu.probes==2;
+                  Installer.running=false;
+                  c.startSafeBoot(false);
+                  assert Kernel.stops==0;
+                  Dialogs.last.confirm();
+                  assert Gpu.probes==3 && Kernel.stops==1 && Kernel.boots==1 && c.starts==1 && Gpu.writes==0;
+                  c.startSafeBoot(false);
+                  assert Gpu.probes==4 && Kernel.stops==1 && !Dialogs.last.button.enabled;
+                  Dialogs.last.open=false;
+                  Gpu.missing=false;
+                  c.startSafeBoot(false);
+                  assert Kernel.stops==2 && c.starts==2 && Gpu.writes==0;
+                  Gpu.missing=true;
+                  c.chooseCpu();
+                  Dialogs.last.confirm();
+                  assert Gpu.writes==1 && c.renders==1 && c.gpu==null;
+                  c.startSafeBoot(false);
+                  assert Gpu.probes==5 && Kernel.stops==3 && c.starts==3;
+                  System.out.println("PASS safe boot cancel, 8s, busy recheck, one-shot retry, GPU available, guide consent");
+              }
+          }
+          """.replace("DIALOG",dialog).replace("SAFE",safe).replace("START",start).replace("PREFS",prefs)
+          Path("/tmp/Recovery.java").write_text(s)
+          subprocess.run(["java","-ea","/tmp/Recovery.java"],check=True)
+          PY
