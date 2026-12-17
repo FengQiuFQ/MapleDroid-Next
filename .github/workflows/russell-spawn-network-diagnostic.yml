@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell spawn network fixture diagnosis
+on:
+  push:
+    branches: [qa/russell-spawn-network-diagnostic-1217]
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Observe existing failing child without changing behavior
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('tests/host/socktest.cpp');s=p.read_text()
+          s=s.replace('if (reused.err || reused.v0 != ctl.v0 || close(control)) _exit(2);', 'if (reused.err || reused.v0 != ctl.v0 || close(control)) { fprintf(stderr, "reuse err=%d got=%llu expected=%d\\n", reused.err, (unsigned long long)reused.v0, control); _exit(2); }')
+          s=s.replace('if (network.contains(fd) != (fd == control || fd == alias)) _exit(3);', 'if (network.contains(fd) != (fd == control || fd == alias)) { fprintf(stderr,"snapshot mismatch fd=%d got=%d control=%d alias=%d\\n",fd,network.contains(fd),control,alias); _exit(3); }')
+          s=s.replace('if (network.contains(fd)) _exit(4);', 'if (network.contains(fd)) { fprintf(stderr,"retired fd=%d\\n",fd); _exit(4); }')
+          s=s.replace('check("spawn tracks stale control and NECP alias, not CLOFORK or retired records",', 'fprintf(stderr,"spawn child status=%d\\n",status); check("spawn tracks stale control and NECP alias, not CLOFORK or retired records",')
+          p.write_text(s)
+          PY
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/diagnostic.log" 2>&1
+          rc=$?
+          set -e
+          grep -E 'reuse err|mismatch|retired fd|spawn child|spawn tracks' "$RUNNER_TEMP/diagnostic.log"
+          test "$rc" -eq 1
