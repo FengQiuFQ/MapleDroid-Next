@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream vm-reset-gap port
+on:
+  push:
+    branches: [qa/port-vm-reset-gap-1217]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact port and run original host regression
+        run: |
+          set -euo pipefail
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          port=8073bc7cda13bc31ef6aa3aaed1cfcc720ae5610
+          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git rev-parse "$port^")" = "$base"
+          test "$(git diff --name-only "$port" HEAD)" = .github/workflows/port-vm-reset-gap.yml
+          git diff --check "$base" "$port"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$port"
+          test "$(uname -m)" = aarch64
+          c++ --version | head -1
+          opts=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${opts[@]}" tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/shareabletest"
+          export TMPDIR=/dev/shm
+          timeout 120 "$RUNNER_TEMP/shareabletest" | tee "$RUNNER_TEMP/shareabletest.log"
+          grep -q '^shareabletest: all ok$' "$RUNNER_TEMP/shareabletest.log"
