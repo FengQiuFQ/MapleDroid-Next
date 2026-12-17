@@ -636,7 +636,14 @@ final class Kernel {
 
     /** Powers the current device off and waits for its panel link to go away so the next boot starts fresh. */
     static synchronized void restart(Context c) {
-        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        restart(c, () -> true);
+    }
+
+    static synchronized void restart(Context c, java.util.function.BooleanSupplier claim) {
+        synchronized (bootLock) {
+            if (!claim.getAsBoolean()) return;
+            ++generation;  // a watcher's end belongs to this boot, not a failure
+        }
         shutdown();
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)

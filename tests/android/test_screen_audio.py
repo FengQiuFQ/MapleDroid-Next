@@ -43,7 +43,8 @@ class ActivityManager {
     java.util.List<AppTask> getAppTasks(){
         if(fail)throw new SecurityException();
         java.util.List<AppTask> snapshot=new java.util.ArrayList<>(list);
-        if(afterSnapshot!=null)afterSnapshot.run();
+        Runnable hook=afterSnapshot;afterSnapshot=null;
+        if(hook!=null)hook.run();
         return snapshot;
     }
 }
@@ -188,7 +189,12 @@ class Kernel {
     static boolean answers;
     static int stops;
     static boolean panelAnswers(Context c){return answers;}
-    static void restart(Context c){Test.check(Thread.holdsLock(Kernel.class));stops++;boot++;}
+    static Runnable beforeClaim;
+    static void restart(Context c,java.util.function.BooleanSupplier claim){
+        Test.check(Thread.holdsLock(Kernel.class));
+        if(beforeClaim!=null)beforeClaim.run();
+        if(claim.getAsBoolean()){stops++;boot++;}
+    }
     static int generation(){return boot;}
     static File home(Context c){return new File("guest");}
 }
@@ -304,6 +310,14 @@ class Test {
         // Reopen after the task snapshot, before the new boot can take Kernel.class.
         s.tasks.afterSnapshot=()->{check(Thread.holdsLock(Kernel.class));a.enter();};
         s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.afterSnapshot=null;
+        check(a.sound!=null && Kernel.stops==0);a.hide();
+        // A launcher task exists but has not entered onStart by the time restart gets the boot lock.
+        Kernel.beforeClaim=()->s.tasks.list.add(new ActivityManager.AppTask(main));
+        s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.list.clear();
+        check(Kernel.stops==0);
+        // A panel already starting while the worker is waiting for that lock cancels the claim.
+        Kernel.beforeClaim=a::enter;
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
         check(a.sound!=null && Kernel.stops==0);a.hide();
         File home=Device.PHONE.home(s);
         InstallJobs jobs=new InstallJobs(home);
