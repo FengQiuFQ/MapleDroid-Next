@@ -1,21 +1,46 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU precise present notification fixture
+name: DeliveryGPU corrected fixture syntax and final COMPLETE mutant
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  exact-notification:
+  focused:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: reply-bound
+            head: b64512c939a540cd1791a21d8742ccb11a7621d0
+          - kind: present-complete-mutant
+            head: 254545997247dc05ce44226902ff10435d7dfdea
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 5f22da08ddc0eea63c2b742b2ccefb227448c7c4
+          ref: ${{ matrix.head }}
           fetch-depth: 1
-      - name: Exact present target and outstanding COMPLETE regressions
+      - name: Corrected previously failing paths only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 5f22da08ddc0eea63c2b742b2ccefb227448c7c4
+          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
           ulimit -c 0
-          python3 -B tests/host/test_gpu_present_waiters.py
+          if [ '${{ matrix.kind }}' = reply-bound ]; then
+            CXX=g++-13 python3 -B tests/host/test_gpu_control_reply_storage.py
+            CXX=g++-13 CONTROL_REPLY_SANITIZERS=1 python3 -B tests/host/test_gpu_control_reply_storage.py
+          else
+            python3 -B tests/host/test_gpu_present_waiters.py PresentWaiters.test_successful_complete_is_not_a_copy_notice
+          fi
+      - name: Changed bounded-reclamation Android ARM64 Host object
+        if: matrix.kind == 'reply-bound'
+        run: |
+          set -euo pipefail
+          mkdir -p build/gpu-host-qa
+          scripts/gpu-sources.sh reims-vgpu
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+          export ANDROID_NDK="$NDK"
+          . gpu/env.sh
+          "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/host.o
+          sha256sum build/gpu-host-qa/host.o
