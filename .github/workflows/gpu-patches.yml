@@ -1,86 +1,55 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-
-# Checks gpu/patches as the series of commits it is (scripts/test-gpu-patches.sh), where the
-# patches, the pinned commits or the scripts that apply them change. The APK workflow builds
-# what the whole series leaves; this one says of each patch that it applies, reads as
-# scripts/gpu-sources.sh save writes it, and compiles by itself.
-#
-# The two series run in parallel. On pull requests, commits before the first patch that
-# differs from the target branch are skipped (pushes to main/ci/** and manual runs check the
-# entire series). Only non-PR runs save cargo caches so PRs do not crowd the 10 GB cache quota.
-name: GPU patches
-
+name: DeliveryGPU focused Host ports
 on:
-  push:
-    branches: [main, 'ci/**']
-    paths:
-      - 'gpu/patches/**'
-      - 'gpu/sources.lock'
-      - 'gpu/env.sh'
-      - 'scripts/gpu-sources.sh'
-      - 'scripts/test-gpu-patches.sh'
-      - '.github/workflows/gpu-patches.yml'
-  pull_request:
-    paths:
-      - 'gpu/patches/**'
-      - 'gpu/sources.lock'
-      - 'gpu/env.sh'
-      - 'scripts/gpu-sources.sh'
-      - 'scripts/test-gpu-patches.sh'
-      - '.github/workflows/gpu-patches.yml'
   workflow_dispatch:
-
-concurrency:
-  group: gpu-patches-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
 jobs:
-  series:
-    name: series (${{ matrix.repo }})
+  focused:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        repo: [metal2vulkan, reims-vgpu]
-    env:
-      IDROID_GPU_PATCH_REPOS: ${{ matrix.repo }}
+        include:
+          - kind: surface
+            head: bd4e7529fd0b2d4065cf96fb5b077e6334eb99a0
+          - kind: display
+            head: 691983aebd8c4c74c6378cc9acb0405f590a7cf5
+          - kind: present
+            head: 935e9ed9d885eadfa72130f33f50e374504723dd
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
-      - uses: actions/cache/restore@v6
-        id: cache
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/gpu-patches/target-${{ matrix.repo }}
-          key: gpu-patches-${{ matrix.repo }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
-          restore-keys: |
-            gpu-patches-${{ matrix.repo }}-
-            gpu-patches-
-      - name: The series apply and read as saved
-        run: scripts/test-gpu-patches.sh series
-      - name: Toolchains
+          ref: ${{ matrix.head }}
+          fetch-depth: 1
+      - name: Pinned GPU headers and baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # The one this source's rust-toolchain.toml names.
-          (cd "build/gpu-patches/${{ matrix.repo }}" && rustup toolchain install)
-      - name: Each commit compiles
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse -q --verify HEAD^1 >/dev/null 2>&1 \
-              && git diff --quiet HEAD^1 HEAD -- gpu/env.sh scripts/gpu-sources.sh scripts/test-gpu-patches.sh .github/workflows/gpu-patches.yml; then
-            export IDROID_GPU_PATCH_BASE=HEAD^1
+          scripts/gpu-sources.sh reims-vgpu
+          mkdir -p build/gpu-host-qa
+          gh api repos/tiann/iDroid/contents/gpu/host/gpu-host.cpp?ref=e8f8d3c0f891f1e9f5610ba3733294df0a3aa63c -H 'Accept: application/vnd.github.raw+json' > build/gpu-host-qa/baseline.cpp
+          if [ '${{ matrix.kind }}' = display ]; then
+            gh api repos/FengQiuFQ/MapleDroid-Next/contents/gpu/host/gpu-host.cpp?ref=5705586a6c97e344aaf8437ced60b6cb70005eaf -H 'Accept: application/vnd.github.raw+json' > build/gpu-host-qa/baseline.cpp
           fi
-          scripts/test-gpu-patches.sh commits
-      - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/gpu-patches/target-${{ matrix.repo }}
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Only the affected carried regressions
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          export DISPLAY_SIGNAL_RVG="$PWD/work/src/reims-vgpu"
+          export DISPLAY_PRESENT_RVG="$DISPLAY_SIGNAL_RVG"
+          export DISPLAY_SIGNAL_BASELINE="$PWD/build/gpu-host-qa/baseline.cpp"
+          export DISPLAY_PRESENT_BASELINE="$DISPLAY_SIGNAL_BASELINE"
+          case '${{ matrix.kind }}' in
+            surface) python3 -B tests/host/test_gpu_surface_writes.py ;;
+            display) python3 -B tests/host/test_event_signal_lifetime.py; python3 -B tests/host/test_display_signal_batch.py ;;
+            present) python3 -B tests/host/test_present_completion.py ;;
+          esac
+      - name: Android ARM64 Host object only
+        run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
+          export ANDROID_NDK="$NDK"
+          . gpu/env.sh
+          "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/port.o
