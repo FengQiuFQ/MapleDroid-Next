@@ -75,12 +75,15 @@ static void* shared_handoff_mmap(void* addr, size_t len, int prot, int flags, in
   memset(replacement, 0xa7, kLength);
   munmap(replacement, kLength);
   close(replacement_fd);
+  // No observer exists yet: this samples the extracting thread's guard, not
+  // a lock the new peer might itself acquire just after pthread_create.
+  const bool remap_guarded = memobj::g_local_lock.test(std::memory_order_acquire);
   if (pthread_create(&g_observer, nullptr, observe_shared, nullptr))
     fatal("start shared handoff observer");
   // The old implementation leaves lookup unlocked here: finish the observer
   // before returning. A serialized replacement holds LocalGuard, so join only
   // after make_entry has published its records and released that guard.
-  if (memobj::g_local_lock.test(std::memory_order_acquire)) g_observer_pending = true;
+  if (remap_guarded) g_observer_pending = true;
   else pthread_join(g_observer, nullptr);
   return result;
 }
