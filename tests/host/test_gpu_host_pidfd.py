@@ -39,7 +39,7 @@ class GpuHostPidfdTest(unittest.TestCase):
         proc = (ROOT / "kernel/proc.cpp").read_text()
         setup = gpu[gpu.index("    const int pfd = pidfd::open(peer.pid);"):]
         setup = setup[:setup.index("\n  }\n  ::close(fd);")]
-        spawn = proc[proc.index("  // File actions.\n"):proc.index("  if (flags & 0x400) {  // POSIX_SPAWN_SETSID")]
+        spawn = proc[proc.index("  // File actions.\n"):proc.index("  if (flags & 0x400)")]
         start = bsd.index("Sys bsd(Ctx& c,")
         front = bsd[start:bsd.index("  switch (n) {", start)]
         front = front.replace("Sys bsd(Ctx& c,", "Sys bsd_front(Ctx& c,", 1) + "  return Sys::ok();\n}\n"
