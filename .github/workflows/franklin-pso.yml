@@ -13,20 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 43d5e1f57dff221d175aa514f8a4a536036f33ad
+          ref: 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: f27ecbf347e78f8996e4671d75552186114db3ae
+          ref: 38dcd730ff4c7399270ea4541f3d3d0bd380df13
           fetch-depth: 12
           path: candidate
           persist-credentials: false
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "43d5e1f57dff221d175aa514f8a4a536036f33ad"
-          test "$(git -C candidate rev-parse HEAD)" = "f27ecbf347e78f8996e4671d75552186114db3ae"
+          test "$(git rev-parse HEAD)" = "6ed7eee2acf07150604ec27a62b9259cfb0d7b2d"
+          test "$(git -C candidate rev-parse HEAD)" = "38dcd730ff4c7399270ea4541f3d3d0bd380df13"
           git -C candidate diff --binary bea520ab843ca85a6c92871d0815dff020253c25 HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
           git apply --3way --index "$RUNNER_TEMP/mode.patch"
@@ -37,7 +37,7 @@ jobs:
           git rev-parse :app/src/dev/idroid/panel/Kernel.java
           python3 -B tests/android/test_haptic_startup.py
           python3 -B tests/android/test_screen_audio.py
-          echo 'Next 43d5e1f57dff221d175aa514f8a4a536036f33ad + topic f27ecbf347e78f8996e4671d75552186114db3ae'
+          echo 'Next 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d + topic 38dcd730ff4c7399270ea4541f3d3d0bd380df13'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -250,7 +250,7 @@ jobs:
               }
           }
           """.replace("DIALOG",dialog).replace("SAFE",safe).replace("START",start).replace("PREFS",prefs)
-          prev=subprocess.check_output(["git","-C","candidate","show","HEAD^:app/src/dev/idroid/panel/Kernel.java"],text=True)
+          prev=subprocess.check_output(["git","-C","candidate","show","HEAD^^:app/src/dev/idroid/panel/Kernel.java"],text=True)
           i=prev.index("    static synchronized State safeBoot")
           old=prev[i:prev.index("\n    }",i)+6]
           assert old!=safe and safe in s
@@ -300,4 +300,121 @@ jobs:
           '''.replace("BOOT",boot).replace("REAL",consts+external+args+decoders+read)
           Path("/tmp/External.java").write_text(test)
           subprocess.run(["java","-ea","/tmp/External.java"],check=True)
+          host=method("Gpu","static final class Host")+method("Gpu","private static boolean end")
+          kernel=(panel/"Kernel.java").read_text()
+          reject=kernel[kernel.index("        Gpu.Host host ="):kernel.index("        cmd.addAll(gpu);")]
+          guide=method("MainActivity","private void showGpuGuide").replace("android.content.Intent","Intent")
+          part=method("Installer","static void afterPending")
+          test="""
+          import java.util.*;
+          import java.util.concurrent.*;
+          class Handoff {
+              static final String TAG="";
+              static final class Process {
+                  int soft,hard;
+                  boolean stuck,interrupt;
+                  void destroy(){soft++;}
+                  void destroyForcibly(){hard++;}
+                  boolean waitFor(long n,TimeUnit u) throws InterruptedException {
+                      if(interrupt) throw new InterruptedException();
+                      return !stuck || hard>0;
+                  }
+              }
+              static class Log {
+                  static void w(String a,String b){throw new AssertionError(b);}
+                  static void e(String a,String b){}
+              }
+              static class Gpu {
+                  HOST_SOURCE
+                  static Host launched;
+                  static boolean granted;
+                  static Host start(Object c,Object h,Object d,boolean b){return launched;}
+                  static boolean cpuAllowed(Object c,Object h){return granted;}
+              }
+              enum State {GPU_REQUIRED,RUNNING}
+              static class BootStats {
+                  boolean failed;
+                  static boolean requestsGpu(boolean b){return b;}
+              }
+              static class Device {String system="phone";}
+              static boolean withProgram(boolean b){return b;}
+              static State boot(boolean safe,boolean extra,boolean custom){
+                  Object c=null,home=null,display=null;
+                  boolean camera=false;
+                  Device device=new Device();
+                  BootStats boot=new BootStats();
+                  String program=custom?"custom":"";
+                  REJECTION
+                  return State.RUNNING;
+              }
+              static class Intent {
+                  static int FLAG_ACTIVITY_NEW_TASK=1,FLAG_ACTIVITY_CLEAR_TASK=2;
+                  Intent(Object c,Class<?> t){}
+                  Intent putExtra(int k,boolean b){return this;}
+                  Intent addFlags(int flags){assert flags==3;return this;}
+              }
+              static class SetupActivity {static int GPU_STEP;}
+              static class PanelLink {}
+              static class Kernel {static BootStats stats=new BootStats();}
+              static class Installer {
+                  static ArrayDeque<Runnable> tasks=new ArrayDeque<>();
+                  static Executor worker=tasks::add;
+                  static int pending;
+                  static boolean busy(){return pending!=0;}
+                  static void queue(){pending++;worker.execute(()->pending--);}
+                  AFTER_PENDING
+              }
+              PanelLink link=new PanelLink();
+              int finishes,opens;
+              boolean destroyed;
+              boolean isFinishing(){return finishes!=0;}
+              boolean isDestroyed(){return destroyed;}
+              ArrayDeque<Runnable> ui=new ArrayDeque<>();
+              void runOnUiThread(Runnable r){ui.add(r);}
+              void startActivity(Intent i){assert !Installer.busy();opens++;}
+              void finish(){finishes++;}
+              GUIDE
+              public static void main(String[] args) {
+                  assert boot(false,false,false)==State.GPU_REQUIRED;
+                  Process p=new Process();
+                  Gpu.launched=new Gpu.Host(p,Arrays.asList("--gpu","local"));
+                  assert boot(false,false,false)==State.RUNNING;
+                  Gpu.launched=new Gpu.Host(p,Arrays.asList("--gpu","local","--gpu-only","service"));
+                  assert boot(true,false,false)==State.RUNNING;
+                  assert boot(false,true,false)==State.RUNNING;
+                  assert boot(false,false,true)==State.RUNNING;
+                  Gpu.granted=true;
+                  assert boot(false,false,false)==State.RUNNING;
+                  assert p.soft==0;
+                  Gpu.granted=false;
+                  assert boot(false,false,false)==State.GPU_REQUIRED && p.soft==1 && p.hard==0;
+                  p.stuck=true;
+                  assert boot(false,false,false)==State.GPU_REQUIRED && p.soft==2 && p.hard==1;
+                  p.interrupt=true;
+                  assert boot(false,false,false)==State.GPU_REQUIRED && p.soft==3 && p.hard==2 && Thread.interrupted();
+                  System.out.println("PASS rejected host stopped, timeout and interrupt, other hosts untouched");
+                  for(int mode=0;mode<4;mode++){
+                      Handoff h=new Handoff();
+                      Installer.queue();
+                      h.showGpuGuide(h.link,Kernel.stats);
+                      assert h.finishes==0;
+                      Installer.tasks.remove().run();
+                      Installer.tasks.remove().run();
+                      Installer.queue();
+                      h.ui.remove().run();
+                      assert h.finishes==0;
+                      Installer.tasks.remove().run();
+                      Installer.tasks.remove().run();
+                      if(mode==1)h.link=new PanelLink();
+                      if(mode==2)Kernel.stats=new BootStats();
+                      if(mode==3)h.destroyed=true;
+                      h.ui.remove().run();
+                      assert h.opens==(mode==0?1:0) && h.finishes==h.opens;
+                  }
+                  System.out.println("PASS two queued imports before handoff, stale link/boot/activity suppressed");
+              }
+          }
+          """.replace("HOST_SOURCE",host).replace("REJECTION",reject).replace("GUIDE",guide).replace("AFTER_PENDING",part)
+          Path("/tmp/Handoff.java").write_text(test)
+          subprocess.run(["java","-ea","/tmp/Handoff.java"],check=True)
           PY
