@@ -34,7 +34,7 @@ public final class DownloadService extends Service {
     private static final String CHANNEL = "download";
     private static final int NOTIFICATION = 1;
 
-    private static FirmwareDownload running;  // main thread; also while the install runs
+    private static volatile FirmwareDownload running;  // also read on the IPA worker during task removal
     private static volatile FirmwareInstall installing;
     private static volatile boolean localRun;
     private static volatile boolean cancelled;

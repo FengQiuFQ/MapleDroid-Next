@@ -488,9 +488,18 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(guest, getString(R.string.stop_on_remove), getString(R.string.stop_on_remove_detail),
+                    prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
+                    (button, checked) -> {
+                        if (!checked) BackgroundService.cancelRemoval();
+                        prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked).apply();
+                    });
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            ui.switchRow(guest, getString(R.string.settings_audio_effects), getString(R.string.settings_audio_effects_detail),
+                    prefs.getBoolean(AudioLink.AUDIO_EFFECTS, false),
+                    (button, checked) -> prefs.edit().putBoolean(AudioLink.AUDIO_EFFECTS, checked).apply());
             ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());

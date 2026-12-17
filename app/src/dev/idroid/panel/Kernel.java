@@ -636,7 +636,14 @@ final class Kernel {
 
     /** Powers the current device off and waits for its panel link to go away so the next boot starts fresh. */
     static synchronized void restart(Context c) {
-        synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
+        restart(c, () -> true);
+    }
+
+    static synchronized void restart(Context c, java.util.function.BooleanSupplier claim) {
+        synchronized (bootLock) {
+            if (!claim.getAsBoolean()) return;
+            ++generation;  // a watcher's end belongs to this boot, not a failure
+        }
         shutdown();
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
@@ -825,7 +832,7 @@ final class Kernel {
      * take a slow system for a gone one and end it. A listener whose queue is full answers too.
      * Not on the main thread.
      */
-    private static boolean panelAnswers(Context c) {
+    static boolean panelAnswers(Context c) {
         File path = PanelLink.socketPath(c);
         if (!path.exists()) return false;
         // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.
