@@ -882,6 +882,7 @@ func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
+	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -924,6 +925,18 @@ func jobCmd(args []string) (result error) {
 	// does not establish that the live jobs survived a previous write.
 	// The app boots even if job fails. A broken staged bundle must not strand
 	// the independent launchd migration (including the Store's on-demand jobs).
+	// Packages' daemons go first where this boot is to have none (the setting off, a safe
+	// boot), whatever fails after this: a boot meant to be without them must not start the
+	// ones an earlier boot registered.
+	var packagesErr error
+	if !*packages {
+		if packagesErr = syncPackageJobs(*root, false); packagesErr != nil {
+			packagesErr = fmt.Errorf("the packages' launch daemons are still registered: %w", packagesErr)
+		}
+	}
+	if packagesErr != nil {
+		defer func() { result = errors.Join(packagesErr, result) }()
+	}
 	stageErr := stageSystemApps(*root)
 	jobErr := syncLaunchdOverrides(*root)
 	if jobErr == nil {
@@ -1016,6 +1029,14 @@ func jobCmd(args []string) (result error) {
 	}
 	if err := ensureOwnJobs(*root); err != nil {
 		return err
+	}
+	// After the cache is whole: a package's job must not keep the system's from being made.
+	// (Taking them out was done first, and again here costs a look at the cache.)
+	if err := syncPackageJobs(*root, *packages && !isWatch(*root)); err != nil {
+		if !*packages {
+			return fmt.Errorf("the packages' launch daemons are still registered: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
 	}
 	if err := saveCPUOverlay(cryptex); err != nil {
 		return err
