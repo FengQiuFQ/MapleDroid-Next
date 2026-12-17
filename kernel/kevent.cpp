@@ -947,7 +947,13 @@ void start_timer_helper() {
 void request_proc_watcher(bool publication) {
   if (proc::self_pid() <= 1 || !proc::events_word()) return;
   const bool requested = g_proc_requested.exchange(true);
-  if (requested && (!publication || g_proc_started.load() || g_timer_live.load())) return;
+  if (requested && !publication) {
+    // Earlier child publication may have failed before any timer existed.
+    // Keep watcher attempts coalesced, but give these retained watches a retry.
+    if (!g_proc_started.load()) start_timer_helper();
+    return;
+  }
+  if (requested && (g_proc_started.load() || g_timer_live.load())) return;
   if (!start_proc_watcher()) {
     // A workloop registration may precede start_threads. Ensure its retained
     // subscriptions have a timer-backed retry, rather than retrying per knote.

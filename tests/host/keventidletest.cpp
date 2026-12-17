@@ -311,13 +311,17 @@ void early_watcher_demand(bool republish) {
 
 // kevent_id applies subscriptions before start_threads. A failed process
 // watcher must create one retry timer and coalesce the remaining registrations.
-void early_subscription_batch() {
+void early_subscription_batch(bool prior_publication = false) {
   using namespace idroid;
   pid_t child = fork();
   if (!child) {
     alarm(8);
     kevent::reset_after_fork();
     fail_helpers.store(true);
+    if (prior_publication) {
+      kevent::watch_processes();
+      if (failed_helpers.load() != 1 || created_helpers.load() != 0) _exit(6);
+    }
     proc::count_failure_batch = true;
     KeventQos watches[20]{};
     for (unsigned i = 0; i < 18; ++i)
@@ -334,10 +338,13 @@ void early_subscription_batch() {
               proc::proc_batch_attempts, proc::signal_batch_attempts);
       _exit(1);
     }
+    const int requests = threads::g_wl_requests.load();
     proc::g_execs.fetch_add(1);
     fail_helpers.store(false);
-    for (int i = 0; i < 2000 && (proc::g_child_scans.load() == 0 || created_helpers.load() < 2); ++i) sleep_ms(1);
-    if (created_helpers.load() != 2 || proc::g_child_scans.load() == 0) _exit(2);
+    // poll_children precedes knote activation; the worker request is issued
+    // under g_lock, so waiting for it also orders the subsequent collection.
+    for (int i = 0; i < 2000 && (created_helpers.load() < 2 || threads::g_wl_requests.load() <= requests); ++i) sleep_ms(1);
+    if (created_helpers.load() != 2 || threads::g_wl_requests.load() <= requests) _exit(2);
     struct { uint64_t id; KeventQos events[16]; } batch{};
     uint64_t left = 0;
     uint32_t seen = 0;
@@ -356,11 +363,13 @@ void early_subscription_batch() {
   int status = 0;
   const bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
   if (!ok) fprintf(stderr, "early subscription child_status=%#x\n", status);
-  check(ok, "pre-timer workloop subscriptions coalesce failure and retain the same events");
+  check(ok, prior_publication ? "failed early child publication does not strand workloop subscriptions" :
+                                "pre-timer workloop subscriptions coalesce failure and retain the same events");
 }
 
 int main(int argc, char** argv) {
   early_subscription_batch();
+  early_subscription_batch(true);
   early_watcher_demand(false);
   early_watcher_demand(true);
   if (argc == 2 && !strcmp(argv[1], "--retry-only")) {
