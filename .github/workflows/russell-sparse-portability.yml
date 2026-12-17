@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell sparse fixture portability
+on:
+  push:
+    branches: [qa/russell-sparse-portability-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check fallback capabilities and native test registration
+        run: |
+          set -euo pipefail
+          head=2947c4969d19262270428a1cbe6bb1eadd593d4c
+          old=84130719bdb88f13b223946b9dca23d5c5efe7cb
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-sparse-portability.yml
+          git diff --exit-code "$old" "$head" -- kernel
+          git diff --check "$old" "$head"
+          python3 scripts/check-pr-hygiene.py --base 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2 --head "$head"
+          build() { c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections "$@" tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/sparse"; }
+          for mode in normal denied no-thp; do
+            flags=()
+            if [ "$mode" = denied ]; then flags+=(-DMEMOBJ_SPARSE_TEST_DENY_PAGEMAP); fi
+            if [ "$mode" = no-thp ]; then flags+=(-DMEMOBJ_SPARSE_TEST_NO_THP_ADVICE); fi
+            build "${flags[@]}"
+            timeout 90 "$RUNNER_TEMP/sparse" > "$RUNNER_TEMP/$mode.log" 2>&1
+            grep -E 'fixture:|memobjsparsetest:' "$RUNNER_TEMP/$mode.log"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/memobj.cpp');s=p.read_text();a='constexpr size_t kBatch = 256;';assert s.count(a)==1;p.write_text(s.replace(a,'constexpr size_t kBatch = 4096;',1))
+          PY
+          # A test-only enlarged batch makes the 8MiB range fit one pagemap read;
+          # this checks the EIO boundary without claiming a native 64KiB host run.
+          build
+          timeout 90 "$RUNNER_TEMP/sparse" > "$RUNNER_TEMP/one-batch.log" 2>&1
+          grep -E 'I/O error|memobjsparsetest:' "$RUNNER_TEMP/one-batch.log"
+          git show "$head:kernel/memobj.cpp" > kernel/memobj.cpp
+          git show "$old:scripts/test-host.sh" > scripts/test-host.sh
+          set +e
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -k missing_sparse_prebuilt > "$RUNNER_TEMP/old-wrapper.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/old-wrapper.log"
+          test "$rc" -eq 1
+          grep -F 'FAIL: test_missing_sparse_prebuilt_uses_native_fallback' "$RUNNER_TEMP/old-wrapper.log"
+          git show "$head:scripts/test-host.sh" > scripts/test-host.sh
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sparse-portability-results
+          path: ${{ runner.temp }}/*.log
