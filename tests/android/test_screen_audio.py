@@ -15,9 +15,45 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 class Context {
     static final int RECEIVER_NOT_EXPORTED = 4;
+    static final int MODE_PRIVATE = 0;
+    Boolean optIn;
+    Context getApplicationContext(){return this;}
+    Context getSharedPreferences(String name,int mode){Test.check("panel".equals(name));return this;}
+    boolean getBoolean(String key,boolean fallback){
+        Test.check("stopPhoneOnTaskRemoval".equals(key) && !fallback);
+        return optIn == null ? fallback : optIn;
+    }
+    final ActivityManager tasks=new ActivityManager();
     final AudioManager audio = new AudioManager();
     final PowerManager power = new PowerManager();
-    <T> T getSystemService(Class<T> cls) { return cls.cast(cls == PowerManager.class ? power : audio); }
+    <T> T getSystemService(Class<T> cls) {
+        if(cls==ActivityManager.class)return cls.cast(tasks);
+        return cls.cast(cls == PowerManager.class ? power : audio);
+    }
+}
+class ActivityManager {
+    static class AppTask {
+        Intent baseIntent;
+        AppTask(Intent i){baseIntent=i;}
+        AppTask getTaskInfo(){return this;}
+    }
+    final java.util.List<AppTask> list=new java.util.ArrayList<>();
+    boolean fail;
+    java.util.List<AppTask> getAppTasks(){if(fail)throw new SecurityException();return list;}
+}
+enum Device {
+    PHONE, OTHER;
+    static Device selected=PHONE;
+    static Device current(Context c){return selected;}
+    File home(Context c){return new File("guest");}
+}
+class DownloadService {static boolean active; static boolean running(){return active;}}
+class Installer {
+    static boolean pending;
+    static boolean busy(){return pending;}
+    static final BlockingQueue<Runnable> tasks=new LinkedBlockingQueue<>();
+    static final Executor worker=tasks::add;
+    WHEN_IDLE
 }
 class Service extends Context {
     int type;
@@ -142,6 +178,11 @@ class AudioTrack {
 }
 class Kernel {
     static int boot;
+    static Object stats=new Object();
+    static boolean answers;
+    static int stops;
+    static boolean panelAnswers(Context c){return answers;}
+    static void restart(Context c){Test.check(Thread.holdsLock(Kernel.class));stops++;boot++;}
     static int generation(){return boot;}
     static File home(Context c){return new File("guest");}
 }
@@ -233,6 +274,43 @@ class Test {
     static void stopped(HostSocket socket) {
         check(socket.closed && s.audio.held==null && s.receiver==null);
     }
+    static void swipe()throws Exception{
+        Intent main=new Intent(MainActivity.class);
+        s.onTaskRemoved(main);
+        check(Installer.tasks.isEmpty() && Kernel.stops==0);
+        s.optIn=true;
+        s.onTaskRemoved(null);s.onTaskRemoved(new Intent(Context.class));
+        Device.selected=Device.OTHER;s.onTaskRemoved(main);Device.selected=Device.PHONE;
+        Installer.pending=true;s.onTaskRemoved(main);Installer.pending=false;
+        DownloadService.active=true;s.onTaskRemoved(main);DownloadService.active=false;
+        check(Installer.tasks.isEmpty());
+        HostSocket screen=music(10);
+        a.hide();confirm(screen);
+        check(!screen.closed && Installer.tasks.isEmpty());
+        s.onTaskRemoved(main);stopped(screen);check(s.audio.held==null);
+        s.optIn=false;Installer.tasks.remove().run();s.optIn=true;
+        s.onTaskRemoved(main);Kernel.boot++;Installer.tasks.remove().run();
+        s.onTaskRemoved(main);Installer.pending=true;Installer.tasks.remove().run();Installer.pending=false;
+        s.onTaskRemoved(main);DownloadService.active=true;Installer.tasks.remove().run();DownloadService.active=false;
+        s.tasks.fail=true;s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.fail=false;
+        s.tasks.list.add(new ActivityManager.AppTask(main));
+        s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.list.clear();
+        File home=Device.PHONE.home(s);
+        InstallJobs jobs=new InstallJobs(home);
+        File source=new File(jobs.inbox,InstallJobs.newId());
+        check(source.mkdirs());
+        s.onTaskRemoved(main);Installer.tasks.remove().run();
+        File claim=new File(home,"root/private/var/mobile/Library/iDroidInstallTransactions/"+source.getName());
+        check(claim.mkdirs() && source.renameTo(new File(claim,"input")));
+        s.onTaskRemoved(main);Installer.tasks.remove().run();
+        InstallJobs.deletePart(claim);
+        Kernel.stats=null;s.onTaskRemoved(main);Installer.tasks.remove().run();
+        check(Kernel.stops==0);
+        Kernel.answers=true;s.onTaskRemoved(main);Installer.tasks.remove().run();check(Kernel.stops==1);
+        Kernel.stats=new Object();s.onTaskRemoved(main);Installer.tasks.remove().run();check(Kernel.stops==2);
+        s.optIn=null;
+        System.out.println("Swipe passed: opt-in, screen off, release, busy, inbox, transaction, reopen, boot, reattach");
+    }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
         // Idle terminates the chain in either publishing order. A normal
@@ -250,6 +328,7 @@ class Test {
         }
         HostSocket off=music(120); a.hide();stopped(off); // no running service
         s.startTest();
+        swipe();
         for(int i=0;i<7;i++){
             s.power.interactive=i==0; s.power.saver=i==1; s.power.idle=i==2;
             a.finish=i==3; a.changing=i==4; a.mac=i==5; a.watch=i==6;
@@ -538,10 +617,16 @@ def main():
                + "}")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "Test.java"
-        src.write_text(HARNESS.replace("START_SOUND", start).replace("STOP_SOUND", stop)
+        installer = (PANEL / "Installer.java").read_text(encoding="utf-8")
+        begin = installer.index("    static void whenIdle(")
+        idle = installer[begin:installer.index("\n    }", begin) + 6]
+        jobs = Path(tmp) / "InstallJobs.java"
+        jobs.write_text((PANEL / "InstallJobs.java").read_text(encoding="utf-8")
+                        .replace("package dev.idroid.panel;", ""), encoding="utf-8")
+        src.write_text(HARNESS.replace("WHEN_IDLE", idle).replace("START_SOUND", start).replace("STOP_SOUND", stop)
                        + audio + service, encoding="utf-8")
-        subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src)], check=True)
-        subprocess.run(["java", "-cp", tmp, "Test"], check=True, timeout=30)
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src), str(jobs)], check=True)
+        subprocess.run(["java", "-cp", tmp, "Test"], check=True, timeout=30, cwd=tmp)
 
 
 if __name__ == "__main__":

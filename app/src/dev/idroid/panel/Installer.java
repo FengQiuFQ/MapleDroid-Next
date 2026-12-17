@@ -75,6 +75,11 @@ final class Installer {
         return pending.get() > 0;
     }
 
+    // Serialize the removal check and shutdown with extraction and inbox publication.
+    static void whenIdle(Runnable task) {
+        if (!busy()) worker.execute(task);
+    }
+
     /** `task` on the worker, between its tasks; returns what it returns, once it has run. */
     static <T> T between(java.util.concurrent.Callable<T> task) throws Exception {
         return worker.submit(task).get();

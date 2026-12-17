@@ -2,8 +2,8 @@
 
 package dev.idroid.panel;
 
-import android.app.Notification;
 import android.app.ActivityManager;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -254,15 +254,15 @@ public final class BackgroundService extends Service {
         ComponentName panel = new ComponentName(this, MainActivity.class);
         if (rootIntent == null || !panel.equals(rootIntent.getComponent())) return;
         if (playback != null) playback.stop();
-        if (stopping || Device.current(this) != Device.PHONE
-                || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
+        if (!stopOnRemoval()) return;
         int removed = Kernel.generation();
         Context app = getApplicationContext();
-        new Thread(() -> {
+        Installer.whenIdle(() -> {
             synchronized (Kernel.class) {
-                if (running != this || Kernel.generation() != removed
-                        || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
-                        || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
+                if (Kernel.generation() != removed || !stopOnRemoval()) return;
+                // A reattached guest has no BootStats. Verify its live panel under the boot lock.
+                if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
+                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
                 // The callback can arrive after the user already reopened the panel.
                 try {
                     ActivityManager am = app.getSystemService(ActivityManager.class);
@@ -273,12 +273,15 @@ public final class BackgroundService extends Service {
                 } catch (RuntimeException e) {
                     return;  // Cannot verify that the panel is gone.
                 }
-                // A reattached guest has no BootStats. Verify its live panel under the boot lock.
-                if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
-                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
-                Kernel.restart(app);  // stops and waits for disconnect, the next launch boots
+                if (stopOnRemoval()) Kernel.restart(app);  // the next launch boots
             }
-        }, "removed-panel").start();
+        });
+    }
+
+    private boolean stopOnRemoval() {
+        return running == this && !stopping && Device.current(this) == Device.PHONE
+                && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)
+                && !DownloadService.running() && !Installer.busy();
     }
 
     @Override
