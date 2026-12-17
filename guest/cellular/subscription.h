@@ -24,6 +24,9 @@ struct IDroidSubscription {
   // Local connection and first sample of this continuous registration.
   // A timer can miss a gap even when the peer and line stay the same.
   uint64_t session, active_since;
+  // A continuous authenticated lease can exist while PS is unregistered.
+  // This local token is not a source/SIM identifier and is not on the wire.
+  uint64_t lease_since;
 };
 
 // Borrowed on the serial transport queue. Renewals carry new deadlines
@@ -43,7 +46,7 @@ static inline int idroid_subscription_live(const struct IDroidSubscription* sub,
 static inline void idroid_revoke_line(struct IDroidSubscription* sub) {
   const struct IDroidCellularLine empty = {0, 0, 0};
   sub->watch.current = empty;
-  sub->expires = sub->active_since = 0;
+  sub->expires = sub->active_since = sub->lease_since = 0;
 }
 
 // Serial delivery. Return -1 to retire the connection. An explicit zero
@@ -66,6 +69,10 @@ static inline int idroid_receive_line(struct IDroidSubscription* sub, const void
   int expired = sub->expires && now >= sub->expires;
   sub->sampled = sampled;
   sub->expires = lifetime > now - sampled ? sampled + lifetime : 0;
+  if (!sub->expires || !line.generation)
+    sub->lease_since = 0;
+  else if (expired || !sub->lease_since || sub->watch.current.generation != line.generation)
+    sub->lease_since = sampled;
   if (!sub->expires || line.registration != IDROID_PS_REGISTERED)
     sub->active_since = 0;
   else if (expired || !sub->active_since || sub->watch.current.generation != line.generation)

@@ -113,7 +113,7 @@ static struct IDroidSubscription source(uint64_t session, uint32_t generation) {
   return (struct IDroidSubscription){
     .watch = {.current = {generation, IDROID_PS_REGISTERED, IDROID_RAT_LTE}, .started = 1},
     .opened = now, .sampled = now, .expires = now + 2 * NSEC_PER_SEC,
-    .session = session, .active_since = now,
+    .session = session, .active_since = now, .lease_since = now,
   };
 }
 
@@ -245,6 +245,24 @@ static BOOL exercise(void) {
   heartbeat.expires = heartbeat.sampled + 2 * NSEC_PER_SEC;
   [owner updateSource:&heartbeat];
   CHECK([read_value(proxy, 1, nil, &code) isEqual:oldContext] && !code);
+  // A real state change within one lease keeps its routing identity while
+  // invalidating the native consumer's cached view. Heartbeats stay silent.
+  while (!dispatch_semaphore_wait(delegate.signal, DISPATCH_TIME_NOW)) {}
+  heartbeat.sampled = idroid_line_now();
+  heartbeat.watch.current.technology = IDROID_RAT_NR;
+  [owner updateSource:&heartbeat];
+  CHECK(wait_for(delegate.signal));
+  CHECK([read_value(proxy, 1, nil, &code) isEqual:oldContext] && !code);
+  CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyNR] && !code);
+  heartbeat.sampled = idroid_line_now();
+  heartbeat.watch.current.registration = IDROID_PS_UNREGISTERED;
+  heartbeat.watch.current.technology = IDROID_RAT_UNKNOWN;
+  heartbeat.active_since = 0;
+  [owner updateSource:&heartbeat];
+  CHECK(wait_for(delegate.signal));
+  CHECK([read_value(proxy, 1, nil, &code) isEqual:oldContext] && !code);
+  CHECK(!read_value(client, 4, oldContext, &code) && code == ENODATA);
+  puts("ctpublish same_lease_state_notifications=accepted");
   struct IDroidSubscription replacement = source(1, 12);
   struct IDroidSubscription withdrawn = replacement;
   idroid_revoke_line(&withdrawn);

@@ -56,8 +56,9 @@ static NSError *ct_error(int code) {
   struct IDroidSubscription _source;
   uint64_t _lastSession, _lastSample, _closedSession;
   NSInteger _nextInstance;
-  uint64_t _retiredSession, _retiredActivation;
+  uint64_t _retiredSession, _retiredLease;
   uint32_t _retiredGeneration;
+  uint64_t _retiredSample;
   IDCTModel *_descriptor, *_context;
   NSMutableSet *_peers, *_subscribers;
 }
@@ -119,7 +120,8 @@ static NSError *ct_error(int code) {
   if (hadBinding) {
     _retiredSession = _source.session;
     _retiredGeneration = _source.watch.current.generation;
-    _retiredActivation = _source.active_since;
+    _retiredLease = _source.lease_since;
+    _retiredSample = _lastSample;
   }
   _descriptor = _context = nil;
   if (hadBinding) [self notifyLocked];
@@ -144,11 +146,10 @@ static NSError *ct_error(int code) {
   struct IDroidSubscription next = source ? *source : (struct IDroidSubscription){0};
   BOOL lost = source == NULL;
   dispatch_sync(_queue, ^{
-    [self liveLocked];
     if (lost) {
       self->_closedSession = self->_lastSession;
-      self->_source = next;
       [self withdrawLocked];
+      self->_source = next;
       return;
     }
     // subscribe.c already rejects stale packets. Keep the publication fence
@@ -161,24 +162,41 @@ static NSError *ct_error(int code) {
         (next.watch.current.generation != self->_source.watch.current.generation ||
          next.watch.current.registration != self->_source.watch.current.registration ||
          next.watch.current.technology != self->_source.watch.current.technology ||
-         next.active_since != self->_source.active_since || next.expires != self->_source.expires)) return;
+         next.lease_since != self->_source.lease_since || next.active_since != self->_source.active_since ||
+         next.expires != self->_source.expires)) return;
     if (next.watch.current.generation && next.session == self->_retiredSession &&
         next.watch.current.generation == self->_retiredGeneration &&
-        next.active_since == self->_retiredActivation) return;
+        next.lease_since == self->_retiredLease && next.sampled <= self->_retiredSample) return;
+    uint64_t now = idroid_line_now();
+    BOOL usable = now && now < next.expires && next.lease_since &&
+        next.lease_since <= next.sampled && idroid_subscription_live(&next, now) &&
+        idroid_valid_line(next.watch.current);
     BOOL same = next.session == self->_source.session &&
                 next.watch.current.generation == self->_source.watch.current.generation &&
-                next.active_since == self->_source.active_since;
-    if (!same) [self withdrawLocked];  // enqueue revocation before replacement
+                next.lease_since == self->_source.lease_since;
+    // A transport-accepted renewal can wait on this queue past the old copy's
+    // deadline. Consume its still-live lease before considering retirement.
+    BOOL timely = usable && same && next.sampled < self->_source.expires;
+    if (self->_descriptor && (!same || !usable || (now >= self->_source.expires && !timely)))
+      [self withdrawLocked];
+    BOOL changed = next.watch.current.registration != self->_source.watch.current.registration ||
+                   next.watch.current.technology != self->_source.watch.current.technology;
     self->_lastSession = next.session;
     self->_lastSample = next.sampled;
     self->_source = next;
-    uint64_t now = idroid_line_now();
-    if (!now || now >= next.expires || !idroid_subscription_live(&next, now) ||
-        !idroid_valid_line(next.watch.current)) {
+    if (!usable) {
       [self withdrawLocked];
+      // An explicit withdrawal may be newer than the last positive sample.
+      // Fence that exact old reply, while allowing the decoder's replacement
+      // epoch at this sample and a newer lease accepted after idle retirement.
+      if (next.session == self->_retiredSession && next.sampled > self->_retiredSample)
+        self->_retiredSample = next.sampled;
       return;
     }
-    if (self->_descriptor) return;  // a heartbeat preserves the opaque binding
+    if (self->_descriptor) {
+      if (changed) [self notifyLocked];
+      return;
+    }
     if (self->_nextInstance == NSIntegerMax) return;
     NSNumber *instance = @(++self->_nextInstance);
     IDCTModel *descriptor = [(id)NSClassFromString(@"CTServiceDescriptor") telephonyDescriptorWithInstance:instance];
