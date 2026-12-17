@@ -2,25 +2,11 @@
 # Delta against akshaynexus/OneiOS 8e4f942efdbedd21ca0b25b6224dae0656f706f8
 --- a/tools/sapd/src/service.rs
 +++ b/tools/sapd/src/service.rs
-@@ -266,11 +266,11 @@
-         while request.len() < body_start + content_length {
-             let n = stream.read(&mut buf)?;
-             if n == 0 {
+@@ -269 +269 @@
 -                break;
 +                return self.respond(&mut stream, 400, b"Incomplete request body");
-             }
-             request.extend_from_slice(&buf[..n]);
-         }
+@@ -273 +273 @@
 -        let body = &request[body_start..(body_start + content_length).min(request.len())];
 +        let body = &request[body_start..body_start + content_length];
- 
-         let mut parts = request_line.split_whitespace();
-         let method = parts.next().unwrap_or("").to_string();
-@@ -327,6 +327,7 @@
- fn status_reason(status: u16) -> &'static str {
-     match status {
-         200 => "OK",
+@@ -329,0 +330 @@
 +        400 => "Bad Request",
-         404 => "Not Found",
-         413 => "Payload Too Large",
-         431 => "Request Header Fields Too Large",
