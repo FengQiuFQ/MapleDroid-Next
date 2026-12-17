@@ -355,6 +355,12 @@ class Test {
         Kernel.beforeClaim=()->s.tasks.afterSnapshot=()->s.optIn=false;
         s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
         check(!s.optIn && Kernel.stops==0);s.optIn=true;
+        // A new opt-in during the last query cannot revive the withdrawn permission.
+        Kernel.beforeClaim=()->s.tasks.afterSnapshot=()->{
+            BackgroundService.cancelRemoval();s.optIn=false;s.optIn=true;
+        };
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(s.optIn && Kernel.stops==0);
         File home=Device.PHONE.home(s);
         InstallJobs jobs=new InstallJobs(home);
         File source=new File(jobs.inbox,InstallJobs.newId());

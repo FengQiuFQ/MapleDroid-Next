@@ -277,11 +277,12 @@ public final class BackgroundService extends Service {
                 new InstallJobs(Device.PHONE.home(app)).whileGuestIdle(() -> {
                     if (!stopOnRemoval() || !panelGone(app, panel)) return;
                     Kernel.restart(app, () -> {
-                        // Claim this removal against onStart under both boot locks. A
-                        // task created before the claim may still be awaiting onStart,
-                        // so let a fresh system snapshot veto even a successful claim.
-                        return Kernel.generation() == removed && pendingRemoval.compareAndSet(removal, null)
-                                && panelGone(app, panel) && stopOnRemoval();
+                        // A task that predates this check may still be awaiting onStart.
+                        // Keep the token revocable through the system query and preference
+                        // read. Only the final CAS commits shutdown under both boot locks.
+                        return Kernel.generation() == removed && pendingRemoval.get() == removal
+                                && panelGone(app, panel) && stopOnRemoval()
+                                && pendingRemoval.compareAndSet(removal, null);
                     });
                 });
             }
