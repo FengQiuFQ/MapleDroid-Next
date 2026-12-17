@@ -37,6 +37,29 @@ Record renderer discovery, context creation and video-layer submission
 separately from decoding and visible motion. A published property alone
 is not a passing video result. Preserve A before trying optional B or C.
 
+## Native attachment compatibility
+
+A candidate containing tiann/iDroid#1658 also translates a separate
+Depth32Float and Stencil8 pair into one Vulkan-compatible attachment.
+It preserves the original client textures, deferred stores and resolves,
+partial render area, memoryless usage and fixed-point depth behavior.
+This is not a player-backend selector or a decoder change. Whether the
+phone's Bilibili path uses such a pair is unobserved.
+
+The cloud routing checks exercise the actual bundle wrappers and
+serialized commands, including ordinary/parallel transfers and existing
+GL and IOSurface cases. Their texture/device fixtures are not a Vulkan
+rendering result, decoded frame, displayed layer or device playback pass.
+The compiler may additionally validate the helper shaders when the runner
+has a Metal device; its absence must not be described as a shader run.
+
+Include the native A sequence and camera/Photos checks below in the
+single-install window. Record separate-pair pipeline/pass refusal counts
+only if existing content-free diagnostics expose them. Mark unavailable
+counts unknown. Keep the optional B/C profiles off for the native check.
+The port is an independent GPU-bundle change and can be reverted without
+removing renderer discovery, native decoding or the optional adapter.
+
 ## Pair the files
 
 1. Use the APK run's full commit and the corresponding **Bilibili playback

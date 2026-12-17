@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Video attachment routing QA
+on:
+  pull_request:
+    paths:
+      - 'gpu/patches/reims-vgpu/**'
+      - 'gpu/sources.lock'
+      - '.github/workflows/video-attachments-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: video-attachments-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  attachments:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: scripts/gpu-sources.sh reims-vgpu
+      - name: Select the actual bundle routing and transfer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/video-attachments-qa
+          git rev-parse HEAD > build/video-attachments-qa/SOURCE_SHA
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/tests/shell_tests.mm')
+          source = p.read_text()
+          main = source.rindex('int main(')
+          # Keep the actual tests and all production wrappers, selecting only
+          # this path rather than repeating unrelated death/queue tests.
+          selected = (
+              'test_surface_textures_as_an_apple_gpu',
+              'test_iosurface_shared_block',
+              'test_texture_cpu_copies',
+              'test_gl_renderer_spi',
+              'test_render_pipeline_routing',
+              'test_mesh_pipeline_routing',
+              'test_separate_depth_stencil_transfers',
+          )
+          calls = ''.join('    ' + name + '();\n' for name in selected)
+          assert all('void ' + name + '(' in source[:main] for name in selected)
+          p.write_text(source[:main] + 'int main() {\n  @autoreleasepool {\n' + calls +
+              '  }\n  std::printf("video attachment routing: OK (%d checks)\\n", g_checks.load());\n'
+              '  return 0;\n}\n')
+          PY
+      - name: Build and execute the real wrappers without a GPU device requirement
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          "$out/shell_tests" 2>&1 | tee build/video-attachments-qa/current.log
+      - name: Original separate pipeline formats must fail the same routing assertion
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxRenderPipelineState.mm')
+          source = p.read_text()
+          before = ('rgfxUnifyDepthStencilFormats(descriptor.depthAttachmentPixelFormat,\n'
+                    '\t                             descriptor.stencilAttachmentPixelFormat, &p.depth_pixel_format,\n'
+                    '\t                             &p.stencil_pixel_format);')
+          after = ('p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);\n'
+                   '\tp.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);')
+          assert source.count(before) == 2
+          p.write_text(source.replace(before, after))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" > build/video-attachments-qa/before.log 2>&1; then
+            cat build/video-attachments-qa/before.log
+            echo 'unmapped separate formats unexpectedly passed'; exit 1
+          fi
+          cat build/video-attachments-qa/before.log
+          grep -F 'sepHead.depth_pixel_format ==' build/video-attachments-qa/before.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: video-attachment-routing-qa
+          path: |
+            build/video-attachments-qa/SOURCE_SHA
+            build/video-attachments-qa/*.log
+          if-no-files-found: error
