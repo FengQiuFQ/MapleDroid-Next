@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Timer transfer review regression
+on:
+  push:
+    branches: [qa/timer-short-order-review-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Review fix and negative control
+        env:
+          FIX: a33b2174f6de6f91e8f6c3567fd43301efb3e5cf
+          PARENT: 492d453a3ad730e3805f0fb882d7496859aafde2
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-timer-transfer-review.yml
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/fixed"
+          TMPDIR=/dev/shm timeout 120 "$RUNNER_TEMP/fixed" > "$RUNNER_TEMP/fixed.log" 2>&1
+          tail -15 "$RUNNER_TEMP/fixed.log"
+          echo "full message checks: $(grep -c '^ok ' "$RUNNER_TEMP/fixed.log")"
+          git show "492d453a3ad730e3805f0fb882d7496859aafde2:kernel/ipc.cpp" > kernel/ipc.cpp
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/negative"
+          set +e
+          TMPDIR=/dev/shm timeout 20 "$RUNNER_TEMP/negative" --transferred-timer-order-only > "$RUNNER_TEMP/negative.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/negative.log"
+          test "$status" = 1
+          grep -Fx 'FAIL remote timer insertion preserves pre-overflow expiry order' "$RUNNER_TEMP/negative.log"
+          echo 'Same order fixture rejects unconditional resynchronization; full fixed msgtest also retains overflow transfer.'
