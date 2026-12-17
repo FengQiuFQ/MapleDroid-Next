@@ -700,6 +700,37 @@ bool find_local_covering(uint64_t addr, uint64_t len, LocalMap* out) {
   return false;
 }
 
+struct SnapshotBacking {
+  int entry_id;
+  uint64_t file_off;
+};
+
+// Protection changes split LocalMaps without changing the immutable bytes. The records
+// never overlap: their total coverage and consistent file offsets prove one snapshot.
+bool find_local_snapshot(uint64_t addr, uint64_t len, SnapshotBacking* out) {
+  if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  LocalGuard lg;
+  const uint64_t end = addr + len;
+  uint64_t covered = 0;
+  SnapshotBacking backing{};
+  for (int i = 0; i < g_local_used; ++i) {
+    const LocalMap& m = g_local[i];
+    if (m.hi <= addr || m.lo >= end) continue;
+    if (m.entry_id <= 0 || !m.cow_ro || !m.immutable || m.shared) return false;
+    const uint64_t lo = std::max(addr, m.lo), hi = std::min(end, m.hi);
+    const uint64_t off = m.file_off + (lo - m.lo), before = lo - addr;
+    if (off < before) return false;
+    if (!covered) backing = {m.entry_id, off - before};
+    else if (m.entry_id != backing.entry_id || off - before != backing.file_off) return false;
+    covered += hi - lo;
+    if (covered == len) {
+      *out = backing;
+      return true;
+    }
+  }
+  return false;
+}
+
 // A host VMA can cover multiple adjacent CoW records. Every byte must be logically writable.
 bool writable_cow_range(uint64_t addr, uint64_t end) {
   if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
@@ -1480,14 +1511,14 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   ensure_table();
 
-  // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
-  LocalMap sm;
-  if (find_local_covering(src, size, &sm) && sm.cow_ro && sm.immutable) {
+  // Fast path 1: src is already backed by a clean immutable CoW snapshot.
+  SnapshotBacking sm;
+  if (find_local_snapshot(src, size, &sm)) {
     bool imm = false;
     if (retain(sm.entry_id, &imm) && imm) {
       int fd = fd_for(sm.entry_id, /*rdonly=*/true);
       if (fd >= 0) {
-        uint64_t foff = sm.file_off + (src - sm.lo);
+        uint64_t foff = sm.file_off;
         bool mapped_ok = false;
         {
           LocalGuard lg;
@@ -1594,21 +1625,24 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     addr = vm::round_down(offset);
     if (!vm::range_in_guest(addr, len)) return 1;
 
-    // Check LocalMap FIRST (O(1), no /proc/self/maps scan, no throwaway backing file!).
-    // Supports both whole-entry reuse and sub-range views into an existing shared/CoW entry.
-    LocalMap lm;
-    if (find_local_covering(addr, len, &lm)) {
-      uint64_t sub_off = lm.file_off + (addr - lm.lo);
-      if (want_copy && lm.cow_ro && lm.immutable) {
-        int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/1);
+    // Reuse local mappings before a /proc lookup or a new backing file. An immutable
+    // snapshot can span distinct logical protections; shared extraction is unchanged.
+    if (want_copy) {
+      SnapshotBacking lm;
+      if (find_local_snapshot(addr, len, &lm)) {
+        int idx = new_view(lm.entry_id, lm.file_off, len, /*imm_filter=*/1);
         if (idx > 0) {
           *size = len;
           *name = port_for(idx);
           ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d (+%#llx) as %d",
-               (unsigned long long)offset, lm.entry_id, (unsigned long long)sub_off, idx);
+               (unsigned long long)offset, lm.entry_id, (unsigned long long)lm.file_off, idx);
           return 0;
         }
-      } else if (!want_copy && lm.shared && !lm.immutable) {
+      }
+    } else {
+      LocalMap lm;
+      if (find_local_covering(addr, len, &lm) && lm.shared && !lm.immutable) {
+        uint64_t sub_off = lm.file_off + (addr - lm.lo);
         int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/0);
         if (idx > 0) {
           *size = len;

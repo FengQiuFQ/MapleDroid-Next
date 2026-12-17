@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Immutable snapshot spans
 on:
-  push:
-    branches: [perf/boole-split-cow-snapshot]
+  pull_request:
+    paths:
+      - 'kernel/memobj.cpp'
+      - 'tests/host/memobjtest.cpp'
+      - '.github/workflows/memobj-snapshot-span.yml'
 permissions:
   contents: read
 jobs:
@@ -11,18 +14,38 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Reproduce split-snapshot copies with the current production code
+      - name: Reproduce the old recopy and check snapshot boundaries
         shell: bash
         run: |
           set -euo pipefail
-          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-            -ffunction-sections -fdata-sections -Wl,--gc-sections \
-            tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp kernel/counter.cpp \
-            -o "$RUNNER_TEMP/memobj-span"
-          timeout 90 "$RUNNER_TEMP/memobj-span" 2>&1 | tee "$RUNNER_TEMP/memobj-span.log"
+          base=29981a647b86a5e6efa683b8fa2b6cd52ff869fe
+          git fetch --no-tags --depth=1 origin "$base"
+          git show "$base:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          for variant in base candidate; do
+            src=kernel/memobj.cpp
+            [ "$variant" != base ] || src="$RUNNER_TEMP/memobj-base.cpp"
+            c++ "${flags[@]}" tests/host/memobjtest.cpp "$src" \
+              kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobj-$variant"
+          done
+          set +e
+          timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-base" > "$RUNNER_TEMP/memobj-base.log" 2>&1
+          status=$?
+          set -e
+          test "$status" = 1
+          printf '%s\n' \
+            'FAIL split CoW vm_copy reuses the immutable backing' \
+            'FAIL split VM_COPY entry reuses the immutable backing' \
+            'FAIL split VM_COPY entry retains both source protections' > "$RUNNER_TEMP/expected-failures"
+          grep '^FAIL ' "$RUNNER_TEMP/memobj-base.log" > "$RUNNER_TEMP/actual-failures"
+          diff -u "$RUNNER_TEMP/expected-failures" "$RUNNER_TEMP/actual-failures"
+          for pass in 1 2 3; do
+            timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-candidate" 2>&1 | tee "$RUNNER_TEMP/memobj-candidate-$pass.log"
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: memobj-span
-          path: ${{ runner.temp }}/memobj-span.log
+          path: ${{ runner.temp }}/memobj-*.log
           retention-days: 7
