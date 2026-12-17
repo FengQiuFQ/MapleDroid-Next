@@ -1,53 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU resumed Host fixes
+name: DeliveryGPU control-wait fixture fix
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  targeted:
+  control-wait:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kind: display
-            head: dfd1d779e43af69226579b260f95da79467b1de8
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.head }}
+          ref: a1dae9c8c8cfe344f5183b3275785f1fabd8328e
           fetch-depth: 1
-      - name: Exact product revision and pinned headers
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Exact-head detach and delivered-reply regression only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
-          scripts/gpu-sources.sh reims-vgpu
-          mkdir -p build/gpu-host-qa
-          if [ '${{ matrix.kind }}' = display ]; then
-            gh api 'repos/FengQiuFQ/MapleDroid-Next/contents/gpu/host/gpu-host.cpp?ref=5705586a6c97e344aaf8437ced60b6cb70005eaf' -H 'Accept: application/vnd.github.raw+json' > build/gpu-host-qa/baseline.cpp
-          fi
-      - name: Carried focused regression only
-        run: |
-          set -euo pipefail
-          ulimit -c 0
-          if [ '${{ matrix.kind }}' = owners ]; then
-            c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/queueownerstest.cpp -o build/gpu-host-qa/queueowners
-            build/gpu-host-qa/queueowners
-          else
-            export DISPLAY_SIGNAL_RVG="$PWD/work/src/reims-vgpu"
-            export DISPLAY_SIGNAL_BASELINE="$PWD/build/gpu-host-qa/baseline.cpp"
-            python3 -B tests/host/test_display_signal_batch.py
-          fi
-      - name: Real Android ARM64 Host object only
-        run: |
-          set -eu
-          NDK="$ANDROID_HOME/ndk/29.0.14206865"
-          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
-          export ANDROID_NDK="$NDK"
-          . gpu/env.sh
-          "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/port.o
-          sha256sum build/gpu-host-qa/port.o
+          test "$(git rev-parse HEAD)" = 'a1dae9c8c8cfe344f5183b3275785f1fabd8328e'
+          python3 -B tests/host/test_gpu_control_wait.py
