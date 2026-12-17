@@ -20,6 +20,12 @@ import (
 // launchd.plist.orig on the next `fwprep data`.
 const launchdPruneVersion = "p1-2-v24-next-alerts\n"
 
+// These prepared roots supported independent maintenance before the alert
+// policy changed. They are not firmware originals and still need a re-prune.
+func legacyLaunchdStamp(stamp []byte) bool {
+	return string(stamp) == "p1-2-v23\n" || string(stamp) == "p1-2-v24\n"
+}
+
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
@@ -572,10 +578,11 @@ func pruneLaunchdCache(root string) error {
 	// In that case inspect the live dictionary when reading the source below.
 	stamp, stampErr := os.ReadFile(stampPath)
 	current := stampErr == nil && string(stamp) == launchdPruneVersion
+	maintainable := current || (stampErr == nil && legacyLaunchdStamp(stamp))
 	canReconcile := false
-	if current && origErr == nil {
+	if maintainable && origErr == nil {
 		jobs, binary := binaryLaunchdJobs(cachePath)
-		if binary && (hasNativeJobs(jobs) || isWatch(root)) {
+		if current && binary && (hasNativeJobs(jobs) || isWatch(root)) {
 			return nil
 		}
 		canReconcile = jobs != nil
@@ -583,7 +590,7 @@ func pruneLaunchdCache(root string) error {
 
 	sourceError := func(err error) error {
 		if canReconcile {
-			// A current binary dictionary can carry our jobs even if a
+			// A supported binary dictionary can carry our jobs even if a
 			// native value is malformed. Never promote it or stamp a retry.
 			if jobErr := ensureOwnJobs(root); jobErr != nil {
 				joined := errors.Join(err, jobErr)
@@ -634,7 +641,7 @@ func pruneLaunchdCache(root string) error {
 		}
 	}
 	if !watch && (!ok || !hasNativeJobs(lds)) {
-		if current && source == cachePath && format == plist.BinaryFormat {
+		if maintainable && source == cachePath && format == plist.BinaryFormat {
 			canReconcile = lds != nil
 		}
 		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
@@ -946,11 +953,11 @@ func jobCmd(args []string) (result error) {
 	product := productName(*root)
 	legacyTableReady := false
 	if jobErr != nil && (product == "iPhone OS" || product == "Watch OS") {
-		// A v23 phone or watch already has a usable launchd table. Whether
+		// A v23/v24 phone or watch already has a usable launchd table. Whether
 		// overrides or pruning failed, check it on a decoded copy.
 		// Never promote it to the original or advance the prune stamp.
 		xpc := filepath.Join(*root, "System/Library/xpc")
-		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == "p1-2-v23\n" {
+		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && legacyLaunchdStamp(stamp) {
 			live := filepath.Join(xpc, "launchd.plist")
 			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
 				// Preserve the old registration handoff without treating the
@@ -972,7 +979,7 @@ func jobCmd(args []string) (result error) {
 	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	// A verified v23 table needs no staging. Other source errors keep the
+	// A verified v23/v24 table needs no staging. Other source errors keep the
 	// existing staging requirement before allowing in-place cache work.
 	inPlace := jobErr == nil || legacyTableReady
 	if !legacyTableReady && source.stagingDir != "" {
