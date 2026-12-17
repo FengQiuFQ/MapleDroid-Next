@@ -43,7 +43,12 @@ bool idroid::vm::write_code(uint64_t addr, const void* bytes, size_t n) {
 }
 void idroid::fatal(const char*, ...) { std::abort(); }
 uint32_t idroid::g_log_mask;
-void idroid::logf(const char*, ...) {}
+static std::atomic<bool> block_log{false}, in_log{false}, finish_log{false};
+void idroid::logf(const char*, ...) {
+  if (!block_log) return;
+  in_log = true;
+  while (!finish_log) std::this_thread::yield();
+}
 
 static void check_macho_header() {
   using namespace idroid::loader;
@@ -194,11 +199,104 @@ static void check_reset() {
   }
 }
 
+static void check_call_snapshot() {
+  using namespace idroid;
+  ThreadHost peer{};
+  peer.thread_port = 44;
+  live_add(&peer);
+  auto& frame = peer.fast_uc;
+  auto& m = frame.uc_mcontext;
+  m.regs[0] = 12;
+  m.regs[1] = 34;
+  peer.fast_q[0] = 56;
+  call_enter(&peer, &frame);
+  assert(!thread_suspend_port(44) && load(&peer.call_state) == 2);
+  uint32_t regs[132] = {}, count = 132;
+  assert(!thread_get_state_port(44, 6, regs, &count));
+  assert(count == 68 && regs[0] == 12 && regs[2] == 34 && peer.suspend_count == 1);
+  count = 132;
+  assert(!thread_get_state_port(44, 17, regs, &count) && count == 132 && regs[0] == 56);
+
+  // A rejected query's synchronous diagnostic must not hold thread control.
+  block_log = true;
+  std::thread invalid([&] {
+    uint32_t invalid_count = 131, invalid_regs[132] = {};
+    assert(thread_get_state_port(44, 17, invalid_regs, &invalid_count) == 4 && invalid_count == 131);
+  });
+  while (!in_log) std::this_thread::yield();
+  std::atomic<bool> resumed{false};
+  std::thread resumer([&] {
+    assert(!thread_resume_port(44));
+    resumed = true;
+  });
+  for (int i = 0; i < 1000 && !resumed; ++i) usleep(1000);
+  const bool resumed_before_log = resumed;
+  finish_log = true;
+  invalid.join();
+  resumer.join();
+  block_log = false;
+  assert(resumed_before_log && !thread_suspend_port(44));
+  puts("thread snapshot: rejected query logging does not hold suspend/resume lock");
+
+  // Stop the writer after closing publication, while a reader still owns
+  // the entry frame, then pause it between the two result stores.
+  std::atomic<bool> returning{false}, writeback{false}, partial{false}, finish{false}, replaced{false}, leave{false};
+  std::thread writer([&] {
+    // A return logger can still block before the first register write.
+    returning = true;
+    while (!writeback) std::this_thread::yield();
+    begin_call_writeback(&peer);
+    m.regs[0] = 78;
+    partial = true;
+    while (!finish) std::this_thread::yield();
+    m.regs[1] = 90;
+    m.pstate = 0x20000000;
+    publish_call_snapshot(&peer);
+    replaced = true;
+    while (!leave) std::this_thread::yield();
+    begin_call_writeback(&peer);
+    stop_if_suspended(&peer, &frame);
+  });
+  while (!returning) std::this_thread::yield();
+  count = 132;
+  assert(!thread_get_state_port(44, 6, regs, &count));
+  assert(count == 68 && regs[0] == 12 && regs[2] == 34 && peer.suspend_count == 1);
+  count = 132;
+  assert(!thread_get_state_port(44, 17, regs, &count) && count == 132 && regs[0] == 56);
+  {
+    RetiredHold reader;
+    writeback = true;
+    while (load(&peer.call_state)) std::this_thread::yield();
+    assert(!partial && m.regs[0] == 12 && m.regs[1] == 34);
+  }
+  while (!partial) std::this_thread::yield();
+  uint32_t saved[132];
+  memcpy(saved, regs, sizeof saved);
+  assert(thread_get_state_port(44, 6, regs, &count) == 5);
+  assert(count == 132 && !memcmp(saved, regs, sizeof saved) && peer.suspend_count == 1);
+  finish = true;
+  while (!replaced) std::this_thread::yield();
+  assert(!load(&peer.stopped));
+  assert(!thread_get_state_port(44, 6, regs, &count));
+  assert(count == 68 && regs[0] == 78 && regs[2] == 90 && regs[66] == 0x20000000);
+  leave = true;
+  while (!load(&peer.stopped)) std::this_thread::yield();
+  count = 132;
+  assert(!thread_get_state_port(44, 1, regs, &count));
+  assert(count == 70 && regs[0] == 6 && regs[1] == 68 && regs[2] == 78 &&
+         regs[4] == 90 && regs[68] == 0x20000000 && peer.suspend_count == 1);
+  assert(!thread_resume_port(44));
+  writer.join();
+  live_remove(&peer);
+  puts("thread snapshot: blocked and returning GPR/NEON, writeback exclusion, timeout and parked result ok");
+}
+
 int main() {
   using namespace idroid::loader;
   check_cache_writes();
   check_macho_header();
   check_dyld_scan();
+  check_call_snapshot();
   auto register_paths = [] {
     for (uint64_t i = 0; i < 16; ++i) register_file(1, i, "/inherited/path");
   };

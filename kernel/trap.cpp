@@ -64,20 +64,24 @@ static void call(ucontext_t* uc) {
   // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
   constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
   if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    begin_call_writeback(c.th);
     x[0] = commpage::absolute_time();
     return;
   }
   if (num == 0x80000000ull) {  // platform call
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
+        begin_call_writeback(c.th);
         if (c.th) c.th->tsd = x[0];
         x[18] = x[0];
         break;
       case 3:
+        begin_call_writeback(c.th);
         x[0] = c.th ? c.th->tsd : x[18];
         break;
       default:
         ILOG(kMissing, "platform call %llu", (unsigned long long)x[3]);
+        begin_call_writeback(c.th);
         break;
     }
     return;
@@ -94,6 +98,7 @@ static void call(ucontext_t* uc) {
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
+    begin_call_writeback(c.th);
     x[0] = kr;
     return;
   }
@@ -113,11 +118,14 @@ static void call(ucontext_t* uc) {
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
   if (__builtin_expect(n == gen::B_sigreturn, 0)) {
+    begin_call_writeback(c.th);
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
+      publish_call_snapshot(c.th);
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
            (unsigned long long)a[0], (unsigned long long)a[1],
            (unsigned long long)uc->uc_mcontext.pc);
+      begin_call_writeback(c.th);
       return;
     }
     constexpr uint64_t kCarry = 1ull << 29;
@@ -136,6 +144,7 @@ static void call(ucontext_t* uc) {
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+  begin_call_writeback(c.th);
   constexpr uint64_t kCarry = 1ull << 29;
   if (__builtin_expect(r.err != 0, 0)) {
     if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {
