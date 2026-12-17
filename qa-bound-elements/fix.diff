@@ -1,0 +1,107 @@
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4f284ef..6a6d656 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2171,7 +2171,7 @@ impl Device {
+             backing: Backing::Drawable,
+             bytes: 0,
+             sampled,
+-            storage: storage.map(StorageView::Own),
++            storage,
+             home,
+             attachment_reads: false,
+             shadowing: None,
+@@ -6068,37 +6068,8 @@ impl Made {
+         });
+         bound.map_err(Error::vulkan("vkBindImageMemory"))?;
+         let usage = info.usage;
+-        // Both elements name the whole image with the same format and usage. For a colour
+-        // view whose channels read themselves, make just the storage view's identity form.
+-        // A storage cube views its faces as a 2D array, unlike its sampled view.
+-        let (sampled, storage) = if matches!(bind, Bind::Pooled)
+-            && plan.storage
+-            && usage.contains(vk::ImageUsageFlags::SAMPLED)
+-            && storage_view_type(shape.view_type) == shape.view_type
+-            && plan.sampled.is_some_and(|(c, aspect)| {
+-                use vk::ComponentSwizzle as C;
+-                aspect == vk::ImageAspectFlags::COLOR
+-                    && [c.r, c.g, c.b, c.a] == [C::R, C::G, C::B, C::A]
+-            }) {
+-            // SAFETY: the image is bound and takes both views, as in `views` below.
+-            let view = unsafe {
+-                image_view(
+-                    core,
+-                    image,
+-                    shape.view_type,
+-                    plan.format,
+-                    vk::ComponentMapping::default(),
+-                    whole(vk::ImageAspectFlags::COLOR),
+-                    plan.own_views(usage),
+-                )
+-            }?;
+-            self.sampled = Some(view);
+-            (Some(view), Some(StorageView::Sampled))
+-        } else {
+-            // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
+-            let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
+-            (sampled, storage.map(StorageView::Own))
+-        };
++        // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
++        let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
+         Ok((image, backing, requirements.size, sampled, storage))
+     }
+ 
+@@ -6118,13 +6089,34 @@ impl Made {
+         shape: &Shape,
+         plan: &Plan,
+         usage: vk::ImageUsageFlags,
+-    ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>), Error> {
++    ) -> Result<(Option<vk::ImageView>, Option<StorageView>), Error> {
+         let own = plan.own_views(usage);
+         let view = |view_type, (format, own), components, aspect| {
+             // SAFETY: the caller's contract.
+             let range = whole(aspect);
+             unsafe { image_view(core, image, view_type, format, components, range, own) }
+         };
++        // Both elements name the whole image with the same format and usage, including when
++        // its memory belongs to a buffer, heap or surface. Identity colour views of the same
++        // type need one creation and one owner. Storage cubes retain their 2D-array view.
++        if plan.storage
++            && usage.contains(vk::ImageUsageFlags::SAMPLED)
++            && storage_view_type(shape.view_type) == shape.view_type
++            && plan.sampled.is_some_and(|(c, aspect)| {
++                use vk::ComponentSwizzle as C;
++                aspect == vk::ImageAspectFlags::COLOR
++                    && [c.r, c.g, c.b, c.a] == [C::R, C::G, C::B, C::A]
++            })
++        {
++            let sampled = view(
++                shape.view_type,
++                (plan.format, own),
++                vk::ComponentMapping::default(),
++                vk::ImageAspectFlags::COLOR,
++            )?;
++            self.sampled = Some(sampled);
++            return Ok((Some(sampled), Some(StorageView::Sampled)));
++        }
+         self.sampled = match plan.sampled {
+             Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
+                 view(shape.view_type, (plan.format, own), components, aspect)?,
+@@ -6142,7 +6134,7 @@ impl Made {
+             )?),
+             None => None,
+         };
+-        Ok((self.sampled, self.storage))
++        Ok((self.sampled, self.storage.map(StorageView::Own)))
+     }
+ 
+     /// Destroys what was made, the allocation's gauge falling with it.
+@@ -10701,7 +10693,7 @@ impl Device {
+             backing: made.backing,
+             bytes: made.bytes,
+             sampled,
+-            storage: storage.map(StorageView::Own),
++            storage,
+             home,
+             attachment_reads: looped || shadowing.is_some(),
+             shadowing,

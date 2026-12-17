@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner bound image elements
+on:
+  push:
+    branches: ['qa/meitner-bound-elements']
+permissions:
+  contents: read
+jobs:
+  views:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: --cfg m2v_cpu_icd
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      METAL2VULKAN_TEST_UNVALIDATED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Replay the unchanged 85-item GPU baseline
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 22e2a0e6310cde3146e1c5ed11e65e3e4661ab69 HEAD
+          test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 99bf1f410da74c9f3503fd68ae6413ec4573b2a6
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = 9fce63c585c1befefadc1e650639caaa2829905b
+          git apply "$GITHUB_WORKSPACE/qa-bound-elements/tests.diff"
+          rustup toolchain install
+          cargo fmt --all
+      - name: Install actual CPU Vulkan and the fixture assembler
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-bound.gpg > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-bound.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm-bound.list
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-21
+          echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
+          driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$driver" vulkaninfo --summary
+          /usr/lib/llvm-21/bin/llvm-as --version
+      - name: Unchanged source demonstrates duplicate bound-view creates
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bound-proof"
+          set +e
+          timeout 300 cargo test -p metal2vulkan-runtime --lib bound_elements -- --test-threads=1 --nocapture > "$RUNNER_TEMP/bound-proof/before.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/bound-proof/before.txt"
+          test "$code" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 2 failed' "$RUNNER_TEMP/bound-proof/before.txt"
+          grep -F 'heap Type2D stores=true creates=2 expected=1' "$RUNNER_TEMP/bound-proof/before.txt"
+          grep -F 'buffer in_place=true stores=true creates=2' "$RUNNER_TEMP/bound-proof/before.txt"
+          grep -F 'surface OpaqueFd InPlace stores=true creates=2' "$RUNNER_TEMP/bound-proof/before.txt"
+          for scope in 'tests::over::' 'tests::heap::' 'tests::surface::' 'tests::present::'; do
+            timeout 240 cargo test -p metal2vulkan-runtime --lib "$scope" -- --test-threads=1 --nocapture | tee -a "$RUNNER_TEMP/bound-proof/baseline-adjacent.txt"
+          done
+      - name: Common one-owner path preserves counts and actual storage pixels
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          git apply "$GITHUB_WORKSPACE/qa-bound-elements/fix.diff"
+          cargo fmt --all
+          timeout 300 cargo test -p metal2vulkan-runtime --lib bound_elements -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F 'heap Type2D stores=true creates=1 expected=1' "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F 'heap Cube stores=true creates=2 expected=2' "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F 'buffer in_place=true stores=true creates=1' "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F 'surface OpaqueFd InPlace stores=true creates=1' "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F 'Private: 16 RGBA32Float texels read and written, backing handles dropped' "$RUNNER_TEMP/bound-proof/after.txt"
+          grep -F 'Shared: 16 RGBA32Float texels read and written, backing handles dropped' "$RUNNER_TEMP/bound-proof/after.txt"
+          ! grep -F 'SKIPPED:' "$RUNNER_TEMP/bound-proof/after.txt"
+          git diff --check
+          git diff --binary > "$RUNNER_TEMP/bound-proof/runtime.diff"
+          for f in texture.rs tests/labels.rs tests/make_parts.rs tests/read_write_tier.rs; do
+            mkdir -p "$RUNNER_TEMP/bound-proof/source/$(dirname "$f")"
+            cp "crates/metal2vulkan-runtime/src/$f" "$RUNNER_TEMP/bound-proof/source/$f"
+          done
+      - name: Adjacent actual bound-image and pixel paths
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          for scope in 'tests::make_parts::' 'tests::read_write_tier::' 'tests::over::' 'tests::heap::' 'tests::surface::' 'tests::present::' 'tests::labels::'; do
+            timeout 240 cargo test -p metal2vulkan-runtime --lib "$scope" -- --test-threads=1 --nocapture | tee -a "$RUNNER_TEMP/bound-proof/adjacent.txt"
+          done
+          timeout 180 cargo test -p metal2vulkan-runtime --lib every_device_reads_zero_from_a_new_texture_where_another_was_written -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/bound-proof/zeros.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bound-proof/zeros.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          for i in {1..10}; do
+            timeout 60 "$exe" bound_elements --test-threads=1 --nocapture > "$RUNNER_TEMP/bound-proof/round-$i.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/bound-proof/round-$i.txt"
+          done
+      - name: Retain only source and numerical proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bound-elements-proof
+          path: ${{ runner.temp }}/bound-proof
+          if-no-files-found: ignore
+          retention-days: 7
