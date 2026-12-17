@@ -108,6 +108,7 @@ class Kernel {
         return c.panel && (c.stuck || c.afterCleanup <= c.linger);
     }
     static String savedMacPanelSpec(Context c) { return "saved-mac-panel"; }
+    static boolean socketAnswers(File path) { return recoveryEndpointBusy(path); }
     static boolean recoveryEndpointBusy(File path) {
         if (path.equals(PanelLink.socketPath(current))) return panelAnswers(current);
         if (!path.equals(AudioLink.socketPath(current))) throw new AssertionError("unexpected endpoint");
