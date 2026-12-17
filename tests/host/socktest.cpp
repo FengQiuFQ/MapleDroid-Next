@@ -430,6 +430,9 @@ static void necp_monitor() {
   check("NECP retry read survives repeated withdrawal", consume(waiting, true) && !readable(waiting));
   trap::net_fd_closed(waiting);
   close(waiting);
+  // The fake epoll callback retains the last watch number after the kernel
+  // closes it. Clear that test-only handle before the next initial publication.
+  route_source = -1;
   check("NECP route restored for fresh subscription", publish_route(true, 0x0a000002));
   auto ordinary = call(B_necp_open, {});
   int present = int(ordinary.v0);
