@@ -23,7 +23,8 @@ def program(source):
     limit = between(submit, '        const size_t n = std::min<size_t>({reply.size(), rq.struct_out_max, kLifecycleReplyMax});', '\n        return kIOReturnSuccess;')
     assert 'it->second.reply.swap(msg.bytes);' in source
     assert 'auto& reply = struct_out;' in submit
-    return PREAMBLE + capture + CAPTURE_END + donate + DONATE_END + recycle + RECYCLE_END + limit + TESTS
+    code = PREAMBLE + capture + CAPTURE_END + donate + DONATE_END + recycle + RECYCLE_END + limit + TESTS
+    return code.replace('std::vector<uint8_t>', 'ByteVector')
 
 
 PREAMBLE = r"""
@@ -35,19 +36,27 @@ PREAMBLE = r"""
 #include <cstdlib>
 #include <cstring>
 #include <map>
-#include <new>
+#include <memory>
+#include <type_traits>
 #include <random>
 #include <utility>
 #include <vector>
 static bool counting = false;
 static unsigned allocations = 0;
-void* operator new(std::size_t n) {
-  if (counting) ++allocations;
-  if (void* p = std::malloc(n ? n : 1)) return p;
-  throw std::bad_alloc();
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+template<class T> struct CountingAllocator {
+  using value_type = T;
+  using is_always_equal = std::true_type;
+  CountingAllocator() noexcept = default;
+  template<class U> CountingAllocator(const CountingAllocator<U>&) noexcept {}
+  T* allocate(std::size_t n) {
+    if (counting && std::is_same_v<T,unsigned char>) ++allocations;
+    return std::allocator<T>{}.allocate(n);
+  }
+  void deallocate(T* p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p,n); }
+  template<class U> bool operator==(const CountingAllocator<U>&) const noexcept { return true; }
+  template<class U> bool operator!=(const CountingAllocator<U>&) const noexcept { return false; }
+};
+using ByteVector = std::vector<unsigned char,CountingAllocator<unsigned char>>;
 constexpr size_t kLifecycleReplyMax = 128;
 constexpr uint32_t RGFX_EVT_COMPLETE = 1, RGFX_MSG_PAD = 2, kPresentCopied = 3;
 struct RgfxMsgHeader { uint32_t type, size; uint64_t seqno; };
