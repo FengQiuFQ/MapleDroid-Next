@@ -178,7 +178,6 @@ public final class MainActivity extends Activity {
         }
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
-        TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -818,6 +817,7 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
+            TorchLink.start(app);  // normal panel boot only, outside the kernel monitor
             Kernel.State state = Kernel.boot(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
@@ -830,21 +830,26 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
-            if (state != Kernel.State.FAILED) {
+            boolean needsGpu = state == Kernel.State.GPU_REQUIRED;
+            if (state != Kernel.State.FAILED && !needsGpu) {
                 startLink.start(PanelLink.socketPath(app));
                 startSound.start(AudioLink.socketPath(app));
             }
-            if (homeReady != null) {
+            if (homeReady != null && !needsGpu) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
                 synchronized (homeReady) {
                     if (!startLink.stopped()) homeReady.start();
                 }
             }
-            if (state == Kernel.State.FAILED)
+            if (state == Kernel.State.FAILED || needsGpu) {
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        app.getString(R.string.status_failed_detail));
-            else if (first) {
+                        needsGpu ? Device.current(app).words(app.getString(R.string.gpu_required)).toString()
+                                : app.getString(R.string.status_failed_detail));
+                // The guide's GPU step says what the device lacks, and is where CPU rendering
+                // can be chosen: a system installed by a version that drew on the CPU unasked.
+                if (needsGpu) runOnUiThread(() -> showGpuGuide(startLink, current));
+            } else if (first) {
                 panel.clearFailure();  // a first boot on its way is not the failure the last one left
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
             }
@@ -875,6 +880,19 @@ public final class MainActivity extends Activity {
             WlanLink.start(this);
             SendToAndroid.start(this);
         }
+    }
+
+    private void showGpuGuide(PanelLink startLink, BootStats boot) {
+        if (link != startLink || Kernel.stats != boot || isFinishing() || isDestroyed()) return;
+        // Clearing the task revokes temporary IPA read grants. Another share can arrive while we wait.
+        if (Installer.busy()) {
+            Installer.afterPending(() -> runOnUiThread(() -> showGpuGuide(startLink, boot)));
+            return;
+        }
+        startActivity(new android.content.Intent(this, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        finish();
     }
 
     /**
