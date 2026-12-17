@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Lazy watcher local failure counts
+on:
+  push:
+    branches: [qa/lazy-watcher-local-counts-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Same collector with deterministic legitimate retry before batch
+        env:
+          FIX: 02a6aa0daac449f2c35608e3e29d38a34fda3492
+          PARENT: 5aca988c67fde7dfcb636da3cd03ebc8cb887daa
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-lazy-watcher-backoff.yml
+          test "$(git diff --name-only "$PARENT" "$FIX")" = tests/host/keventidletest.cpp
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/fixed"
+          timeout 30 "$RUNNER_TEMP/fixed" --retry-only
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('tests/host/keventidletest.cpp')
+          s=p.read_text()
+          needle='failed_helpers.load() < 2 || failed_on_thread != 1'
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,'failed_helpers.load() < 2 || failed_helpers.load() != 1'))
+          PY
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/global-count"
+          set +e
+          timeout 30 "$RUNNER_TEMP/global-count" --retry-only > "$RUNNER_TEMP/global.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/global.log"
+          test "$status" = 1
+          grep -F 'FAIL failed early child publication does not strand workloop subscriptions' "$RUNNER_TEMP/global.log"
