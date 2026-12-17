@@ -79,6 +79,21 @@ jobs:
           cat "$RUNNER_TEMP/marker-before.log"
           grep -q -- 'marker failure skipped independent cache maintenance' "$RUNNER_TEMP/marker-before.log"
           grep -q -- 'FAIL: TestAlertStartupMarkerFailureMaintenance' "$RUNNER_TEMP/marker-before.log"
+      - name: Rebuilding a policy must reproduce the lost optional sapd registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 1c6dfe5a7c076cf58bf229ca25f880f296f88555
+          git worktree add --detach "$RUNNER_TEMP/sapd-before" 1c6dfe5a7c076cf58bf229ca25f880f296f88555
+          cp tools/fwprep/alert_publication_test.go "$RUNNER_TEMP/sapd-before/tools/fwprep/"
+          if (cd "$RUNNER_TEMP/sapd-before/tools/fwprep" && ./with-apfs.sh test -count=1 -v -run '^TestAlertStartupSapdPublication$' .) > "$RUNNER_TEMP/sapd-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/sapd-before.log"
+            echo 'The previous policy unexpectedly retained the optional registration'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/sapd-before.log"
+          grep -q -- 'sapd registration changed across policy publication: want=true' "$RUNNER_TEMP/sapd-before.log"
+          grep -q -- 'FAIL: TestAlertStartupSapdPublication/iPhone_OS/registered/marker-error' "$RUNNER_TEMP/sapd-before.log"
       - name: Prepared roots retain independent repairs without publishing a new policy
         shell: bash
         run: |
@@ -93,4 +108,5 @@ jobs:
             ${{ runner.temp }}/stamp-before.log
             ${{ runner.temp }}/write-before.log
             ${{ runner.temp }}/marker-before.log
+            ${{ runner.temp }}/sapd-before.log
             ${{ runner.temp }}/alert-after.log

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -103,5 +104,86 @@ func TestAlertStartupMarkerFailureMaintenance(t *testing.T) {
 				t.Fatalf("unblocked marker did not complete migration: %q, %v", b, err)
 			}
 		})
+	}
+}
+
+// A failed migration cannot ask Java to add jobs. Preserve only its existing
+// optional registration, without promoting live jobs to the firmware original.
+func TestAlertStartupSapdPublication(t *testing.T) {
+	const key = "/System/Library/LaunchDaemons/org.idroid.sapd.plist"
+	for _, product := range []string{"iPhone OS", "Watch OS"} {
+		for _, state := range []string{"registered", "absent", "other-label"} {
+			for _, blocked := range []bool{true, false} {
+				name := product + "/" + state + "/healthy"
+				if blocked {
+					name = product + "/" + state + "/marker-error"
+				}
+				t.Run(name, func(t *testing.T) {
+					root := t.TempDir()
+					writeJobProduct(t, root, product)
+					xpc := filepath.Join(root, "System/Library/xpc")
+					live := filepath.Join(xpc, "launchd.plist")
+					stamp := filepath.Join(xpc, ".launchd.pruned")
+					firmware := map[string]any{"LaunchDaemons": map[string]any{
+						"native": map[string]any{"Label": "com.apple.Carousel"},
+					}}
+					if err := writePlist(live+".orig", firmware); err != nil {
+						t.Fatal(err)
+					}
+					original, err := os.ReadFile(live + ".orig")
+					if err != nil {
+						t.Fatal(err)
+					}
+					jobs := firmware["LaunchDaemons"].(map[string]any)
+					job := map[string]any{
+						"Label": "org.idroid.sapd",
+						"ProgramArguments": []any{"/usr/libexec/sapd-ios", "serve"},
+						"EnvironmentVariables": map[string]any{"HOME": "/private/var/tmp/sapd-home", "SAPD_HOME": "/private/var/tmp/sapd-home"},
+						"RunAtLoad": true, "KeepAlive": true,
+					}
+					if state == "other-label" {
+						job["Label"] = "org.example.unrelated"
+					}
+					if state != "absent" {
+						jobs[key] = job
+					}
+					if err := writePlist(live, firmware); err != nil {
+						t.Fatal(err)
+					}
+					if blocked {
+						if err := os.Mkdir(stamp, 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					check := func() {
+						t.Helper()
+						current := readDict(t, live)["LaunchDaemons"].(map[string]any)
+						want := product == "iPhone OS" && state == "registered"
+						if got := current[key]; (want && !reflect.DeepEqual(got, job)) || (!want && got != nil) {
+							t.Errorf("sapd registration changed across policy publication: want=%v, got=%#v", want, got)
+						}
+						if b, err := os.ReadFile(live + ".orig"); err != nil || !bytes.Equal(b, original) {
+							t.Fatalf("promoted live sapd to firmware original: %v", err)
+						}
+					}
+					for range 2 {
+						err := pruneLaunchdCache(root)
+						if blocked != (err != nil) || (blocked && !strings.Contains(err.Error(), ".launchd.pruned")) {
+							t.Fatalf("unexpected publication result: %v", err)
+						}
+						check()
+					}
+					if blocked {
+						if err := os.Remove(stamp); err != nil {
+							t.Fatal(err)
+						}
+						if err := pruneLaunchdCache(root); err != nil {
+							t.Fatal(err)
+						}
+						check()
+					}
+				})
+			}
+		}
 	}
 }

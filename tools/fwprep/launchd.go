@@ -689,6 +689,16 @@ func pruneLaunchdCache(root string) error {
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if !watch {
 		ownJobs(root, lds)
+		// Java owns this optional registration and its stale-file cleanup.
+		// Keep an already registered job across the rebuild: if the final
+		// marker fails, Java must not add jobs on that failed migration.
+		if source == origPath {
+			live, _ := binaryLaunchdJobs(cachePath)
+			const key = "/System/Library/LaunchDaemons/org.idroid.sapd.plist"
+			if job, ok := live[key].(map[string]any); ok && job["Label"] == "org.idroid.sapd" {
+				lds[key] = job
+			}
+		}
 	}
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
