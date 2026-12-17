@@ -5,7 +5,11 @@ visible. The existing capture records a refused `fragmentTransformYUV` pipeline
 (color attachment format 546) and repeated `cameracaptured` breakpoints. It does
 not identify one gesture's producer queue, command buffer, event, surface and
 display transaction. These Host regressions do not establish the cause of that
-report or add support for the refused format.
+report or add support for the refused format. The later, action-correlated b97
+capture instead reports `RgfxRenderCommandEncoder` missing
+`setViewportTransformEnabled:`, with five `cameracaptured` aborts in 25 seconds
+and no format-546 refusal in that capture. That selector's implementation is a
+separate camera/render-encoder fix; these Host tests do not exercise it.
 
 ## Boundaries under test
 
@@ -43,13 +47,13 @@ nor delete a dependency.
 ## Coordinated acceptance
 
 Do not change resolution, renderer, camera permissions or user data for this
-test-only increment. In the next mainline device window, retain the ordinary
-camera/Bili controls and collect one preview attempt with the existing Host
-trace/surface-flow diagnostics if needed. Preserve each process/session's full
-queue and object IDs. Associate producer publish, scheduled/complete, surface
-grant serial, wait event/value, copied transaction, release and subsequent reuse
-before attributing a missing picture to the Host. A pipeline that was rejected
-before a command buffer was published has no demonstrated completion to lose.
+test-only increment. Reuse the mainline camera/Bili capture and acceptance
+window; this increment adds no separate camera gate or capture requirement.
+The missing-selector failure takes precedence over the older, uncorrelated
+format-refusal log. Only a capture with producer publish, scheduled/complete,
+surface grant serial, wait event/value, copied transaction and release can
+attribute a missing picture to the Host. A pipeline rejected before a command
+buffer was published has no demonstrated completion to lose.
 
 Keep the complete attempt and sustained-motion window separate, including
 capture gaps and the visible UI control. This regression adds no production
