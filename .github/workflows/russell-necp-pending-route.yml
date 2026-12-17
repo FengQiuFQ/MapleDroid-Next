@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell NECP pending-snapshot polling
+on:
+  push:
+    branches: [qa/russell-necp-pending-route-1217-v2]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare exact main and independent route-polling port
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=1b26b804c8a441c67ebf72857344b39893c8b955
+          base=10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+          test "$(git rev-parse HEAD^)" = "$head"
+          git merge-base --is-ancestor "$base" "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-necp-pending-route.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest-$1"
+          }
+          git show "$base:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build base
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-base" > "$RUNNER_TEMP/base.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -Fx 'NECP retry read sees recovery before publication: FAILED' "$RUNNER_TEMP/base.log"
+          grep -Fx 'NECP retry read survives repeated withdrawal: FAILED' "$RUNNER_TEMP/base.log"
+          git show "$head:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build port
+          timeout 90 "$RUNNER_TEMP/socktest-port" > "$RUNNER_TEMP/port.log" 2>&1
+          grep -E '^NECP |^socktest: all ok$' "$RUNNER_TEMP/port.log"
+          grep -Fx 'socktest: all ok' "$RUNNER_TEMP/port.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: necp-pending-route-verdicts
+          path: |
+            ${{ runner.temp }}/base.log
+            ${{ runner.temp }}/port.log
+          if-no-files-found: ignore
