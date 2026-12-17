@@ -15,9 +15,14 @@
 static inline void idroid_ct_status_reply(xpc_object_t request, xpc_object_t reply,
                                           const struct IDroidSubscription* source, uint64_t now) {
   const char* operation = xpc_dictionary_get_string(request, "kRequest");
-  int error = !operation ? EINVAL : strcmp(operation, "kGetDataStatus") ? ENOTSUP : ENODATA;
+  const char* field = NULL;
+  if (operation && !strcmp(operation, "kGetDataStatus"))
+    field = "kCTRegistrationRadioAccessTechnology";
+  else if (operation && !strcmp(operation, "kRegistrationGetProperty"))
+    field = "kRegistrationRAT";
+  int error = !operation ? EINVAL : field ? ENODATA : ENOTSUP;
   const char* rat = NULL;
-  if (operation && !strcmp(operation, "kGetDataStatus") && source && source->session &&
+  if (field && source && source->session &&
       source->expires > now && idroid_subscription_live(source, now) &&
       idroid_valid_line(source->watch.current)) {
     const struct IDroidCellularLine line = source->watch.current;
@@ -25,6 +30,6 @@ static inline void idroid_ct_status_reply(xpc_object_t request, xpc_object_t rep
     else if (source->active_since && line.technology == IDROID_RAT_LTE) rat = "LTE";
     else if (source->active_since && line.technology == IDROID_RAT_NR) rat = "5G";
   }
-  if (rat) xpc_dictionary_set_string(reply, "kCTRegistrationRadioAccessTechnology", rat);
+  if (rat) xpc_dictionary_set_string(reply, field, rat);
   xpc_dictionary_set_int64(reply, "kError", rat ? 0 : error);
 }

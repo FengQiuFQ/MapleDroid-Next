@@ -16,9 +16,10 @@ Wire names and the read-only request shape come from Barnabe Jouanard's public
 This implementation is independent: no source providing synthetic identities,
 fixed SIM contexts, default operators or successful no-op writes is imported.
 
-The first supported request is `kGetDataStatus`. With a current registered
+The supported requests are `kGetDataStatus` and `kRegistrationGetProperty`. With a current registered
 observation and known LTE/NR, it returns only
-`kCTRegistrationRadioAccessTechnology` (`LTE`/`5G`) and `kError=0`. A dated
+`kCTRegistrationRadioAccessTechnology` (`LTE`/`5G`), or `kRegistrationRAT`
+for the registration request, and `kError=0`. A dated
 explicit PS-unregistered observation returns `NONE`; that is not a claim about
 voice, emergency service or signal level. A withdrawn, expired, unknown or lost
 source returns `kError=ENODATA` **without** a RAT. Unknown and mutating requests
@@ -76,6 +77,12 @@ GitHub Actions only; no local full build or phone access:
   Fixtures are test-only, not a runtime input path. It runs on macOS
   and as an arm64e guest under ikernel. This is transport/handler validation,
   not a real system UI test.
+- `tests/guest/ctnative.m`: queries the actual loaded CoreTelephony service
+  protocol and selected native client/context selectors on the guest runtime.
+  It checks the three context/notification block-reply signatures without
+  registering a service, creating a SIM context or contacting a radio. A missing
+  protocol or incompatible signature fails on iOS; macOS absence is reported
+  separately. This narrows the ABI boundary but is not a consumer-delivery test.
 - APK's existing Xcode job compiles and signs the production multi-source
   binary; verify its archive against the submitted head. No independent QA
   APK or device installation is requested here.

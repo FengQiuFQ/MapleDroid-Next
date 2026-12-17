@@ -471,6 +471,22 @@ jobs:
           build/host/ctobserve
       - name: Native cellular read endpoint (macOS, anonymous real XPC)
         run: |
+          # The old production header must fail the new registration request
+          # through the same anonymous receiver, not through a copied server.
+          cp guest/cellular/ct_status.h "$RUNNER_TEMP/ct-status-head.h"
+          trap 'cp "$RUNNER_TEMP/ct-status-head.h" guest/cellular/ct_status.h' EXIT
+          git fetch --no-tags --depth=1 origin caf91d0d5e249a31db4e82314f477435f3203ac1
+          git show caf91d0d5e249a31db4e82314f477435f3203ac1:guest/cellular/ct_status.h > guest/cellular/ct_status.h
+          xcrun --sdk macosx clang -Wall -Wextra -fblocks -framework Foundation \
+            tests/guest/ctstatus.c -o build/host/ctstatus-old
+          set +e
+          build/host/ctstatus-old > "$RUNNER_TEMP/ctstatus-old.log" 2>&1
+          old_status=$?
+          set -e
+          cat "$RUNNER_TEMP/ctstatus-old.log"
+          test "$old_status" -ne 0
+          grep -F 'xpc_dictionary_get_int64(reply, "kError") == error' "$RUNNER_TEMP/ctstatus-old.log"
+          cp "$RUNNER_TEMP/ct-status-head.h" guest/cellular/ct_status.h
           xcrun --sdk macosx clang -Wall -Wextra -fblocks -framework Foundation \
             tests/guest/ctstatus.c -o build/host/ctstatus
           build/host/ctstatus

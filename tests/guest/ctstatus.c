@@ -26,10 +26,11 @@ static xpc_object_t query(xpc_connection_t peer, const char* operation) {
   return reply;
 }
 
-static void expect(xpc_connection_t peer, const char* operation, const char* rat, int error) {
+static void expect_reply(xpc_connection_t peer, const char* operation, const char* field,
+                         const char* rat, int error) {
   xpc_object_t reply = query(peer, operation);
   assert(xpc_dictionary_get_int64(reply, "kError") == error);
-  const char* value = xpc_dictionary_get_string(reply, "kCTRegistrationRadioAccessTechnology");
+  const char* value = xpc_dictionary_get_string(reply, field);
   assert(rat ? value && !strcmp(value, rat) : !value);
   // In particular, no SIM identity/readiness, slot, data-attach/active, voice
   // registration, operator, signal level or airplane-mode default is returned.
@@ -39,9 +40,15 @@ static void expect(xpc_connection_t peer, const char* operation, const char* rat
   assert(xpc_dictionary_get_value(reply, "kSubscriberICCID") == NULL);
   assert(xpc_dictionary_apply(reply, ^bool(const char* key, xpc_object_t value) {
     (void)value;
-    return !strcmp(key, "kError") || (rat && !strcmp(key, "kCTRegistrationRadioAccessTechnology"));
+    return !strcmp(key, "kError") || (rat && !strcmp(key, field));
   }));
   xpc_release(reply);
+}
+
+static void expect(xpc_connection_t peer, const char* operation, const char* rat, int error) {
+  expect_reply(peer, operation, "kCTRegistrationRadioAccessTechnology", rat, error);
+  if (operation && !strcmp(operation, "kGetDataStatus"))
+    expect_reply(peer, "kRegistrationGetProperty", "kRegistrationRAT", rat, error);
 }
 
 static void sample(uint32_t generation, uint16_t registration, uint16_t technology) {
@@ -124,7 +131,7 @@ int main(void) {
   xpc_release(peer);
   xpc_release(endpoint);
   xpc_release(listener);
-  puts("ctstatus: native XPC RAT replies, unknown fields, revoke, expiry and reconnect ok");
+  puts("ctstatus: native data/registration RAT replies, unknown fields, revoke, expiry and reconnect ok");
   puts("done");
   return 0;
 }
