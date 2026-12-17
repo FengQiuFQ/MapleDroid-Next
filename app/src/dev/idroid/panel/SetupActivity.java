@@ -454,45 +454,12 @@ public final class SetupActivity extends Activity {
         return Gpu.cpuAllowed(this, Kernel.home(this));
     }
 
-    /** Seconds before CPU rendering can be confirmed: the time its dialog takes to read. */
-    private static final int CPU_CONFIRM_SECONDS = 8;
-
-    /**
-     * The way past a GPU that cannot draw for iOS, for who knows what it means: asked for,
-     * not offered, and confirmed only after the time it takes to read what to expect, so
-     * that the stutter that follows is known for the device's and not taken for a bug.
-     */
     private void chooseCpu() {
-        android.app.AlertDialog dialog = Dialogs.builder(this)
-                .setTitle(R.string.gpu_cpu_title)
-                .setMessage(words(getText(R.string.gpu_cpu_detail)))
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.gpu_cpu_confirm, (d, which) -> {
-                    Gpu.chooseCpu(this, true);
-                    if (!probing) gpu = null;  // asked again: a host for the wallpapers alone now counts
-                    render();
-                })
-                .show();
-        Dialogs.danger(dialog);
-        Button confirm = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE);
-        confirm.setEnabled(false);
-        confirm.setAlpha(0.4f);
-        new Runnable() {
-            int left = CPU_CONFIRM_SECONDS;
-
-            @Override
-            public void run() {
-                if (!dialog.isShowing()) return;
-                if (left == 0) {
-                    confirm.setText(R.string.gpu_cpu_confirm);
-                    confirm.setEnabled(true);
-                    confirm.setAlpha(1);
-                    return;
-                }
-                confirm.setText(getString(R.string.gpu_cpu_wait, left--));
-                main.postDelayed(this, 1000);
-            }
-        }.run();
+        Dialogs.confirmCpu(this, () -> {
+            Gpu.chooseCpu(this, true);
+            if (!probing) gpu = null;  // asked again: a host for the wallpapers alone now counts
+            render();
+        });
     }
 
     /** Asks the GPU for its answer, as the GPU step does, where it has not been asked for this device. */

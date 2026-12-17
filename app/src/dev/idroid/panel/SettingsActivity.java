@@ -1368,27 +1368,33 @@ public final class SettingsActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    if (startingSafe || deleting) return;
-                    startingSafe = true;
-                    final android.content.Context app = getApplicationContext();
-                    new Thread(() -> {
-                        String failure = null;
-                        try {
-                            if (Kernel.safeBoot(app) != Kernel.State.RUNNING)
-                                failure = getString(R.string.safe_failed);
-                        } catch (java.io.IOException | RuntimeException e) {
-                            failure = getString(R.string.safe_failed) + " " + e.getMessage();
-                        }
-                        String error = failure;
-                        runOnUiThread(() -> {
-                            startingSafe = false;
-                            if (isDestroyed() || isFinishing()) return;
-                            if (error == null) reopenMainActivityAfterRestart();
-                            else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
-                        });
-                    }, "safe boot").start();
-                }).show();
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> startSafeBoot(false)).show();
+    }
+
+    private void startSafeBoot(boolean cpuConfirmed) {
+        if (startingSafe || deleting || isDestroyed() || isFinishing()) return;
+        startingSafe = true;
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            Kernel.State result;
+            String failure = getString(R.string.safe_failed);
+            try {
+                result = Kernel.safeBoot(app, cpuConfirmed);
+            } catch (java.io.IOException | RuntimeException e) {
+                result = Kernel.State.FAILED;
+                failure += " " + e.getMessage();
+            }
+            Kernel.State state = result;
+            String error = failure;
+            runOnUiThread(() -> {
+                startingSafe = false;
+                if (isDestroyed() || isFinishing()) return;
+                if (state == Kernel.State.GPU_REQUIRED)
+                    Dialogs.confirmCpu(this, () -> startSafeBoot(true));
+                else if (state == Kernel.State.RUNNING) reopenMainActivityAfterRestart();
+                else android.widget.Toast.makeText(this, error, android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "safe boot").start();
     }
 
     private void openMainActivity() {

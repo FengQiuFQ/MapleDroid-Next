@@ -59,7 +59,7 @@ final class Kernel {
         return boot(c, false);
     }
 
-    static synchronized State safeBoot(Context c) throws IOException {
+    static synchronized State safeBoot(Context c, boolean cpuConfirmed) throws IOException {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
@@ -67,8 +67,8 @@ final class Kernel {
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
         // Check before stopping a working guest. Safe boot itself skips the GPU.
-        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
-            throw new IOException(c.getString(R.string.gpu_required));
+        if (!cpuConfirmed && !Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
+            return State.GPU_REQUIRED;
         offline(c);
         return boot(c, true);
     }
