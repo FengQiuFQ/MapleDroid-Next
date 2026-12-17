@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Thu, 17 Dec 2026 00:55:41 +0000
+Subject: [PATCH] vulkan: opt into numerical pool events on the trace clock
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Install the runtime sink only for REIMS_VGPU_POOL=1 with an active trace. Use the existing buffered writer and thread identity.
+
+Refs #5
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 5b14bcc9b43e71adaf0382c1ec48769268a0fc38..0a1e7641b3a10908a6f814edd77d388bb1c6df6d 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -293,6 +293,9 @@ impl RtPlatform {
+         crate::os::install_process_services();
+         crate::recorder::start_from_env();
+         crate::core::trace::set_clock(crate::gpu::timing::trace_clock);
++        if std::env::var("REIMS_VGPU_POOL").as_deref() == Ok("1") && crate::core::trace::on() {
++            rt::install_pool_trace(crate::core::trace::event_at);
++        }
+         RtPlatform {
+             vm: OsVm::new(),
+             clock: OsClock::new(),
