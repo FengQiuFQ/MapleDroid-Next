@@ -465,7 +465,10 @@ class Test {
                     focus.listener.accept(loss);
                     AudioManager.OnModeChangedListener observer=s.audio.modeListener;
                     s.audio.changeMode(mode); // No repeated focus loss is delivered.
-                    if(api>=31)s.audio.mode=AudioManager.MODE_NORMAL; // Queued events retain the call mode.
+                    if(api>=31){
+                        s.audio.mode=AudioManager.MODE_NORMAL; // Queued events retain the call mode.
+                        focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN); // GAIN may overtake mode delivery.
+                    }
                     Runnable change=(api>=31?Handler.queue:Handler.delayed).poll(100,TimeUnit.MILLISECONDS);
                     if(change!=null)change.run();
                     if(!socket.closed)throw new AssertionError(
