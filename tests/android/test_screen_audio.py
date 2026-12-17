@@ -53,7 +53,7 @@ class Installer {
     static boolean busy(){return pending;}
     static final BlockingQueue<Runnable> tasks=new LinkedBlockingQueue<>();
     static final Executor worker=tasks::add;
-    WHEN_IDLE
+    AFTER_PENDING
 }
 class Service extends Context {
     int type;
@@ -625,12 +625,12 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "Test.java"
         installer = (PANEL / "Installer.java").read_text(encoding="utf-8")
-        begin = installer.index("    static void whenIdle(")
-        idle = installer[begin:installer.index("\n    }", begin) + 6]
+        begin = installer.index("    static void afterPending(")
+        after_pending = installer[begin:installer.index("\n    }", begin) + 6]
         jobs = Path(tmp) / "InstallJobs.java"
         jobs.write_text((PANEL / "InstallJobs.java").read_text(encoding="utf-8")
                         .replace("package dev.idroid.panel;", ""), encoding="utf-8")
-        src.write_text(HARNESS.replace("WHEN_IDLE", idle).replace("START_SOUND", start).replace("STOP_SOUND", stop)
+        src.write_text(HARNESS.replace("AFTER_PENDING", after_pending).replace("START_SOUND", start).replace("STOP_SOUND", stop)
                        + audio + service, encoding="utf-8")
         subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src), str(jobs)], check=True)
         # A separate process owns the daemon's POSIX locks (kernel/bsd_lock.cpp).

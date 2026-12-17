@@ -43,7 +43,7 @@
     <string name="device_unsupported">This device cannot run iOS.</string>
 
     <string name="gpu_title">Graphics</string>
-    <string name="gpu_body">iOS draws with this device\'s GPU where it can. Without it, iOS draws on the processor: it works, but slowly.</string>
+    <string name="gpu_body">iOS draws with this device\'s GPU. A device whose GPU cannot draw for iOS is not supported.</string>
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
     <string name="gpu_experimental">Experimental GPU support (PanVK): the GPU can draw for iOS.</string>
@@ -127,13 +127,6 @@
     <string name="staging_changed">The selected device or its installation changed. Nothing was deleted.</string>
     <string name="staging_failed">Some temporary files remain. Try clearing them again.</string>
 
-    <string name="notice_title">Expect a slow iPhone</string>
-    <string name="notice_banner_title">This device is below what iDroid recommends</string>
-    <string name="notice_banner_body">iOS will start and can be used, but it will be slow in places. That is expected on this device.</string>
-    <string name="notice_cpu">iOS draws on the processor instead of the GPU: animations and scrolling will stutter, and some screens or apps may not draw correctly.</string>
-    <string name="notice_memory">%1$s. 8 GB is recommended: apps may close when several are open, and Android may stop iOS when memory runs low.</string>
-    <string name="notice_expected">These are expected on this device, not bugs. If you report a problem, mention the device\'s model and memory, so that a real bug can be told apart from them.</string>
-    <string name="notice_continue">I understand</string>
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that may interrupt setup.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>

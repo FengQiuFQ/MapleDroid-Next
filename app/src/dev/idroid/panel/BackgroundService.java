@@ -257,7 +257,7 @@ public final class BackgroundService extends Service {
         if (!stopOnRemoval()) return;
         int removed = Kernel.generation();
         Context app = getApplicationContext();
-        Installer.whenIdle(() -> {
+        Installer.afterPending(() -> {
             synchronized (Kernel.class) {
                 if (Kernel.generation() != removed || !stopOnRemoval()) return;
                 // A reattached guest has no BootStats. Verify its live panel under the boot lock.

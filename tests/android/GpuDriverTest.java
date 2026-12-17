@@ -31,6 +31,29 @@ public class GpuDriverTest {
         checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        // Without opt-in all app-capable compatibility attempts remain in order.
+        List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
+        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        for (Gpu.Attempt a : gpuOnly)
+            if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
+        checkAttempt(gpuOnly.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(gpuOnly.get(4), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        for (Device device : Device.values()) {
+            for (boolean shim : new boolean[]{false, true}) {
+                for (boolean apps : new boolean[]{false, true}) {
+                    List<Gpu.Attempt> original = Gpu.attempts(device, bundled, shim, apps);
+                    for (boolean allow : new boolean[]{false, true}) {
+                        List<Gpu.Attempt> selected = Gpu.attempts(device, bundled, shim, apps, allow);
+                        int i = 0;
+                        for (Gpu.Attempt a : original) {
+                            if (allow || !a.probe.cpuRendering())
+                                checkAttempt(selected.get(i++), a.driver, a.small, a.adapt, a.probe);
+                        }
+                        if (i != selected.size()) throw new AssertionError(device + " unexpected fallback");
+                    }
+                }
+            }
+        }
         List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);

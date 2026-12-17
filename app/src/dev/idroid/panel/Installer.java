@@ -75,9 +75,9 @@ final class Installer {
         return pending.get() > 0;
     }
 
-    // Serialize the removal check and shutdown with extraction and inbox publication.
-    static void whenIdle(Runnable task) {
-        if (!busy()) worker.execute(task);
+    /** Run after the imports already queued, without blocking the activity that holds their URI grants. */
+    static void afterPending(Runnable task) {
+        worker.execute(task);
     }
 
     /** `task` on the worker, between its tasks; returns what it returns, once it has run. */

@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Guest MP3 probe
+
+on:
+  pull_request:
+    branches: [Maple-iDroid-Next]
+    paths: ['spikes/avplayer/mp3.m', '.github/workflows/guest-mp3.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Generate synthetic fixtures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lame
+          python3 - <<'PY'
+          import math, struct, subprocess
+          for seconds, hz in [(4, 440), (60, 440), (4, 0)]:
+              pcm = b''.join(struct.pack('<hh', *([int(4096 * math.sin(2 * math.pi * hz * i / 44100))] * 2))
+                             for i in range(44100))
+              subprocess.run(['lame', '--silent', '-r', '-s', '44.1', '-m', 's', '-b', '128', '-',
+                              f'{seconds}-{hz}.mp3'], input=pcm * seconds, check=True)
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: synthetic-mp3
+          path: '*.mp3'
+          retention-days: 1
+
+  decode:
+    needs: fixtures
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: synthetic-mp3
+      - name: Build for the guest and test the decoder on macOS
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+          flags=(-Wall -Werror -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia)
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 "${flags[@]}" spikes/avplayer/mp3.m -o mp3
+          cat > decoder.m <<'EOF'
+          #define main guest_main
+          #include "spikes/avplayer/mp3.m"
+          #undef main
+          int main(void) {
+            @autoreleasepool {
+              return decode([NSURL fileURLWithPath:@"4-440.mp3"], 4) &&
+                     decode([NSURL fileURLWithPath:@"60-440.mp3"], 60) &&
+                     !decode([NSURL fileURLWithPath:@"4-0.mp3"], 4) ? 0 : 1;
+            }
+          }
+          EOF
+          xcrun --sdk macosx clang "${flags[@]}" decoder.m -o decoder
+          ./decoder | tee report
+          grep -E '^MP3 frames=[0-9]+ cycles=0,0$' report
