@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Location isolated deadline review
+on:
+  push:
+    branches: [qa/location-wait-deadline-isolated-1217-narrow]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Exact delayed unrelated-wake deadline and reset-timeout negative control
+        env:
+          FIX: 68df3e379eef31d0cadf158be2016a0df6bdd1f4
+          PARENT: 099930e638fdb1fb7876fcc605ef32661f72deb6
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$PARENT"
+          test "$(git diff --name-only "$FIX" HEAD)" = .github/workflows/qa-location-wait-signal-sequence.yml
+          test "$(git diff --name-only "$PARENT" "$FIX")" = tests/host/sensorstest.cpp
+          git diff --check "$PARENT" "$FIX"
+          python3 scripts/check-pr-hygiene.py --base "$PARENT" --head "$FIX"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp kernel/commpage.cpp kernel/counter.cpp -o "$RUNNER_TEMP/fixed"
+          TMPDIR=/dev/shm timeout 15 "$RUNNER_TEMP/fixed" --deadline-only
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/sensors.cpp')
+          s=p.read_text()
+          needle='deadline - boottime_ns()'
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,'int64_t{timeout_ms} * 1000000'))
+          PY
+          c++ "${flags[@]}" tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp kernel/commpage.cpp kernel/counter.cpp -o "$RUNNER_TEMP/restarted"
+          set +e
+          TMPDIR=/dev/shm timeout 15 "$RUNNER_TEMP/restarted" --deadline-only > "$RUNNER_TEMP/restarted.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/restarted.log"
+          test "$status" = 1
+          grep -F "another reader's signal preserves the original timeout deadline: FAILED" "$RUNNER_TEMP/restarted.log"
