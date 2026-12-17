@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Franklin PSO regression
+name: Franklin presentation receipt replay
 on:
   push:
     branches: ['qa/franklin-pso-169-149']
@@ -13,122 +13,92 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 6e0b228f13f5a3a280fabd38d46675282d6e0ec9
+          ref: 3a14b2f2f637040c2042a055178f74245bc18480
+          fetch-depth: 2
           persist-credentials: false
-      - name: Replay the actual series and run the two native tests
+      - name: Compare the actual old and new control completion loops
         run: |
           set -euo pipefail
-          IDROID_GPU_PATCH_REPOS=reims-vgpu scripts/test-gpu-patches.sh series
-          cd build/gpu-patches/reims-vgpu
-          git show -s --format='%H %T %s'
-          test "$(git rev-parse HEAD:guest/kext/src/RgfxDeferredAnswers.hpp)" = "$(git hash-object guest/kext/src/RgfxDeferredAnswers.hpp)"
-          git show HEAD^:guest/kext/src/RgfxDeferredAnswers.hpp > /tmp/before.hpp
-          test "$(git hash-object /tmp/before.hpp)" = b229ef7b46e2d1bf1bad4b8b640756a22f29049b
-          for name in shared_pipelines deferred_answers; do
-            clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Iguest/kext/src -Icrates/reims-vgpu-graphics/include guest/kext/tests/${name}_test.cpp -o /tmp/native
-            /tmp/native
-          done
-      - name: Check identical traffic and count slot probes on the same input
-        working-directory: build/gpu-patches/reims-vgpu
-        run: |
-          set -euo pipefail
+          git log -2 --oneline
+          clang++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all tests/host/controlmessagetest.cpp -o /tmp/messages
+          /tmp/messages
           python3 - <<'PY'
           from pathlib import Path
-          for f, name in [('/tmp/before.hpp','Before'), ('guest/kext/src/RgfxDeferredAnswers.hpp','After')]:
-              code=Path(f).read_text().replace('RGFX_DEFERRED_ANSWERS_HPP_',name+'_H').replace('RgfxDeferredAnswers',name)
-              # Account for every loop iteration, including the first-hole search.
-              for bound in ('N', 'm_end'):
-                  code=code.replace('i < '+bound+';', 'i < '+bound+' && (++visits, true);')
-              assert code.count('++visits') == 7
-              code=code.replace('m_end && m_slots[m_end - 1].context == 0','m_end && (++visits, m_slots[m_end - 1].context == 0)')
-              code=code.replace('public:', 'public:\n    static inline uint64_t visits = 0;')
-              Path('/tmp/'+name+'.hpp').write_text(code)
+          from subprocess import check_output
+          for rev,name in [('HEAD^','Before'),('HEAD','After')]:
+              def read(p):return check_output(['git','show',rev+':gpu/host/'+p],text=True)
+              header=read("control_message.hpp").replace("namespace idroid","namespace "+name)
+              Path('/tmp/'+name+'.hpp').write_text(header)
+              loop=read("gpu-host.cpp").split('while (consumed_ != produced) {',1)[1].split('if (++count == replies.size()) flush_control();',1)[0]
+              Path('/tmp/'+name+'.inc').write_text(loop+'if (++count == replies.size()) flush_control();')
           PY
-          cat >/tmp/diff.cpp <<'EOF'
+          cat >/tmp/check.cpp <<'EOF'
           #include "Before.hpp"
           #include "After.hpp"
           #include <array>
           #include <cassert>
           #include <cstdio>
+          #include <map>
+          #include <mutex>
           #include <random>
-          using A=Before<256,64,128>;
-          using B=After<256,64,128>;
-          A a;
-          B b;
-          uint64_t seq[256]{};
-          int reserve(unsigned c,uint64_t s,bool keyed=true) {
-            uint8_t key[32]={uint8_t(c),uint8_t(s)};
-            auto k=keyed ? key : nullptr;
-            int i=a.reserve(c,k);
-            assert(b.reserve(c,k)==i);
-            if(i>=0) {
-              seq[i]=s;
-              __atomic_store_n(a.seqnoOf(i),s,__ATOMIC_RELEASE);
-              __atomic_store_n(b.seqnoOf(i),s,__ATOMIC_RELEASE);
+          struct RgfxMsgHeader { uint32_t type,size; uint64_t seqno; };
+          struct RgfxComplete { RgfxMsgHeader header; uint32_t status, detail; };
+          constexpr int RGFX_MSG_PAD=1,kPresentCopied=2,RGFX_EVT_COMPLETE=3,RGFX_RING_HEADER_SIZE=1,kConsumer=0;
+          using Bytes=std::vector<uint8_t>;
+          enum class CopyState {kDrawn};
+          struct Pending { CopyState state; struct { void notify_one(){} } changed; };
+          struct Test {
+            uint8_t ring[257]; uint8_t* ring0_complete(){return ring;}
+            uint64_t consumed_=0,produced=0;
+            size_t data=256, count=0, grows=0;
+            std::array<Bytes,64> replies;
+            std::map<uint64_t,Pending> copies_;
+            std::mutex present_lock_;
+            std::vector<Bytes> delivered;
+            std::vector<uint64_t> events;
+            void flush_control(){events.push_back(count);for(size_t i=0;i<count;++i) delivered.push_back(replies[i]);count=0;}
+            void say(const char*,unsigned,unsigned){}
+            void store64(uint8_t*,uint64_t n){
+              assert(n==produced);memset(ring,0xa5,sizeof ring);
+              grows+=replies[count].capacity()>0;
             }
-            return i;
-          }
-          void answer(uint64_t s,int n,int status=RGFX_PIPELINE_OK) {
-            RgfxMsgHeader h{}; h.type=RGFX_EVT_PIPELINE_REFLECTION; h.size=n+sizeof(h); h.seqno=s;
-            uint8_t body[192]{};
-            memcpy(body+offsetof(RgfxPipelineReflection,status)-sizeof(h),&status,4);
-            std::array<uint8_t,32> ka{},kb{};
-            bool ra=false,rb=false;
-            bool found=a.answer(h,body,n,&ra,ka.data());
-            assert(b.answer(h,body,n,&rb,kb.data())==found);
-            assert(ra==rb && ka==kb);
-          }
-          unsigned take(unsigned c,unsigned cap) {
-            std::array<uint8_t,8192> x{},y{};
-            uint32_t p=0,q=0;
-            auto n=a.take(c,x.data(),cap,&p);
-            assert(b.take(c,y.data(),cap,&q)==n && p==q && x==y);
-            return p;
-          }
-          int main() {
-            for(int n : {1,16,32,64}) {
-              A::visits=B::visits=0;
-              for(int i=0;i<n;i++) assert(reserve(1,i+1,i%2)==i);
-              auto ax=A::visits,bx=B::visits;
-              for(int i=n;i>0;i--) answer(i,112);
-              auto ac=A::visits,bc=B::visits;
-              unsigned drained=0,k;
-              do {k=take(1,4096);drained+=k;} while(k);
-              assert(drained==unsigned(n));
-              printf("batch=%d reserve=%llu/%llu drain=%llu/%llu bytes=%zu/%zu\n",n,
-                  (unsigned long long)ax,(unsigned long long)bx,
-                  (unsigned long long)(A::visits-ac),(unsigned long long)(B::visits-bc),sizeof(a),sizeof(b));
-              assert(bx==ax && B::visits-bc<=A::visits-ac && sizeof(a)==sizeof(b));
+            uint32_t status_of(const Bytes& bytes){
+              if (bytes.size()<24)return 0xffu;
+              RgfxComplete tmp;
+              memcpy(&tmp,bytes.data(),sizeof tmp);return tmp.status;
             }
-            for(int n : {1,16,32,64}) {
-              for(int i=0;i<n;i++) assert(reserve(1,n-i)==i);
-              for(int i=n;i>0;i--) answer(i,112);
-              A::visits=B::visits=0;
-              assert(take(1,8192)==unsigned(n));
-              printf("reverse n=%d probes=%llu/%llu\n",n,(unsigned long long)A::visits,(unsigned long long)B::visits);
-              assert(B::visits<=A::visits);
+            bool present_answered(uint64_t seq,uint32_t status){
+              assert(ring[1]==0xa5);events.push_back(seq);events.push_back(status);return seq%2==0;
             }
-            for(unsigned i=0;i<256;i++) assert(reserve(1+i%4,i+1000)==int(i));
-            assert(reserve(5,2000)<0);
-            for(int i=255;i>=0;i--) answer(i+1000,112);
-            for(unsigned i=1;i<=4;i++) assert(take(i,8192)==64);
-            std::mt19937 g(194);
-            for(unsigned round=0;round<100000;round++) {
-              unsigned c=g()%9,slot=g()%256;
-              uint64_t s=seq[slot];
-              switch(g()%12) {
-                case 0:a.drop(c); b.drop(c);break;
-                case 1:a.cancel(slot); b.cancel(slot);break;
-                case 2:a.forget(s); b.forget(s);break;
-                case 3:case 4:take(c,g()%4100);break;
-                case 5:case 6:case 7:answer(s,g()%170,g()%2);break;
-                default:reserve(c,round+2048,g()%2);
+            void before(){using namespace Before;while(consumed_!=produced){
+          #include "Before.inc"
+            }}
+            void after(){using namespace After;while(consumed_!=produced){
+          #include "After.inc"
+            }}
+          };
+          int main(){
+            Test a,b;
+            std::mt19937 g(2776);
+            for(int i=0;i<100000;i++){
+              uint32_t size=8*(1+g()%16);
+              RgfxComplete msg{{uint32_t(1+g()%4),size,g()},uint32_t(g()),uint32_t(g())};
+              if(i<1000)msg={{3,24,uint64_t(i*2)},uint32_t(i%2),0xff};
+              for(Test* s:{&a,&b}){
+                s->consumed_=0;s->produced=msg.header.size;
+                memset(s->ring,0x5a,sizeof s->ring);memcpy(s->ring+1,&msg,sizeof msg);
               }
-              assert(int(a.state(c,s))==int(b.state(c,s)));
-              assert(a.held(0)==b.held(0) && a.held(c)==b.held(c));
+              a.before();b.after();
+              if(i==999){assert(a.grows==1000&&b.grows==0);puts("PASS 1000 plain presents, cold vector capacity remains zero");}
+              if(i%251==250){
+                a.flush_control();b.flush_control();
+                assert(a.delivered==b.delivered && a.events==b.events);
+                a.delivered.clear();b.delivered.clear();a.events.clear();b.events.clear();
+              }
             }
-            puts("PASS 100000 differential operations");
+            a.flush_control();b.flush_control();assert(a.delivered==b.delivered && a.events==b.events);
+            puts("PASS 100000 records, statuses, private payloads, order and flush boundaries");
           }
           EOF
-          clang++ -std=c++17 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Icrates/reims-vgpu-graphics/include /tmp/diff.cpp -o /tmp/diff
-          /tmp/diff
+          clang++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all /tmp/check.cpp -o /tmp/check
+          /tmp/check
