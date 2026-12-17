@@ -47,8 +47,6 @@
 #include "trap.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
-
 namespace idroid::trap {
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);

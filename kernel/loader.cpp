@@ -791,12 +791,9 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool record_identity = false) {
+static int map_macho(int fd, const char* host, const char* canonical, uint32_t filetype,
+                     Image* out, bool record_identity = false) {
   *out = Image{};
-  char host[path::kMax], canonical[path::kMax];
-  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
-  int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return darwin::err(errno);
   struct stat st;
   if (fstat(fd, &st) != 0) {
     int e = darwin::err(errno);
@@ -831,7 +828,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool
         }
       }
       if (!found) { close(fd); return 8; }
-      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", canonical, (unsigned long long)base,
            (unsigned long long)limit);
     }
   }
@@ -1006,10 +1003,16 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out, bool record_identity) {
-  return map_macho(guest_path, 2, out, record_identity);
+int map_executable(int fd, const char* host, const char* canonical, Image* out, bool record_identity) {
+  return map_macho(fd, host, canonical, 2, out, record_identity);
 }
-int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
+int map_dylinker(const char* guest_path, Image* out) {
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return darwin::err(errno);
+  return map_macho(fd, host, canonical, 7, out);
+}
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
@@ -1033,11 +1036,9 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   // caller path (/var/containers/...). Frameworks such as Meta's PNGraphQLModel match
   // _dyld_get_image_name(i) against NSBundle.mainBundle.bundlePath (which is canonicalized);
   // passing /var/... caused every app-bundle image to miss the prefix check.
-  char host[path::kMax], canonical[path::kMax];
-  const char* exe_path =
-      path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
+  // The caller already recorded this canonical path when it opened the image.
   char exec_apple[path::kMax + 32];
-  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);

@@ -43,7 +43,7 @@
 using namespace idroid;
 
 namespace idroid {
-char g_exe_path[1024];
+char g_exe_path[path::kMax];
 }
 
 namespace {

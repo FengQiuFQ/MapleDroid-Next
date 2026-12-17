@@ -52,8 +52,8 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
-// Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
-int map_executable(const char* guest_path, Image* out, bool record_identity = false);
+// Maps the executable opened during exec, consuming fd even on failure.
+int map_executable(int fd, const char* host, const char* canonical, Image* out, bool record_identity);
 
 // Allocates the main thread's stack and writes KernelArgs:
 //   [mh] [argc] argv... 0 envp... 0 apple... 0

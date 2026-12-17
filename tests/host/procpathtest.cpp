@@ -20,6 +20,7 @@
 #include "../../kernel/shm.h"
 
 namespace idroid {
+char g_exe_path[path::kMax];
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -124,14 +125,20 @@ int main() {
   proc::init_first(100);
 
   const char* want = "/private/var/containers/Bundle/Application/UUID-1/Demo.app/Demo";
-  char canonical[path::kMax] = {};
+  auto& canonical = g_exe_path;
+  char host[path::kMax];
+  auto record = [&](const char* name) {
+    int image = proc::record_exec_image(name, host);
+    if (image >= 0) close(image);
+    return image >= 0;
+  };
   char got_path[path::kMax] = {};
   char img_path[path::kMax] = {};
   proc::ExecImage img{};
   proc::Info info{};
 
   // 1. /var symlink prefix resolves to /private/var (matching dyld executable_path and XNU vn_getpath).
-  proc::record_exec_image("/var/containers/Bundle/Application/UUID-1/Demo.app/Demo", canonical, sizeof canonical);
+  record("/var/containers/Bundle/Application/UUID-1/Demo.app/Demo");
   check_str("var symlink canonical_out", canonical, want);
   check("path_of after /var exec", proc::path_of(100, got_path, sizeof got_path));
   check_str("path_of returns /private/var", got_path, want);
@@ -145,30 +152,36 @@ int main() {
 
   // 2. Chained symlink whose basename differs from target resolves both path and comm to target.
   canonical[0] = 0;
-  proc::record_exec_image("/usr/bin/demo-alias", canonical, sizeof canonical);
+  record("/usr/bin/demo-alias");
   check_str("chained symlink canonical_out", canonical, want);
   check("path_of after alias exec", proc::path_of(100, got_path, sizeof got_path));
   check_str("path_of resolves alias target", got_path, want);
   check("info_of_pid after alias exec", proc::info_of_pid(100, &info));
   check_str("comm matches resolved target basename", info.comm, "Demo");
 
+  check("no-follow rejects alias", !record("/.nofollow/usr/bin/demo-alias"));
+  check("no-follow clears old image", proc::image_of(100, img_path, sizeof img_path, &img) && img.fd == -1);
+  check("chdir before relative alias exec", path::chdir("/usr/bin") == 0);
+  check("relative alias opens after chdir", record("demo-alias"));
+  check_str("post-action executable identity", g_exe_path, want);
+
   // 3. Relative path with .. and . resolves against cwd to canonical absolute path.
   check("chdir into /var bundle dir", path::chdir("/var/containers/Bundle/Application/UUID-1/Demo.app") == 0);
   canonical[0] = 0;
-  proc::record_exec_image("../Demo.app/./Demo", canonical, sizeof canonical);
+  record("../Demo.app/./Demo");
   check_str("relative path canonical_out", canonical, want);
   check("path_of after relative exec", proc::path_of(100, got_path, sizeof got_path));
   check_str("path_of resolves relative path", got_path, want);
 
   // 4. Missing leaf under a symlinked prefix still canonicalizes the prefix and leaves no open image fd.
-  proc::record_exec_image("/var/missing/tool", canonical, sizeof canonical);
+  record("/var/missing/tool");
   check_str("missing leaf canonicalizes prefix", canonical, "/private/var/missing/tool");
   check("image_of missing leaf", proc::image_of(100, img_path, sizeof img_path, &img));
   check_str("path_of missing leaf", img_path, "/private/var/missing/tool");
   check("missing leaf leaves no image fd", img.fd == -1 && img.ino == 0);
 
   // 5. Symlink loop (path::resolve error) falls back cleanly to the caller path without crashing.
-  proc::record_exec_image("/loop_a", canonical, sizeof canonical);
+  record("/loop_a");
   check_str("ELOOP fallback canonical_out", canonical, "/loop_a");
   check("path_of ELOOP fallback", proc::path_of(100, got_path, sizeof got_path));
   check_str("path_of preserves caller path on ELOOP", got_path, "/loop_a");
@@ -195,13 +208,35 @@ int main() {
   close(fd);
   check("long /var path fits under 512 while canonical exceeds 512",
         long_var.size() < 512 && long_want.size() > 512);
-  proc::record_exec_image(long_var.c_str(), canonical, sizeof canonical);
+  record(long_var.c_str());
   check_str("long path canonical_out untruncated", canonical, long_want.c_str());
   check("path_of long canonical path", proc::path_of(100, got_path, sizeof got_path));
   check_str("path_of long canonical path untruncated", got_path, long_want.c_str());
   check("image_of long canonical path", proc::image_of(100, img_path, sizeof img_path, &img));
   check_str("image_of long canonical path untruncated", img_path, long_want.c_str());
   check("image_of long canonical path records inode", img.ino != 0);
+
+  // A short alias can expand beyond the old runtime buffer even on a 1 KiB input ABI.
+  const std::string segment = "/" + std::string(180, 'x');
+  std::string deep = long_rel;
+  for (int i = 0; i < 3; ++i) {
+    deep += segment;
+    mk(deep.c_str());
+  }
+  std::string target = deep + "/Demo";
+  const std::string short_link = std::string(root) + "/deep";
+  check("prepare deep alias", symlink(target.c_str(), short_link.c_str()) == 0);
+  check("link deep executable", link(bin_host.c_str(), (std::string(root) + target).c_str()) == 0);
+  check("open through short alias", target.size() > 1024 && record("/deep"));
+  check_str("runtime keeps full identity", g_exe_path, target.c_str());
+  check("compare full process identity", proc::image_of(100, img_path, sizeof img_path, &img));
+  check_str("process and runtime identities agree", img_path, g_exe_path);
+  unlink(short_link.c_str());
+  unlink((std::string(root) + target).c_str());
+  for (int i = 0; i < 3; ++i) {
+    rmdir((std::string(root) + deep).c_str());
+    deep.resize(deep.size() - segment.size());
+  }
 
   // Direct cleanup without shelling out through system().
   unlink(long_host.c_str());

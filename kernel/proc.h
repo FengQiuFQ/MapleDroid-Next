@@ -28,15 +28,15 @@ void* shared_slot(const char* name, size_t size);
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
 
-// Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
-// fails), opens and holds the executable for csops, and stores path, comm, and image under the
-// process table lock. Writes the stored path to `canonical_out` when non-null.
-void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
+// Record the executable identity and retain a private descriptor for csops.
+// host_out has path::kMax bytes. The caller owns the returned mapping fd.
+// On failure return a negative Darwin errno and retain the path for diagnostics.
+int record_exec_image(const char* guest_path, char* host_out);
 
-// Replaces the guest image and enters dyld. The path is copied before reset.
-// argv, envp and their strings must be host storage (main's arguments or
-// copy_strings snapshots), valid until build_stack copies them into the new image.
-[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+// argv and envp are host snapshots. For guest launches, append points at
+// the reserved end of envp for options selected after the child's file actions.
+[[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp,
+                             char** append = nullptr);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
