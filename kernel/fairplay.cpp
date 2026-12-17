@@ -111,6 +111,10 @@ void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* msg, size_t mle
   sha256(outer, sizeof outer, out);
 }
 
+// Selector assignments below were introduced by tiann/iDroid#2294,
+// commit 8c8ca176d3a27d393f4542c7e1a3e849e611a99a (kernel/fairplay.cpp).
+// IdentityBlob, ScopedBlob, HwInfoBlob, status/type and provisioning frames are
+// that bridge's software formats, not declarations of Apple's private ABI.
 constexpr uint32_t kIdentityMagic    = 0x3150464fu;
 constexpr uint32_t kScopedMagic      = 0x3153464fu;
 constexpr uint32_t kHwInfoMagic      = 0x3157484fu;
@@ -295,6 +299,9 @@ bool try_userspace_relay(uint32_t selector, const std::vector<uint8_t>& inband,
     close(fd);
     return false;
   }
+  // Next Unix relay-v1 uses native-endian u32 request [selector, input bytes,
+  // output capacity] and reply [IOReturn, output bytes], each followed by its
+  // payload. This framing is local to Next, not OneiOS's IOKit relay protocol.
   uint32_t hdr[3] = {selector, static_cast<uint32_t>(inband.size()), out_cap};
   if (send(fd, hdr, sizeof hdr, MSG_NOSIGNAL) != sizeof hdr ||
       (!inband.empty() && send(fd, inband.data(), inband.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(inband.size()))) {
@@ -307,7 +314,7 @@ bool try_userspace_relay(uint32_t selector, const std::vector<uint8_t>& inband,
     return false;
   }
   uint32_t rlen = rhdr[1];
-  if (rhdr[0] != kIOReturnSuccess || rlen > out_cap) {
+  if (rhdr[0] != kIOReturnSuccess || rlen > out_cap || rlen > kRelayMaxReply) {
     close(fd);
     obytes->clear();
     *out_ret = rhdr[0] != kIOReturnSuccess ? rhdr[0] : kIOReturnNoSpace;

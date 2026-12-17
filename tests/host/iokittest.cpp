@@ -39,6 +39,15 @@
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
+// Count the production relay's receives without adding hooks to kernel code.
+// Linux recv is recvfrom with no source address; only the calling test thread
+// enables the counter, so the provider's request reads are not included.
+static thread_local unsigned* relay_receives;
+extern "C" ssize_t recv(int fd, void* buffer, size_t size, int flags) {
+  if (relay_receives) ++*relay_receives;
+  return recvfrom(fd, buffer, size, flags, nullptr, nullptr);
+}
+
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
 // so is path resolution (kernel/path.cpp), which finds the registry.
@@ -660,7 +669,8 @@ static void fairplay_models() {
       const pid_t child = fork();
       if (child == 0) {
         loader::g_platform = !strcmp(model, "MacBookAir10,1") ? 1 : 2;
-        snprintf(identity::g_test_identity.machine, sizeof identity::g_test_identity.machine, "%s", model);
+        const char* identity_model = loader::g_platform == 1 ? "iPhone14,7" : model;
+        snprintf(identity::g_test_identity.machine, sizeof identity::g_test_identity.machine, "%s", identity_model);
         if (eager) fairplay::init();
         uint32_t room = fairplay::kDeviceTypeWireSize;
         std::vector<uint8_t> bytes;
@@ -684,10 +694,33 @@ static void fairplay_models() {
 
 // Exercise actual Unix relay framing, not a substitute for its production size checks.
 static void fairplay_relay(const char* root) {
-  const std::string var = std::string(root) + "/var";
-  expect("create relay guest var symlink", symlink("private/var", var.c_str()), 0);
-  const std::string run = std::string(root) + "/private/var/run";
-  expect("create relay fixture directory", mkdir(run.c_str(), 0700), 0);
+  // Unix socket paths are short even when the registry fixture's TMPDIR is long.
+  char short_root[64];
+  snprintf(short_root, sizeof short_root, "%s/fprelay.XXXXXX",
+           access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp");
+  if (!mkdtemp(short_root)) {
+    expect("create short relay root", false, 1);
+    return;
+  }
+  const std::string private_dir = std::string(short_root) + "/private";
+  const std::string var_dir = private_dir + "/var";
+  const std::string run = var_dir + "/run";
+  const std::string var = std::string(short_root) + "/var";
+  auto cleanup = [&] {
+    path::set_root(root);
+    unlink(var.c_str());
+    rmdir(run.c_str());
+    rmdir(var_dir.c_str());
+    rmdir(private_dir.c_str());
+    rmdir(short_root);
+  };
+  if (mkdir(private_dir.c_str(), 0700) || mkdir(var_dir.c_str(), 0700) ||
+      mkdir(run.c_str(), 0700) || symlink("private/var", var.c_str())) {
+    expect("create relay fixture directories", false, 1);
+    cleanup();
+    return;
+  }
+  path::set_root(short_root);
   char socket_path[path::kMax]{};
   expect("resolve relay fixture path", path::resolve("/var/run/idroid-fairplay.sock", true, socket_path), 0);
   struct Case {
@@ -699,6 +732,9 @@ static void fairplay_relay(const char* root) {
       {0, 3, 8, 0, true, "relay preserves in-range success"},
       {0, 9, 8, fairplay::kIOReturnNoSpace, true, "relay rejects oversized success instead of truncating"},
       {0, 9, 8, fairplay::kIOReturnNoSpace, false, "relay rejects oversized header without waiting for body"},
+      {0, fairplay::kRelayMaxReply, UINT32_MAX, 0, true, "relay accepts its maximum payload"},
+      {0, fairplay::kRelayMaxReply + 1, UINT32_MAX, fairplay::kIOReturnNoSpace, false,
+       "relay rejects payload beyond transport limit despite large caller capacity"},
       {fairplay::kIOReturnBadArgument, UINT32_MAX, 8, fairplay::kIOReturnBadArgument, false,
        "relay preserves errors without reading oversized bodies"},
       {fairplay::kIOReturnUnsupported, 0, 8, fairplay::kIOReturnUnsupported, false,
@@ -712,14 +748,14 @@ static void fairplay_relay(const char* root) {
     if (strlen(socket_path) >= sizeof addr.sun_path) {
       expect("relay fixture path fits Unix socket", false, 1);
       if (fd >= 0) close(fd);
-      return;
+      break;
     }
     memcpy(addr.sun_path, socket_path, strlen(socket_path) + 1);
     if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) || listen(fd, 1)) {
       expect("listen relay fixture", false, 1);
       if (fd >= 0) close(fd);
       unlink(socket_path);
-      return;
+      break;
     }
     const pid_t child = fork();
     if (child == 0) {
@@ -732,8 +768,11 @@ static void fairplay_relay(const char* root) {
       if (recv(client, &input, 1, MSG_WAITALL) != 1 || input != 0xff) _exit(2);
       const uint32_t header[] = {c.status, c.length};
       if (send(client, header, sizeof header, MSG_NOSIGNAL) != sizeof header) _exit(3);
-      const uint8_t body[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
-      if (c.body) (void)send(client, body, c.length, MSG_NOSIGNAL);
+      if (c.body) {
+        std::vector<uint8_t> body(c.length);
+        for (size_t i = 0; i < body.size(); ++i) body[i] = i % 251 + 1;
+        (void)send(client, body.data(), body.size(), MSG_NOSIGNAL);
+      }
       close(client);
       close(fd);
       _exit(0);
@@ -741,16 +780,24 @@ static void fairplay_relay(const char* root) {
     close(fd);
     std::vector<uint8_t> bytes{0xa5};
     uint32_t room = c.room;
+    unsigned receives = 0;
+    relay_receives = &receives;
     const uint32_t ret = fairplay::call(21, {0xff}, &room, &bytes);
+    relay_receives = nullptr;
+    expect("relay reads only the permitted header/body", receives,
+           c.expected == 0 && c.length > 0 ? 2 : 1);
+    bool body_ok = bytes.size() == c.length;
+    for (size_t i = 0; i < bytes.size(); ++i)
+      if (bytes[i] != i % 251 + 1) body_ok = false;
     const bool output_ok = c.expected == 0
-        ? room == c.length && bytes.size() == c.length &&
-              (bytes.empty() || (bytes.size() == 3 && bytes[0] == 1 && bytes[1] == 2 && bytes[2] == 3))
+        ? room == c.length && body_ok
         : room == 0 && bytes.empty();
     int status = 0;
     const bool reaped = child > 0 && waitpid(child, &status, 0) == child;
     expect(c.name, ret == c.expected && output_ok && reaped && status == 0, 1);
     unlink(socket_path);
   }
+  cleanup();
 }
 
 // Struct output uses either MIG inline bytes or the caller's out-of-line buffer.

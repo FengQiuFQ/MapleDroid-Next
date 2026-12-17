@@ -20,6 +20,11 @@ constexpr uint32_t kHwInfoSize          = 24;
 constexpr uint32_t kDeviceTypeWireSize  = 16;
 constexpr uint32_t kProvisioningFrame   = 144;
 
+// Next relay-v1 payload budget, matching the public companion's largest frame
+// (OneiOS 8e4f942e, tools/sapd/fairplay_serve.c: ONEIOS_FP_RELAY_MAX).
+// This is a transport resource limit, not an Apple selector/ABI size claim.
+constexpr uint32_t kRelayMaxReply       = 552;
+
 bool init(const char* model = nullptr);
 
 uint32_t call(uint32_t selector, const std::vector<uint8_t>& inband,
