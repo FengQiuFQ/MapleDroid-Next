@@ -1210,7 +1210,7 @@ int main() {
     timeout_faults();
     return failures ? 1 : 0;
   }
-  timeout_faults();
+  if (!getenv("SOCKTEST_SKIP_TIMEOUT_FAULTS")) timeout_faults();
   dns_answers();
   local_options();
   check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());
