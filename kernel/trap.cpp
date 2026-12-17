@@ -136,11 +136,11 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
-  begin_call_writeback(c.th);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
+  begin_call_writeback(c.th);
   constexpr uint64_t kCarry = 1ull << 29;
   if (__builtin_expect(r.err != 0, 0)) {
     if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {

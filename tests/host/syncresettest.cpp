@@ -214,19 +214,28 @@ static void check_call_snapshot() {
 
   // Stop the writer after closing publication, while a reader still owns
   // the entry frame, then pause it between the two result stores.
-  std::atomic<bool> partial{false}, finish{false};
-  std::thread writer;
+  std::atomic<bool> returning{false}, writeback{false}, partial{false}, finish{false};
+  std::thread writer([&] {
+    // A return logger can still block before the first register write.
+    returning = true;
+    while (!writeback) std::this_thread::yield();
+    begin_call_writeback(&peer);
+    m.regs[0] = 78;
+    partial = true;
+    while (!finish) std::this_thread::yield();
+    m.regs[1] = 90;
+    m.pstate = 0x20000000;
+    stop_if_suspended(&peer, &frame);
+  });
+  while (!returning) std::this_thread::yield();
+  count = 132;
+  assert(!thread_get_state_port(44, 6, regs, &count));
+  assert(count == 68 && regs[0] == 12 && regs[2] == 34 && peer.suspend_count == 1);
+  count = 132;
+  assert(!thread_get_state_port(44, 17, regs, &count) && count == 132 && regs[0] == 56);
   {
     RetiredHold reader;
-    writer = std::thread([&] {
-      begin_call_writeback(&peer);
-      m.regs[0] = 78;
-      partial = true;
-      while (!finish) std::this_thread::yield();
-      m.regs[1] = 90;
-      m.pstate = 0x20000000;
-      stop_if_suspended(&peer, &frame);
-    });
+    writeback = true;
     while (load(&peer.call_state)) std::this_thread::yield();
     assert(!partial && m.regs[0] == 12 && m.regs[1] == 34);
   }
@@ -243,7 +252,7 @@ static void check_call_snapshot() {
   assert(!thread_resume_port(44));
   writer.join();
   live_remove(&peer);
-  puts("thread snapshot: blocked GPR/NEON, writeback exclusion, timeout and parked result ok");
+  puts("thread snapshot: blocked and returning GPR/NEON, writeback exclusion, timeout and parked result ok");
 }
 
 int main() {
