@@ -4128,7 +4128,7 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
         if (errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
         return false;
       }
-      if (!ready) return false;
+      if (!ready || guest_signal_has_pending(current_thread())) return false;
       ssize_t received = recv(fd, p, want, MSG_DONTWAIT);
       if (received < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
       if (received <= 0) return false;

@@ -606,7 +606,7 @@ enum ResolverFault {
   kSendInterrupted = 1, kSendShort = 2, kRecvInterrupted = 4, kRecvShort = 8,
   kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
   kGuestSignal = 256, kRecvDeadline = 512, kAnswerPhase = 1024, kFieldDelay = 2048,
-  kRecvCompleteSignal = 4096,
+  kRecvCompleteSignal = 4096, kPollReadySignal = 8192,
 };
 static unsigned resolver_faults;
 static unsigned resolver_injected;
@@ -647,6 +647,23 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags)
     }
   }
   return __real_send(fd, data, size, flags);
+}
+
+// A signal can become pending while poll still reports the stream ready.
+extern "C" int __real_poll(pollfd*, nfds_t, int);
+extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
+  int ready = __real_poll(fds, count, timeout);
+  if (ready > 0 && count == 1 && fds[0].fd == resolver_client &&
+      (resolver_faults & kPollReadySignal) &&
+      (!(resolver_faults & kAnswerPhase) || resolver_received >= resolver_fault_after)) {
+    if (resolver_faults & kAnswerPhase) resolver_injected |= kAnswerPhase;
+    resolver_inject(kPollReadySignal);
+  }
+  return ready;
+}
+extern "C" int __wrap___poll_chk(pollfd* fds, nfds_t count, int timeout, size_t bytes) {
+  if (count > bytes / sizeof(pollfd)) abort();
+  return __wrap_poll(fds, count, timeout);
 }
 
 extern "C" ssize_t __real_recv(int, void*, size_t, int);
@@ -791,6 +808,14 @@ static void dns_answers() {
         query(ok + plain + end, 8, {}, kAnswerPhase | kRecvInterrupted | kGuestSignal));
   check("dnsproxyd yields a short answer to a guest signal",
         query(ok + plain + end, 8, {}, kAnswerPhase | kRecvShort | kGuestSignal));
+  check("dnsproxyd yields ready status before receiving with a guest signal",
+        query(ok + plain + end, 8, {}, kPollReadySignal | kGuestSignal));
+  check("dnsproxyd yields ready final field before receiving with a guest signal",
+        query(ok + plain + end, 8, {}, kAnswerPhase | kPollReadySignal | kGuestSignal,
+              true, ok.size() + plain.size() - 4));
+  check("dnsproxyd retains only earlier answers when poll returns with a guest signal",
+        query(ok + alias + plain + end, 8, {a}, kAnswerPhase | kPollReadySignal | kGuestSignal,
+              true, ok.size() + alias.size()));
   check("dnsproxyd retains a complete nameless answer before a guest signal",
         query(ok + plain + end, 8, {b}, kAnswerPhase | kRecvCompleteSignal | kGuestSignal,
               true, ok.size() + plain.size() - 4));
