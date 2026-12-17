@@ -1009,6 +1009,8 @@ class Host {
       std::vector<PendingReply> pending_replies;
       bool copied = false;
       auto flush_control = [&]() {
+        if (reply_scratch.capacity() > kLifecycleReplyMax)
+          std::vector<uint8_t>().swap(reply_scratch);
         if (copied) {
           copy_changed_.notify_all();
           copied = false;

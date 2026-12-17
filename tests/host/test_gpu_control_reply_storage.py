@@ -23,7 +23,9 @@ def program(source):
     limit = between(submit, '        const size_t n = std::min<size_t>({reply.size(), rq.struct_out_max, kLifecycleReplyMax});', '\n        return kIOReturnSuccess;')
     assert 'it->second.reply.swap(msg.bytes);' in source
     assert 'auto& reply = struct_out;' in submit
-    code = PREAMBLE + capture + CAPTURE_END + donate + DONATE_END + recycle + RECYCLE_END + limit + TESTS
+    drop = between(source, '        if (reply_scratch.capacity() > kLifecycleReplyMax)',
+                   '\n        if (copied) {')
+    code = PREAMBLE + capture + CAPTURE_END + donate + DONATE_END + drop + recycle + RECYCLE_END + limit + TESTS
     return code.replace('std::vector<uint8_t>', 'ByteVector')
 
 
@@ -70,7 +72,7 @@ struct Host {
   std::vector<uint8_t> reply_scratch;
   std::vector<PendingReply> pending_replies;
   std::map<uint64_t,Waiter> waiters_;
-  void capture(std::vector<uint8_t>& ring) {
+  void capture(std::vector<uint8_t>& ring, bool present=false) {
     RgfxMsgHeader h{};
     std::memcpy(&h,ring.data(),8);
     volatile uint8_t* rec = ring.data();
@@ -79,6 +81,7 @@ CAPTURE_END = r"""
     // These are current main's stack-only COMPLETE and notice branches. A full
     // plain COMPLETE joins owned replies only after present_answered declined it.
     if (h.type == RGFX_MSG_PAD || h.size < sizeof h || h.type == kPresentCopied) return;
+    if (h.type == RGFX_EVT_COMPLETE && present) return;
     if (plain) {
       bytes.resize(sizeof complete);
       std::memcpy(bytes.data(),&complete,sizeof complete);
@@ -186,6 +189,12 @@ int main() {
     skipped.capture(ring);
     assert(skipped.pending_replies.empty() && skipped.reply_scratch.empty());
   }
+  Host present;
+  auto oversized=packet(1024,99,RGFX_EVT_COMPLETE);
+  present.capture(oversized,true); // consumed by present_answered, never batched
+  assert(present.pending_replies.empty() && present.reply_scratch.capacity()>kLifecycleReplyMax);
+  present.flush();
+  assert(present.reply_scratch.capacity()<=kLifecycleReplyMax);
   Host refused;
   std::vector<uint8_t> nonempty(32,0x55),large;
   large.reserve(1024);
@@ -204,7 +213,7 @@ int main() {
 
 
 class ControlReplyStorage(unittest.TestCase):
-    def run_fixture(self, source, negative=False):
+    def run_fixture(self, source, negative=False, assertion=None):
         code = program(source)
         with tempfile.TemporaryDirectory() as temporary:
             binary = str(Path(temporary) / 'control-storage')
@@ -216,13 +225,19 @@ class ControlReplyStorage(unittest.TestCase):
                                     stderr=subprocess.STDOUT, timeout=30)
             if negative:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn('the two short buffers must rotate', result.stdout)
+                self.assertIn(assertion or 'the two short buffers must rotate', result.stdout)
             else:
                 self.assertEqual(result.returncode, 0, result.stdout)
                 print(result.stdout.strip())
 
     def test_batch_payloads_limits_and_reuse(self):
         self.run_fixture(SOURCE)
+
+    def test_oversized_present_scratch_is_released(self):
+        needle = '          std::vector<uint8_t>().swap(reply_scratch);'
+        self.assertEqual(SOURCE.count(needle), 1)
+        self.run_fixture(SOURCE.replace(needle, '          (void)reply_scratch;', 1),
+                         negative=True, assertion='reply_scratch.capacity() <= kLifecycleReplyMax')
 
     def test_missing_reclamation_loses_steady_state_reuse(self):
         old = '                reply_scratch.swap(msg.bytes);'
