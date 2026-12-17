@@ -527,7 +527,7 @@ func syncLaunchdOverrides(root string) error {
 // when the live jobs must be left alone. "data" still reports the failure.
 type launchdSourceError struct {
 	error
-	stagingDir         string // set only after reconciling a current dictionary
+	stagingDir         string // set only for a dictionary with current registrations
 	registrationFailed bool   // failed to write our jobs to the current table
 }
 
@@ -586,6 +586,13 @@ func pruneLaunchdCache(root string) error {
 		if source == origPath && !current && !isWatch(root) {
 			if jobs, _ := binaryLaunchdJobs(cachePath); hasNativeJobs(jobs) {
 				err = fmt.Errorf("%w; restore the matching firmware's original launchd.plist as launchd.plist.orig and retry", err)
+				// v23 already has v24's registration policy; only lskdd changed.
+				// Check our jobs on the decoded copy, never publish it or advance
+				// the prune stamp. A damaged backup must still be restored.
+				if origErr == nil && stampErr == nil && string(stamp) == "p1-2-v23\n" &&
+					productName(root) == "iPhone OS" && !ownJobs(root, jobs) {
+					return launchdSourceError{error: err, stagingDir: xpcDir}
+				}
 				return launchdSourceError{error: err}
 			}
 		}
@@ -927,12 +934,19 @@ func jobCmd(args []string) (result error) {
 		return errors.Join(stageErr, jobErr)
 	}
 	source, recoverable := jobErr.(launchdSourceError)
+	// Android can boot after a failed launchd override or cache write.
+	// On a new early-error path, require a known phone before repairing en0.
+	product := productName(*root)
+	if product == "iPhone OS" || (product != "Watch OS" && (jobErr == nil || recoverable)) {
+		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
+		}
+	}
 	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	// Only a reconciled current table can resume in-place work after a
-	// source error. An older live table permits just preferences and the
-	// independent overlay check, neither of which writes the dyld cache.
+	// Only verified registrations and writable staging permit in-place
+	// cache work after a source error. Otherwise check the overlay only.
 	inPlace := jobErr == nil
 	if source.stagingDir != "" {
 		// An already correct installer makes ensureOwnJobs a no-op. Check
@@ -951,13 +965,6 @@ func jobCmd(args []string) (result error) {
 		cacheErr = refreshCachePatches(*root)
 		if cacheErr == nil {
 			cacheErr = refreshSoftPacga(*root, pacgaByCore)
-		}
-	}
-	if !isWatch(*root) {
-		// Android can boot after a failed cache refresh. Keep en0 registration
-		// independent and return the cache error below so the next boot retries.
-		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)
 		}
 	}
 	cryptex := filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)

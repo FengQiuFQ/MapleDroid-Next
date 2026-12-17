@@ -242,6 +242,10 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
+	playbackKey := "/System/Library/LaunchDaemons/com.apple.mediaplaybackd.plist"
+	original[playbackKey] = map[string]any{
+		"Label": "com.apple.mediaplaybackd", "RunAtLoad": true,
+		"MachServices": map[string]any{"com.example.playback": true}}
 	const lskdd = "com.apple.lskdd"
 	original[jobKey(lskdd)] = map[string]any{
 		"Label": lskdd, "MachServices": map[string]any{"com.apple.lskdd.xpc": true}}
@@ -269,6 +273,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			// A usable pre-upgrade table: a stale stamp must force a rebuild
 			// even though the live cache still has native jobs.
 			previous[jobKey(lskdd)] = original[jobKey(lskdd)]
+			previous[playbackKey] = original[playbackKey]
 		}
 		if stamp == "p1-2-v22\n" {
 			// A healthy v22 cache keeps the IndexAgent job but has lost
@@ -334,6 +339,10 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if jobs[jobKey(lskdd)] != nil {
 		t.Error("lskdd still holds its Mach services")
+	}
+	if playback, ok := jobs[playbackKey].(map[string]any); !ok ||
+		!reflect.DeepEqual(playback["MachServices"], map[string]any{"com.example.playback": true}) {
+		t.Errorf("mediaplaybackd service lost: %v", jobs[playbackKey])
 	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")

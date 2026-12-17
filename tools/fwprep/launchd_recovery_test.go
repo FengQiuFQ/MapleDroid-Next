@@ -11,19 +11,25 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/blacktop/go-plist"
 )
 
 // A successful no-op registration doesn't prove that XPC accepts staging.
 // The separate cache directory is writable.
 func TestJobMissingBackupReadOnly(t *testing.T) {
-	checkReadOnlyXPC(t, false)
+	checkReadOnlyXPC(t, false, launchdPruneVersion)
 }
 
 func TestJobInvalidBackupReadOnly(t *testing.T) {
-	checkReadOnlyXPC(t, true)
+	checkReadOnlyXPC(t, true, launchdPruneVersion)
 }
 
-func checkReadOnlyXPC(t *testing.T, haveBackup bool) {
+func TestJobV23InvalidBackupReadOnly(t *testing.T) {
+	checkReadOnlyXPC(t, true, "p1-2-v23\n")
+}
+
+func checkReadOnlyXPC(t *testing.T, haveBackup bool, version string) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permissions")
 	}
@@ -37,10 +43,15 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool) {
 			t.Fatal(err)
 		}
 	}
-	if err := writePlist(live, map[string]any{"LaunchDaemons": map[string]any{installerJobKey: installerJob()}}); err != nil {
+	jobs := map[string]any{installerJobKey: installerJob()}
+	if version == "p1-2-v23\n" {
+		writeJobProduct(t, root, "iPhone OS")
+		jobs["lskdd"] = map[string]any{"Label": "com.apple.lskdd"}
+	}
+	if err := writePlist(live, map[string]any{"LaunchDaemons": jobs}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte(launchdPruneVersion), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte(version), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	wantFiles := 2
@@ -72,6 +83,12 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool) {
 		t.Helper()
 		if err := jobCmd([]string{"-root", root}); err == nil || !strings.Contains(err.Error(), "no usable LaunchDaemons") {
 			t.Fatalf("lost source error: %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err != nil || string(got) != version {
+			t.Fatalf("advanced launchd stamp on source failure: %q, %v", got, err)
+		}
+		if version == "p1-2-v23\n" && readDict(t, live)["LaunchDaemons"].(map[string]any)["lskdd"] == nil {
+			t.Fatal("modified the old live table despite invalid original")
 		}
 		if haveBackup {
 			if got, err := os.ReadFile(live + ".orig"); err != nil || !bytes.Equal(got, backup) {
@@ -106,7 +123,7 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool) {
 // Android may still boot an older root after a failed rebuild. Its live
 // jobs are not a backup, but preference and overlay checks do not need one.
 func TestJobOldStampIndependentMaintenance(t *testing.T) {
-	for _, kind := range []string{"empty", "truncated", "unreadable", "no-stamp", "blank-stamp"} {
+	for _, kind := range []string{"empty", "truncated", "unreadable", "no-stamp", "blank-stamp", "v23-missing-installer"} {
 		t.Run(kind, func(t *testing.T) { checkIndependentMaintenance(t, kind) })
 	}
 }
@@ -142,6 +159,10 @@ func checkIndependentMaintenance(t *testing.T, kind string) {
 		return b
 	}
 	version := "p1-2-v19\n"
+	if kind == "v23-missing-installer" {
+		version = "p1-2-v23\n"
+		writeJobProduct(t, root, "iPhone OS")
+	}
 	if kind == "blank-stamp" {
 		version = ""
 	}
@@ -335,6 +356,79 @@ func TestJobPreferencesAfterRegistrationWriteFailure(t *testing.T) {
 		if iface["DeviceName"] != "en0" || names["ComputerName"] != "Fixture" {
 			t.Error("independent preferences not repaired")
 		}
+	}
+}
+
+func TestJobV23ReadOnlyOverrides(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory write permissions")
+	}
+	root := t.TempDir()
+	writeJobProduct(t, root, "iPhone OS")
+	xpc := filepath.Join(root, "System/Library/xpc")
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	prefs := filepath.Join(root, scPrefsRelPath)
+	stamp := filepath.Join(xpc, ".launchd.pruned")
+	for _, dir := range []string{xpc, db, filepath.Dir(prefs)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"launchd.plist", "launchd.plist.orig"} {
+		if err := writePlist(filepath.Join(xpc, file), map[string]any{"LaunchDaemons": map[string]any{
+			"lskdd":    map[string]any{"Label": "com.apple.lskdd"},
+			"playback": map[string]any{"Label": "com.apple.mediaplaybackd"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(stamp, []byte("p1-2-v23\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The v23 overrides were complete. Only the new lskdd entry needs a write.
+	old := map[string]any{}
+	for _, label := range disabledLabels(false) {
+		if label != "com.apple.lskdd" {
+			old[label] = true
+		}
+	}
+	data, err := plist.MarshalIndent(old, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := touch(filepath.Join(db, "disabled.migrated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(prefs, map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(db, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(db, 0o755)
+	if err := jobCmd([]string{"-root", root}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected override write failure: %v", err)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != "p1-2-v23\n" {
+		t.Fatalf("changed stamp: %q, %v", b, err)
+	}
+	services, _ := readDict(t, prefs)["NetworkServices"].(map[string]any)
+	svc, _ := services[wifiServiceID].(map[string]any)
+	iface, _ := svc["Interface"].(map[string]any)
+	if iface["DeviceName"] != "en0" {
+		t.Error("override failure prevented independent en0 repair")
+	}
+	if err := os.Chmod(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != launchdPruneVersion {
+		t.Fatalf("upgrade not retried: %q, %v", b, err)
 	}
 }
 
