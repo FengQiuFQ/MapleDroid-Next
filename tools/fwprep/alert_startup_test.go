@@ -27,10 +27,10 @@ func TestAlertStartupPreservesFirmwareChoice(t *testing.T) {
 	}
 }
 
-// A healthy already-prepared v23 (or lskdd-only v24) table must migrate too.
+// A healthy prepared v23, lskdd-only v24 or Apple-services v25 table must migrate too.
 // An empty/damaged table would rebuild without a new stamp and miss this regression.
 func TestAlertStartupUpgradesHealthyPreparedRoot(t *testing.T) {
-	for _, oldStamp := range []string{"p1-2-v23\n", "p1-2-v24\n"} {
+	for _, oldStamp := range []string{"p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n"} {
 		t.Run(oldStamp, func(t *testing.T) {
 			root := t.TempDir()
 			writeJobProduct(t, root, "iPhone OS")

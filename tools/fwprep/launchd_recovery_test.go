@@ -507,7 +507,7 @@ func TestJobPendingSystemOverlay(t *testing.T) {
 
 func checkDeferredOverlay(t *testing.T, cacheDir, launchdVersion string, jobs map[string]any, wantErr string) {
 	t.Helper()
-	readOnly := launchdVersion == launchdPruneVersion || launchdVersion == "p1-2-v23\n" || launchdVersion == "p1-2-v24\n"
+	readOnly := launchdVersion == launchdPruneVersion || launchdVersion == "p1-2-v23\n" || launchdVersion == "p1-2-v24\n" || launchdVersion == "p1-2-v25\n"
 	if readOnly && os.Geteuid() == 0 {
 		t.Skip("root ignores directory write permissions")
 	}
