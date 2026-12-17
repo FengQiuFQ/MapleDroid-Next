@@ -18,7 +18,13 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v25\n"
+const launchdPruneVersion = "p1-2-v25-next-alerts\n"
+
+// These prepared roots supported independent maintenance before the alert
+// policy changed. They are not firmware originals and still need a re-prune.
+func legacyLaunchdStamp(stamp []byte) bool {
+	return string(stamp) == "p1-2-v23\n" || string(stamp) == "p1-2-v24\n" || string(stamp) == "p1-2-v25\n"
+}
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -393,6 +399,20 @@ var launchdEagerLabels = map[string]bool{
 	"com.apple.chronod": true,
 }
 
+// Daemons that keep only their firmware RunAtLoad (KeepAlive and LaunchEvents still go): the
+// owners of alerts scheduled before a reboot. A reminder or a timer set earlier fires from its
+// daemon's own store, and with the daemon on demand nothing starts it until an app asks, so
+// the alert came only once Reminders or Clock was opened (issue #740). On every root but a
+// watch, which has no Reminders or Clock of these. Not eager, and not the whole notification
+// stack: usernotificationsd and liveactivitiesd start when a client calls, as before.
+//
+//	com.apple.remindd: Reminders' due-date alerts.
+//	com.apple.mobiletimerd: the Clock's alarms and timers.
+var launchdStartupLabels = map[string]bool{
+	"com.apple.remindd":      true,
+	"com.apple.mobiletimerd": true,
+}
+
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
 // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
 // clients spin-loop or stall backboardd if disabled or deferred.
@@ -547,6 +567,13 @@ type launchdSourceError struct {
 
 func (e launchdSourceError) Unwrap() error { return e.error }
 
+// A failed cache or marker write can leave a usable native table even after
+// the old policy marker has been retired. Preserve the write error separately from
+// source failures; jobCmd must verify the live table before independent work.
+type launchdWriteError struct{ error }
+
+func (e launchdWriteError) Unwrap() error { return e.error }
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -572,10 +599,11 @@ func pruneLaunchdCache(root string) error {
 	// In that case inspect the live dictionary when reading the source below.
 	stamp, stampErr := os.ReadFile(stampPath)
 	current := stampErr == nil && string(stamp) == launchdPruneVersion
+	maintainable := current || (stampErr == nil && legacyLaunchdStamp(stamp))
 	canReconcile := false
-	if current && origErr == nil {
+	if maintainable && origErr == nil {
 		jobs, binary := binaryLaunchdJobs(cachePath)
-		if binary && (hasNativeJobs(jobs) || isWatch(root)) {
+		if current && binary && (hasNativeJobs(jobs) || isWatch(root)) {
 			return nil
 		}
 		canReconcile = jobs != nil
@@ -583,7 +611,7 @@ func pruneLaunchdCache(root string) error {
 
 	sourceError := func(err error) error {
 		if canReconcile {
-			// A current binary dictionary can carry our jobs even if a
+			// A supported binary dictionary can carry our jobs even if a
 			// native value is malformed. Never promote it or stamp a retry.
 			if jobErr := ensureOwnJobs(root); jobErr != nil {
 				joined := errors.Join(err, jobErr)
@@ -633,8 +661,10 @@ func pruneLaunchdCache(root string) error {
 			}
 		}
 	}
-	if !watch && (!ok || !hasNativeJobs(lds)) {
-		if current && source == cachePath && format == plist.BinaryFormat {
+	// Do not replace a released watch table with an empty separate
+	// backup just because an unrelated phone policy changed.
+	if (!watch || (maintainable && source == origPath)) && (!ok || !hasNativeJobs(lds)) {
+		if maintainable && source == cachePath && format == plist.BinaryFormat {
 			canReconcile = lds != nil
 		}
 		return sourceError(fmt.Errorf("%s has no usable LaunchDaemons", filepath.Base(source)))
@@ -659,16 +689,38 @@ func pruneLaunchdCache(root string) error {
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if !watch {
 		ownJobs(root, lds)
+		// Java owns this optional registration and its stale-file cleanup.
+		// Keep an already registered job across the rebuild: if the final
+		// marker fails, Java must not add jobs on that failed migration.
+		if source == origPath {
+			live, _ := binaryLaunchdJobs(cachePath)
+			const key = "/System/Library/LaunchDaemons/org.idroid.sapd.plist"
+			if job, ok := live[key].(map[string]any); ok && job["Label"] == "org.idroid.sapd" {
+				lds[key] = job
+			}
+		}
 	}
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+	// An older binary must not trust its old stamp if interrupted after
+	// the cache replacement but before the new policy stamp is published.
+	// Only a readable marker can make an older binary trust this policy.
+	// Leave an invalid stamp path in place so publication still reports it.
+	if stampErr == nil {
+		if err := os.Remove(stampPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("clear previous launchd stamp: %w", err)
+		}
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return launchdWriteError{fmt.Errorf("write launchd.plist: %w", err)}
+	}
+	if err := writeFileAtomic(stampPath, []byte(launchdPruneVersion)); err != nil {
+		return launchdWriteError{err}
+	}
+	return nil
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -751,7 +803,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
-			delete(job, "RunAtLoad")
+			if watch || !launchdStartupLabels[label] {
+				delete(job, "RunAtLoad")
+			}
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 		}
@@ -1069,11 +1123,13 @@ func jobCmd(args []string) (result error) {
 	product := productName(*root)
 	legacyTableReady := false
 	if jobErr != nil && (product == "iPhone OS" || product == "Watch OS") {
-		// A v23 phone or watch already has a usable launchd table. Whether
-		// overrides or pruning failed, check it on a decoded copy.
-		// Never promote it to the original or advance the prune stamp.
+		// A released phone or watch can retain usable native jobs even when
+		// replacement failed after retiring its marker. Verify the live binary
+		// table in either case, without restoring the marker or promoting it.
 		xpc := filepath.Join(*root, "System/Library/xpc")
-		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == "p1-2-v23\n" {
+		stamp, stampErr := os.ReadFile(filepath.Join(xpc, ".launchd.pruned"))
+		_, publicationFailed := jobErr.(launchdWriteError)
+		if publicationFailed || (stampErr == nil && legacyLaunchdStamp(stamp)) {
 			live := filepath.Join(xpc, "launchd.plist")
 			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
 				// Preserve the old registration handoff without treating the
@@ -1095,7 +1151,7 @@ func jobCmd(args []string) (result error) {
 	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	// A verified v23 table needs no staging. Other source errors keep the
+	// A verified native table needs no staging. Other source errors keep the
 	// existing staging requirement before allowing in-place cache work.
 	inPlace := jobErr == nil || legacyTableReady
 	if !legacyTableReady && source.stagingDir != "" {

@@ -85,6 +85,16 @@ for t in $TESTS; do
   fi
   if IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/$t 2>&1 | passed "$t"; then
     echo "ok      $t"
+    if [ "$t" = mainpanel ]; then
+      for hz in 30 90 120; do
+        if IDROID_PREPARE=skip scripts/run.sh --refresh "$hz" /usr/local/bin/mainpanel "$hz" 2>&1 | passed "$t"; then
+          echo "ok      mainpanel ($hz Hz)"
+        else
+          echo "FAILED  mainpanel ($hz Hz)"
+          failed=1
+        fi
+      done
+    fi
   else
     echo "FAILED  $t"
     failed=1

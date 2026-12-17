@@ -1,12 +1,71 @@
 # SPDX-License-Identifier: MIT
 # Delta against akshaynexus/OneiOS 8e4f942efdbedd21ca0b25b6224dae0656f706f8
+# Reject truncated bodies and keep signer initialisation request-triggered.
 --- a/tools/sapd/src/service.rs
 +++ b/tools/sapd/src/service.rs
-@@ -269 +269 @@
+@@ -7,2 +7,2 @@
+-//! The signer is built lazily behind a lock (the first `/sign` may have to do
+-//! the SAP setup handshake if the warm-up before Wi-Fi failed). A failed sign
++//! Only a real `/sign` request starts the SAP setup handshake. Starting the
++//! listener or probing health/readiness never initialises or retries it. A failed sign
+@@ -158,50 +157,0 @@
+-    /// On iOS, `getaddrinfo()` blocks for 60 s inside `dnssd_clientstub` if called
+-    /// before `mDNSResponder` is accepting connections, stalling `guard.warming`
+-    /// even after Wi-Fi comes up. Wait briefly for `/var/run/mDNSResponder` to
+-    /// accept a socket connection before starting the first warm-up attempt.
+-    #[cfg(target_os = "ios")]
+-    fn wait_for_dns_ready() {
+-        use std::os::unix::net::UnixStream;
+-        // Native takeover resolves through iKernel without mDNSResponder.
+-        if crate::httpc::uses_ikernel_dns() {
+-            return;
+-        }
+-        for _ in 0..45 {
+-            if UnixStream::connect("/var/run/mDNSResponder").is_ok() {
+-                return;
+-            }
+-            std::thread::sleep(Duration::from_secs(1));
+-        }
+-    }
+-
+-    #[cfg(not(target_os = "ios"))]
+-    fn wait_for_dns_ready() {}
+-
+-    /// The warm-up: build the signer in the background so the first real
+-    /// request is fast. sapd starts early, often before Wi-Fi/DNS is up, so
+-    /// wait for mDNSResponder on hosted iOS and retry with short backoff until Wi-Fi is ready
+-    /// and the SAP setup handshake succeeds.
+-    fn warm(service: Arc<Self>) {
+-        std::thread::spawn(move || {
+-            Self::wait_for_dns_ready();
+-            for attempt in 1..=90u32 {
+-                match service.ensure_signer_warm(WARM_WAIT_TIMEOUT) {
+-                    Ok(()) => {
+-                        log("sapd: signer ready");
+-                        return;
+-                    }
+-                    Err(SignError::Warming) => {
+-                        std::thread::sleep(Duration::from_secs(1));
+-                    }
+-                    Err(SignError::Unavailable(e)) | Err(SignError::Sign(e)) => {
+-                        if attempt == 1 || attempt % 10 == 0 {
+-                            log(&format!("warning: signer warm-up attempt {attempt} failed (will retry): {e:#}"));
+-                        }
+-                        std::thread::sleep(Duration::from_secs(3));
+-                    }
+-                }
+-            }
+-            log("warning: signer warm-up exhausted retries (will retry on first request)");
+-        });
+-    }
+-
+@@ -216 +165,0 @@
+-        Self::warm(Arc::clone(&service));
+@@ -269 +218 @@
 -                break;
 +                return self.respond(&mut stream, 400, b"Incomplete request body");
-@@ -273 +273 @@
+@@ -273 +222 @@
 -        let body = &request[body_start..(body_start + content_length).min(request.len())];
 +        let body = &request[body_start..body_start + content_length];
-@@ -329,0 +330 @@
+@@ -329,0 +279 @@
 +        400 => "Bad Request",

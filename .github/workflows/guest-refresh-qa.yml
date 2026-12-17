@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Guest display capability QA
+on:
+  pull_request:
+    paths: ['kernel/iokit.cpp', 'kernel/main.cpp', 'kernel/commpage.h', 'app/src/dev/idroid/panel/Gpu.java', 'tests/host/test_guest_refresh.py', '.github/workflows/guest-refresh-qa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: guest-refresh-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Reproduce the two independent capability defects on the reported source
+        run: python3 -B tests/host/test_guest_refresh.py --baseline 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de
+      - name: Real boot options and registry regression under ASan and UBSan
+        run: python3 -B tests/host/test_guest_refresh.py
+      - name: Existing live-rate and touch handoff contracts
+        run: |
+          python3 -B tests/android/test_live_refresh.py
+          python3 -B tests/android/test_touch_samples.py
+          python3 -B tests/android/test_panel_input.py
