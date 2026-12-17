@@ -22,9 +22,10 @@ histograms unless verbose logging was explicitly requested. With `-v`,
 `--trace`, `--trace-draws` or `--surface-flow`, take owned text snapshots while
 the existing client/trace locks protect their inputs, then write them after
 releasing the Host client lock. Completion advancement, per-queue waiter
-notifications and client wakeups retain their existing order. Timestamps are
-captured at observation, not at the later write. The existing `say()` prefix
-still describes the write time. Concurrent threads' text may interleave;
+notifications and client wakeups retain their existing order. Explicit `rec`
+timestamps and GPU timing values are captured before the later write. `say()`
+adds only the existing `gpu-host:` prefix; flow declarations still join by
+queue/sequence, not line arrival time. Concurrent threads' text may interleave;
 sequence numbers and captured timestamps, not physical line adjacency, link it.
 
 GPU Host source QA runs the production completion/call methods and service
