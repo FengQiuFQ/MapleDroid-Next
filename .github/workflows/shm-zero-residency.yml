@@ -49,6 +49,24 @@ jobs:
           c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
             tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/shmtest"
           timeout 60 "$RUNNER_TEMP/shmtest"
+      - name: Scoped shmem THP allocation control on this disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=/sys/kernel/mm/transparent_hugepage/shmem_enabled
+          small=/sys/kernel/mm/transparent_hugepage/hugepages-64kB/shmem_enabled
+          saved_root=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$root")
+          saved_small=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$small")
+          restore() {
+            printf '%s\n' "$saved_small" | sudo tee "$small" >/dev/null
+            printf '%s\n' "$saved_root" | sudo tee "$root" >/dev/null
+          }
+          trap restore EXIT
+          printf 'advise\n' | sudo tee "$root"
+          printf 'advise\n' | sudo tee "$small"
+          for name in base head candidate; do
+            timeout 90 "$RUNNER_TEMP/shmzero-$name" | tee "$RUNNER_TEMP/shmzero-thp-$name.log"
+          done
       - uses: actions/upload-artifact@v6
         if: always()
         with:

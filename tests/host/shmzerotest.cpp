@@ -33,6 +33,7 @@ void* interior;
 size_t interior_len;
 int current_fd;
 bool refuse_remove;
+bool observe_remove;
 size_t before_remove, after_remove;
 blkcnt_t blocks_before, blocks_after;
 int remove_error;
@@ -63,13 +64,17 @@ extern "C" int __real_madvise(void*, size_t, int);
 extern "C" int __wrap_madvise(void* p, size_t len, int advice) {
   if (advice != MADV_REMOVE) return __real_madvise(p, len, advice);
   if (p != interior || len != interior_len) std::abort();
-  before_remove = resident(p, len);
-  blocks_before = blocks();
+  if (observe_remove) {
+    before_remove = resident(p, len);
+    blocks_before = blocks();
+  }
   const int rc = refuse_remove ? (errno = EOPNOTSUPP, -1) : __real_madvise(p, len, advice);
   const int saved = errno;
   remove_error = rc ? saved : 0;
-  after_remove = resident(p, len);
-  blocks_after = blocks();
+  if (observe_remove) {
+    after_remove = resident(p, len);
+    blocks_after = blocks();
+  }
   errno = saved;
   return rc;
 }
@@ -80,9 +85,11 @@ int main() {
   int failures = 0;
   for (size_t granule : {size_t{4096}, size_t{16384}, size_t{65536}}) {
     if (granule < host_page) continue;
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
+      for (int observe = 0; observe < 2; ++observe) {
+      observe_remove = observe;
       Stats stats;
-      for (unsigned iteration = 0; iteration < 32; ++iteration) {
+      for (unsigned iteration = 0; iteration < 64; ++iteration) {
         current_fd = static_cast<int>(syscall(SYS_memfd_create, "shm-zero-test", 1));
         if (current_fd < 0 || ftruncate(current_fd, span)) std::abort();
         void* reservation = mmap(nullptr, 2 * span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -91,36 +98,40 @@ int main() {
         if (mmap(bytes, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, current_fd, 0) != bytes)
           std::abort();
         if (mode == 1 && __real_madvise(bytes, span, MADV_NOHUGEPAGE)) std::abort();
-        if (mode == 2 && __real_madvise(bytes, span, MADV_HUGEPAGE)) std::abort();
-        memset(bytes, 0x5a, span);
-        if (mode == 2) {
-          if (__real_madvise(bytes, span, MADV_COLLAPSE)) ++stats.collapse_failed;
-          else ++stats.collapsed;
-        }
-
         // Match shmtest's aligned page + half-page, then exercise both edges.
         const size_t offset = granule + (iteration & 1 ? 17 : 0);
         const size_t length = (iteration & 1 ? 2 : 1) * granule + granule / 2;
         auto* start = bytes + offset;
+        if (mode >= 2 && __real_madvise(bytes, span, MADV_HUGEPAGE)) std::abort();
+        if (mode == 2) memset(bytes, 0x5a, span);
+        else memset(start - 1, 0x5a, length + 2);
+        if (mode == 2) {
+          if (__real_madvise(bytes, span, MADV_COLLAPSE)) ++stats.collapse_failed;
+          else ++stats.collapsed;
+        }
         const uintptr_t mask = granule - 1;
         interior = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(start) + mask) & ~mask);
         const uintptr_t end = reinterpret_cast<uintptr_t>(start) + length;
         interior_len = (end & ~mask) - reinterpret_cast<uintptr_t>(interior);
         idroid::shm::g_page = granule;
-        refuse_remove = iteration == 31;
+        refuse_remove = iteration == 63;
         idroid::shm::zero(start, length);
         const size_t final = resident(interior, interior_len);
-        const blkcnt_t final_blocks = blocks();
+        const blkcnt_t final_blocks = observe ? blocks() : 0;
         ++stats.cases;
-        stats.resident_before += before_remove;
-        stats.resident_after += after_remove;
+        if (observe) {
+          stats.resident_before += before_remove;
+          stats.resident_after += after_remove;
+        }
         stats.resident_final += final;
         stats.remove_failed += remove_error != 0;
         if (!remove_error) {
           stats.remained += final != 0;
-          stats.rebuilt += after_remove == 0 && final != 0;
-          stats.released_blocks += blocks_before - blocks_after;
-          stats.rebuilt_blocks += final_blocks - blocks_after;
+          if (observe) {
+            stats.rebuilt += after_remove == 0 && final != 0;
+            stats.released_blocks += blocks_before - blocks_after;
+            stats.rebuilt_blocks += final_blocks - blocks_after;
+          }
           if (REQUIRE_RELEASE && final != 0) ++failures;
         } else if (!refuse_remove) {
           ++failures;
@@ -128,19 +139,21 @@ int main() {
         // Only now read the data. Verify the whole outside range, not just sentinels.
         bool correct = true;
         for (size_t i = 0; i < span; ++i) {
-          const uint8_t want = i >= offset && i < offset + length ? 0 : 0x5a;
+          const uint8_t want = i >= offset && i < offset + length ? 0
+              : mode == 2 || i == offset - 1 || i == offset + length ? 0x5a : 0;
           if (bytes[i] != want) { correct = false; break; }
         }
         if (!correct) ++failures;
         if (munmap(reservation, 2 * span) || close(current_fd)) std::abort();
       }
-      printf("granule=%zu host=%zu mode=%d cases=%u collapse=%u collapse_failed=%u "
+      printf("granule=%zu host=%zu mode=%d observed=%d cases=%u collapse=%u collapse_failed=%u "
              "remove_failed=%u remained=%u rebuilt=%u resident_before=%zu "
              "resident_after=%zu resident_final=%zu released_blocks=%lld rebuilt_blocks=%lld\n",
-             granule, host_page, mode, stats.cases, stats.collapsed, stats.collapse_failed,
+             granule, host_page, mode, observe, stats.cases, stats.collapsed, stats.collapse_failed,
              stats.remove_failed, stats.remained, stats.rebuilt, stats.resident_before,
              stats.resident_after, stats.resident_final, static_cast<long long>(stats.released_blocks),
              static_cast<long long>(stats.rebuilt_blocks));
+      }
     }
   }
   printf("shmzerotest: failures=%d require_release=%d\n", failures, REQUIRE_RELEASE);
