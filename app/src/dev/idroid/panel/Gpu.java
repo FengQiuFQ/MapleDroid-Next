@@ -141,15 +141,32 @@ final class Gpu {
         return cpuChosen(c) || new File(home, "no-gpu").exists();
     }
 
-    /**
-     * Starts the host and returns ikernel's options for a boot that draws with it; none
-     * where there is no host to start. See attempts() for driver and compositor selection.
-     */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
-        if (!supportsHost()) return Collections.emptyList();
+    /** The host for this boot only, still ours to stop until a guest takes it. */
+    static final class Host {
+        private final Process process;
+        final List<String> options;
+
+        Host(Process process, List<String> options) {
+            this.process = process;
+            this.options = options;
+        }
+
+        void stop() {
+            try {
+                if (!end(process)) Log.w(TAG, "unused GPU host has not exited");
+            } catch (InterruptedException e) {
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Starts the host with the driver and compositor from attempts(), or returns null. */
+    static Host start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+        if (!supportsHost()) return null;
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        if (!host.exists() || new File(home, "no-gpu").exists()) return null;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -159,7 +176,7 @@ final class Gpu {
             if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
-                if (!hasMacBundle) return Collections.emptyList();
+                if (!hasMacBundle) return null;
             }
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
@@ -204,10 +221,10 @@ final class Gpu {
                         }
                     }
                     if (a.probe == Probe.SERVICES)
-                        return serviceOptions(home, true, device == Device.PHONE && enableCamera);
+                        return new Host(p, serviceOptions(home, true, device == Device.PHONE && enableCamera));
                     List<String> o = options(c, home, a.small, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
-                    return o;
+                    return new Host(p, o);
                 }
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
@@ -218,7 +235,7 @@ final class Gpu {
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
-        return Collections.emptyList();
+        return null;
     }
 
     private static boolean hasCameraProvider(File home) {

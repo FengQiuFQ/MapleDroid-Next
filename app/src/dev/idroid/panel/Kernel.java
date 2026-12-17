@@ -173,11 +173,13 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
+        Gpu.Host host = safe ? null : Gpu.start(c, home, display, camera);
+        java.util.List<String> gpu = host == null ? java.util.Collections.emptyList() : host.options;
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
                 && !BootStats.requestsGpu(withProgram(extra))) {
-            // No guest has started. Let the guide offer the choice without reporting a crash.
+            // CPU consent may have been revoked while a services-only host was starting.
+            if (host != null) host.stop();
             synchronized (boot) { boot.failed = true; }
             Log.e(TAG, "GPU unavailable for " + device.system + " (files/gpu-host.log)");
             return State.GPU_REQUIRED;

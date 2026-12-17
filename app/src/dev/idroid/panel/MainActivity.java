@@ -848,13 +848,7 @@ public final class MainActivity extends Activity {
                                 : app.getString(R.string.status_failed_detail));
                 // The guide's GPU step says what the device lacks, and is where CPU rendering
                 // can be chosen: a system installed by a version that drew on the CPU unasked.
-                if (needsGpu) runOnUiThread(() -> {
-                    if (link != startLink || isFinishing() || isDestroyed()) return;
-                    startActivity(new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                });
+                if (needsGpu) runOnUiThread(() -> showGpuGuide(startLink, current));
             } else if (first) {
                 panel.clearFailure();  // a first boot on its way is not the failure the last one left
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
@@ -886,6 +880,19 @@ public final class MainActivity extends Activity {
             WlanLink.start(this);
             SendToAndroid.start(this);
         }
+    }
+
+    private void showGpuGuide(PanelLink startLink, BootStats boot) {
+        if (link != startLink || Kernel.stats != boot || isFinishing() || isDestroyed()) return;
+        // Clearing the task revokes temporary IPA read grants. Another share can arrive while we wait.
+        if (Installer.busy()) {
+            Installer.afterPending(() -> runOnUiThread(() -> showGpuGuide(startLink, boot)));
+            return;
+        }
+        startActivity(new android.content.Intent(this, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        finish();
     }
 
     /**
