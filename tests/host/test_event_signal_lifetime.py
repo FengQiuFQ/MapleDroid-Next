@@ -71,9 +71,24 @@ struct Gate {
   void release() { std::lock_guard<std::mutex> hold(lock); open = true; changed.notify_all(); }
 };
 
+// Observe the actual mutex attempt, rather than guessing that a worker ran
+// from elapsed time. try_lock either acquires the real mutex or reports that
+// the publication owns it; a contended lock then waits on that same mutex.
+struct ObservedMutex {
+  std::mutex mutex;
+  std::function<void(bool)> attempt;
+  void lock() {
+    const bool acquired = mutex.try_lock();
+    if (attempt) attempt(acquired);
+    if (!acquired) mutex.lock();
+  }
+  void unlock() { mutex.unlock(); }
+};
+
 class Host {
  public:
-  std::mutex lock_, display_lock_, device_lock;
+  std::mutex lock_, device_lock;
+  ObservedMutex display_lock_;
   std::condition_variable events_changed_;
   DisplayEvents display_events_;
   std::map<uint64_t, EventPort> events_;
@@ -82,8 +97,8 @@ class Host {
   std::set<uint64_t> live;
   std::vector<uint32_t> operations;
   unsigned sets = 0, stale_sets = 0;
-  std::function<void()> after_lookup, before_set;
-  bool display_start() { return true; }
+  std::function<void()> after_lookup, before_set, before_start, before_import_reply;
+  bool display_start() { if (before_start) before_start(); return true; }
   void ready(uint64_t name, uint64_t object, uint64_t value = 0) {
     std::lock_guard<std::mutex> hold(lock_);
     EventPort& port = events_[name]; port.exported = true;
@@ -93,6 +108,9 @@ class Host {
     RgfxMsgHeader header = {}; memcpy(&header, message.data, sizeof header);
     if (expected) {
       assert(expected == RGFX_EVT_SHARED_EVENT_VALUE && reply);
+      RgfxSharedEventImport imported = {}; memcpy(&imported, message.data, sizeof imported);
+      { std::lock_guard<std::mutex> hold(device_lock); live.insert(imported.obj_id); }
+      if (before_import_reply) before_import_reply();
       RgfxSharedEventValue answer = {}; answer.status = RGFX_STATUS_OK;
       const auto* bytes = reinterpret_cast<const uint8_t*>(&answer);
       reply->assign(bytes, bytes + sizeof answer);
@@ -133,14 +151,52 @@ void ordered_destroy() {
   h.before_set = [&] { posting.stop(); };
   auto signal = std::async(std::launch::async, [&] { return h.display_signal(1, 9); });
   posting.await();
+  std::promise<bool> attempted;
+  auto acquired = attempted.get_future();
+  h.display_lock_.attempt = [&](bool got) { attempted.set_value(got); };
   auto destroyed = std::async(std::launch::async, [&] { h.event_unname(1); });
-  assert(destroyed.wait_for(20ms) == std::future_status::timeout &&
-         "unname must not destroy the event while its SET is being published");
+  assert(!acquired.get() && "destroy must encounter the signal publication's lifetime lock");
+  { std::lock_guard<std::mutex> hold(h.lock_); assert(h.events_.count(1) == 0); }
   posting.release();
   assert(signal.get() == kIOReturnSuccess); destroyed.get();
   assert(h.stale_sets == 0 && h.sets == 1 && h.events_.empty());
   assert(h.operations.size() >= 2 && h.operations[0] == RGFX_CMD_SHARED_EVENT_SET_VALUE &&
          h.operations[1] == RGFX_CMD_OBJECT_DESTROY);
+}
+void unrelated_invalidation() {
+  Host h; h.ready(1, 101); h.ready(2, 202);
+  Gate posting;
+  h.before_set = [&] { posting.stop(); };
+  auto signal = std::async(std::launch::async, [&] { return h.display_signal(1, 9); });
+  posting.await();
+  std::promise<bool> attempted;
+  auto acquired = attempted.get_future();
+  h.display_lock_.attempt = [&](bool got) { attempted.set_value(got); };
+  auto destroyed = std::async(std::launch::async, [&] { h.event_unname(2); });
+  assert(!acquired.get());
+  { std::lock_guard<std::mutex> hold(h.lock_);
+    assert(h.events_.count(2) == 0 && "unrelated invalidation must precede stalled publication");
+  }
+  posting.release();
+  assert(signal.get() == kIOReturnSuccess); destroyed.get();
+  assert(h.live.count(101) == 1 && h.live.count(202) == 0 && h.stale_sets == 0);
+}
+void cancelled_import(bool during_reply) {
+  Host h; h.events_[1].exported = true;
+  Gate importing;
+  if (during_reply) h.before_import_reply = [&] { importing.stop(); };
+  else h.before_start = [&] { importing.stop(); };
+  auto imported = std::async(std::launch::async, [&] { return h.display_event(1); });
+  importing.await();
+  std::promise<bool> attempted;
+  auto acquired = attempted.get_future();
+  h.display_lock_.attempt = [&](bool got) { attempted.set_value(got); };
+  auto destroyed = std::async(std::launch::async, [&] { h.event_unname(1); });
+  assert(!acquired.get());
+  { std::lock_guard<std::mutex> hold(h.lock_); assert(h.events_.empty()); }
+  importing.release();
+  assert(imported.get() == 0); destroyed.get();
+  assert(h.events_.empty() && h.live.empty() && h.sets == 0);
 }
 void ordinary_signals() {
   Host h;
@@ -157,9 +213,14 @@ void ordinary_signals() {
   assert(h.events_.at(1).value == 71 && h.events_.at(2).value == 67);
   assert(h.display_signal(1, 2) == 0 && h.events_.at(1).value == 71);
 }
-int main(int argc, char**) {
-  if (argc > 1) { cancelled_lookup(); return 0; }
-  ordinary_signals(); cancelled_lookup(); ordered_destroy();
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    if (std::string(argv[1]) == "publication") ordered_destroy();
+    else cancelled_lookup();
+    return 0;
+  }
+  ordinary_signals(); cancelled_lookup(); ordered_destroy(); unrelated_invalidation();
+  cancelled_import(false); cancelled_import(true);
   puts("actual signal/unname: ordinary, monotonic, cancelled lookup and publication lifetime passed");
 }
 '''
@@ -172,11 +233,14 @@ def harness(source):
     lookup = '    const uint64_t obj = display_event(name);'
     assert methods.count(lookup) == 1
     methods = methods.replace(lookup, lookup + '\n    if (after_lookup) after_lookup();', 1)
+    # Only the display-lifetime mutex is observed; it still uses a real std::mutex.
+    methods = methods.replace('std::lock_guard<std::mutex> display(display_lock_);',
+                              'std::lock_guard<ObservedMutex> display(display_lock_);')
     return PREAMBLE + methods + '\n};\n' + TESTS
 
 
 class EventSignalLifetime(unittest.TestCase):
-    def run_harness(self, source, name, negative=False):
+    def run_harness(self, source, name, negative=False, mode='cancelled', assertion=None):
         OUT.mkdir(parents=True, exist_ok=True)
         rvg = Path(os.environ['DISPLAY_SIGNAL_RVG'])
         cpp, binary = OUT / f'{name}.cpp', OUT / name
@@ -187,13 +251,14 @@ class EventSignalLifetime(unittest.TestCase):
                         '-I', str(rvg / 'crates/reims-vgpu-graphics/include'),
                         '-I', str(rvg / 'guest/kext/src'), str(cpp), '-o', str(binary)],
                        check=True, timeout=90)
-        run = subprocess.run([str(binary)] + (['cancelled'] if negative else []),
+        run = subprocess.run([str(binary)] + ([mode] if negative else []),
                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
         (OUT / f'{name}.log').write_text(run.stdout)
         print(f'{name}: exit={run.returncode}\n{run.stdout[:1500]}', flush=True)
         if negative:
             self.assertNotEqual(run.returncode, 0)
-            self.assertIn('a cancelled lookup must not signal a destroyed GPU event', run.stdout)
+            self.assertIn(assertion or 'a cancelled lookup must not signal a destroyed GPU event',
+                          run.stdout)
         else:
             self.assertEqual(run.returncode, 0, run.stdout)
 
@@ -203,6 +268,15 @@ class EventSignalLifetime(unittest.TestCase):
     def test_real_old_signal_rejects_the_same_interleaving(self):
         baseline = Path(os.environ['DISPLAY_SIGNAL_BASELINE']).read_text()
         self.run_harness(baseline, 'before', negative=True)
+
+    def test_signal_identity_check_without_publication_hold_is_not_enough(self):
+        signature = 'int32_t display_signal('
+        original = function(SOURCE, signature)
+        hold = '    std::lock_guard<std::mutex> display(display_lock_);\n'
+        self.assertEqual(original.count(hold), 1)
+        mutated = SOURCE.replace(original, original.replace(hold, '', 1), 1)
+        self.run_harness(mutated, 'missing-publication-hold', negative=True, mode='publication',
+                         assertion="destroy must encounter the signal publication's lifetime lock")
 
 
 if __name__ == '__main__':
