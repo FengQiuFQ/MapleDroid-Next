@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream P037 targeted port
+on:
+  push:
+    branches: [qa/port-p037-1217]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact port and run targeted regression
+        run: |
+          set -euo pipefail
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          port=9d25ee3e478fce22330b4f011fb81830c7ad2359
+          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git rev-parse "$port^")" = "$base"
+          test "$(git diff --name-only "$port" HEAD)" = .github/workflows/port-p037.yml
+          git diff --check "$base" "$port"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$port"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections tests/host/knownfiletest.cpp -o "$RUNNER_TEMP/knownfiletest"
+          timeout 30 "$RUNNER_TEMP/knownfiletest"
