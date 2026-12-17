@@ -46,7 +46,7 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool, version, product string) {
 		}
 	}
 	jobs := map[string]any{installerJobKey: installerJob()}
-	if version == "p1-2-v23\n" || version == "p1-2-v24\n" {
+	if version == "p1-2-v23\n" || version == "p1-2-v24\n" || version == "p1-2-v25\n" {
 		writeJobProduct(t, root, product)
 		jobs["lskdd"] = map[string]any{"Label": "com.apple.lskdd"}
 	}
@@ -82,7 +82,7 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool, version, product string) {
 	if err := os.WriteFile(main, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	legacyMaintenance := version == "p1-2-v23\n" || version == "p1-2-v24\n"
+	legacyMaintenance := version == "p1-2-v23\n" || version == "p1-2-v24\n" || version == "p1-2-v25\n"
 	cacheVersion := phoneCachePatchVersion
 	if product == "Watch OS" {
 		cacheVersion = watchCachePatchVersion

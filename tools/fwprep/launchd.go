@@ -567,6 +567,13 @@ type launchdSourceError struct {
 
 func (e launchdSourceError) Unwrap() error { return e.error }
 
+// A failed atomic replacement can leave a usable native table even after its
+// old policy marker has been retired. Preserve the write error separately from
+// source failures; jobCmd must verify the live table before independent work.
+type launchdCacheWriteError struct{ error }
+
+func (e launchdCacheWriteError) Unwrap() error { return e.error }
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -698,7 +705,7 @@ func pruneLaunchdCache(root string) error {
 		}
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
-		return fmt.Errorf("write launchd.plist: %w", err)
+		return launchdCacheWriteError{fmt.Errorf("write launchd.plist: %w", err)}
 	}
 	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
 }
@@ -978,11 +985,13 @@ func jobCmd(args []string) (result error) {
 	product := productName(*root)
 	legacyTableReady := false
 	if jobErr != nil && (product == "iPhone OS" || product == "Watch OS") {
-		// A v23/v24 phone or watch already has a usable launchd table. Whether
-		// overrides or pruning failed, check it on a decoded copy.
-		// Never promote it to the original or advance the prune stamp.
+		// A released phone or watch can retain usable native jobs even when
+		// replacement failed after retiring its marker. Verify the live binary
+		// table in either case, without restoring the marker or promoting it.
 		xpc := filepath.Join(*root, "System/Library/xpc")
-		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && legacyLaunchdStamp(stamp) {
+		stamp, stampErr := os.ReadFile(filepath.Join(xpc, ".launchd.pruned"))
+		_, cacheWriteFailed := jobErr.(launchdCacheWriteError)
+		if cacheWriteFailed || (stampErr == nil && legacyLaunchdStamp(stamp)) {
 			live := filepath.Join(xpc, "launchd.plist")
 			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
 				// Preserve the old registration handoff without treating the
@@ -1004,7 +1013,7 @@ func jobCmd(args []string) (result error) {
 	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	// A verified v23/v24 table needs no staging. Other source errors keep the
+	// A verified native table needs no staging. Other source errors keep the
 	// existing staging requirement before allowing in-place cache work.
 	inPlace := jobErr == nil || legacyTableReady
 	if !legacyTableReady && source.stagingDir != "" {

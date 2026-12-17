@@ -15,7 +15,7 @@ import (
 // Publishing the alert policy needs its original. Finishing already supported
 // registrations, preference repair and target validation does not publish it.
 func TestAlertStartupLegacyOwnOnlyRegistration(t *testing.T) {
-	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n"} {
+	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n"} {
 		for _, readOnly := range []bool{false, true} {
 			name := strings.TrimSpace(version) + "/writable"
 			if readOnly {
@@ -91,7 +91,7 @@ func TestAlertStartupLegacyOwnOnlyRegistration(t *testing.T) {
 }
 
 func TestAlertStartupLegacyCacheMaintenance(t *testing.T) {
-	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n"} {
+	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n"} {
 		for _, product := range []string{"iPhone OS", "Watch OS"} {
 			t.Run(strings.TrimSpace(version)+"/"+product, func(t *testing.T) {
 				checkReadOnlyXPC(t, true, version, product)
@@ -101,7 +101,7 @@ func TestAlertStartupLegacyCacheMaintenance(t *testing.T) {
 }
 
 func TestAlertStartupLegacyDeferredOverlay(t *testing.T) {
-	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n"} {
+	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n"} {
 		t.Run(strings.TrimSpace(version), func(t *testing.T) {
 			installer := installerJob()
 			installer["Label"] = "outdated"
@@ -112,7 +112,7 @@ func TestAlertStartupLegacyDeferredOverlay(t *testing.T) {
 }
 
 func TestAlertStartupWatchBackupMustHaveJobs(t *testing.T) {
-	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n"} {
+	for _, version := range []string{"p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n"} {
 		for _, jobs := range []any{nil, map[string]any{}} {
 			t.Run(strings.TrimSpace(version)+"/"+map[bool]string{true: "missing", false: "empty"}[jobs == nil], func(t *testing.T) {
 				root := t.TempDir()
