@@ -25,10 +25,13 @@ layout, backboardd policy, scalar-event index and in-band event byte offset.
 `scaler: method` associates a failed selector with its IOReturn. The real
 transfer reports missing surfaces, unsupported formats/layouts, invalid
 source rectangles and invalid destination origins before touching pixels.
-Logs contain process/surface identifiers, formats, geometry and error codes,
-not media bytes, request dumps, titles, URLs or user identifiers. Logging stays
-off by default. The return values, waits, signals and transfer pixels are
-unchanged.
+Only the new `scaler:` lines are metadata-only. They report process and
+surface identifiers, formats, geometry, and error codes. With `--log missing`,
+the existing IOKit logger can still dump up to 120 bytes of a request body
+before the scaler gate runs, including scalar values and inline data. Keep
+the full log private and share only the necessary redacted scaler fields.
+Logging stays off by default. Return values, waits, signals, and transfer
+pixels are unchanged.
 
 Actions runs the real IOKit dispatch and scaler method. The transfer fixture
 checks failed requests do not write pixels or leak holds, and legal NV12 and
