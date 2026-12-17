@@ -36,11 +36,28 @@ def main():
     for name in ("truncated_sign_body_never_enters_signer", "missing_sign_body_never_enters_signer"):
         if before.returncode != 101 or f"test service::framing_regression::{name} ... FAILED" not in before.stdout:
             raise RuntimeError("original surface did not reproduce the expected incomplete-body failure")
+    kit.run("cargo", "build", "--locked", "--manifest-path", work / "Cargo.toml", "--bin", "sapd-lifecycle")
+    probe = work / "target/debug/sapd-lifecycle"
+    for case, failure in (("idle", "idle service entered the signer"),
+                          ("original-missing-assets", "signer entered before POST /sign")):
+        observed = subprocess.run([str(probe), case], text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=12)
+        (work / f"lifecycle-before-{case}.log").write_text(observed.stdout)
+        print(observed.stdout)
+        if observed.returncode != 101 or failure not in observed.stdout:
+            raise RuntimeError("original service did not reproduce unsolicited signer initialisation")
     kit.run("patch", "--batch", "--fuzz=0", "-d", work / "upstream", "-p1", "-i", kit.HTTP_PATCH)
     current = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (work / "current.log").write_text(current.stdout)
     print(current.stdout)
     current.check_returncode()
+    kit.run("cargo", "build", "--locked", "--manifest-path", work / "Cargo.toml", "--bin", "sapd-lifecycle")
+    for case in ("idle", "missing-assets", "initializing-health", "sign-error"):
+        observed = subprocess.run([str(probe), case], text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=12)
+        (work / f"lifecycle-current-{case}.log").write_text(observed.stdout)
+        print(observed.stdout)
+        observed.check_returncode()
 
 
 if __name__ == "__main__":

@@ -194,6 +194,16 @@ final class AppleServicesEnabler {
             if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("sapd home is not a directory: " + dir);
             GuestFiles.chmod(dir, 0777);
+            // The signer validates/fetches runtime inputs only on a real request.
+            // Prepare its destination now, without following links or changing inputs.
+            File cache = dir;
+            for (String part : new String[]{"Library", "Caches", "ipatool", "sap", "apple-assets-v2"}) {
+                cache = new File(cache, part);
+                if (!cache.mkdir() && !Files.isDirectory(cache.toPath(), LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("sapd cache is not a directory: " + cache);
+            }
+            File probe = File.createTempFile(".sapd-cache-", ".tmp", cache);
+            if (!probe.delete()) throw new IOException("cannot remove sapd cache write probe");
             return true;
         } catch (IOException | SecurityException e) {
             Log.w(TAG, "Cannot prepare sapd home", e);

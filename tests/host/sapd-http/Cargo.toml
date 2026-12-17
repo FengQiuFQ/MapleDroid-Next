@@ -8,6 +8,10 @@ publish = false
 [lib]
 path = "harness.rs"
 
+[[bin]]
+name = "sapd-lifecycle"
+path = "lifecycle.rs"
+
 [workspace]
 
 [dependencies]

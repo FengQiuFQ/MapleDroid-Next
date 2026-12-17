@@ -52,6 +52,7 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        copyCached(c, "assets/store-runtime/usr/libexec/", new File(root, "usr/libexec"));
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         if (daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root))) AppleServicesEnabler.ensureEnabled(root);
