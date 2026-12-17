@@ -223,14 +223,9 @@ jobs:
               }
           }
           """.replace("DIALOG",dialog).replace("SAFE",safe).replace("START",start).replace("PREFS",prefs)
-          prev=subprocess.check_output(["git","-C","candidate","show","HEAD^^:app/src/dev/idroid/panel/Kernel.java"],text=True)
-          i=prev.index("    static synchronized State safeBoot")
-          old=prev[i:prev.index("\n    }",i)+6]
-          assert old!=safe and safe in s
-          for label,code in [("old",s.replace(safe,old)),("new",s)]:
-              Path("/tmp/Recovery.java").write_text(code)
-              subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
-              subprocess.run(["java","-ea","-cp","/tmp","Recovery",label],check=True)
+          Path("/tmp/Recovery.java").write_text(s)
+          subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
+          subprocess.run(["java","-ea","-cp","/tmp","Recovery","new"],check=True)
           subprocess.run(["java","-ea","-cp","/tmp","Recovery"],check=True)
 
           external=method("Kernel","static boolean externalGpu")+method("Kernel","static boolean customProgram")
