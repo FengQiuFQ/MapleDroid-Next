@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Store public-source components
+on:
+  pull_request:
+    paths:
+      - 'scripts/build-store-components.py'
+      - 'tests/host/test_store_components.py'
+      - '.github/workflows/store-components.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s tests/host -p test_store_components.py -v
+  sapd-ios:
+    needs: source-contract
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: akshaynexus/OneiOS
+          ref: 8e4f942efdbedd21ca0b25b6224dae0656f706f8
+          path: build/store-source/oneios
+          sparse-checkout: |
+            tools/sapd
+            LICENSE
+          persist-credentials: false
+      - name: Prepare public compiler inputs (no Apple assets)
+        run: |
+          rustup target add aarch64-apple-ios
+          mkdir -p build/store-source
+          curl --fail --location --retry 2 https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz -o build/store-source/unicorn-2.1.4.tar.gz
+      - name: Build and verify the signed iOS source kit
+        run: |
+          python3 scripts/build-store-components.py \
+            --oneios build/store-source/oneios \
+            --unicorn-archive build/store-source/unicorn-2.1.4.tar.gz \
+            --output build/store-source-kit
+      - uses: actions/upload-artifact@v7
+        with:
+          name: store-public-source-kit
+          path: build/store-source-kit
+          if-no-files-found: error
+          retention-days: 7

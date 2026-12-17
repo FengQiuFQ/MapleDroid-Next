@@ -1,0 +1,98 @@
+# Public-source Store components
+
+This is a source-built **component kit**, not an APK and not a claim that Today,
+Search or Music has loaded. Refs #10. The kit has no firmware, Apple assets,
+account data, keys, certificates, activation state or fabricated signatures.
+It is deliberately not copied to the guest or enabled at boot by this change.
+
+## Fixed inputs and source ownership
+
+| Input | Fixed revision | Evidence / license |
+| --- | --- | --- |
+| `akshaynexus/OneiOS` | `8e4f942efdbedd21ca0b25b6224dae0656f706f8` | `tools/sapd/Cargo.toml`, `tools/sapd/src/`, `LICENSE`: MIT Rust port of ipatool v2.7.0 SAP state machine |
+| Unicorn 2.1.4 source archive | SHA-256 `ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4` | `COPYING`, source file notices; GPL-2.0 library with other per-file notices; statically linked |
+| OneiOS iOS Unicorn patch | same OneiOS revision | `tools/sapd/patches/unicorn-ios.patch` |
+| `alpersamur3/asoft-hosted` (reference only) | `1fdda34971a6e85e234e20c5048365165d9d9fed` | `sapd/asoft/README.md`, `sapd/asoft/scripts/sapd-ios.sh`, `sapd/asoft/scripts/unicorn-ios.sh`, `LICENSE.OneiOS` |
+| `oosexgang/hakios-xnu-kernel` (reference only) | `507298ae8c0966ebb06f6e0c8b746d1520903687` | ASoftware's fixed injection source; README / NOTICE license discrepancy remains unresolved |
+
+No source from the reference-only trees is copied into this repository. The
+builder consumes the fixed public OneiOS source and verified Unicorn archive.
+Every copy of a built kit includes the original OneiOS notice, Unicorn license,
+locked Rust dependency source, exact upstream SAP source, Unicorn archive and
+its patch, and this build recipe. The original authors and notices stay intact.
+
+## Reproducible build
+
+Use the `Store public-source components` Actions workflow. It checks out the
+exact OneiOS revision, downloads **only public source**, installs the public Rust
+iOS target, and runs:
+
+```sh
+python3 scripts/build-store-components.py \
+  --oneios build/store-source/oneios \
+  --unicorn-archive build/store-source/unicorn-2.1.4.tar.gz \
+  --output build/store-source-kit
+```
+
+The runner needs Xcode's iPhoneOS SDK, CMake, Ninja, patch, Rust/Cargo and codesign.
+The builder rejects modified source, a different revision, a bad archive digest,
+an existing output directory, an incorrect output architecture or an invalid
+signature. Only a completely built and verified output directory is published.
+The manifest records the real executable SHA-256, CodeDirectory hash, arm64 ABI
+and intended `/usr/libexec/sapd-ios` deployment path. No hash is synthesized.
+
+This workflow never executes `sapd serve`, `sapd assets fetch`, account operations
+or external service requests. There is no APK dispatch or device operation.
+The final APK remains a release-owner action after the remaining dependencies.
+
+## Separate runtime modes, not interchangeable libraries
+
+| Component | Public source / mode | Current Next integration boundary |
+| --- | --- | --- |
+| `sapd-ios` | OneiOS `tools/sapd/`; arm64 Rust + static Unicorn | Built and signed by this recipe; HTTP `127.0.0.1:8099`, `POST /sign`, `GET /healthz`, `GET /readyz`. Not a FairPlay socket server. |
+| `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Not built or enabled by this recipe. |
+| `liboneios-location.dylib` | `tools/sapd/compat/OneiOSLocation.mm`, BSD-2-Clause-Patent | Deliberate locationd signer-init failure behavior, not a catalogue consumer. Not part of this Store kit. |
+| `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent | Account-related shim, not an anonymous catalogue prerequisite established by device evidence. Not built or deployed here. |
+| `liboneios-activation.dylib` | `tools/sapd/compat/OneiOSActivation.mm`, BSD-2-Clause-Patent | Changes activation/fuse answers. Outside the normal-access scope and repository contribution rules; not built or deployed. |
+| `libhakios-mescal.dylib`, `libhakios-store.dylib` | HakiOS injection source plus ASoftware patches | Resolve the README/NOTICE license discrepancy and isolate the catalogue-only consumer before porting; do not silently enable account-filter or acquisition behavior. No binary substitution. |
+
+The full #2294 Next integration expects optional libraries under `/usr/libexec`,
+not OneiOS's extension directory. It must remain possible for missing libraries
+to remain missing. A reference path is not an installed component.
+
+## Actual relay difference
+
+Next's `kernel/fairplay.cpp::try_userspace_relay` uses
+`/var/run/idroid-fairplay.sock`, with a 250 ms socket timeout:
+
+```text
+request:  u32 selector, u32 input_length, u32 output_capacity, input bytes
+response: u32 status,   u32 output_length, output bytes
+```
+
+These are native arm64 little-endian words. OneiOS's companion instead opens a
+special `FairPlayIOKit` client (type `0x4f4e45`): selector 1 receives
+`id, selector, length, bytes`, and selector 2 posts `id, status, length, bytes`.
+SAP HTTP signing has neither selector layout. Changing a filename or forwarding
+arbitrary selector payloads to `/sign` is not a protocol adapter.
+
+The remaining integration needs a **real, known selector handler** and matching
+transport. The pinned companion explicitly marks that handler unimplemented.
+This kit does not install a socket responder returning success or default
+license data. Transport-only tests would not establish native semantics.
+
+## Remaining delivery gates
+
+1. Build the genuine source kit and inspect its signature/source artifact.
+2. Resolve the catalogue consumer's source license and preserve its real error
+   propagation, asynchronous completion and public-request-only scope.
+3. Add request-triggered bounded startup/teardown; do not ship the current
+   background warm-up loop as a default AlwaysOn service. ASoftware issue 976 is
+   an author report of idle CPU load, not a measurement on V2505A.
+4. Keep external Apple CoreFP / CommerceKit / CommerceCore / CoreFP.icxs inputs
+   outside the repository, source kit and APK. A user-provided input or the
+   reference's user-invoked fetch mechanism remains a runtime prerequisite.
+5. Establish the actual FairPlay selector semantics before enabling that relay.
+6. On one final candidate, verify signed-out Today, online Search and Music's
+   public catalogue separately. Ordinary DNS/HTTPS and a built component do not
+   count as a page acceptance result. No account or purchase operation is needed.

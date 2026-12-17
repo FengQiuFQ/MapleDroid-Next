@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build the pinned public SAP service; never fetch or package Apple assets."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+ONEIOS = "8e4f942efdbedd21ca0b25b6224dae0656f706f8"
+UNICORN_SHA256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(a) for a in args], check=True, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs).stdout.strip()
+
+
+def source_check(source, archive):
+    if run("git", "-C", source, "rev-parse", "HEAD") != ONEIOS:
+        raise ValueError("OneiOS source revision differs from the pinned revision")
+    if run("git", "-C", source, "status", "--porcelain", "--", "tools/sapd", "LICENSE"):
+        raise ValueError("OneiOS sapd source has local changes")
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != UNICORN_SHA256:
+        raise ValueError("Unicorn 2.1.4 source archive digest mismatch")
+
+
+def signed_record(binary):
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError("missing regular component output")
+    if run("xcrun", "lipo", "-archs", binary) != "arm64":
+        raise ValueError("sapd-ios must be a thin arm64 iOS executable")
+    run("codesign", "--verify", "--strict", binary)
+    info = subprocess.run(["codesign", "-d", "--verbose=4", str(binary)],
+                          check=True, text=True, capture_output=True)
+    cdhash = re.search(r"^CDHash=([0-9a-fA-F]{40})$", info.stderr, re.MULTILINE)
+    if not cdhash:
+        raise ValueError("verified output has no CodeDirectory hash")
+    return {"file": binary.name, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "cdhash": cdhash.group(1).lower(), "architecture": "arm64",
+            "intended_guest_path": "/usr/libexec/sapd-ios"}
+
+
+def build(source, archive, output):
+    source_check(source, archive)
+    if output.exists():
+        raise ValueError("output already exists; choose a new output directory")
+    sdk = run("xcrun", "--sdk", "iphoneos", "--show-sdk-path")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="sapd-build-", dir=output.parent) as temporary:
+        work = Path(temporary)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(work / "source", filter="data")
+        unicorn = work / "source/unicorn-2.1.4"
+        patch = source / "tools/sapd/patches/unicorn-ios.patch"
+        with patch.open() as patch_input:
+            run("patch", "-d", unicorn, "-p1", stdin=patch_input)
+        native = work / "unicorn"
+        run("cmake", "-S", unicorn, "-B", native, "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DUNICORN_ARCH=x86",
+            "-DUNICORN_BUILD_TESTS=OFF", "-DUNICORN_INSTALL=OFF", "-DCMAKE_SYSTEM_NAME=iOS",
+            "-DCMAKE_OSX_ARCHITECTURES=arm64", f"-DCMAKE_OSX_SYSROOT={sdk}",
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=16.5")
+        run("cmake", "--build", native, "--parallel", "3")
+        environment = dict(os.environ, SDKROOT=sdk, IPHONEOS_DEPLOYMENT_TARGET="16.5",
+                           SAPD_UNICORN_LIB=str(native / "libunicorn.a"),
+                           CARGO_TARGET_DIR=str(work / "target"))
+        manifest = source / "tools/sapd/Cargo.toml"
+        run("cargo", "build", "--release", "--locked", "--manifest-path", manifest,
+            "--target", "aarch64-apple-ios", "-j", "3", env=environment)
+        kit = work / "kit"
+        kit.mkdir()
+        binary = kit / "sapd-ios"
+        shutil.copy2(work / "target/aarch64-apple-ios/release/sapd", binary)
+        run("codesign", "--force", "--sign", "-", "--identifier", "org.mapledroid.sapd",
+            "--entitlements", source / "tools/sapd/sapd-ent.plist", binary)
+        record = signed_record(binary)
+        # The statically linked Unicorn has GPL-2.0 obligations. Keep the exact
+        # public source, patches, locked Rust dependencies and build recipe.
+        corresponding = work / "corresponding-source"
+        corresponding.mkdir()
+        original = corresponding / "oneios.tar"
+        with original.open("wb") as destination:
+            subprocess.run(["git", "-C", str(source), "archive", ONEIOS,
+                            "tools/sapd", "LICENSE"], check=True, stdout=destination)
+        shutil.copy2(archive, corresponding / "unicorn-2.1.4.tar.gz")
+        shutil.copy2(Path(__file__), corresponding / "build-store-components.py")
+        vendor_config = run("cargo", "vendor", "--locked", "--manifest-path", manifest,
+                            corresponding / "vendor")
+        (corresponding / "vendor-config.toml").write_text(vendor_config + "\n")
+        with tarfile.open(kit / "corresponding-source.tar.gz", "w:gz") as destination:
+            destination.add(corresponding, arcname="source")
+        shutil.copy2(source / "LICENSE", kit / "LICENSE.OneiOS")
+        shutil.copy2(unicorn / "COPYING", kit / "COPYING.Unicorn")
+        (kit / "manifest.json").write_text(json.dumps({
+            "schema": 1, "oneios_commit": ONEIOS, "unicorn_archive_sha256": UNICORN_SHA256,
+            "artifacts": [record], "apple_assets_included": False,
+            "runtime_enabled": False, "apk_ready": False,
+            "remaining_dependencies": ["catalogue consumer with resolved source license",
+                                       "request-triggered bounded service lifecycle",
+                                       "native FairPlay selector handler and transport adapter"],
+        }, indent=2) + "\n")
+        # Publish only a complete signed kit, never a stub or a half-built file.
+        kit.rename(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--oneios", type=Path, required=True)
+    parser.add_argument("--unicorn-archive", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        build(args.oneios.resolve(), args.unicorn_archive.resolve(), args.output.resolve())
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        if isinstance(error, subprocess.CalledProcessError):
+            print(error.stderr or "build command failed", file=__import__("sys").stderr)
+        parser.exit(1, f"store-components: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
