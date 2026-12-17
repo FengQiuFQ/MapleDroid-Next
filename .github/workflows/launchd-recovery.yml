@@ -17,9 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 4
+          fetch-depth: 1
       - name: Known dead launchd must reject a stale panel
         run: |
+          git fetch --no-tags --depth=1 origin 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d
           git show 6ed7eee2acf07150604ec27a62b9259cfb0d7b2d:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-before.java"
           if python3 tests/android/test_launchd_recovery.py --source "$RUNNER_TEMP/Kernel-before.java" --case dead-stale-panel > "$RUNNER_TEMP/launchd-before.log" 2>&1; then
             echo "Baseline unexpectedly rejected the stale panel"
@@ -27,6 +28,22 @@ jobs:
           fi
           cat "$RUNNER_TEMP/launchd-before.log"
           grep -q 'AssertionError: dead-stale-panel: RUNNING != FRESH_BOOT' "$RUNNER_TEMP/launchd-before.log"
+      - name: Exit intent, panel handoff and watcher race negative controls
+        run: |
+          git fetch --no-tags --depth=1 origin 1d4d7fcd9dd4027e4b5f0c76b6e3cdbc1342c70d
+          git show 1d4d7fcd9dd4027e4b5f0c76b6e3cdbc1342c70d:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-naive.java"
+          for case in panel-stuck intent-halt-marker watcher-halt-handoff; do
+            if python3 tests/android/test_launchd_recovery.py --source "$RUNNER_TEMP/Kernel-naive.java" --case "$case" > "$RUNNER_TEMP/launchd-$case.log" 2>&1; then
+              echo "Negative control unexpectedly passed: $case"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/launchd-$case.log"
+            case "$case" in
+              panel-stuck) grep -q 'AssertionError: panel-stuck: FRESH_BOOT != FAILED' "$RUNNER_TEMP/launchd-$case.log" ;;
+              intent-halt-marker) grep -q 'AssertionError: intent-halt-marker: boot stole requested exit' "$RUNNER_TEMP/launchd-$case.log" ;;
+              watcher-halt-handoff) grep -q 'AssertionError: watcher-halt-handoff: accepted watcher killed successor' "$RUNNER_TEMP/launchd-$case.log" ;;
+            esac
+          done
           python3 tests/android/test_launchd_recovery.py
       - name: Retain screen-off audio handoff and focus behavior
         run: python3 tests/android/test_screen_audio.py

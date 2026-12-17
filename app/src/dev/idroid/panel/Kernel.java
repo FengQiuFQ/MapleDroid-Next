@@ -81,6 +81,9 @@ final class Kernel {
         Device device = Device.current(c);
         if (device.ios()) WifiLink.start(c);
         if (process != null && process.isAlive()) return State.RUNNING;
+        // Let the exit watcher carry out a requested Power Off or Restart.
+        if (process != null && requestedEnd(process, new File(home(c), "ikernel.reboot")) != null)
+            return State.RUNNING;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, device);
@@ -95,6 +98,18 @@ final class Kernel {
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
+        }
+        if (process != null) {
+            // A killed child's panel can outlive the signal. Do not launch a
+            // successor against that listener, even if process enumeration failed.
+            long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
+            while (panelAnswers(c)) {
+                if (android.os.SystemClock.uptimeMillis() >= deadline) {
+                    Log.w(TAG, "previous guest panel is still answering");
+                    return State.FAILED;
+                }
+                android.os.SystemClock.sleep(50);
+            }
         }
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
@@ -275,6 +290,20 @@ final class Kernel {
     /** The boot this is: a watcher reports only while its own is still the latest. */
     static int generation() {
         return generation;
+    }
+
+    private static String requestedEnd(Process p, File ended) {
+        String how = null;
+        try {
+            how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII).trim();
+        } catch (IOException e) {
+            // No marker: the exit status can still carry the request.
+        }
+        int status = p.exitValue();
+        if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) return "restart";
+        if ("halt".equals(how) || (how == null && status == HALT_STATUS)) return "halt";
+        return null;
     }
 
     /** Reports on a boot that ended, unless a later one has begun meanwhile. */
@@ -552,30 +581,24 @@ final class Kernel {
             } catch (InterruptedException e) {
                 return;
             }
+            boolean restart;
             synchronized (Kernel.class) {
                 if (process != p) return;  // an old watcher must not stop a newer boot's listener
                 closeVideo();  // includes an unexpected exit, with no reboot marker
-            }
-            boolean restart;
-            synchronized (bootLock) {
-                if (boot != generation) return;  // a later boot owns the marker and the screen
-                BluetoothLink.stop();
-                String how = null;
-                try {
-                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
-                            java.nio.charset.StandardCharsets.US_ASCII).trim();
-                } catch (IOException e) {
-                    // none: the status says it, or the system ended otherwise
+                synchronized (bootLock) {
+                    if (boot != generation) return;  // a later boot owns the marker and the screen
+                    BluetoothLink.stop();
+                    String how = requestedEnd(p, ended);
+                    ended.delete();
+                    if (how == null) return;  // killed, crashed, or stopped by the app
+                    restart = "restart".equals(how);
+                    ++generation;  // this boot's end is no failure
+                    Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
                 }
-                ended.delete();
-                int status = p.exitValue();
-                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
-                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
-                ++generation;  // this boot's end is no failure
-                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+                // Admission also holds Kernel.class: an accepted old exit cannot
+                // tear down a successor between deciding and completing shutdown.
+                shutdown();
             }
-            shutdown();
             EndListener l = onEnd;
             if (l != null) l.onEnd(restart);
             else if (restart) boot(c);
