@@ -77,7 +77,10 @@ static ssize_t snapshot_pread(int fd, void* bytes, size_t size, off_t off) {
 #undef pread
 
 int main(int argc, char**) {
-  char root[] = "/tmp/memobj-sparse.XXXXXX";
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char root[4096];
+  snprintf(root, sizeof root, "%s/memobj-sparse.XXXXXX", tmp);
   if (!mkdtemp(root)) fatal("make sparse snapshot directory");
   snprintf(path::g_shm_dir, sizeof path::g_shm_dir, "%s/shm", root);
   shm::init();
@@ -105,7 +108,7 @@ int main(int argc, char**) {
       // Bound this fixture's initial population independently of the runner's THP policy.
       if (madvise(reinterpret_cast<void*>(src), len, MADV_NOHUGEPAGE))
         fatal("disable huge pages on the fixture source");
-      const uint64_t offsets[] = {0, 511 * hpage, len - hpage};
+      const uint64_t offsets[] = {0, std::min<uint64_t>(511, len / hpage / 2) * hpage, len - hpage};
       for (uint64_t off : offsets) *reinterpret_cast<uint8_t*>(src + off) = 0x69;
       if (mode == PageRead::kFileRemap) {
         replacement_fd = static_cast<int>(syscall(SYS_memfd_create, "snapshot-source", 1));
