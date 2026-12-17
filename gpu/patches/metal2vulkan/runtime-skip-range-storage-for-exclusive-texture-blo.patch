@@ -20,7 +20,7 @@ diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-run
 index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1e9088067 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
-@@ -127,27 +127,7 @@ impl Places {
+@@ -127,27 +127,7 @@
          len: u64,
          align: u64,
      ) -> Result<(Place, Memory), Error> {
@@ -49,7 +49,7 @@ index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1
              let taken =
                  core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
              let memory = match taken {
-@@ -165,6 +145,49 @@ impl Places {
+@@ -165,6 +145,49 @@
                  core.pool.give_back(memory);
                  return Err(Error::out_of_device_memory());
              }
@@ -99,7 +99,7 @@ index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1
              blocks = lock(&self.blocks);
              core.counters
                  .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
-@@ -186,7 +209,9 @@ impl Places {
+@@ -186,7 +209,9 @@
              return;
          };
          let block = &mut blocks[index];
@@ -110,7 +110,7 @@ index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1
          block.count(core, place.len, false);
          if block.live == 0 {
              let emptied = blocks.remove(index);
-@@ -214,6 +239,15 @@ impl Places {
+@@ -214,6 +239,15 @@
              block.memory.base() + place.offset,
          ))
      }
@@ -127,10 +127,10 @@ index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1
  
  /// A block's free ranges, `start..end` by offset, no two adjacent.
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 78168c045c3da6a112d6b83a89c322c46bd36c93..7bed788b169b8a1cf9cc8ec7ea45989927748b7b 100644
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..96f5b08ad15d889cae0355d10ea707b16300cb27 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -642,6 +642,7 @@ labels! {
+@@ -675,6 +675,7 @@
      LodClampVariantsFull = "lod_clamp_variants_full",
      LodClampVariantsKept = "lod_clamp_variants_kept",
      LodClampVariantsLoop = "lod_clamp_variants_loop",
@@ -138,7 +138,7 @@ index 78168c045c3da6a112d6b83a89c322c46bd36c93..7bed788b169b8a1cf9cc8ec7ea459899
      LoopEnables = "loop_enables",
      LostWritesDiscard = "lost_writes_discard",
      LostWritesEarlyTests = "lost_writes_early_tests",
-@@ -779,6 +780,7 @@ labels! {
+@@ -817,6 +818,7 @@
      OwnCommandBuffers = "own_command_buffers",
      OwnImageMoves = "own_image_moves",
      OwnThreadWaits = "own_thread_waits",
@@ -150,7 +150,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulk
 index c63c63c322b41cdd207f8479ca5b404e082dd3e5..dd5a853a0cbe484babd03c9390e381ffa1d08106 100644
 --- a/crates/metal2vulkan-runtime/src/tests/places.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/places.rs
-@@ -93,6 +93,7 @@ mod on_device {
+@@ -93,6 +93,7 @@
      use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
      use crate::tests::command::on_device::{pass_events, PATIENCE};
      use crate::tests::devices_of_the_cfgs_kind;
@@ -158,7 +158,7 @@ index c63c63c322b41cdd207f8479ca5b404e082dd3e5..dd5a853a0cbe484babd03c9390e381ff
      use crate::texture::TextureObject;
      use crate::{
          Device, DeviceOptions, Gauges, IndexClass, MemoryClass, PixelFormat, TextureDescriptor,
-@@ -266,6 +267,107 @@ mod on_device {
+@@ -266,6 +267,107 @@
          }
      }
  
