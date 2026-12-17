@@ -7,6 +7,12 @@
 #include <mach/mach_time.h>
 #include <stdio.h>
 
+static void opt_in(NSDictionary* info, const char* scope) {
+  id value = info[@"CADisableMinimumFrameDurationOnPhone"];
+  printf("%s.CADisableMinimumFrameDurationOnPhone=%s\n", scope,
+         info ? (value ? ([value boolValue] ? "true" : "false") : "absent") : "unknown-plist");
+}
+
 static void report(id object, NSString* label, NSString* key) {
   if (!object || ![object respondsToSelector:NSSelectorFromString(key)]) {
     printf("%s.%s=unavailable\n", label.UTF8String, key.UTF8String);
@@ -32,15 +38,12 @@ int main(int argc, char** argv) {
 
     // This application setting and the screen's capability are independent. Only read
     // the explicitly named game's plist, never replace it or opt that game in for it.
-    NSDictionary* info = argc == 2
-        ? [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]]
-        : NSBundle.mainBundle.infoDictionary;
-    id optIn = info[@"CADisableMinimumFrameDurationOnPhone"];
-    printf("app.CADisableMinimumFrameDurationOnPhone=%s\n",
-           info ? (optIn ? ([optIn boolValue] ? "true" : "false") : "absent") : "unknown-plist");
+    opt_in(NSBundle.mainBundle.infoDictionary, "probe");
+    if (argc == 2)
+      opt_in([NSDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]], "inspected-app");
 
     UIScreen* screen = UIScreen.mainScreen;
-    printf("UIScreen.maximumFramesPerSecond=%ld\n", (long)screen.maximumFramesPerSecond);
+    printf("probe.UIScreen.maximumFramesPerSecond=%ld\n", (long)screen.maximumFramesPerSecond);
     id display = nil;
     Class cls = NSClassFromString(@"CADisplay");
     @try { display = [cls valueForKey:@"mainDisplay"]; }

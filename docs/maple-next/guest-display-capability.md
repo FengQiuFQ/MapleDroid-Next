@@ -98,7 +98,10 @@ Actions and is **not** an automatic boot job or part of normal startup.
    Do not start a second root ikernel or an isolated scratch guest and treat
    its absent window server as a UIKit result. Record `UIScreen` maximum,
    `CADisplay` maximum/minimum/heartbeat/current-mode rate, the unchanged model,
-   and the app opt-in. Missing MobileGestalt question names mean unknown,
+   and both the probe's and inspected app's opt-in. The tool queries UIKit
+   in its own process; passing a game's plist does not execute that game's
+   capability-query path or make the tool inherit that game's preferences.
+   Missing MobileGestalt question names mean unknown,
    not false. The report only reads a small allowlist and changes no settings.
 3. Record the game's **available graphics options** before/after a normal
    game relaunch, separately from the screen capability and observed cadence.
