@@ -7,6 +7,7 @@ on:
       - 'tests/android/test_launchd_recovery.py'
       - '.github/workflows/launchd-recovery.yml'
       - 'tests/android/test_boot_service.py'
+      - 'tests/android/test_recovery_probe.py'
       - 'app/src/dev/idroid/panel/MainActivity.java'
   push:
     branches: ['integration/next-launchd-recovery']
@@ -70,5 +71,16 @@ jobs:
           cat "$RUNNER_TEMP/service-before.log"
           grep -q 'AssertionError: late-failure: retired attempt changed keepalive' "$RUNNER_TEMP/service-before.log"
           python3 tests/android/test_boot_service.py
+      - name: Recovery probe must not block when native display library is absent
+        run: |
+          git fetch --no-tags --depth=1 origin 3a95bfc503d53ebdd680f807f8a496d6dbc2c744
+          git show 3a95bfc503d53ebdd680f807f8a496d6dbc2c744:app/src/dev/idroid/panel/Kernel.java > "$RUNNER_TEMP/Kernel-blocking.java"
+          if python3 tests/android/test_recovery_probe.py --source "$RUNNER_TEMP/Kernel-blocking.java" > "$RUNNER_TEMP/probe-before.log" 2>&1; then
+            echo 'The blocking probe unexpectedly stayed bounded'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/probe-before.log"
+          grep -q 'AssertionError: blocking recovery connect' "$RUNNER_TEMP/probe-before.log"
+          python3 tests/android/test_recovery_probe.py
       - name: Retain screen-off audio handoff and focus behavior
         run: python3 tests/android/test_screen_audio.py

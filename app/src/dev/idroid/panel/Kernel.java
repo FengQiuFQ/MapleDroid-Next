@@ -103,7 +103,8 @@ final class Kernel {
             // A killed child's panel can outlive the signal. Do not launch a
             // successor against that listener, even if process enumeration failed.
             long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-            while (panelAnswers(c) || socketAnswers(AudioLink.socketPath(c))) {
+            while (recoveryEndpointBusy(PanelLink.socketPath(c)) ||
+                    recoveryEndpointBusy(AudioLink.socketPath(c))) {
                 if (android.os.SystemClock.uptimeMillis() >= deadline) {
                     Log.w(TAG, "previous guest panel or speaker is still answering");
                     return State.FAILED;
@@ -816,6 +817,14 @@ final class Kernel {
      */
     private static boolean panelAnswers(Context c) {
         return socketAnswers(PanelLink.socketPath(c));
+    }
+
+    private static boolean recoveryEndpointBusy(File path) {
+        if (!path.exists()) return false;
+        // Recovery must not block in LocalSocket.connect when the old accept
+        // queue is full. Without the native nonblocking probe, fail closed on
+        // an existing endpoint instead of risking a competing listener.
+        return !DisplayLink.LOADED || DisplayLink.listening(path.getPath());
     }
 
     private static boolean socketAnswers(File path) {

@@ -50,6 +50,7 @@ class ExitReport { static void finish() {} }
 class NetworkLink { static void start(Context c, File home) {} }
 class AndroidFolder { static void start(Context c, Device device) {} }
 class BluetoothLink { static void stop() {} }
+class PanelLink { static File socketPath(Context c) { return new File(c.home, "panel.sock"); } }
 class AudioLink { static File socketPath(Context c) { return new File(c.home, "audio.sock"); } }
 class Log {
     static CountDownLatch accepted, proceed;
@@ -107,7 +108,8 @@ class Kernel {
         return c.panel && (c.stuck || c.afterCleanup <= c.linger);
     }
     static String savedMacPanelSpec(Context c) { return "saved-mac-panel"; }
-    static boolean socketAnswers(File path) {
+    static boolean recoveryEndpointBusy(File path) {
+        if (path.equals(PanelLink.socketPath(current))) return panelAnswers(current);
         if (!path.equals(AudioLink.socketPath(current))) throw new AssertionError("unexpected endpoint");
         ++current.speakerProbes;
         return current.speaker && (current.speakerStuck || current.speakerProbes <= 3);
