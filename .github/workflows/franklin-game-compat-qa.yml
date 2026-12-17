@@ -12,15 +12,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 8
           persist-credentials: false
       - name: Reconstruct the fixed daily candidate's production source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de
+          base=91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de
+          git diff --exit-code "$base" HEAD -- gpu/patches gpu/sources.lock scripts/gpu-sources.sh scripts/test-gpu-patches.sh
           IDROID_GPU_PATCH_REPOS=reims-vgpu scripts/test-gpu-patches.sh series
           mkdir -p build/game-compat-qa
           git rev-parse HEAD > build/game-compat-qa/QA_SHA
-          git rev-parse HEAD^ > build/game-compat-qa/SOURCE_SHA
+          printf '%s\n' "$base" > build/game-compat-qa/SOURCE_SHA
           git -C build/gpu-patches/reims-vgpu rev-parse HEAD > build/game-compat-qa/REIMS_SHA
       - name: Actual shared and deferred reply unit tests with sanitizers
         run: |
@@ -36,6 +38,7 @@ jobs:
       - name: Differential valid traffic and a deliberately broken ordering control
         run: |
           set -euo pipefail
+          ulimit -c 0
           python3 -B gpu/tests/game_reply_compat.py build/gpu-patches/reims-vgpu build/game-compat-qa 2>&1 | tee build/game-compat-qa/differential.log
       - name: Existing guest crash triage controls
         run: sh tests/host/triagelogtest.sh | tee build/game-compat-qa/triage.log
