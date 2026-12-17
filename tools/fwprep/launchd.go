@@ -586,13 +586,6 @@ func pruneLaunchdCache(root string) error {
 		if source == origPath && !current && !isWatch(root) {
 			if jobs, _ := binaryLaunchdJobs(cachePath); hasNativeJobs(jobs) {
 				err = fmt.Errorf("%w; restore the matching firmware's original launchd.plist as launchd.plist.orig and retry", err)
-				// v23 already has v24's registration policy; only lskdd changed.
-				// Check our jobs on the decoded copy, never publish it or advance
-				// the prune stamp. A damaged backup must still be restored.
-				if origErr == nil && stampErr == nil && string(stamp) == "p1-2-v23\n" &&
-					productName(root) == "iPhone OS" && !ownJobs(root, jobs) {
-					return launchdSourceError{error: err, stagingDir: xpcDir}
-				}
 				return launchdSourceError{error: err}
 			}
 		}
@@ -934,9 +927,24 @@ func jobCmd(args []string) (result error) {
 		return errors.Join(stageErr, jobErr)
 	}
 	source, recoverable := jobErr.(launchdSourceError)
+	product := productName(*root)
+	if jobErr != nil && product == "iPhone OS" {
+		// The v23 phone already used the same guest registrations. Whether
+		// overrides or pruning failed, check those jobs on a decoded copy.
+		// Never publish it, replace the original or advance the prune stamp.
+		xpc := filepath.Join(*root, "System/Library/xpc")
+		if stamp, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err == nil && string(stamp) == "p1-2-v23\n" {
+			live := filepath.Join(xpc, "launchd.plist")
+			if jobs, _ := binaryLaunchdJobs(live); hasNativeJobs(jobs) {
+				recoverable = true
+				if _, err := os.Stat(live + ".orig"); err == nil && !ownJobs(*root, jobs) {
+					source.stagingDir = xpc
+				}
+			}
+		}
+	}
 	// Android can boot after a failed launchd override or cache write.
 	// On a new early-error path, require a known phone before repairing en0.
-	product := productName(*root)
 	if product == "iPhone OS" || (product != "Watch OS" && (jobErr == nil || recoverable)) {
 		if err := syncNetworkPreferences(*root, true, *bluetoothName); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh network preferences: %v\n", err)

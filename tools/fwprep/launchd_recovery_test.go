@@ -369,16 +369,21 @@ func TestJobV23ReadOnlyOverrides(t *testing.T) {
 	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
 	prefs := filepath.Join(root, scPrefsRelPath)
 	stamp := filepath.Join(xpc, ".launchd.pruned")
-	for _, dir := range []string{xpc, db, filepath.Dir(prefs)} {
+	cache := filepath.Join(root, iosCacheDir, "dyld_shared_cache_arm64e")
+	for _, dir := range []string{xpc, db, filepath.Dir(prefs), filepath.Dir(cache)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, file := range []string{"launchd.plist", "launchd.plist.orig"} {
-		if err := writePlist(filepath.Join(xpc, file), map[string]any{"LaunchDaemons": map[string]any{
+		jobs := map[string]any{
 			"lskdd":    map[string]any{"Label": "com.apple.lskdd"},
 			"playback": map[string]any{"Label": "com.apple.mediaplaybackd"},
-		}}); err != nil {
+		}
+		if file == "launchd.plist" {
+			jobs[installerJobKey] = installerJob()
+		}
+		if err := writePlist(filepath.Join(xpc, file), map[string]any{"LaunchDaemons": jobs}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -405,6 +410,12 @@ func TestJobV23ReadOnlyOverrides(t *testing.T) {
 	if err := writePlist(prefs, map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}}); err != nil {
 		t.Fatal(err)
 	}
+	saved, active := codePatches, activePatches
+	defer func() { codePatches, activePatches = saved, active }()
+	codePatches = []codePatch{{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0x22222222}}}
+	if err := os.WriteFile(cache, patchCacheFile(0x48), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(db, 0o555); err != nil {
 		t.Fatal(err)
 	}
@@ -420,6 +431,9 @@ func TestJobV23ReadOnlyOverrides(t *testing.T) {
 	iface, _ := svc["Interface"].(map[string]any)
 	if iface["DeviceName"] != "en0" {
 		t.Error("override failure prevented independent en0 repair")
+	}
+	if b, err := os.ReadFile(cache); err != nil || len(b) < 0x1044 || le.Uint32(b[0x1040:]) != 0x22222222 {
+		t.Errorf("override failure prevented pending cache work: %v", err)
 	}
 	if err := os.Chmod(db, 0o755); err != nil {
 		t.Fatal(err)
