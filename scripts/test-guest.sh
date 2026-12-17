@@ -23,6 +23,12 @@ fi
 # Keep the same "done" verdict. Network also prints addresses and gateways:
 # report only fixed subtest names, once each, and only on a failing run.
 passed() {
+  if [ "$1" = ctnative ]; then
+    # This test emits only selected selector names and anonymous counters.
+    # Keep the first failing native boundary visible, not framework payloads.
+    LC_ALL=C awk '/^ctnative / { print } /^done$/ { ok = 1 } END { exit !ok }'
+    return
+  fi
   if [ "$1" != network ]; then grep -q '^done$'; return; fi
   LC_ALL=C awk '
     /^done$/ { ok = 1; exit }
