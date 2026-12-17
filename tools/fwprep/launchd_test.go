@@ -163,7 +163,7 @@ func TestDNSJob(t *testing.T) {
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
 // services, and v19 dmd (which ScreenTimeAgent connects to).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -223,7 +223,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
 		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
-		"com.apple.biomed", "com.apple.spotlight.IndexAgent",
+		"com.apple.biomed", "com.apple.spotlight.IndexAgent", "com.apple.searchd", "com.apple.rapportd",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -260,7 +260,15 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if !fresh {
 		// 旧根目录的缓存已被裁剪，原始固件只保存在 .orig 中。
-		if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}, "AppExtensions": map[string]any{}}); err != nil {
+		previous := map[string]any{}
+		if stamp == "p1-2-v22\n" {
+			// A healthy v22 cache keeps the IndexAgent job but has lost
+			// the searchd and rapportd service owners.
+			const agent = "com.apple.spotlight.IndexAgent"
+			previous[jobKey(agent)] = original[jobKey(agent)]
+			delete(overrides, agent)
+		}
+		if err := writePlist(cache, map[string]any{"LaunchDaemons": previous, "AppExtensions": map[string]any{}}); err != nil {
 			t.Fatal(err)
 		}
 		if stamp != "" {
@@ -2449,13 +2457,20 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 // suppress them even when a phone and watch use the same prune stamp.
 func TestPhoneOnlyDemandJobs(t *testing.T) {
 	for _, watch := range []bool{false, true} {
-		for _, label := range []string{"com.apple.homed", "com.apple.biomed", "com.apple.spotlight.IndexAgent"} {
+		for label, service := range map[string]string{
+			"com.apple.homed":                "com.apple.homed",
+			"com.apple.biomed":               "com.apple.biomed",
+			"com.apple.spotlight.IndexAgent": "com.apple.spotlight.userfs",
+			"com.apple.searchd":              "com.apple.spotlight.IndexAgent",
+			"com.apple.rapportd":             "com.apple.CompanionLink",
+		} {
 			job := map[string]any{
-				"Label":        label,
-				"MachServices": map[string]any{label: true},
-				"RunAtLoad":    true,
-				"KeepAlive":    true,
-				"LaunchEvents": map[string]any{},
+				"Label":              label,
+				"MachServices":       map[string]any{service: true},
+				"EnableTransactions": true,
+				"RunAtLoad":          true,
+				"KeepAlive":          true,
+				"LaunchEvents":       map[string]any{},
 			}
 			jobs := map[string]any{label: job}
 			pruneLaunchdDocFor(map[string]any{"LaunchDaemons": jobs}, watch)
@@ -2466,8 +2481,9 @@ func TestPhoneOnlyDemandJobs(t *testing.T) {
 				continue
 			}
 			if jobs[label] == nil || !reflect.DeepEqual(job, map[string]any{
-				"Label":        label,
-				"MachServices": map[string]any{label: true},
+				"Label":              label,
+				"MachServices":       map[string]any{service: true},
+				"EnableTransactions": true,
 			}) {
 				t.Errorf("expected only an on-demand job for %s: %v", label, jobs)
 			}
