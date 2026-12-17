@@ -490,19 +490,6 @@ int main() {
   int32_t psbi[10];
   memcpy(psbi, psusp.words, sizeof psbi);
   check(psusp.ret == kKernSuccess && psbi[6] == 2 && psbi[8] == 1, "peer suspended state=STOPPED susp=1");
-  // A suspended peer may still be blocked in a syscall. Its registered
-  // frame remains available to a stop-the-world reader without resuming it.
-  ucontext_t frame{};
-  frame.uc_mcontext.regs[0] = 12;
-  frame.uc_mcontext.regs[1] = 34;
-  pth->in_call = &frame;
-  pth->call_state = 2;
-  uint32_t state[68] = {}, words = 68;
-  check(!thread_get_state_port(PeerState::kPort, 6, state, &words) &&
-            words == 68 && state[0] == 12 && state[2] == 34 && pth->suspend_count == 1,
-        "blocked peer preserves its call frame and existing hold");
-  pth->in_call = nullptr;
-  pth->call_state = 0;
   __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
 
   peer.stop.store(true, std::memory_order_release);

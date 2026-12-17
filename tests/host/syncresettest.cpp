@@ -194,11 +194,64 @@ static void check_reset() {
   }
 }
 
+static void check_call_snapshot() {
+  using namespace idroid;
+  ThreadHost peer{};
+  peer.thread_port = 44;
+  live_add(&peer);
+  auto& frame = peer.fast_uc;
+  auto& m = frame.uc_mcontext;
+  m.regs[0] = 12;
+  m.regs[1] = 34;
+  peer.fast_q[0] = 56;
+  call_enter(&peer, &frame);
+  assert(!thread_suspend_port(44) && load(&peer.call_state) == 2);
+  uint32_t regs[132] = {}, count = 132;
+  assert(!thread_get_state_port(44, 6, regs, &count));
+  assert(count == 68 && regs[0] == 12 && regs[2] == 34 && peer.suspend_count == 1);
+  count = 132;
+  assert(!thread_get_state_port(44, 17, regs, &count) && count == 132 && regs[0] == 56);
+
+  // Stop the writer after closing publication, while a reader still owns
+  // the entry frame, then pause it between the two result stores.
+  std::atomic<bool> partial{false}, finish{false};
+  std::thread writer;
+  {
+    RetiredHold reader;
+    writer = std::thread([&] {
+      begin_call_writeback(&peer);
+      m.regs[0] = 78;
+      partial = true;
+      while (!finish) std::this_thread::yield();
+      m.regs[1] = 90;
+      m.pstate = 0x20000000;
+      stop_if_suspended(&peer, &frame);
+    });
+    while (load(&peer.call_state)) std::this_thread::yield();
+    assert(!partial && m.regs[0] == 12 && m.regs[1] == 34);
+  }
+  while (!partial) std::this_thread::yield();
+  uint32_t saved[132];
+  memcpy(saved, regs, sizeof saved);
+  assert(thread_get_state_port(44, 6, regs, &count) == 5);
+  assert(count == 132 && !memcmp(saved, regs, sizeof saved) && peer.suspend_count == 1);
+  finish = true;
+  while (!load(&peer.stopped)) std::this_thread::yield();
+  assert(!thread_get_state_port(44, 1, regs, &count));
+  assert(count == 70 && regs[0] == 6 && regs[1] == 68 && regs[2] == 78 &&
+         regs[4] == 90 && regs[68] == 0x20000000 && peer.suspend_count == 1);
+  assert(!thread_resume_port(44));
+  writer.join();
+  live_remove(&peer);
+  puts("thread snapshot: blocked GPR/NEON, writeback exclusion, timeout and parked result ok");
+}
+
 int main() {
   using namespace idroid::loader;
   check_cache_writes();
   check_macho_header();
   check_dyld_scan();
+  check_call_snapshot();
   auto register_paths = [] {
     for (uint64_t i = 0; i < 16; ++i) register_file(1, i, "/inherited/path");
   };

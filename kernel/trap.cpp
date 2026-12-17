@@ -64,10 +64,12 @@ static void call(ucontext_t* uc) {
   // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
   constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
   if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    begin_call_writeback(c.th);
     x[0] = commpage::absolute_time();
     return;
   }
   if (num == 0x80000000ull) {  // platform call
+    begin_call_writeback(c.th);
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
         if (c.th) c.th->tsd = x[0];
@@ -94,6 +96,7 @@ static void call(ucontext_t* uc) {
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
+    begin_call_writeback(c.th);
     x[0] = kr;
     return;
   }
@@ -113,6 +116,7 @@ static void call(ucontext_t* uc) {
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
   if (__builtin_expect(n == gen::B_sigreturn, 0)) {
+    begin_call_writeback(c.th);
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
@@ -132,6 +136,7 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  begin_call_writeback(c.th);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

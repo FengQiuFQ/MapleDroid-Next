@@ -365,6 +365,7 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
+  begin_call_writeback(c.th);  // workqueue reuse replaces the frame before bsd() returns
   auto& m = c.uc->uc_mcontext;
   for (int i = 0; i < 31; ++i) m.regs[i] = 0;
   for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];

@@ -188,8 +188,8 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
 // Stands still with the guest registers `uc` while the thread is suspended.
 void park(ThreadHost* th, ucontext_t* uc) {
   int saved = errno;
+  th->stopped_uc = uc;
   for (;;) {
-    th->stopped_uc = uc;
     __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
     futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
     for (int32_t c; (c = load(&th->suspend_count)) > 0;) futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
@@ -514,18 +514,17 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
 }
 
 // The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
-// call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
-// thread's (the thread is then stopped without a signal, which would interrupt the call).
+// Publish the immutable entry registers until begin_call_writeback. A blocking
+// call need not return (or be interrupted) for a suspender to read them.
 inline void call_enter(ThreadHost* th, ucontext_t* uc) {
   th->in_call = uc;
   __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
 }
 
 inline void call_leave(ThreadHost* th, ucontext_t* uc) {
-  int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
-  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) park(th, uc);
+  if (__builtin_expect(load(&th->suspend_count) > 0, 0)) park(th, uc);
   th->in_call = nullptr;
-  // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
+  // Fast path after the writeback exchange: skip atomic RMWs and signal delivery when
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
   const uint32_t work =
       __atomic_load_n(&th->pending_sigs, __ATOMIC_RELAXED) |
@@ -537,6 +536,12 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 }
 
 }  // namespace
+
+void drain_call_reader() {
+  // A reader holds this lock from checking state 2 through the last register.
+  // Readers arriving after the exchange see 0 and must wait for park instead.
+  RetiredHold h;
+}
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
@@ -587,9 +592,7 @@ static int resume_port(uint32_t port, ThreadHost* expected) {
 
 int thread_resume_port(uint32_t port) { return resume_port(port, nullptr); }
 
-int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
-  ThreadHost* th = live_find(port);
-  if (!th) return 4;
+static int copy_thread_state(ThreadHost* th, ucontext_t* uc, uint32_t flavor, uint32_t* out, uint32_t* count) {
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
@@ -604,16 +607,6 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     memset(out, 0, kExcWords * sizeof(uint32_t));
     *count = kExcWords;
     return 0;
-  }
-  ucontext_t* uc = nullptr;
-  if (th == g_tls_th) {
-    uc = th->in_call;
-  } else {
-    if (load(&th->suspend_count) <= 0) {
-      logf("ikernel: thread_get_state of thread %d, which is not suspended", th->host_tid);
-      return 5;
-    }
-    uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
   if (!uc) return 5;
   auto& m = uc->uc_mcontext;
@@ -652,6 +645,29 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   memcpy(out + head, st, sizeof st);
   *count = head + kWords;
   return 0;
+}
+
+int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
+  ThreadHost* expected = nullptr;
+  for (;;) {
+    int32_t* stopped;
+    {
+      RetiredHold h;
+      ThreadHost* th = live_find(port);
+      if (!th || (expected && th != expected)) return 4;
+      if (flavor == 7 || th == g_tls_th || load(&th->suspend_count) <= 0)
+        return copy_thread_state(th, th == g_tls_th ? th->in_call : nullptr, flavor, out, count);
+      if (load(&th->stopped)) return copy_thread_state(th, th->stopped_uc, flavor, out, count);
+      if (load(&th->call_state) == 2) return copy_thread_state(th, th->in_call, flavor, out, count);
+      if (expected) return 5;
+      expected = th;
+      stopped = &th->stopped;
+    }
+    // Writeback has begun. Never wait under the reader lock or take a new
+    // suspend count; revalidate the port and its existing hold after the wait.
+    const struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  }
 }
 
 namespace {

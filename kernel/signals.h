@@ -37,7 +37,7 @@ struct ThreadHost {
   // thread stands still for suspends, with the guest registers it stands with. Futex words.
   int32_t stopped;
   ucontext_t* stopped_uc;
-  int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
+  int32_t call_state;  // 1 readable call frame, 2 claimed by suspend, 0 outside or writing back
   // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
   uint32_t sigsuspend_restore_mask;
   uint32_t sigsuspend_temp_mask;
@@ -91,6 +91,14 @@ bool thread_wait_start(ThreadHost* th);
 void thread_retire();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
+
+// Close publication before the first write to the guest register frame. Only a
+// call claimed by thread_suspend can have a peer copying its entry registers.
+void drain_call_reader();
+inline void begin_call_writeback(ThreadHost* th) {
+  if (th && __builtin_expect(__atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST) == 2, 0))
+    drain_call_reader();
+}
 
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
