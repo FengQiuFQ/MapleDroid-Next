@@ -22,7 +22,7 @@ static NSDictionary *configuration(int width, int height) {
   return config;
 }
 
-int main(void) {
+static void test_dynamic_outputs(void) {
   @autoreleasepool {
     CFTypeRef stream = CFSTR("test");
     pthread_mutex_init(&state.lock, NULL);
@@ -78,5 +78,113 @@ int main(void) {
     fclose(input);
     assert(previews == 4 && frames == 2 && photos == 1);
     stream_dispose(stream);
+  }
+}
+
+static void run_small_frames(CFTypeRef stream) {
+  FILE *input = tmpfile();
+  assert(input);
+  struct FrameSize sizes[] = {{16, 16}, {16, 16}};
+  assert(fwrite(sizes, sizeof sizes, 1, input) == 1);
+  uint8_t pixels[16 * 16 * 3 / 2];
+  memset(pixels, 42, sizeof pixels);
+  for (int i = 0; i < 3; ++i) {
+    uint8_t tag = 0;
+    int64_t ts = 1000000000LL + i * 33333333LL;
+    assert(fwrite(&tag, 1, 1, input) == 1);
+    assert(fwrite(&ts, sizeof ts, 1, input) == 1);
+    assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
+  }
+  rewind(input);
+  state.control = dup(fileno(input)) + 1;
+  state.pumping = true;
+  pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeFront"));
+  fclose(input);
+  assert(!state.control && !state.pumping && !state.hasPumpThread);
+}
+
+static void init_stream(void) {
+  assert(!state.lockInit && !state.properties);
+  pthread_mutex_init(&state.lock, NULL);
+  pthread_cond_init(&state.done, NULL);
+  state.lockInit = true;
+}
+
+static void test_reconfigure(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("reconfigure");
+  __block int before = 0, after = 0;
+  FrameHandler replacement = ^(CVPixelBufferRef pixel, CMTime pts) {
+    assert(CVPixelBufferGetWidth(pixel) == 8 && CVPixelBufferGetHeight(pixel) == 8);
+    assert(CMTIME_IS_VALID(pts));
+    after++;
+  };
+  NSDictionary *newHandlers = @{@"Extra": @{@"PixelBufferHandler": [[replacement copy] autorelease]}};
+  NSDictionary *newConfigs = @{@"Extra": configuration(8, 8)};
+  FrameHandler original = ^(CVPixelBufferRef pixel, CMTime pts) {
+    assert(CVPixelBufferGetWidth(pixel) == 16);
+    before++;
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)newHandlers);
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)newConfigs);
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"Extra": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"),
+      (CFTypeRef)@{@"Extra": @{@"PixelBufferHandler": [[original copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"Extra": configuration(16, 16)});
+  run_small_frames(stream);
+  assert(before == 1 && after == 2);
+  stream_dispose(stream);
+}
+
+static void test_callback_stop(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("stop");
+  __block int previews = 0, extra = 0;
+  FrameHandler preview = ^(CVPixelBufferRef pixel, CMTime pts) {
+    previews++;
+    assert(!stop_stream(stream));
+  };
+  FrameHandler data = ^(CVPixelBufferRef pixel, CMTime pts) { extra++; };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES, @"Extra": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]},
+      @"Extra": @{@"PixelBufferHandler": [[data copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": configuration(16, 16), @"Extra": configuration(16, 16)});
+  run_small_frames(stream);
+  assert(previews == 1 && extra == 0);
+  stream_dispose(stream);
+}
+
+static void test_non_nv12_pool(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("format");
+  __block int frames = 0;
+  FrameHandler unexpected = ^(CVPixelBufferRef pixel, CMTime pts) { assert(!"non-NV12 callback"); };
+  FrameHandler data = ^(CVPixelBufferRef pixel, CMTime pts) { frames++; };
+  CVPixelBufferPoolRef pool = NULL;
+  NSDictionary *attrs = @{(id)kCVPixelBufferWidthKey: @16, (id)kCVPixelBufferHeightKey: @16,
+      (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)};
+  assert(!CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)attrs, &pool));
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES, @"Extra": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"PrimaryScaler": @{@"PixelBufferHandler": [[unexpected copy] autorelease]},
+      @"Extra": @{@"PixelBufferHandler": [[data copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": @{@"BufferPool": (id)pool}, @"Extra": configuration(16, 16)});
+  CVPixelBufferPoolRelease(pool);
+  run_small_frames(stream);
+  assert(frames == 3);
+  stream_dispose(stream);
+}
+
+int main(void) {
+  @autoreleasepool {
+    test_dynamic_outputs();
+    test_dynamic_outputs();  // Reopen after the old handler/pool snapshot is released.
+    test_reconfigure();
+    test_callback_stop();
+    test_non_nv12_pool();
+    puts("camera outputs: dynamic enable/disable, restart, reconfigure, stop, format: OK");
   }
 }
