@@ -1054,14 +1054,21 @@ constexpr uint32_t kRebuildTimers = kTimerList + 1;
 uint32_t g_timers[kTimerList];
 uint32_t g_ntimers = 0;
 bool g_timers_by_id = false;
+uint64_t g_timer_bits[(kMaxPorts + 63) / 64];  // Candidate ids, used only while rebuilding.
 
 void track_timer(uint32_t id) {
-  // After overflow, retain the table order for simultaneous expiries. Rebuild
-  // rather than append when a recycled or transferred ID arrives out of order.
-  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id))
+  // Preserve table order after compaction, including recycled/transferred lower ids.
+  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id)) {
     g_timers[g_ntimers++] = id;
-  else
+    return;
+  }
+  auto mark = [](uint32_t p) { g_timer_bits[p / 64] |= 1ull << (p % 64); };
+  if (g_ntimers != kRebuildTimers) {
+    memset(g_timer_bits, 0, sizeof g_timer_bits);
+    for (uint32_t k = 0; k < g_ntimers; ++k) mark(g_timers[k]);
     g_ntimers = kRebuildTimers;
+  }
+  mark(id);
 }
 
 // Inserts a right to port `id` into task t; returns the name.
@@ -1731,13 +1738,26 @@ void* timer_main(void*) {
       uint64_t now = commpage::absolute_time();
       const bool rebuild = g_ntimers == kRebuildTimers;
       if (rebuild) g_timers_by_id = true;
-      const uint32_t count = rebuild ? g->port_hi - 1 : g_ntimers;
       uint32_t kept = 0;
-      for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t id = rebuild ? k + 1 : g_timers[k];
-        if (!timer_look(id, now, &next)) continue;
-        if (kept < kTimerList) g_timers[kept] = id;
-        ++kept;
+      if (rebuild) {
+        for (uint32_t word = 0; word < (g->port_hi + 63) / 64; ++word) {
+          for (uint64_t bits = g_timer_bits[word]; bits; bits &= bits - 1) {
+            const uint32_t bit = __builtin_ctzll(bits);
+            const uint32_t id = 64 * word + bit;
+            if (!timer_look(id, now, &next)) {
+              g_timer_bits[word] &= ~(1ull << bit);
+              continue;
+            }
+            if (kept < kTimerList) g_timers[kept] = id;
+            ++kept;
+          }
+        }
+      } else {
+        for (uint32_t k = 0; k < g_ntimers; ++k) {
+          const uint32_t id = g_timers[k];
+          if (!timer_look(id, now, &next)) continue;
+          g_timers[kept++] = id;
+        }
       }
       g_ntimers = kept > kTimerList ? kRebuildTimers : kept;
       g_timer_next_deadline = next;
@@ -1751,7 +1771,7 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (has_next) {
-      // The scan above (the whole port table on overflow) or preemption may have taken
+      // The candidate scan or preemption may have taken
       // time: sleep only for what is left now, and look again at once if nothing is.
       uint64_t now = commpage::absolute_time();
       if (next <= now) continue;
