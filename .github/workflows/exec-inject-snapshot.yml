@@ -3,6 +3,7 @@ name: Exec injection snapshot
 on:
   pull_request:
     paths:
+      - '.github/workflows/apk.yml'
       - 'kernel/proc.cpp'
       - 'kernel/proc.h'
       - 'kernel/codesign.cpp'
@@ -55,6 +56,31 @@ jobs:
           grep -q 'FAIL install after exec does not change STATUS' "$RUNNER_TEMP/exec-inject-before.log"
           grep -q 'FAIL remove after exec does not change STATUS' "$RUNNER_TEMP/exec-inject-before.log"
           grep -q 'FAIL install between selection and entry' "$RUNNER_TEMP/exec-inject-before.log"
+      - name: The previous delayed publication must expose replacement corruption
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp kernel/proc.cpp "$RUNNER_TEMP/proc-candidate.cpp"
+          cp kernel/proc.h "$RUNNER_TEMP/proc-candidate.h"
+          git fetch --no-tags --depth=1 origin cde0d496bf98b8577b7ac35f0df5d7f062410827
+          git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/proc.cpp > kernel/proc.cpp
+          git show cde0d496bf98b8577b7ac35f0df5d7f062410827:kernel/proc.h > kernel/proc.h
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
+            -fdata-sections -pthread -Wl,--gc-sections \
+            tests/host/execinjecttest.cpp kernel/fairplay.cpp kernel/path.cpp \
+            kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+            -o "$RUNNER_TEMP/execinject-delayed"
+          cp "$RUNNER_TEMP/proc-candidate.cpp" kernel/proc.cpp
+          cp "$RUNNER_TEMP/proc-candidate.h" kernel/proc.h
+          if timeout 30 "$RUNNER_TEMP/execinject-delayed" > "$RUNNER_TEMP/exec-inject-delayed.log" 2>&1; then
+            cat "$RUNNER_TEMP/exec-inject-delayed.log"
+            echo 'Delayed publication unexpectedly preserved the replacement image'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/exec-inject-delayed.log"
+          grep -q 'FAIL image and selection are published together' "$RUNNER_TEMP/exec-inject-delayed.log"
+          grep -q 'FAIL late selected exec does not overwrite' "$RUNNER_TEMP/exec-inject-delayed.log"
+          grep -q 'FAIL late unselected exec does not overwrite' "$RUNNER_TEMP/exec-inject-delayed.log"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -62,3 +88,4 @@ jobs:
           path: |
             ${{ runner.temp }}/exec-inject.log
             ${{ runner.temp }}/exec-inject-before.log
+            ${{ runner.temp }}/exec-inject-delayed.log

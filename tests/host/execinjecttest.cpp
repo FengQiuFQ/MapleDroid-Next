@@ -11,11 +11,15 @@
 #include "../../kernel/proc.cpp"
 #include "../../kernel/codesign.cpp"
 
+static bool relaxed(int32_t pid = 0);
+static void exec(bool inherited = false);
+
 namespace {
-std::jmp_buf entered;
+std::jmp_buf* entered;
 std::string inserted;
 std::string shim;
 int mutate_at_stack;
+int replace_at_stack;
 int failures;
 idroid::ThreadHost host_thread{};
 
@@ -51,7 +55,7 @@ void probes_enable(bool) {}
 void probes_before_fork() {}
 void probes_after_fork() {}
 extern "C" [[noreturn]] void idroid_enter_guest_regs(const uint64_t*) {
-  std::longjmp(entered, 1);
+  std::longjmp(*entered, 1);
 }
 }  // namespace idroid
 
@@ -69,13 +73,24 @@ uint64_t build_stack(const Image&, const char*, int, const char* const*, const c
   // This change is after selection but before the image is entered. Re-probing
   // here or during STATUS would disagree with the environment being published.
   if (mutate_at_stack) set_shim(mutate_at_stack > 0);
+  // Force another real image transition to finish while the older
+  // transition is still preparing its stack, then resume the older one.
+  if (replace_at_stack) {
+    const bool present = replace_at_stack > 0;
+    replace_at_stack = 0;
+    set_shim(present);
+    ::exec();
+  }
   *lo = 0; *hi = 0;
   return 0;
 }
 }  // namespace idroid::loader
 
 namespace idroid::ipc {
-void set_reclaim_buffer(uint64_t, uint64_t) {}
+void set_reclaim_buffer(uint64_t, uint64_t) {
+  check(::relaxed() == (access(shim.c_str(), F_OK) == 0),
+        "image and selection are published together");
+}
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 void kobject_destroy(uint32_t) {}
@@ -140,7 +155,7 @@ void necp_reset(NecpReset) {}
 namespace p = idroid::proc;
 constexpr const char* app = "/Applications/AppStore.app/AppStore";
 
-static bool relaxed(int32_t pid = 0) {
+static bool relaxed(int32_t pid) {
   idroid::trap::Ctx ctx{};
   uint32_t flags = 0;
   uint64_t args[] = {static_cast<uint64_t>(pid), 0, reinterpret_cast<uint64_t>(&flags), sizeof flags};
@@ -148,10 +163,14 @@ static bool relaxed(int32_t pid = 0) {
   return !r.err && (flags & 4) && !(flags & (0x800 | 0x2000));
 }
 
-static void exec(bool inherited = false) {
+static void exec(bool inherited) {
   const char* argv[] = {app, nullptr};
   const char* envp[] = {inherited ? "DYLD_INSERT_LIBRARIES=/explicit.dylib" : "TEST=1", nullptr};
-  if (!setjmp(entered)) p::exec_image(app, argv, envp);
+  std::jmp_buf here;
+  auto previous = entered;
+  entered = &here;
+  if (!setjmp(here)) p::exec_image(app, argv, envp);
+  entered = previous;
 }
 
 static void fork_check(bool expected) {
@@ -201,6 +220,15 @@ int main() {
   exec();
   check(!inserted.empty() && relaxed(), "remove between selection and entry preserves the selected environment");
   mutate_at_stack = 0;
+
+  set_shim(true);
+  replace_at_stack = -1;
+  exec();
+  check(!relaxed(), "late selected exec does not overwrite the replacement image");
+  replace_at_stack = 1;
+  exec();
+  check(relaxed(), "late unselected exec does not overwrite the replacement image");
+
   char host[idroid::path::kMax];
   check(p::record_exec_image("/missing", host) < 0 && !relaxed(), "failed new image does not reuse injection metadata");
   setenv("IDROID_ALLOW_DYLD_INSERT", "1", 1);
