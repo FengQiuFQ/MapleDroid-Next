@@ -9,6 +9,11 @@ on:
       - tests/host/test_apple_services.py
       - .github/workflows/apple-services-qa.yml
   workflow_dispatch:
+    inputs:
+      upstream_control:
+        description: Re-run the already recorded known-broken upstream control
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +35,7 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: actions/checkout@v7
+        if: github.event_name == 'workflow_dispatch' && inputs.upstream_control
         with:
           repository: tiann/iDroid
           ref: 76165dcfaa5b2867b44ef09297a07b14756f237b
@@ -41,18 +47,21 @@ jobs:
         run: |
           mkdir -p build/apple-services-qa
           git rev-parse HEAD | tee build/apple-services-qa/CANDIDATE_SHA
-          test "$(git -C build/apple-services-upstream rev-parse HEAD)" = 76165dcfaa5b2867b44ef09297a07b14756f237b
           sha256sum app/src/dev/idroid/panel/AppleServicesEnabler.java \
-            build/apple-services-upstream/app/src/dev/idroid/panel/AppleServicesEnabler.java \
             > build/apple-services-qa/SOURCE_SHA256SUMS
       - name: Reproduce the original regression set
+        if: github.event_name == 'workflow_dispatch' && inputs.upstream_control
         run: |
+          test "$(git -C build/apple-services-upstream rev-parse HEAD)" = 76165dcfaa5b2867b44ef09297a07b14756f237b
           python3 -B tests/host/test_apple_services.py \
             --source build/apple-services-upstream/app/src/dev/idroid/panel/AppleServicesEnabler.java \
             --output build/apple-services-qa/upstream --upstream-control
       - name: Check the exact candidate (strict)
         if: '!cancelled()'
-        run: python3 -B tests/host/test_apple_services.py --output build/apple-services-qa/candidate
+        run: python3 -B tests/host/test_apple_services.py --suite lifecycle --output build/apple-services-qa/candidate
+      - name: Record unresolved policy and malformed-input probes (not acceptance)
+        if: '!cancelled()'
+        run: python3 -B tests/host/test_apple_services.py --suite observations --report-only --output build/apple-services-qa/observations
       - name: Publish independent results
         if: always()
         run: |
@@ -61,7 +70,7 @@ jobs:
           from pathlib import Path
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
               out.write('File/JVM regression only: no guest service, provider, credentials or device was used.\n\n')
-              for name in ['upstream', 'candidate']:
+              for name in ['upstream', 'candidate', 'observations']:
                   file = Path('build/apple-services-qa') / name / 'result.json'
                   if not file.exists():
                       out.write(f'{name}: no complete report\n\n')

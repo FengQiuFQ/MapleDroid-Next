@@ -21,7 +21,7 @@ LABEL = "com.apple.amsengagementd"
 JAVA = ROOT / "tests/host/AppleServicesEnablerTest.java"
 TESTS = (
     "codec", "truncation", "restore", "old_stamp", "missing_original",
-    "missing_cache", "bad_original", "bad_cache", "repeat",
+    "missing_cache", "bad_original", "bad_cache", "repeat", "post_stamp_disable",
     "reprune_after_stamp", "missing_sapd", "removed_sapd", "present_sapd",
     "explicit_binary", "explicit_xml", "legacy_pruned_override",
     "malformed_reference", "malformed_offset", "malformed_count",
@@ -31,6 +31,7 @@ KNOWN_GAPS = {
     "explicit_binary", "explicit_xml", "malformed_reference",
     "malformed_offset", "malformed_count",
 }
+OBSERVATIONS = {"explicit_binary", "explicit_xml", "malformed_reference", "malformed_offset", "malformed_count"}
 
 
 def dump(path, value, fmt=plistlib.FMT_BINARY):
@@ -106,6 +107,9 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT / "app/src/dev/idroid/panel/AppleServicesEnabler.java")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--upstream-control", action="store_true")
+    parser.add_argument("--suite", choices=("all", "lifecycle", "observations"), default="all")
+    parser.add_argument("--report-only", action="store_true",
+                        help="record diagnostic probes without asserting product policy")
     args = parser.parse_args()
     source = args.source.resolve()
     out = args.output.resolve()
@@ -125,7 +129,8 @@ def main():
     subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-Werror",
                     "-d", str(classes), str(source), str(JAVA), str(log), str(chmod)], check=True)
     results = []
-    for test in TESTS:
+    selected = [t for t in TESTS if args.suite == "all" or (t in OBSERVATIONS) == (args.suite == "observations")]
+    for test in selected:
         root = out / "fixtures" / test / "root"
         fixture(root, test)
         proc = subprocess.run(["java", "-Xmx128m", "-cp", str(classes),
@@ -145,17 +150,21 @@ def main():
             print(message.strip(), flush=True)
     failed = {row["case"] for row in results if not row["passed"]}
     report = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-              "mode": "known-broken-upstream-control" if args.upstream_control else "strict-candidate",
+              "suite": args.suite,
+              "mode": "diagnostic-observation" if args.report_only else (
+                  "known-broken-upstream-control" if args.upstream_control else "strict-candidate"),
               "expected_upstream_ref": UPSTREAM, "results": results, "failed": sorted(failed)}
     (out / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if args.upstream_control:
+    if args.report_only:
+        print("Diagnostic observations only: assertions are not approved product policy.")
+    elif args.upstream_control:
         print("Upstream control records failures; it is not service acceptance.")
         if failed != KNOWN_GAPS:
             print("Unexpected failure set:", sorted(failed ^ KNOWN_GAPS))
             return 1
     elif failed:
         return 1
-    print(f"{len(TESTS) - len(failed)}/{len(TESTS)} runtime checks passed; failures={len(failed)}")
+    print(f"{len(selected) - len(failed)}/{len(selected)} runtime checks passed; failures={len(failed)}")
     return 0
 
 

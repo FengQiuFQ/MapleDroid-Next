@@ -8,7 +8,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Host-file tests of the complete production class. No guest process is executed. */
@@ -148,6 +147,17 @@ public final class AppleServicesEnablerTest {
             case "bad_original":
             case "bad_cache": unchangedOnSourceError(); break;
             case "repeat": repeat(); break;
+            case "post_stamp_disable": {
+                enable();
+                Map<Object, Object> overrides = dict(read(disabled));
+                overrides.put(LABEL, Boolean.TRUE);
+                byte[] choice = AppleServicesEnabler.Bplist.write(overrides);
+                Files.write(disabled, choice);
+                enable();
+                check(Arrays.equals(choice, Files.readAllBytes(disabled)),
+                        "unchanged boot cleared a new explicit override");
+                break;
+            }
             case "reprune_after_stamp":
                 enable();
                 Files.copy(root.resolve("pruned.bplist"), cache, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -169,6 +179,14 @@ public final class AppleServicesEnablerTest {
                         "sapd arguments changed");
                 check(Boolean.TRUE.equals(job.get("RunAtLoad")) && Boolean.TRUE.equals(job.get("KeepAlive")),
                         "present sapd lifecycle changed");
+                check(Long.valueOf(15).equals(job.get("ThrottleInterval")), "sapd throttle changed");
+                check("/private/var/tmp/sapd.log".equals(job.get("StandardOutPath"))
+                        && "/private/var/tmp/sapd.log".equals(job.get("StandardErrorPath")),
+                        "sapd log paths changed");
+                Map<Object, Object> env = dict(job.get("EnvironmentVariables"));
+                check("/private/var/tmp/sapd-home".equals(env.get("SAPD_HOME"))
+                        && "/private/var/tmp/sapd-home".equals(env.get("HOME")),
+                        "sapd environment changed");
                 break;
             }
             case "explicit_binary":
