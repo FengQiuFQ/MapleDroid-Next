@@ -79,7 +79,7 @@ GitHub Actions only; no local full build or phone access:
   not a real system UI test.
 - `tests/guest/ctnative.m`: queries the actual loaded CoreTelephony service
   protocol and selected native client/context selectors on the guest runtime.
-  It checks the three context/notification block-reply signatures without
+  It checks the selected descriptor/context/notification/data block-reply signatures without
   registering a system service, creating a SIM context or contacting a radio. A missing
   protocol or incompatible signature fails on iOS; macOS absence is reported
   separately. The anonymous redirection below exercises a real framework
@@ -103,14 +103,16 @@ There is also no native change-notification/revocation acknowledgement path.
 | --- | --- | --- |
 | raw `kGetDataStatus` | `kCTRegistrationRadioAccessTechnology` only, from the dated live PS observation | Every request rechecks the lease; loss/withdrawal omits RAT with `ENODATA` |
 | raw `kRegistrationGetProperty` | `kRegistrationRAT` only, from the same observation; no voice/display registration, provider or signal fields | Same-RAT line replacement explicitly withdraws before the new generation |
+| NSXPC `getDescriptorsForDomain:completion:` | The actual framework's first request; the anonymous regression returns `ENODATA` because no service instance mapping is established | Its domain argument is `NSInteger` (`q` on the tested arm64e runtime), not an object |
 | NSXPC `getCurrentDataSubscriptionContext:` | No production mapping exists from the source to a native subscription context | Do not create a UUID/account or select a fixed slot to satisfy this selector |
 | NSXPC `getActiveContexts:` | No production native context set is established | An empty successful set would incorrectly turn unknown mapping into known absence |
 | NSXPC `registerForNotifications:completion:` | Native registration and callback lifecycle are still unimplemented | Do not acknowledge notification registration that has no delivery/revoke path |
+| Native client `getInternetDataStatus:` | An asynchronous completion, not a synchronous object / `NSError **` getter; the tested encoding is `v24@0:8@?16` | A callback alone does not establish that the native service received a request |
 
 The standalone `ctnative` regression redirects the real
 `CTTelephonyNetworkInfo` consumer's NSXPC connection to an **anonymous test-only**
 listener. That listener returns an explicit mapping error, not a synthetic
-subscription. It checks whether the actual native consumer reaches a context
+subscription. It checks whether the actual native consumer reaches the descriptor
 request and handles unavailable mapping without acquiring a fabricated active
 line. The redirect is restored in `finally`, is confined to the test process,
 and is not compiled into the production daemon. It registers no system name
@@ -118,9 +120,84 @@ and logs only selectors/counters, never arguments or identifiers. This is an
 executable negative control for the system-consumer boundary, not evidence that
 any of the three system surfaces works.
 
+On `10807727`, [Test 49989664636](https://github.com/FengQiuFQ/MapleDroid-Next/actions/runs/49989664636)
+passed Xcode guest compilation and the installed-firmware arm64e run. The real
+`CTTelephonyNetworkInfo` produced one redirected connection, two descriptor
+requests, zero context requests and one notification registration request.
+After explicit `ENODATA`/`ENOTSUP` replies it exposed no active service key or
+RAT entry. Thus this run stops **before** a subscription-context read; it does
+not demonstrate successful context consumption. The runtime also lacks the
+proposed `defaultServiceDescriptor` factory. Presence of
+`telephonyDescriptorWithInstance:` alone supplies no real instance value.
+Each test handler's argument types are compared with the loaded protocol before
+NSXPC dispatch, including the scalar domain argument.
+
+The earlier declaration of `getInternetDataStatus:` as a synchronous getter
+failed that ABI check on `feba9809`; `8b748161` corrects it to the actual
+asynchronous completion. `ctnative info`, `ctnative data` and `ctnative radio`
+run in separate processes to rule out interference from a process-wide
+connection cache after the intentionally failed descriptor control.
+
+On `e3dc2da3`, [Test 49996810228](https://github.com/FengQiuFQ/MapleDroid-Next/actions/runs/49996810228)
+passed Xcode guest-build, kernel/host compilation and ARM64 local tests. Its
+installed-firmware test **failed** the old assumption that this unscoped data
+query must reach the service. The independent `data` process made one redirected
+connection, then returned no status and `NSPOSIXErrorDomain/ENODEV` (19), with
+zero descriptor, context, data and envelope requests. The `info` process still
+reached two descriptor requests and one notification registration. Isolation
+therefore did not resolve this boundary. These results do not establish why
+the native client considers the device unavailable, or that any production
+endpoint received this data query.
+
+The regression now distinguishes this exact local no-device rejection from
+an actual service `ENODATA` response. An arbitrary callback, connection error,
+missing redirection or another error code still fails. Both recognized
+outcomes explicitly report `native_read=unproven`; neither is publication or
+UI acceptance. The separate `info` check continues to require actual native
+descriptor delivery. This is an executable compatibility counterexample,
+not a newly implemented production backend.
+
+The `copyRadioAccessTechnology:completion:` service selector used by the
+older public reference is absent from this installed firmware's
+`CTXPCServiceInterface` (run `49995628842`). The regression reports that
+compatibility boundary explicitly; it does not register a replacement selector
+or treat its absence as a successful read. Required descriptor/context/data
+ABI assertions still fail on a mismatch. Only current runtime declarations
+can establish the next production receiver's selector and reply shape.
+The same run verifies the native return container's
+`initWithDescriptors:` (`@24@0:8@16`) and `descriptors` (`@16@0:8`) declarations.
+Its presence does not supply the missing real descriptor instance.
+
 The regular-app source already supplies its PS/WWAN fields. Root read access
 does not resolve the native context ABI or create a legitimate notification
 owner. No Root path, additional permission or radio control is added here.
+
+### Shared candidate prerequisites
+
+The formal Next tree checked at `a38afd4d` contains `PacketRegistration.java`
+but none of `kernel/cellular.h`, `guest/cellular/` or
+`scripts/build-cellular.sh`. A unified APK from that tree does not include
+this draft's provider or raw receiver. Recheck the final candidate tree and
+component archive inputs before reserving a device observation window.
+
+The smallest next production change is a native descriptor/context receiver
+backed by an evidenced mapping for the same active host line, followed by
+native notification and withdrawal handling. It needs the runtime's actual
+descriptor return model and a genuine service-instance mapping. The current
+generation-only observation supplies neither a SIM context nor a slot; a
+constant slot, generation-as-instance or random UUID is not a substitute.
+Keep the receiver independently reversible and preserve existing service
+owners. Merely registering the native service name is not this change.
+
+Before device access, the existing Actions installed-firmware runner can run
+`IDROID_TARGET=local IDROID_PREPARE=skip scripts/test-guest.sh --no-host ctstatus ctnative`.
+Those anonymous tests do not join SpringBoard's running service graph. For
+the one shared package, record its source SHA and checksum, source inclusion,
+ordinary mode, actual native owner/binding/revocation receipts and each
+surface separately. Observe only natural registration, loss, recovery and
+independently confirmed same-RAT replacement. Missing events, Wi-Fi-obscured
+indicators and missing receipts stay unproven. No radio or permission changes,
+account access, identifiers or raw UI captures are needed.
 
 In the shared release window, first establish whether the actual native
 consumer requests `kGetDataStatus` and accepts omitted unknown fields/nonzero

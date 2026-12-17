@@ -146,6 +146,16 @@ job preserves any existing owner and Wi-Fi. Anonymous real-XPC tests exercise
 the production receiver, but a real native subscription context, native change
 delivery and all three system surfaces remain unverified.
 
+The installed-firmware `ctnative` run on `10807727` reaches the actual
+`CTTelephonyNetworkInfo` descriptor query: two
+`getDescriptorsForDomain:completion:` requests precede any context read.
+An anonymous test owner returns an explicit missing-mapping error, and the
+framework exposes no active line. This is a native consumer negative control,
+not a production context publisher. See [the exact selector and CI evidence](native-cellular-ingress.md#selected-native-requests-and-the-source-boundary).
+The independent device-level data query on `e3dc2da3` instead returns `ENODEV`
+before any data/context/envelope delivery; it is recorded as a compatibility
+boundary and does not validate the raw receiver or a native line publisher.
+
 The [publication contract](../../guest/cellular/publication.h) runs in
 [sensorstest](../../tests/host/sensorstest.cpp), not in a deployed daemon.
 It defines Next-side ordering, not an Apple protocol. A live observation

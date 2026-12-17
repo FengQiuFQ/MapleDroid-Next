@@ -91,10 +91,10 @@ static id local_connect_simple(id self, SEL selector, NSString *name) {
   reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
 }
 - (void)getDescriptorsForDomain:(NSInteger)domain completion:(void (^)(id, NSError *))reply {
-  (void)domain;
   // The installed firmware asks this before requesting a data context. Keep
   // the missing mapping explicit instead of manufacturing a descriptor.
   @synchronized(self) { ++self.descriptorRequests; }
+  printf("ctnative descriptor_domain=%ld reply=missing_mapping\n", (long)domain);
   reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
 }
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
@@ -222,9 +222,10 @@ static BOOL native_data_boundary(CTMissingContext *owner) {
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.tests.ctdata", NULL);
   CTTestClient *client = [(CTTestClient *)[clientClass alloc] initWithQueue:queue];
   dispatch_semaphore_t done = dispatch_semaphore_create(0);
-  __block BOOL missing = NO;
+  __block BOOL missing = NO, noDevice = NO;
   [client getInternetDataStatus:^(id status, NSError *error) {
     missing = !status && [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODATA;
+    noDevice = !status && [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODEV;
     printf("ctnative data_callback status_present=%d error_present=%d posix=%d cocoa=%d error_code=%ld\n",
            status != nil, error != nil, [error.domain isEqualToString:NSPOSIXErrorDomain],
            [error.domain isEqualToString:NSCocoaErrorDomain], (long)error.code);
@@ -234,7 +235,15 @@ static BOOL native_data_boundary(CTMissingContext *owner) {
   @synchronized(owner) {
     printf("ctnative actual_data_requests=%u context_present=%u envelopes=%u missing_mapping_error=%d\n",
            owner.dataRequests, owner.dataWithContext, owner.requestEnvelopes, missing);
-    return owner.dataRequests && !owner.unsupported && missing;
+    // The installed guest can reject this device-level query before sending
+    // anything, even with a working anonymous connection. Lock down that
+    // observed boundary; a callback is not evidence of service consumption.
+    BOOL rejected = noDevice && redirects && !owner.dataRequests && !owner.reads &&
+                    !owner.descriptorRequests && !owner.notificationRequests && !owner.requestEnvelopes;
+    BOOL reached = owner.dataRequests && missing;
+    printf("ctnative data_boundary=%s native_read=unproven\n",
+           reached ? "service_missing_mapping" : rejected ? "client_no_device" : "unexpected");
+    return !owner.unsupported && (reached || rejected);
   }
 }
 
