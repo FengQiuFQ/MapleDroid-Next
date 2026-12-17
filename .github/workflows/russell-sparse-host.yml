@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell registered sparse snapshot regression
+on:
+  push:
+    branches: [qa/russell-sparse-host-1217]
+permissions:
+  contents: read
+jobs:
+  sparse:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check registered native fixture and unchanged production
+        run: |
+          set -euo pipefail
+          head=70f60f3d84171e5231f5eda25ae9ff4c7d7e37e2
+          old=4ab6c9c47428d342061827dc015dc20bfe57374c
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-sparse-host.yml
+          git diff --exit-code "$old" "$head" -- kernel
+          git diff --check "$old" "$head"
+          python3 scripts/check-pr-hygiene.py --base 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2 --head "$head"
+          sh -n scripts/test-host.sh
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/sparse"
+          timeout 90 "$RUNNER_TEMP/sparse"
