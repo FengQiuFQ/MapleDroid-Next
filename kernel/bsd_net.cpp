@@ -2017,10 +2017,9 @@ void refresh_route() {
     g_route_source = -1;
     route = network_route();
   }
-  const bool live = route.addr != 0;
-  uint32_t sampled = 0;
+  std::vector<std::unique_lock<shm::Lock>> grace_locks;
   const uint64_t now = commpage::absolute_time();
-  if (live) {
+  if (route.addr) {
     g_route_seen_up = true;
     g_route_last_up = now;
     g_route_last = route;
@@ -2028,22 +2027,24 @@ void refresh_route() {
     const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
     if (recent) {
-      // A fork copies the cache but shares the descriptors. A sibling
-      // can observe either a withdrawal or a live recovery first. Start
-      // from the newest generation for this cellular source and index.
       if (g_route_last.functional_type() == 5) {
+        // Fork copies the cache but shares descriptors. Read the panel
+        // outside the locks, then keep one snapshot through publication:
+        // a peer's withdrawal must not promote stale PS on another fd.
+        // Descriptors are appended and erased in place, so processes
+        // acquire the shared subset in the same creation order.
+        const auto panel = route_for_source(g_route_last.addr);
+        grace_locks.reserve(g_necp.size());
+        for (auto& desc : g_necp) grace_locks.emplace_back(desc.state->lock);
+        uint32_t sampled = 0;
         for (auto& desc : g_necp) {
           auto& state = *desc.state;
-          shm::Hold hold(state.lock);
           if (state.generation <= sampled || state.route.addr != g_route_last.addr ||
               (state.route.flags >> 8) != (g_route_last.flags >> 8)) continue;
           sampled = state.generation;
           g_route_last.flags = (g_route_last.flags & ~kPsRegistered) | (state.route.flags & kPsRegistered);
         }
-      }
-      // A panel snapshot alone can withdraw confirmation but never grant it.
-      if (g_route_last.flags & kPsRegistered) {
-        auto panel = route_for_source(g_route_last.addr);
+        // Only a live probe can grant PS. The panel alone can withdraw it.
         if (!(panel.flags & kPsRegistered) || (panel.flags >> 8) != (g_route_last.flags >> 8))
           g_route_last.flags &= ~kPsRegistered;
       }
@@ -2055,11 +2056,14 @@ void refresh_route() {
   }
   // A duplicate inherited across fork may already have seen this handover.
   // Take the generation from shared states, including for new subscribers.
+  auto lock_state = [&](NecpState& state) {
+    return grace_locks.empty() ? std::unique_lock(state.lock) : std::unique_lock<shm::Lock>{};
+  };
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     bool different = state.route != route;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -2067,11 +2071,10 @@ void refresh_route() {
   if (!changed) return;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     // A Wi-Fi/cellular handover can keep the same source address. The
     // result's interface generation lets clients notice that change too.
     if (state.generation > generation || (state.route == route && state.generation == generation)) continue;
-    if (sampled && state.generation > sampled) continue;  // changed after the grace snapshot
     state.route = route;
     state.generation = generation;
     for (auto& c : state.clients()) c.read = false;
