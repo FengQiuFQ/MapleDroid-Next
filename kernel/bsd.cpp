@@ -1817,6 +1817,7 @@ Sys psynch_rw_unlock(const uint64_t* a) {
 
 UlockWaiters g_ulock_waiters;
 Lock g_ulock_waiters_lock;
+pid_t g_ulock_waiters_pid = getpid();
 
 }  // namespace
 
@@ -1917,8 +1918,17 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  g_ulock_waiters.clear();
-  new (&g_ulock_waiters_lock) Lock();
+  const pid_t pid = getpid();
+  if (g_ulock_waiters_pid != pid) {
+    // Only a fork child may discard an inherited lock owner. During exec,
+    // old host waiters can still be leaving and must use this same lock.
+    new (&g_ulock_waiters_lock) Lock();
+    g_ulock_waiters_pid = pid;
+  }
+  {
+    Hold hold(g_ulock_waiters_lock);
+    g_ulock_waiters.clear();
+  }
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
