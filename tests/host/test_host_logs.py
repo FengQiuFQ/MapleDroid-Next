@@ -183,6 +183,8 @@ int main() {
   for (bool flow : {false, true}) {
     Host host; Client client; host.queue_owners_ = {&client}; put_completion(host);
     g_surface_flow = flow;
+    g_verbose = g_trace = !flow;  // --surface-flow is exclusive of verbose tracing.
+    clock_reads = 0;
     reset_sink();
     std::thread service([&] { host.service_pass(); });
     await_sink();
@@ -194,10 +196,16 @@ int main() {
     client.name = "replacement"; host.posted_text_.clear();
     host.lock_.unlock();
     release_sink(); service.join();
-    assert(printed[flow ? 1 : 0].find("rec original: seq 42") == 0);
-    if (flow) assert(printed.front() == "flow original fixture");
+    if (flow) {
+      assert(printed.size() == 1 && printed.front() == "flow original fixture");
+      assert(clock_reads == 0 && client.lat_count == 0 && client.gpu_buffers == 0);
+    } else {
+      assert(printed.front().find("rec original: seq 42") == 0);
+    }
   }
   g_surface_flow = false;
+  g_verbose = true;
+  g_trace = false;
   {
     Host host; Client client; gpulink::Request request; gpulink::Reply reply;
     std::vector<uint8_t> bytes;
