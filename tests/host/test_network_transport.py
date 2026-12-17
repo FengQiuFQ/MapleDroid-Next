@@ -178,6 +178,7 @@ public class TransportReplay {
 ROUTE_INTERFACE_DRIVER = r"""// Synthetic route records; exercise the real production NET_RT_DUMP serializer.
 #include <cstdio>
 #include <cstring>
+#include <sys/socket.h>
 #include "kernel/network_route.h"
 #include "kernel/proc.h"
 #include "kernel/trap.h"
