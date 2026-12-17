@@ -21,9 +21,10 @@ the buffer initializers separately from the blits.
 Upstream-Status: Pending
 Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 ---
- guest/bundle/src/RgfxTexture.mm   | 11 +++++++---
- guest/bundle/tests/shell_tests.mm | 34 +++++++++++++++++++++++++++++++
- 2 files changed, 42 insertions(+), 3 deletions(-)
+ guest/bundle/src/RgfxTexture.mm       | 11 ++++++---
+ guest/bundle/tests/pool_less_tests.mm | 24 ++++++++++++++++++-
+ guest/bundle/tests/shell_tests.mm     | 34 +++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+), 4 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
 index c0e57575c55cbda203ddfe4190b753f8dc825914..2c25a6a3ccd118032e1f8542e4d415cc88090901 100644
@@ -62,6 +63,62 @@ index c0e57575c55cbda203ddfe4190b753f8dc825914..2c25a6a3ccd118032e1f8542e4d415cc
  		copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
  	}
  	// Serialize command-buffer allocation, blit encoding and commit on the shared copy queue
+diff --git a/guest/bundle/tests/pool_less_tests.mm b/guest/bundle/tests/pool_less_tests.mm
+index 71f850a4e1c1f11ad65f0bcdf7888b2efbac838f..29927ef71907dc4f84c76c46f99045fc33f41662 100644
+--- a/guest/bundle/tests/pool_less_tests.mm
++++ b/guest/bundle/tests/pool_less_tests.mm
+@@ -162,6 +162,7 @@
+ @property(nonatomic) uint64_t lastBuffer; // the objId of the last buffer it made
+ @property(nonatomic) NSUInteger blits;
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
++- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options;
+ - (id<MTLCommandQueue>)newCommandQueue;
+ - (BOOL)hasUnifiedMemory;
+ @end
+@@ -243,6 +244,14 @@
+ 	self.lastBuffer = [b rgfxObjId];
+ 	return b;
+ }
++- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
++{
++	// Keep the fixture's buffer identity and no-pool lifetime accounting.
++	id<MTLBuffer> b = [self newBufferWithLength:length options:options];
++	if (b != nil)
++		std::memcpy(RgfxBufferContents(b), bytes, length);
++	return b;
++}
+ - (id<MTLCommandQueue>)newCommandQueue
+ {
+ 	PoolLessQueue *q = [PoolLessQueue new];
+@@ -267,7 +276,7 @@
+ @property(nonatomic) NSUInteger texelBytes;
+ @property(nonatomic) NSUInteger blits;
+ @property(nonatomic) uint64_t mostBlitBytes;   // the most bytes one blit moved
+-@property(nonatomic) NSUInteger stagingRefused; // newBufferWithLength:options: answered nil
++@property(nonatomic) NSUInteger stagingRefused; // either staging initializer answered nil
+ @property(nonatomic) NSUInteger reserveUses;
+ @property(nonatomic, strong) NSMutableData *tail;
+ @property(nonatomic, strong) id<MTLBuffer> reserve;
+@@ -392,6 +401,19 @@
+ 		self.stagingRefused++;
+ 	return b;
+ }
++- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
++{
++	RgfxBuffer *b = [RgfxBuffer bufferForDeviceWithLength:length
++	                                              options:options
++	                                                bytes:bytes
++	                                            maxLength:0
++	                                                slabs:self.slabs
++	                                               device:(id<MTLDevice>)self
++	                                           serializer:self.serializer];
++	if (b == nil)
++		self.stagingRefused++;
++	return b;
++}
+ - (id<MTLCommandQueue>)newCommandQueue
+ {
+ 	FullPoolQueue *q = [FullPoolQueue new];
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
 index ff863adbfdf84218ae271d15e187117780330aec..251df2113b92caac7be964e7c7e4c52b72f1911b 100644
 --- a/guest/bundle/tests/shell_tests.mm
