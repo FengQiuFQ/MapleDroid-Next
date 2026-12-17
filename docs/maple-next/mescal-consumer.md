@@ -8,7 +8,7 @@ The public OneiOS `tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs` and
 | Selector | Return and argument contract | This change |
 | --- | --- | --- |
 | `-[AMSMescalSession signData:bag:]` | Promise, opaque data and bag objects | Actual HTTP `/sign` completion resolves the mutable Promise |
-| `+[AMSMescal signaturePromiseFromData:type:bag:]` | Promise, data, **NSInteger**, bag | Only the public SAP caller mode `1` delegates; other modes remain native |
+| `+[AMSMescal signaturePromiseFromData:type:bag:]` | Promise, data, **NSInteger**, bag | Only the public SAP caller mode `1` delegates here; other modes use the original class entry |
 | `-[SSVFairPlaySAPSession signData:completionBlock:]` | Existing callback | Kept; a transport error wins over a partial HTTP 200 body |
 
 The session/high-level selector names and parameter shapes are interface facts,

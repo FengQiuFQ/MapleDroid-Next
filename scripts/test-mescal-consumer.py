@@ -37,6 +37,7 @@ def main():
         run("patch", "--batch", "--fuzz=0", "-p1", "-d", candidate.parents[2], "-i", patch)
     else:
         print("TEST-FIRST candidate still has the pinned original source", flush=True)
+    failures = []
     for name, source in [("original", original), ("candidate", candidate)]:
         binary = args.work / name
         run("xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-fblocks", "-O1", "-g",
@@ -53,7 +54,9 @@ def main():
                 if proc.returncode != 1 or CONTROLS[scenario] not in log:
                     raise AssertionError(f"original control did not fail its exact assertion: {scenario}")
             elif proc.returncode != 0:
-                raise AssertionError(f"candidate failed: {scenario}")
+                failures.append(scenario)
+    if failures:
+        raise AssertionError(f"candidate failed: {failures}")
 
 
 if __name__ == "__main__":

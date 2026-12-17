@@ -55,7 +55,22 @@ static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8Str
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
 - (void)startLoading {
     require([self.request.HTTPMethod isEqual:@"POST"], "HTTP method changed");
-    require([self.request.HTTPBody isEqual:input()], "HTTP request bytes changed");
+    NSData *body = self.request.HTTPBody;
+    if (!body && self.request.HTTPBodyStream) {
+        NSInputStream *stream = self.request.HTTPBodyStream;
+        NSMutableData *collected = [NSMutableData data];
+        [stream open];
+        uint8_t bytes[64];
+        NSInteger count;
+        while ((count = [stream read:bytes maxLength:sizeof(bytes)]) > 0) {
+            require(collected.length + (NSUInteger)count <= input().length, "unexpected extra fixture bytes");
+            [collected appendBytes:bytes length:(NSUInteger)count];
+        }
+        require(count == 0 && stream.streamError == nil, "fixture body stream failed");
+        [stream close];
+        body = collected;
+    }
+    require([body isEqual:input()], "HTTP request bytes changed");
     require([[self.request valueForHTTPHeaderField:@"Content-Type"] isEqual:@"application/octet-stream"], "HTTP content type changed");
     require(self.request.timeoutInterval == 20.0, "HTTP request is not bounded");
     requests++;
