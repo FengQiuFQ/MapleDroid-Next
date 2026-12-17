@@ -6,6 +6,7 @@ on:
       - 'kernel/memobj.cpp'
       - 'tests/host/memobjtest.cpp'
       - 'tests/host/memobjsnapshotpintest.cpp'
+      - 'tests/host/memobjsharedsnapshottest.cpp'
       - '.github/workflows/memobj-snapshot-span.yml'
 permissions:
   contents: read
@@ -83,4 +84,39 @@ jobs:
         with:
           name: memobj-snapshot-pin
           path: ${{ runner.temp }}/memobj-pin-*.log
+          retention-days: 7
+  shared:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check snapshot lookup during shared replacement
+        shell: bash
+        run: |
+          set -euo pipefail
+          before_shared=532e268f5cc2aa6a3945ba1d87538009acd2cfa3
+          git fetch --no-tags --depth=1 origin "$before_shared"
+          git show "$before_shared:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-shared-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          c++ "${flags[@]}" -DMEMOBJ_SNAPSHOT_SOURCE="\"$RUNNER_TEMP/memobj-shared-base.cpp\"" \
+            tests/host/memobjsharedsnapshottest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobj-shared-base"
+          c++ "${flags[@]}" tests/host/memobjsharedsnapshottest.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-shared-candidate"
+          set +e
+          timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-shared-base" > "$RUNNER_TEMP/memobj-shared-base.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/memobj-shared-base.log"
+          test "$status" = 1
+          test "$(grep -c '^FAIL ' "$RUNNER_TEMP/memobj-shared-base.log")" = 6
+          grep -Fx 'memobjsharedsnapshottest: 4 passed, 6 failed' "$RUNNER_TEMP/memobj-shared-base.log"
+          for pass in 1 2 3; do
+            timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-shared-candidate" 2>&1 | tee "$RUNNER_TEMP/memobj-shared-candidate-$pass.log"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memobj-snapshot-shared
+          path: ${{ runner.temp }}/memobj-shared-*.log
           retention-days: 7
