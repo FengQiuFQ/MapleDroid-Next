@@ -581,9 +581,13 @@ static uint64_t service_node(const char* name) {
   return ask_port(2809, mig::Kobj::kIoMain, 0, path);
 }
 
-static void test_method_fallbacks() {
+static void test_method_fallbacks(const char* directory) {
   constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
-  FILE* trace = tmpfile();
+  // Use the fixture's writable directory: tmpfile() may select O_TMPFILE, which the
+  // ARM64 host runner does not provide. Unlink the opened capture immediately.
+  const std::string trace_path = std::string(directory) + "/scaler-trace";
+  FILE* trace = fopen(trace_path.c_str(), "w+b");
+  if (trace) unlink(trace_path.c_str());
   if (!trace) {
     expect("open scaler diagnostics capture", 0, 1);
     return;
@@ -1239,7 +1243,7 @@ int main() {
   gpu_replies();
   fairplay_replies();
   fairplay_relay(root);
-  test_method_fallbacks();
+  test_method_fallbacks(root);
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).
