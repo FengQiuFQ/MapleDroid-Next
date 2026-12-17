@@ -43,7 +43,8 @@
 // preferred order is tried truncated, and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
-// retry only when the full set changes, including after a refusal. API 34 can update a live
+// retry on a changed roster or a new reporter outside the accepted set. A refused handoff
+// keeps the old session without retrying that reporter each scan. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
 //
 // Some phones' power HALs have no hint sessions at all. Their service reports a preferred
@@ -414,7 +415,7 @@ class FrameHint {
       // A different connection can report frames without changing the roster.
       // Retain the accepted size and old session if the hint service refuses.
       auto classified = classify_eligible(all, snapshot);
-      if (tids_.size() < classified.size()) try_threads(preferred(classified), tids_.size());
+      if (tids_.size() <= classified.size()) try_threads(preferred(classified), tids_.size());
       return;
     }
     all_ = std::move(all);
