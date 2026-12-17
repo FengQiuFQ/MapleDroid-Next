@@ -1740,7 +1740,7 @@ void* timer_main(void*) {
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
-      if (g->tasks[g_task].timers_changed) {
+      if (g_ntimers == kRebuildTimers && g->tasks[g_task].timers_changed) {
         g->tasks[g_task].timers_changed = false;
         g_ntimers = 0;
         g_timers_by_id = true;

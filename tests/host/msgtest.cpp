@@ -527,7 +527,65 @@ static bool transferred_timer_overflow() {
   return waitpid(coordinator, &status, 0) == coordinator && WIFEXITED(status) && !WEXITSTATUS(status);
 }
 
+// Before overflow, preserve local registration order even when an incoming
+// timer's internal ID is lower. Observe actual expiry enqueue order via the
+// real watcher, rather than the independent port-set member scan order.
+static bool transferred_timer_order() {
+  pid_t coordinator = fork();
+  if (coordinator < 0) return false;
+  if (!coordinator) {
+    alarm(10);
+    shm::init();
+    ipc::init(static_cast<int32_t>(getpid()));
+    const uint32_t remote = ipc::mk_timer_create();
+    const int receiver = ipc::task_create_for_spawn(7723, ipc::current_task());
+    const uint32_t task = ipc::task_port_name(receiver);
+    constexpr uint32_t imported = 0xfe0003;
+    int ready[2], go[2];
+    if (!remote || receiver < 0 || !task || pipe(ready) || pipe(go)) _exit(2);
+    pid_t child = fork();
+    if (child < 0) _exit(3);
+    if (!child) {
+      alarm(8);
+      ipc::become_task(receiver);
+      const uint32_t local = ipc::mk_timer_create(), trigger = ipc::mk_timer_create();
+      static std::atomic<int> count{0};
+      static uint64_t order[2];
+      ipc::set_ready_batch_hook([](const uint64_t* cookies, int n) {
+        for (int i = 0; i < n; ++i) {
+          const int k = count.load();
+          if (k < 2) order[k] = cookies[i];
+          count.store(k + 1, std::memory_order_release);
+        }
+      });
+      ipc::set_ready_hook(local, [](uint64_t) {}, 1);
+      if (write(ready[1], "r", 1) != 1) _exit(4);
+      char byte;
+      if (read(go[0], &byte, 1) != 1) _exit(5);
+      ipc::set_ready_hook(imported, [](uint64_t) {}, 2);
+      constexpr uint64_t deadline = 24000000ull * 1000;
+      if (ipc::mk_timer_arm(local, deadline) || ipc::mk_timer_arm(imported, deadline)) _exit(6);
+      g_test_abs_time.store(deadline);
+      if (ipc::mk_timer_arm(trigger, deadline)) _exit(7);
+      for (int i = 0; i < 500 && count.load(std::memory_order_acquire) < 2; ++i) usleep(2000);
+      _exit(count.load(std::memory_order_acquire) == 2 && order[0] == 1 && order[1] == 2 ? 0 : 8);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1 ||
+        ipc::port_insert_right_task(task, imported, remote, 16) || write(go[1], "g", 1) != 1) _exit(9);
+    int status = 0;
+    _exit(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 10);
+  }
+  int status = 0;
+  return waitpid(coordinator, &status, 0) == coordinator && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--transferred-timer-order-only")) {
+    check(transferred_timer_order(), "remote timer insertion preserves pre-overflow expiry order");
+    return failures ? 1 : 0;
+  }
+  check(transferred_timer_order(), "remote timer insertion preserves pre-overflow expiry order");
   if (argc == 2 && !strcmp(argv[1], "--transferred-timer-only")) {
     check(transferred_timer_overflow(), "armed cross-task timer fires after overflow without rearming");
     return failures ? 1 : 0;
