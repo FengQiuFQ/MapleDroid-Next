@@ -21,13 +21,15 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "76165dcfaa5b2867b44ef09297a07b14756f237b"
 LABEL = "com.apple.amsengagementd"
 JAVA = ROOT / "tests/host/AppleServicesEnablerTest.java"
+CACHE_REGRESSIONS = ("sapd_cache_file", "sapd_cache_parent_file", "sapd_cache_symlink",
+                     "sapd_cache_denied", "sapd_cache_stale", "sapd_cache_bad_original")
 REGRESSIONS = ("stale_sapd_missing_original", "stale_sapd_bad_original", "stale_sapd_unreadable_original",
                "sapd_removed_during_write", "sapd_added_during_write",
-               "sapd_home_file", "sapd_home_symlink", "sapd_home_parent_file")
+               "sapd_home_file", "sapd_home_symlink", "sapd_home_parent_file") + CACHE_REGRESSIONS
 TESTS = (
     "codec", "truncation", "restore", "old_stamp", "missing_original",
     "missing_cache", "bad_original", "bad_cache", "repeat", "post_stamp_disable",
-    "reprune_after_stamp", "missing_sapd", "removed_sapd", "present_sapd",
+    "reprune_after_stamp", "missing_sapd", "removed_sapd", "present_sapd", "sapd_cache_inputs",
     "explicit_binary", "explicit_xml", "unowned_override",
     "malformed_reference", "malformed_offset", "malformed_count",
 ) + REGRESSIONS
@@ -87,7 +89,7 @@ def fixture(root, test):
         if test == case:
             (xpc / file).write_bytes(b"bplist00" + bytes(40))
     if test in ("present_sapd", "removed_sapd", "sapd_removed_during_write") \
-            or test.startswith(("stale_sapd_", "sapd_home_")):
+            or test.startswith(("stale_sapd_", "sapd_home_", "sapd_cache_")):
         executable = root / "usr/libexec/sapd-ios"
         executable.parent.mkdir(parents=True, exist_ok=True)
         # Existence-only sentinel, never launched and not a provider implementation.
