@@ -15,7 +15,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  3 files changed, 88 insertions(+), 1 deletion(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 1a783d34bd3ad32e337465c311ab6d9c940aeb7a..c1f21443b02622732c57eff9cae9b021fa1c5c26 100644
+index 1a783d34bd3ad32e337465c311ab6d9c940aeb7a..df268b9afe03faec5e001039ea8905bf00e670ec 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -4593,6 +4593,20 @@ RGFX_LOG_UNRECOGNIZED
@@ -30,8 +30,8 @@ index 1a783d34bd3ad32e337465c311ab6d9c940aeb7a..c1f21443b02622732c57eff9cae9b021
 +	if (rgfxLogFirst(&site)) {
 +		uint32_t bits;
 +		std::memcpy(&bits, &referenceValue, sizeof(bits));
-+		rgfxLogLine([NSString stringWithFormat:@"RGFX: alpha test reference=%g bits=%#x: recording dynamic state",
-+		                                       (double)referenceValue, bits]);
++		rgfxLogLine(@"RGFX: alpha test reference=%g bits=%#x: recording dynamic state",
++		            (double)referenceValue, bits);
 +	}
 +	_enc->renderSetAlphaTestReferenceValue(referenceValue);
 +}

@@ -191,7 +191,7 @@ jobs:
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends llvm mesa-vulkan-drivers vulkan-tools vulkan-validationlayers libvulkan1 \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev
           command -v llvm-as
           driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
           test -f "$driver"
