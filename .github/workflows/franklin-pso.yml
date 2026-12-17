@@ -13,13 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 98ec4a0263654643831e91ebbe29dc8501c0597e
+          ref: bcae11d595f60c07ee6eb2c3b512b894f38e08fe
           fetch-depth: 1
           persist-credentials: false
       - name: Compile the signed candidate and test capability, identity and fallback
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "98ec4a0263654643831e91ebbe29dc8501c0597e"
+          test "$(git rev-parse HEAD)" = "bcae11d595f60c07ee6eb2c3b512b894f38e08fe"
           JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
           if [ ! -f "$JAR" ]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null
@@ -385,4 +385,108 @@ jobs:
           """.replace("HOST_SOURCE",host).replace("REJECTION",reject).replace("GUIDE",guide).replace("AFTER_PENDING",part)
           Path("/tmp/Handoff.java").write_text(test)
           subprocess.run(["java","-ea","/tmp/Handoff.java"],check=True)
+          PY
+      - name: Replay actual start and probe exceptional exits without Android
+        run: |
+          python3 - <<'PY'
+          
+          from pathlib import Path
+          import subprocess
+          src=Path("app/src/dev/idroid/panel/Gpu.java").read_text()
+          def method(prefix):
+              i=src.index("    "+prefix)
+              return src[i:src.index("\n    }",i)+6]
+          methods="\n".join(method(p) for p in ["static Host start", "static Probe probe",
+              "static void forgetFailed", "static String formatRecord", "private static void remember"])
+          fixture=r"""
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+          class AttemptLife {
+              static final String HOST="host", DRIVER="gpu-driver", BUNDLE="", MAC_BUNDLE="", WATCH_BUNDLE="", SOCKET="@test", TAG="";
+              static File home;
+              static boolean failLaunch, failListen, up;
+              static String identity="current";
+              static Attempt attempt=new Attempt();
+              static class Context {
+                  Info info=new Info();
+                  Info getApplicationInfo(){return info;}
+              }
+              static class Info {String nativeLibraryDir=home.toString();}
+              enum Device {PHONE,PAD,WATCH,MAC;
+                  static Device current(Context c){return PHONE;}
+                  static int[] macPanelGeometry(Context c){return new int[]{1,1};}
+              }
+              static class PhoneDisplay {String mode(){return "1x1";}}
+              static class Driver {static final Driver PANVK=new Driver(), SYSTEM=new Driver();String id="panvk";}
+              enum Probe {YES,SERVICES,APPS,NO_HOST,REFUSED;
+                  boolean cpuRendering(){return this==SERVICES;}
+              }
+              static class Attempt {
+                  Driver driver=Driver.PANVK;boolean small=true;Probe probe=Probe.YES;
+                  String name(){return "panvk";}
+                  String mode(){return small?"small":"";}
+                  List<String> command(Context c,File h){return new ArrayList<>();}
+              }
+              static class Host {Host(Process p,List<String> options){}}
+              static class Log {static void i(String...s){}static void w(String...s){}static void w(String a,String b,Exception e){}}
+              static class Kernel {
+                  static File home(Context c){return home;}
+                  static List<String> lines(File file){
+                      try {return Files.readAllLines(file.toPath());}catch(IOException e){return Collections.emptyList();}
+                  }
+              }
+              static class PosterCache {
+                  static void refresh(File f)throws IOException{}
+                  static void refreshEmpty(File f)throws IOException{}
+              }
+              static boolean supportsHost(){return true;}
+              static boolean installBundle(Context c,String a,File f){return true;}
+              static void invalidateStaleCache(Context c,File a,File b,File d){}
+              static String stamp(Context c){return identity;}
+              static List<Attempt> attempts(Context c,File f,Device d,String stamp){return Arrays.asList(attempt);}
+              static int[] panel(File f){return null;}
+              static List<String> serviceOptions(File f,boolean a,boolean b){return Collections.emptyList();}
+              static List<String> options(Context c,File f,boolean a,boolean b){return Collections.emptyList();}
+              static Process launch(List<String> cmd,File dir,File log,boolean small)throws IOException {
+                  if(failLaunch)throw new IOException("launch fixture");return null;
+              }
+              static boolean listens(Process p,File f,long from,String socket)throws IOException {
+                  if(failListen)throw new IOException("readiness fixture");return up;
+              }
+              static boolean end(Process p)throws InterruptedException{return true;}
+              static boolean capabilityRefused(Process p,File log,long from){return false;}
+              METHODS
+              static void saved(String...record)throws IOException{
+                  Files.write(new File(home,DRIVER).toPath(),Arrays.asList(record));
+              }
+              public static void main(String[] args)throws Exception {
+                  home=Files.createTempDirectory("attempt-life").toFile();
+                  new File(home,HOST).createNewFile();
+                  Context c=new Context();
+                  File record=new File(home,DRIVER);
+                  for(boolean probe:new boolean[]{false,true}){
+                      for(int failure=0;failure<3;failure++){
+                          failLaunch=failure==0;failListen=failure==1;up=false;
+                          saved("panvk","current","small");
+                          if(probe)probe(c);else start(c,home,null,false);
+                          assert !record.exists():"exceptional or rejected matching mode survived";
+                          saved("system","current");
+                          if(probe)probe(c);else start(c,home,null,false);
+                          assert Files.readAllLines(record.toPath()).equals(Arrays.asList("system","current")):
+                              "failed preflight erased another live boot result";
+                      }
+                      failLaunch=failListen=false;up=true;identity="";
+                      saved("system","old");
+                      if(probe)probe(c);else start(c,home,null,false);
+                      assert Files.readAllLines(record.toPath()).equals(Arrays.asList("panvk")):
+                          "unknown identity lost actual driver";
+                      identity="current";
+                  }
+                  System.out.println("PASS real start/probe: launch/readiness IO exits, matching invalidation, live-boot preservation and unidentified success");
+              }
+          }
+          """.replace("METHODS",methods)
+          Path("/tmp/AttemptLife.java").write_text(fixture)
+          subprocess.run(["java","-ea","/tmp/AttemptLife.java"],check=True)
           PY
