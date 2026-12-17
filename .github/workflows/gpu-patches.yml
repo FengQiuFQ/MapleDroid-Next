@@ -1,46 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU corrected fixture syntax and final COMPLETE mutant
+name: DeliveryGPU deterministic pending-copy negative diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  focused:
+  pending-copy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kind: reply-bound
-            head: b64512c939a540cd1791a21d8742ccb11a7621d0
-          - kind: present-complete-mutant
-            head: 254545997247dc05ce44226902ff10435d7dfdea
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.head }}
+          ref: 04a69eb63017bdfb2baab4123a9165dc8cdcfcac
           fetch-depth: 1
-      - name: Corrected previously failing paths only
+      - name: Exact refined source fixture only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
+          test "$(git rev-parse HEAD)" = 04a69eb63017bdfb2baab4123a9165dc8cdcfcac
           ulimit -c 0
-          if [ '${{ matrix.kind }}' = reply-bound ]; then
-            CXX=g++-13 python3 -B tests/host/test_gpu_control_reply_storage.py
-            CXX=g++-13 CONTROL_REPLY_SANITIZERS=1 python3 -B tests/host/test_gpu_control_reply_storage.py
-          else
-            python3 -B tests/host/test_gpu_present_waiters.py PresentWaiters.test_successful_complete_is_not_a_copy_notice
-          fi
-      - name: Changed bounded-reclamation Android ARM64 Host object
-        if: matrix.kind == 'reply-bound'
-        run: |
-          set -euo pipefail
-          mkdir -p build/gpu-host-qa
-          scripts/gpu-sources.sh reims-vgpu
-          NDK="$ANDROID_HOME/ndk/29.0.14206865"
-          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
-          export ANDROID_NDK="$NDK"
-          . gpu/env.sh
-          "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/host.o
-          sha256sum build/gpu-host-qa/host.o
+          python3 -B tests/host/test_gpu_present_waiters.py PresentWaiters.test_successful_complete_is_not_a_copy_notice
