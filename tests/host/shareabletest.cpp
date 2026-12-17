@@ -28,6 +28,8 @@
 
 namespace idroid {
 
+static std::atomic<int> g_memobj_region_calls{0};
+
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -59,7 +61,10 @@ void forget_region(uint64_t, uint64_t) {}
 void on_unmap(uint64_t, uint64_t) {}
 void on_protect(uint64_t, uint64_t, int) {}
 void reset_local() {}
-bool region(uint64_t, Region*) { return false; }
+bool region(uint64_t, Region*) {
+  g_memobj_region_calls.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
 }  // namespace memobj
 
 }  // namespace idroid
@@ -335,6 +340,46 @@ int main() {
           "default-range allocate wraps into [kGuestLo, kAllocHint) before kDefaultRangeEnd+");
     if (wrapped) vm::mark(wrapped, vm::kPage, false);
     vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
+  }
+
+  // The compatibility copies are bounded to 4 MiB for a writable cache range
+  // and 16 MiB for EXECMOD. Larger requests cannot consume the old region.
+  {
+    constexpr uint64_t base = vm::kHeapRangeLo;
+    constexpr uint64_t len = (16ull << 20) + vm::kPage;
+    void* area = mmap(reinterpret_cast<void*>(base), len, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(area == reinterpret_cast<void*>(base), "reserve pages for protection fallback limits");
+    if (area == reinterpret_cast<void*>(base)) {
+      const vm::Range ro[] = {{base, base + len}};
+      vm::set_ro_cache_ranges(ro, 1);
+      struct Case {
+        uint64_t size;
+        int prot;
+        int lookups;
+        const char* name;
+      };
+      const Case cases[] = {
+          {16ull << 20, PROT_READ | PROT_EXEC, 1, "EXEC at 16 MiB retains its old-region lookup"},
+          {(16ull << 20) + 1, PROT_READ | PROT_EXEC, 0,
+           "EXEC beyond 16 MiB skips an unused region lookup"},
+          {4ull << 20, PROT_READ | PROT_WRITE, 1, "cache write at 4 MiB retains its old-region lookup"},
+          {(4ull << 20) + 1, PROT_READ | PROT_WRITE, 0,
+           "cache write beyond 4 MiB skips an unused region lookup"},
+          {vm::kPage, PROT_READ, 0, "read-only protect needs no compatibility region lookup"},
+      };
+      for (const Case& c : cases) {
+        g_memobj_region_calls.store(0, std::memory_order_relaxed);
+        const uint64_t gen = memobj::g_maps_gen.load(std::memory_order_relaxed);
+        check(vm::protect(base, c.size, c.prot) == 0 &&
+                  g_memobj_region_calls.load(std::memory_order_relaxed) == c.lookups &&
+                  memobj::g_maps_gen.load(std::memory_order_relaxed) > gen,
+              c.name);
+      }
+      vm::set_ro_cache_ranges(nullptr, 0);
+      vm::clear_ro_cache_dirty();
+    }
+    if (area != MAP_FAILED) munmap(area, len);
   }
 
   // Limit reset_keeping's MAP_FIXED calls to our own reservation. The first
