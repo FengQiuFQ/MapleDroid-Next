@@ -684,6 +684,45 @@ static bool received_route_type() {
   return ok;
 }
 
+static void local_buffers() {
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    const char* kind = type == SOCK_STREAM ? "stream" : "datagram";
+    auto report = [&](const char* what, bool ok) {
+      std::string name = std::string("local ") + kind + " buffer " + what;
+      check(name.c_str(), ok);
+    };
+    int pair[2];
+    if (socketpair(AF_UNIX, type, 0, pair)) { report("setup", false); continue; }
+    int alias = dup(pair[0]);
+    report("alias", alias >= 0);
+    for (int host_opt : {SO_SNDBUF, SO_RCVBUF}) {
+      const uint64_t opt = host_opt == SO_SNDBUF ? 0x1001 : 0x1002;
+      for (int requested : {32768, 65536}) {
+        report("native set", setsockopt(pair[0], SOL_SOCKET, host_opt, &requested, sizeof requested) == 0);
+        int expected = 0;
+        socklen_t size = sizeof expected;
+        report("native get", getsockopt(pair[0], SOL_SOCKET, host_opt, &expected, &size) == 0 && expected > 0);
+        for (uint32_t len = 0; len <= sizeof expected; ++len) {
+          memset(gmem + kData, 0xa5, sizeof expected + 1);
+          *P<uint32_t>(kLen) = len;
+          auto r = call(B_getsockopt, {uint64_t(alias), 0xffff, opt, G(kData), G(kLen)});
+          report("prefix", !r.err && *P<uint32_t>(kLen) == len &&
+                 !memcmp(gmem + kData, &expected, len) && gmem[kData + len] == 0xa5);
+        }
+        *P<uint32_t>(kLen) = sizeof expected;
+        report("null output", !call(B_getsockopt, {uint64_t(alias), 0xffff, opt, 0, G(kLen)}).err &&
+               *P<uint32_t>(kLen) == 0);
+        report("bad length pointer", call(B_getsockopt, {uint64_t(alias), 0xffff, opt, G(kData), 0}).err == darwin::EFAULT_);
+        *P<uint32_t>(kLen) = sizeof expected;
+        report("bad output pointer", call(B_getsockopt, {uint64_t(alias), 0xffff, opt, 1, G(kLen)}).err == darwin::EFAULT_);
+      }
+    }
+    if (alias >= 0) close(alias);
+    close(pair[0]);
+    close(pair[1]);
+  }
+}
+
 static void pending_error() {
   int server = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};
@@ -878,6 +917,7 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
   check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());
+  local_buffers();
   for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
     int pair[2];
     if (socketpair(AF_UNIX, type, 0, pair)) return 1;
