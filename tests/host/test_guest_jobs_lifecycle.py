@@ -21,11 +21,64 @@ CASES = (
     "silent-normal", "exit-failure", "interrupted-install", "pre-interrupted",
     "missing-helper", "start-failure", "unkillable", "already-exited",
     "timeout-delayed", "timeout-immediate", "cleanup-interrupted", "deadline",
-    "interrupt-deadline",
+    "interrupt-deadline", "missing-helper-stale", "start-failure-stale", "live-child-stale",
 )
 SYMPTOM = "cache stamped while fwprep still alive"
 MIGRATION_SYMPTOM = "Java restored Apple jobs before fwprep migration succeeded"
 BOOT_CASES = ("legacy-then-repair", "explicit-deny-then-repair", "stale-sapd-then-repair")
+NO_CHILD_CASES = ("missing-helper-real", "start-failure-real")
+NO_CHILD_SYMPTOM = "stale sapd KeepAlive survived when no helper started"
+
+
+def no_child(java, staging, selected, negative):
+    results = []
+    for name in selected:
+        files = staging / name
+        root, native = files / "root", files / "native"
+        xpc = root / "System/Library/xpc"
+        xpc.mkdir(parents=True)
+        native.mkdir()
+        if name == "start-failure-real":
+            helper = native / "libfwprep.so"
+            helper.write_bytes(b"not executable; no child will be returned")
+            helper.chmod(0o600)
+        cache = xpc / "launchd.plist"
+        stamp, original = xpc / ".appleservices.enabled", xpc / "launchd.plist.orig"
+        disabled = root / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+        disabled.parent.mkdir(parents=True)
+        sapd = "/System/Library/LaunchDaemons/org.idroid.sapd.plist"
+        doc = {"LaunchDaemons": {"native.keep": {"Label": "example.keep", "KeepAlive": True}},
+               "unrelated": [False, 3, b"preserve"]}
+        live = {**doc, "LaunchDaemons": {**doc["LaunchDaemons"], sapd: {
+            "Label": "org.idroid.sapd", "RunAtLoad": True, "KeepAlive": True}}}
+        for path, value in [(cache, live), (original, {"LaunchDaemons": {
+                "native.not-yet-migrated": {"Label": "com.apple.amsengagementd"}}}),
+                (disabled, {"com.apple.amsengagementd": True})]:
+            path.write_bytes(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
+        stamp.write_bytes(b"old complete stamp must not advance\n")
+        before = {path: path.read_bytes() for path in (original, disabled, stamp)}
+        proc = subprocess.run([*java, "install", str(native), str(root)],
+                              capture_output=True, text=True, timeout=20)
+        log = proc.stdout + proc.stderr
+        try:
+            assert proc.returncode == 0, log
+            diagnostic = "no fwprep in this build" if name == "missing-helper-real" else "cannot register guest daemons"
+            assert diagnostic in log, "did not reach the actual missing/start-failure path: " + log
+            assert all(path.read_bytes() == value for path, value in before.items()), "native state/user choice advanced"
+            current = plistlib.loads(cache.read_bytes())
+            assert {**current, "LaunchDaemons": {k: v for k, v in current["LaunchDaemons"].items() if k != sapd}} == doc, \
+                "cleanup modified native/unrelated cache content"
+            if sapd in current["LaunchDaemons"]:
+                raise AssertionError(NO_CHILD_SYMPTOM)
+            accepted, detail = not negative, ""
+        except AssertionError as error:
+            detail = str(error)
+            log += "\nAssertionError: " + detail
+            accepted = negative and detail == NO_CHILD_SYMPTOM
+        (staging / (name + ".log")).write_text(log, encoding="utf-8")
+        results.append({"case": name, "accepted": accepted, "detail": detail})
+        print(("PASS " if accepted else "FAIL ") + name + (": " + detail if detail else ""))
+    return results
 
 
 def migration(java, staging, fwprep, selected, negative):
@@ -118,18 +171,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=PANEL / "GuestFiles.java")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--suite", choices=("lifecycle", "migration"), default="lifecycle")
+    parser.add_argument("--suite", choices=("lifecycle", "migration", "no-child"), default="lifecycle")
     parser.add_argument("--fwprep", type=Path)
-    parser.add_argument("--case", choices=CASES + BOOT_CASES)
+    parser.add_argument("--case", choices=CASES + BOOT_CASES + NO_CHILD_CASES)
     parser.add_argument("--negative-control", action="store_true")
     args = parser.parse_args()
     if args.suite == "migration" and not args.fwprep:
         parser.error("migration cases require the built production --fwprep")
-    available = CASES if args.suite == "lifecycle" else BOOT_CASES
+    available = {"lifecycle": CASES, "migration": BOOT_CASES, "no-child": NO_CHILD_CASES}[args.suite]
     if args.case and args.case not in available:
         parser.error("case is outside the selected suite")
     control_case = "interrupted-install" if args.suite == "lifecycle" else "legacy-then-repair"
-    if args.negative_control and args.case != control_case:
+    if args.negative_control and args.suite != "no-child" and args.case != control_case:
         parser.error("the pinned negative control requires --case " + control_case)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -243,13 +296,19 @@ final class ProcessBuilder {
     if compile_result.returncode:
         raise AssertionError("strict javac failed:\n" + compile_result.stdout + compile_result.stderr)
     command = ["java", "-ea", "-cp", str(classes), "dev.idroid.panel.GuestJobsLifecycleTest"]
-    if args.suite == "migration":
-        selected = [args.case] if args.case else list(BOOT_CASES)
-        results = migration(command, staging, args.fwprep.resolve(), selected, args.negative_control)
+    if args.suite in ("migration", "no-child"):
+        selected = [args.case] if args.case else list(available)
+        if args.suite == "migration":
+            results = migration(command, staging, args.fwprep.resolve(), selected, args.negative_control)
+        else:
+            results = no_child(command, staging, selected, args.negative_control)
+        inputs = [args.source, *production, tests]
+        if args.fwprep:
+            inputs.append(args.fwprep.resolve())
         report = {"mode": "negative-control" if args.negative_control else "strict",
                   "suite": args.suite, "staging": str(staging), "results": results,
                   "sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-                             for path in [args.source, *production, args.fwprep.resolve()]}}
+                             for path in inputs}}
         (out / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if not all(row["accepted"] for row in results):
             raise SystemExit("migration contract did not match the selected control")
