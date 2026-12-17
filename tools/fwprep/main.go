@@ -76,7 +76,7 @@ func usage() {
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR [-bluetooth-name]
+       fwprep job -root DIR [-bluetooth-name] [-ct-status | -no-ct-status] [-ct-native | -no-ct-native]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]`)
 	os.Exit(2)

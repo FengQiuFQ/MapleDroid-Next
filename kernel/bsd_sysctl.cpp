@@ -317,11 +317,13 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kCellularOid = 0x1ffc;
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
-static_assert(kLocationOid != kProcCpuType && kLocationOid != kResolve4Oid && kProcCpuType != kResolve4Oid,
+static_assert(kCellularOid != kLocationOid && kCellularOid != kProcCpuType && kCellularOid != kResolve4Oid &&
+              kLocationOid != kProcCpuType && kLocationOid != kResolve4Oid && kProcCpuType != kResolve4Oid,
               "private sysctl names need distinct OIDs");
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
@@ -337,6 +339,7 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
 
 constexpr char kMotionName[] = "net.idroid.motion";
 constexpr int kMotionOid = 0x1ffb;
+static_assert(kMotionOid != kCellularOid && kLocationWaitOid != kCellularOid);
 
 // One foreground sample, shared by the motion and heading callbacks in the app.
 Sys motion_value(const uint64_t* a) {
@@ -367,6 +370,24 @@ Sys motion_value(const uint64_t* a) {
 
 constexpr char kLocationName[] = "net.idroid.location";
 constexpr char kLocationWaitName[] = "net.idroid.location.wait";
+
+// Private Next service boundary. No Apple executable or test reader is
+// granted access. A missing provider must not fall through to a writable OID.
+Sys cellular_value(const uint64_t* a) {
+  char value[8];
+  if (a[4] || a[5] || !identity::phone() || strcmp(g_exe_path, "/usr/libexec/idroid-cellular") ||
+      !trap::entitlement(g_exe_path, "dev.idroid.cellular.read", value, sizeof value) || strcmp(value, "true"))
+    return Sys::fail(d::EPERM_);
+  IDroidCellularSample line{};
+  if (!sensors::active_line(&line)) return Sys::fail(d::ENOENT_);
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t cap = 0, size = sizeof line;
+  if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (!a[2]) return Sys::ok();
+  if (cap < size) return Sys::fail(d::ENOMEM_);
+  return copy_out(a[2], &line, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
 
 // net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
 // read only, and only by a program entitled to it (EPERM for any other: an app gets where
@@ -550,6 +571,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl == sizeof(IDROID_CELLULAR_NAME) - 1 && !memcmp(nm, IDROID_CELLULAR_NAME, nl))
+      return reply_oid(&kCellularOid, sizeof kCellularOid);
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       return reply_oid(&kProcCpuType, sizeof kProcCpuType);
     }
@@ -599,6 +622,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
+  if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, c.th, false);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, c.th, true);
@@ -642,6 +666,8 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
+  if (a[1] == sizeof(IDROID_CELLULAR_NAME) - 1 && !memcmp(nm, IDROID_CELLULAR_NAME, a[1]))
+    return cellular_value(a);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
     return location_value(a, c.th, false);

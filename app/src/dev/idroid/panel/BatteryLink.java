@@ -25,7 +25,7 @@ import java.nio.ByteOrder;
  * changing there.
  *
  * The same link carries location fixes from LocationLink via {@link #post}, tagged by their
- * magic. The latest record of each type goes over every new connection, the battery's first.
+ * magic. Battery and location survive reconnection; active data lines must be rebound.
  */
 final class BatteryLink {
     private static final int MAGIC = 0x54424449;  // 'IDBT'
@@ -188,6 +188,8 @@ final class BatteryLink {
                 for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet()) {
                     if (!fresh.contains(e.getKey())) continue;
                     if (e.getKey() == LocationLink.MAGIC && !ios) continue;
+                    if (e.getKey() == PacketRegistration.MAGIC &&
+                            (device != Device.PHONE || Device.current(app) != Device.PHONE)) continue;
                     byte[] record = e.getValue();
                     if (e.getKey() == MAGIC && device == Device.WATCH && !watchOnCharger(app)) {
                         // Keep the cached Android reading intact for the next device.
@@ -245,11 +247,18 @@ final class BatteryLink {
 
     /** The connection `s` (or none yet) is gone: the latest records go over the next. */
     private void lost(LocalSocket s) {
-        synchronized (lock) {
-            if (socket != s) return;  // an older one's
-            socket = null;
-            fresh.addAll(last.keySet());
-            lock.notifyAll();
+        // Same order as a ServiceState callback. No old watch can enqueue
+        // another positive between dropping this socket and retiring the watch.
+        synchronized (NetworkLink.class) {
+            synchronized (lock) {
+                if (socket != s) return;  // an older one's
+                socket = null;
+                last.remove(PacketRegistration.MAGIC);
+                fresh.remove(PacketRegistration.MAGIC);
+                fresh.addAll(last.keySet());
+                lock.notifyAll();
+            }
+            if (s != null) NetworkLink.lineDisconnected();
         }
         if (s != null) {
             try {

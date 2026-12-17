@@ -285,6 +285,36 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+// One fresh PS/WWAN observation per open. The socket is outside the guest root.
+// No CommCenter namespace or modem interfaces are created here.
+Sys open_packet_service(int flags) {
+  char value[8];
+  if (!identity::phone() || strcmp(g_exe_path, "/usr/local/bin/psreader") ||
+      (flags & O_ACCMODE) != O_RDONLY || !(flags & O_NONBLOCK) ||
+      (flags & (O_CREAT | O_TRUNC | O_APPEND | O_PATH | O_DIRECTORY)) ||
+      !entitlement(g_exe_path, "dev.idroid.ps.read", value, sizeof value) || strcmp(value, "true"))
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof address.sun_path, "%s/../packet-service.sock", path::root()) >=
+      static_cast<int>(sizeof address.sun_path))
+    return Sys::fail(d::ENAMETOOLONG_);
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return host(fd);
+  ucred peer{};
+  socklen_t len = sizeof peer;
+  int err = 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
+    err = errno;
+  else if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.uid != getuid())
+    err = EACCES;
+  else if (shutdown(fd, SHUT_WR) != 0)
+    err = errno;
+  if (!err) return host(fd);
+  close(fd);
+  return Sys::fail(d::err(err));
+}
+
 // Guest processes share the host UID. Keep both FIFOs outside the guest root and
 // restrict the device nodes to the iPhone audio service.
 Sys open_microphone(int dflags, bool demand) {
@@ -344,6 +374,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
+  if (!strcmp(host_path, "/dev/idroid-ps")) return open_packet_service(lflags);
   // Android writes the host-side FIFO. Only the guest installer gets a read endpoint.
   // Keep it outside the mounted root: guest and host share a Linux uid.
   if (!strcmp(host_path, "/dev/idroid-quick-actions")) {

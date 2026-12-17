@@ -48,6 +48,24 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static final Handler handler = new Handler(Looper.getMainLooper());
     private static final Runnable RETRY = NetworkLink::retryWithdrawal;
 
+    // An active-data switch need not change the default Network or cause
+    // a ServiceState event on the old SIM. Revalidate ownership only, never
+    // poll the radio or replace a healthy listener. No READ_PHONE_STATE.
+    private static final long LINE_CHECK_MS = 2000;
+    private final Runnable checkLine = this::recheckLine;
+
+    private void recheckLine() {
+        synchronized (NetworkLink.class) {
+            // A new route may have rearmed the timer while this one waited for the lock.
+            if (current != this || registration == null || handler.hasCallbacks(checkLine)) return;
+            refreshRegistration();
+            if (registration != null) {
+                registration.publish();
+                handler.postDelayed(checkLine, LINE_CHECK_MS);
+            }
+        }
+    }
+
     private void deferWithdrawal() {
         if (pendingWithdrawal == null) handler.postDelayed(RETRY, 5000);
         pendingWithdrawal = this;
@@ -83,15 +101,30 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     // Only the phone uses files/ directly. Never watch across a home switch.
     private void syncRegistration() {
-        if (Build.VERSION.SDK_INT >= 33 && panelApp != null && cellRoute != null &&
+        // API 34 distinguishes network registration from display overrides.
+        // An active WWAN data line can coexist with Wi-Fi, VPN or no IPv4.
+        if (Build.VERSION.SDK_INT >= 33 && panelApp != null &&
+                (cellRoute != null || Build.VERSION.SDK_INT >= 34) &&
                 current == this && file.getParentFile().equals(panelApp.getFilesDir()) &&
                 file.getParentFile().equals(Kernel.home(panelApp))) {
-            if (registration == null)
+            if (registration == null) {
                 registration = new PacketRegistration(panelApp, this::publishRegistration);
+                handler.postDelayed(checkLine, LINE_CHECK_MS);
+            }
             registration.refresh();
         } else if (registration != null) {
+            handler.removeCallbacks(checkLine);
             registration.close();
             registration = null;
+        }
+    }
+
+    // A replacement connection must not regain a stale positive from the
+    // last socket. Rebind on the next ownership check, not on the I/O thread.
+    static synchronized void lineDisconnected() {
+        if (Build.VERSION.SDK_INT >= 34 && current != null && current.registration != null) {
+            current.registration.close();
+            current.publishRegistration();
         }
     }
 
@@ -110,6 +143,19 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return next;
     }
 
+    private void installRoute(File tmp, byte[] staged) throws IOException {
+        // Staging the route (and possibly DNS) can outlast the active line.
+        // Recheck before publishing a positive, never transfer it to a new watch.
+        if (cellRoute != null && registration != null && (staged[15] & 0x80) != 0) {
+            registration.refresh();
+            if (!registration.confirmed()) {
+                for (int i = 15; i < staged.length; i += 16) staged[i] &= ~0x80;
+                Files.write(tmp.toPath(), staged);
+            }
+        }
+        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+    }
+
     private void publishRegistration() {
         byte[] next = withRegistration();
         if (next == cellRoute) return;
@@ -122,7 +168,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
                 Files.write(tmp.toPath(), next);
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                installRoute(tmp, next);
                 cellRoute = next;
                 cancelWithdrawal();
                 return;
@@ -294,7 +340,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             wifiRoute = next;
             syncMdns();
-            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            installRoute(tmp, records);
             cancelWithdrawal();
             WifiLink.refresh();
         } catch (IOException e) {

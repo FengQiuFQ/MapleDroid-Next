@@ -512,10 +512,11 @@ void* listen_main(void*) {
   return nullptr;
 }
 
-// ---- the battery (and location reports on the same link) ----
+// ---- the battery (and location and PS reports on the same link) ----
 
 constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
 constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
+constexpr uint32_t kLineMagic = 0x53504449;  // 'IDPS'
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -557,6 +558,7 @@ void* battery_main(void*) {
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
       // Each record is its magic, then a body whose size the magic gives.
       static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      static_assert(sizeof(sensors::Report) >= sizeof(sensors::LineReport));
       uint8_t record[4 + sizeof(sensors::Report)];
       size_t have = 0, need = 4;
       while (true) {
@@ -570,6 +572,7 @@ void* battery_main(void*) {
         if (need == 4) {
           if (magic == kBatteryMagic) need += sizeof(battery::Report);
           else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else if (magic == kLineMagic) need += sizeof(sensors::LineReport);
           else break;
           continue;
         }
@@ -579,12 +582,17 @@ void* battery_main(void*) {
           battery::Report reading;
           memcpy(&reading, record + 4, sizeof reading);
           if (valid_battery_report(reading)) battery::report(reading);
+        } else if (magic == kLineMagic) {
+          sensors::LineReport report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_line(report);
         } else {
           sensors::Report report;
           memcpy(&report, record + 4, sizeof report);
           sensors::report_location(report);
         }
       }
+      sensors::report_line({});  // EOF, truncated record or invalid stream.
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
     close(fd);
