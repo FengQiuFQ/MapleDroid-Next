@@ -16,3 +16,10 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall -fb
   guest/cellular/idroid-ctwatch.m -o "$O/idroid-ctwatch.new"
 codesign -f -s - --entitlements guest/cellular/consumer.plist "$O/idroid-ctwatch.new"
 mv "$O/idroid-ctwatch.new" "$O/idroid-ctwatch"
+
+# Native descriptor/context owner, enabled separately by fwprep -ct-native.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall -fblocks -fobjc-arc \
+  -framework Foundation -framework CoreTelephony guest/cellular/subscribe.c \
+  guest/cellular/native_service.m guest/cellular/native_main.m -o "$O/idroid-ctservice.new"
+codesign -f -s - --entitlements guest/cellular/consumer.plist "$O/idroid-ctservice.new"
+mv "$O/idroid-ctservice.new" "$O/idroid-ctservice"

@@ -12,4 +12,3 @@
 - (void)expire;
 - (BOOL)listener:(id)listener shouldAcceptNewConnection:(id)connection;
 @end
-

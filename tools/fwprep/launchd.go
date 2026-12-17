@@ -769,6 +769,8 @@ const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
 const cellularStatusJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.status.plist"
 const cellularStatusEnabled = "private/var/db/idroid/ct-status.enabled"
+const cellularNativeJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.native.plist"
+const cellularNativeEnabled = "private/var/db/idroid/ct-native.enabled"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
@@ -911,6 +913,36 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, cellularStatusJobKey)
 		changed = true
 	}
+	// Native subscription publication is independently reversible. Another
+	// service owner always wins; keep the original phone/watch boot policy.
+	const ctNativeService = "com.apple.commcenter.coretelephony.xpc"
+	nativeBin, nativeErr := os.Lstat(filepath.Join(root, "usr/libexec/idroid-ctservice"))
+	nativeMarker, nativeMarkerErr := os.Lstat(filepath.Join(root, cellularNativeEnabled))
+	nativeEnabled := lds[cellularJobKey] != nil && nativeErr == nil && nativeBin.Mode().IsRegular() &&
+		nativeMarkerErr == nil && nativeMarker.Mode().IsRegular()
+	for key, raw := range lds {
+		if key == cellularNativeJobKey {
+			continue
+		}
+		job, _ := raw.(map[string]any)
+		ports, _ := job["MachServices"].(map[string]any)
+		if _, exists := ports[ctNativeService]; exists {
+			nativeEnabled = false
+		}
+	}
+	if nativeEnabled {
+		job := map[string]any{
+			"Label":            "dev.idroid.cellular.native",
+			"ProgramArguments": []any{"/usr/libexec/idroid-ctservice"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{ctNativeService: true},
+		}
+		changed = changed || !reflect.DeepEqual(lds[cellularNativeJobKey], job)
+		lds[cellularNativeJobKey] = job
+	} else if lds[cellularNativeJobKey] != nil {
+		delete(lds, cellularNativeJobKey)
+		changed = true
+	}
 	// The location daemon (guest/location), where the app has put it there: it runs from the
 	// start and is started again unless it ended by itself (an iOS without the interface it
 	// uses).
@@ -932,9 +964,14 @@ func jobCmd(args []string) (result error) {
 	bluetoothName := fl.Bool("bluetooth-name", false, "seed a missing Bluetooth computer name from iOS")
 	ctStatus := fl.Bool("ct-status", false, "opt in to the read-only native cellular status endpoint")
 	noCtStatus := fl.Bool("no-ct-status", false, "remove the read-only native cellular status endpoint opt-in")
+	ctNative := fl.Bool("ct-native", false, "opt in to native CT descriptor/context publication")
+	noCtNative := fl.Bool("no-ct-native", false, "remove the native CT publication opt-in")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if *ctNative && *noCtNative {
+		return fmt.Errorf("-ct-native and -no-ct-native are mutually exclusive")
 	}
 	if *ctStatus && *noCtStatus {
 		return fmt.Errorf("-ct-status and -no-ct-status are mutually exclusive")
@@ -950,6 +987,19 @@ func jobCmd(args []string) (result error) {
 	} else if *noCtStatus {
 		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove cellular status opt-in: %w", err)
+		}
+	}
+	nativeMarker := filepath.Join(*root, cellularNativeEnabled)
+	if *ctNative {
+		if err := os.MkdirAll(filepath.Dir(nativeMarker), 0o755); err != nil {
+			return fmt.Errorf("create native CT opt-in: %w", err)
+		}
+		if err := writeFileAtomic(nativeMarker, []byte("enabled\n")); err != nil {
+			return fmt.Errorf("write native CT opt-in: %w", err)
+		}
+	} else if *noCtNative {
+		if err := os.Remove(nativeMarker); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove native CT opt-in: %w", err)
 		}
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,

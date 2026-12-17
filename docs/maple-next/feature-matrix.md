@@ -138,37 +138,22 @@ bind an Android subscription. No CommCenter publisher, Apple entitlement
 change or native UI result is claimed. Run test_network_link.py, sensorstest
 and TestCellularJob. Actual XPC admission and CT delivery still need a guest.
 
-The draft also supplies an [opt-in raw native CT receiver](native-cellular-ingress.md),
-not another observer. `kGetDataStatus` can read the existing lease's known RAT;
-withdrawal, expiry and unavailable source omit it. Unsupported writes fail and
-unknown SIM, identity, signal and attachment fields stay absent. Its default-off
-job preserves any existing owner and Wi-Fi. Anonymous real-XPC tests exercise
-the production receiver, but a real native subscription context, native change
-delivery and all three system surfaces remain unverified.
+The draft supplies two independently reversible endpoints: the existing
+raw request receiver (`-ct-status`), and the native descriptor/context publisher
+(`-ct-native`). The latter maps the real source lifetime to a local opaque CT
+routing identity, uses native model conversion, and publishes lifecycle
+invalidations. It does not claim a SIM, operator, signal or data attachment.
+See [the production path and Actions/device boundary](native-cellular-ingress.md).
+Native status bar, Control Center and Settings remain unverified; neither raw
+reads nor anonymous client tests count as those three device results.
 
-The installed-firmware `ctnative` run on `10807727` reaches the actual
-`CTTelephonyNetworkInfo` descriptor query: two
-`getDescriptorsForDomain:completion:` requests precede any context read.
-An anonymous test owner returns an explicit missing-mapping error, and the
-framework exposes no active line. This is a native consumer negative control,
-not a production context publisher. See [the exact selector and CI evidence](native-cellular-ingress.md#selected-native-requests-and-the-source-boundary).
-The independent device-level data query on `e3dc2da3` instead returns `ENODEV`
-before any data/context/envelope delivery; it is recorded as a compatibility
-boundary and does not validate the raw receiver or a native line publisher.
-
-The [publication contract](../../guest/cellular/publication.h) runs in
-[sensorstest](../../tests/host/sensorstest.cpp), not in a deployed daemon.
-It defines Next-side ordering, not an Apple protocol. A live observation
-without independent proof of the same native context stays unmapped. A
-request is not a receipt. Proof must cover the current registration interval.
-Loss, expiry or a changed owner requires confirmed
-withdrawal before rebinding, even when a late reply matches the old request.
-The backend that verifies this association and confirms writes is missing.
-With the same callback times, the production encoder emits identical
-records for a reattachment and a switch to another line on the same RAT.
-The network handover test checks the full sequence including withdrawal
-and renewal. A native owner must independently establish the new association
-each time. No stable subscriber identifier crosses this interface.
+The older [publication contract](../../guest/cellular/publication.h) remains
+an offline Next-side ordering experiment in sensorstest, not the deployed
+Apple ABI. The production native receiver now owns its own opaque routing
+identity for each authenticated source lifetime. It does not need a hardware
+UUID from Android. Queued pre-withdrawal replies can still be in transit;
+actual system consumer invalidation and three-surface behavior need the
+unified device acceptance window.
 
 On the same phone guest, leave Wi-Fi intact. First check both [bootstrap
 lookups](README.md#cellular-service-boundary) and follow a real same-RAT
