@@ -561,8 +561,11 @@ func pruneLaunchdCache(root string) error {
 	}
 	var raw []byte
 	var doc map[string]any
-	stamp, _ := os.ReadFile(stampPath)
-	current := string(stamp) == launchdPruneVersion
+	stamp, stampErr := os.ReadFile(stampPath)
+	if stampErr != nil && !os.IsNotExist(stampErr) {
+		return fmt.Errorf("read .launchd.pruned: %w", stampErr)
+	}
+	current := stampErr == nil && string(stamp) == launchdPruneVersion
 	watch := isWatch(root)
 	if origErr == nil {
 		if current {
@@ -599,8 +602,8 @@ func pruneLaunchdCache(root string) error {
 		if !ok {
 			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
 		}
-		// A reused live table is already pruned and must not become .orig.
-		if current {
+		// A stamp of any version identifies a reused, already-pruned live table.
+		if stampErr == nil {
 			return fmt.Errorf("launchd.plist.orig is missing; restore the matching firmware's original and retry")
 		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
@@ -611,6 +614,9 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	pruneLaunchdDocFor(doc, watch)
+	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
+		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
+	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
