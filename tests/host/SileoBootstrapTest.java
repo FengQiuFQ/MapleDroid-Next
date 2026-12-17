@@ -312,6 +312,26 @@ public final class SileoBootstrapTest {
                     SileoBootstrap.readAll(new File(jb, "usr/bin/sbreload")),
                     StandardCharsets.UTF_8)), "managed sbreload shim updated to v2");
 
+            // The real Procursus shell is an absolute guest link, not a host link.
+            File absRoot = tmp.resolve("absolute/root").toFile();
+            File absJb = new File(absRoot, "private/var/jb");
+            Files.createDirectories(new File(absJb, "bin").toPath());
+            Files.createDirectories(new File(absJb, "usr/bin").toPath());
+            Files.write(new File(absJb, "usr/bin/dash").toPath(), new byte[]{1});
+            Files.createSymbolicLink(new File(absJb, "bin/sh").toPath(),
+                    Paths.get("/var/jb/usr/bin/dash"));
+            SileoBootstrap.refreshManagedRuntime(absRoot, absJb, recorder);
+            check(Files.isSymbolicLink(new File(absRoot, "bin/sh").toPath()),
+                    "guest-absolute bootstrap shell creates /bin/sh");
+            check(Paths.get("/var/jb/bin/sh").equals(
+                    Files.readSymbolicLink(new File(absRoot, "bin/sh").toPath())),
+                    "guest shell alias targets the bootstrap shell");
+            Files.delete(new File(absRoot, "bin/sh").toPath());
+            Files.write(new File(absRoot, "bin/sh").toPath(), new byte[]{2});
+            SileoBootstrap.refreshManagedRuntime(absRoot, absJb, recorder);
+            check(Files.readAllBytes(new File(absRoot, "bin/sh").toPath())[0] == 2,
+                    "an existing guest shell remains unchanged");
+
             // A migration interrupted after moving some plugins resumes without losing them.
             File ti = new File(jb, "usr/lib/TweakInject");
             File dl = new File(jb, "Library/MobileSubstrate/DynamicLibraries");

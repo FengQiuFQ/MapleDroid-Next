@@ -199,7 +199,8 @@ final class SileoBootstrap {
             }
         }
 
-        if (new File(jb, "bin/sh").exists()) {
+        // The bootstrap shell may point to a guest-absolute /var/jb target.
+        if (Files.exists(new File(jb, "bin/sh").toPath(), LinkOption.NOFOLLOW_LINKS)) {
             File rootBin = new File(root, "bin");
             if (!rootBin.isDirectory()) rootBin.mkdirs();
             if (rootBin.isDirectory()) modes.setMode(rootBin, 0755, true);
