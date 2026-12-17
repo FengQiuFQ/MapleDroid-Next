@@ -66,7 +66,11 @@ jobs:
           # tests still compile under the bundle's -Werror/-Wunused-function.
           source = source[:main] + source[main:].replace(
               'int main(', '[[maybe_unused]] int rgfxAllShellTestsMain(', 1)
-          p.write_text(source + '\nint main() {\n  @autoreleasepool {\n' + calls +
+          # Selected cases also spawn expected-failure children. Keep the
+          # original argument dispatcher and initialise their executable path.
+          p.write_text(source + '\nint main(int argc, char **argv) {\n'
+              '  if (argc > 1) return rgfxAllShellTestsMain(argc, argv);\n'
+              '  g_self = argv[0];\n  @autoreleasepool {\n' + calls +
               '  }\n  std::printf("video attachment routing: OK (%d checks)\\n", g_checks.load());\n'
               '  return 0;\n}\n')
           PY
