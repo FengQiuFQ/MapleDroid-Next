@@ -143,7 +143,7 @@ class AudioFocusRequest {
 class AudioManager {
     static final int AUDIOFOCUS_GAIN=1, AUDIOFOCUS_REQUEST_GRANTED=1;
     static final int AUDIOFOCUS_LOSS=-1, AUDIOFOCUS_LOSS_TRANSIENT=-2, AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK=-3;
-    static final int MODE_NORMAL=0, MODE_IN_CALL=2;
+    static final int MODE_NORMAL=0, MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3;
     volatile int mode;
     int requests;
     boolean pauseModeRead;
@@ -478,6 +478,60 @@ class Test {
                     Kernel.boot++;
                 }
             }
+            for(int end=0;end<8;end++){
+                HostSocket socket=music(10);a.hide();confirm(socket);
+                AudioTrack track=AudioTrack.current;
+                AudioFocusRequest focus=s.audio.held;
+                int connects=HostSocket.connections, plays=track.plays;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                socket.write(3,2);
+                switch(end){
+                case 0:case 1:
+                    // User pause (aligned idle) or EOF retires the session even
+                    // when GAIN beats the posted service cleanup.
+                    socket.chunks.add(end==0?-2:-1);
+                    Runnable cleanup=event();
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(track.state==1 && track.plays==plays);
+                    cleanup.run();
+                    break;
+                case 2:focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS);break;
+                case 3:s.receiver.onReceive(s,new Intent("noisy"));break;
+                case 4:
+                    s.audio.mode=AudioManager.MODE_IN_CALL;
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    s.audio.mode=AudioManager.MODE_NORMAL;
+                    break;
+                case 5:Kernel.boot++;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);break;
+                case 6:s.power.saver=true;focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);s.power.saver=false;break;
+                case 7:s.onTaskRemoved(new Intent(MainActivity.class));break;
+                }
+                stopped(socket);
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                check(track.released.await(3,TimeUnit.SECONDS));
+                check(HostSocket.connections==connects && track.plays==plays);
+                Kernel.boot++;
+            }
+            for(int mode:new int[]{AudioManager.MODE_IN_CALL,AudioManager.MODE_IN_COMMUNICATION}){
+                HostSocket socket=music(10);a.hide();confirm(socket);
+                AudioFocusRequest focus=s.audio.held;
+                s.audio.mode=mode;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                stopped(socket);
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                check(socket.closed);
+                Kernel.boot++;
+            }
+            HostSocket old=music(10);a.hide();confirm(old);
+            AudioFocusRequest stale=s.audio.held;
+            a.enter();event().run();
+            a.hide();confirm(old);
+            stale.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+            stale.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+            old.write(4,2);
+            check(AudioTrack.current.volume==1 && AudioTrack.current.lastSample==4);
+            s.onTaskRemoved(new Intent(MainActivity.class));stopped(old);Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
         System.out.println("Notification audio passed: foreground, transient/duck/gain, locked/waking, both mixer modes, no replay after exit");
@@ -564,15 +618,15 @@ class Test {
         immediate.chunks.add(-2);event().run();stopped(immediate);
         HostSocket stoppedTrack=music(1);a.hide();confirm(stoppedTrack);AudioTrack.current.stop();
         stoppedTrack.chunks.add(0);event().run();stopped(stoppedTrack);
-        HostSocket early=music(1);a.hide();confirm(early);s.audio.held.listener.accept(-2);stopped(early);
+        HostSocket early=music(1);a.hide();confirm(early);s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(early);
         s.audio.mode=AudioManager.MODE_IN_CALL;
         HostSocket idle=music(1);idle.write(-2,1);check(AudioTrack.current.frames==0);
         s.audio.mode=AudioManager.MODE_NORMAL;
         s.power.interactive=true;a.hide();stopped(idle);s.power.interactive=false;
         HostSocket fresh=music(1);check(AudioTrack.current.frames>0);
-        a.hide();confirm(fresh);s.audio.held.listener.accept(-2);stopped(fresh);
+        a.hide();confirm(fresh);s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(fresh);
         HostSocket restarted=music(1,true);check(AudioTrack.current.frames>0);
-        a.hide();confirm(restarted);s.audio.held.listener.accept(-2);stopped(restarted);
+        a.hide();confirm(restarted);s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(restarted);
         s.audio.mode=AudioManager.MODE_IN_CALL;
         HostSocket busy=music(1,true);check(AudioTrack.current.frames==0);
         busy.write(-2,1);busy.write(1,1);check(AudioTrack.current.frames==0);
@@ -621,7 +675,7 @@ class Test {
         // replacement has inherited the very same interrupted burst.
         for(int i=0;i<3;i++){
             HostSocket song=music(1);a.hide();confirm(song);
-            s.audio.held.listener.accept(-2);stopped(song);
+            s.audio.held.listener.accept(AudioManager.AUDIOFOCUS_LOSS);stopped(song);
             HostSocket previous=music(1);check(AudioTrack.current.frames==0);
             previous.chunks.add(-3);
             HostSocket replacement;
@@ -759,7 +813,11 @@ class Test {
             a.hide();confirm(socket);old.listener.accept(-1);check(!socket.closed); // stale loss after second handoff
             s.onTaskRemoved(new Intent(Context.class));check(!socket.closed);
             switch(i){
-            case 0:case 1:case 2:s.audio.held.listener.accept(-1-i);break;
+            case 0:case 1:case 2:
+                if(i!=0)s.audio.mode=AudioManager.MODE_IN_CALL;
+                s.audio.held.listener.accept(-1-i);
+                s.audio.mode=AudioManager.MODE_NORMAL;
+                break;
             case 3:s.receiver.onReceive(s,new Intent("noisy"));break;
             case 4:s.power.saver=true;s.receiver.onReceive(s,new Intent("save"));s.power.saver=false;break;
             case 5:s.onTaskRemoved(new Intent(MainActivity.class));break;
