@@ -18,7 +18,7 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  1 file changed, 3 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
-index fe4982d92f3a07897ae4e01e46acc3c5de499a6c..be6f0b1d0aead728b22ee687a3aa438347245e77 100644
+index 5b14bcc9b43e71adaf0382c1ec48769268a0fc38..0a1e7641b3a10908a6f814edd77d388bb1c6df6d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
 @@ -293,6 +293,9 @@ impl RtPlatform {
