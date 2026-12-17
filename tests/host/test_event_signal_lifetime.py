@@ -198,6 +198,37 @@ void cancelled_import(bool during_reply) {
   assert(imported.get() == 0); destroyed.get();
   assert(h.events_.empty() && h.live.empty() && h.sets == 0);
 }
+void host_only_lookup(bool missing) {
+  Host h; h.ready(1, 101); h.events_[2];
+  Gate posting;
+  h.before_set = [&] { posting.stop(); };
+  auto signal = std::async(std::launch::async, [&] { return h.display_signal(1, 9); });
+  posting.await();
+  h.display_lock_.attempt = [](bool) {
+    assert(false && "invalid names must be rejected before the display lock");
+  };
+  const uint64_t name = missing ? 55 : 2;
+  assert(h.display_event(name) == 0);
+  assert(h.display_signal(name, 8) == kIOReturnNotReady);
+  h.display_lock_.attempt = {};
+  posting.release();
+  assert(signal.get() == kIOReturnSuccess && h.stale_sets == 0);
+}
+void host_only_unname() {
+  Host h; h.ready(1, 101); h.events_[2];
+  Gate posting;
+  h.before_set = [&] { posting.stop(); };
+  auto signal = std::async(std::launch::async, [&] { return h.display_signal(1, 9); });
+  posting.await();
+  h.display_lock_.attempt = [](bool) {
+    assert(false && "host-only removal must not wait for device publication");
+  };
+  h.event_unname(2); h.event_unname(55);
+  assert(h.events_.count(2) == 0);
+  h.display_lock_.attempt = {};
+  posting.release();
+  assert(signal.get() == kIOReturnSuccess && h.live.count(101) == 1 && h.stale_sets == 0);
+}
 void ordinary_signals() {
   Host h;
   assert(h.display_signal(55, 1) == kIOReturnNotReady && h.sets == 0);
@@ -216,11 +247,14 @@ void ordinary_signals() {
 int main(int argc, char** argv) {
   if (argc > 1) {
     if (std::string(argv[1]) == "publication") ordered_destroy();
+    else if (std::string(argv[1]) == "local-lookup") host_only_lookup(false);
+    else if (std::string(argv[1]) == "local-unname") host_only_unname();
     else cancelled_lookup();
     return 0;
   }
   ordinary_signals(); cancelled_lookup(); ordered_destroy(); unrelated_invalidation();
   cancelled_import(false); cancelled_import(true);
+  host_only_lookup(false); host_only_lookup(true); host_only_unname();
   puts("actual signal/unname: ordinary, monotonic, cancelled lookup and publication lifetime passed");
 }
 '''
@@ -277,6 +311,26 @@ class EventSignalLifetime(unittest.TestCase):
         mutated = SOURCE.replace(original, original.replace(hold, '', 1), 1)
         self.run_harness(mutated, 'missing-publication-hold', negative=True, mode='publication',
                          assertion="destroy must encounter the signal publication's lifetime lock")
+
+    def test_local_lookup_preflight_is_independent_of_stalled_publication(self):
+        preflight = '''    // Reject host-only names without waiting for an unrelated device post.
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported) return 0;
+    }
+'''
+        self.assertEqual(SOURCE.count(preflight), 1)
+        self.run_harness(SOURCE.replace(preflight, '', 1), 'missing-local-preflight',
+                         negative=True, mode='local-lookup',
+                         assertion='invalid names must be rejected before the display lock')
+
+    def test_host_only_removal_needs_no_device_lock(self):
+        early = '    if (!e.display_obj && !e.exported && !e.exporting) return;\n'
+        self.assertEqual(SOURCE.count(early), 1)
+        self.run_harness(SOURCE.replace(early, '', 1), 'missing-host-only-return',
+                         negative=True, mode='local-unname',
+                         assertion='host-only removal must not wait for device publication')
 
 
 if __name__ == '__main__':

@@ -2430,6 +2430,7 @@ class Host {
       events_.erase(it);
       events_changed_.notify_all();
     }
+    if (!e.display_obj && !e.exported && !e.exporting) return;
     // Invalidate the host port and wake its waiters before waiting for an
     // unrelated display operation. Its device object still lives until this
     // lock orders the destroy after any signal already being published.
@@ -3444,6 +3445,12 @@ class Host {
   // The display's event of the port `name` names, made at the first ask: 0 where the port
   // names no event.
   uint64_t display_event(uint64_t name) {
+    // Reject host-only names without waiting for an unrelated device post.
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported) return 0;
+    }
     std::lock_guard<std::mutex> display(display_lock_);
     {
       std::lock_guard<std::mutex> hold(lock_);
