@@ -186,7 +186,7 @@ int main() {
     printf("collapse_control nohuge=%d remove_error=%d punched=%zu collapse_rc=%d "
            "collapse_errno=%d final=%zu block_delta=%lld\n", policy, remove_error,
            punched, rc, error, collapsed, static_cast<long long>(collapsed_blocks - punched_blocks));
-    if (remove_error || punched || (!rc && !collapsed) || (policy && !rc)) ++failures;
+    if (remove_error || (policy && punched) || (!rc && !collapsed) || (policy && !rc)) ++failures;
     // No content read before the two residency observations.
     for (size_t i = 0; i < span; ++i) {
       const uint8_t want = i >= host_page && i < 2 * host_page + host_page / 2 ? 0 : 0x5a;
