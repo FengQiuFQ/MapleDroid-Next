@@ -15,7 +15,32 @@ concurrency:
   group: video-matrix-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  series-export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify and preserve the canonical patch export
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/video-matrix-export
+          git rev-parse HEAD > build/video-matrix-export/SOURCE_SHA
+          if ! scripts/gpu-sources.sh reims-vgpu; then
+            scripts/gpu-sources.sh save reims-vgpu
+            git add -N -- gpu/patches/reims-vgpu
+            git diff -- gpu/patches/reims-vgpu > build/video-matrix-export/series-roundtrip.diff
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: video-matrix-export-${{ github.sha }}
+          path: build/video-matrix-export/
   matrix:
+    needs: series-export
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
