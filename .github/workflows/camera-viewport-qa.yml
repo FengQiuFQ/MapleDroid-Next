@@ -219,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           cd work/src/reims-vgpu
-          cargo test -p reims-vgpu --lib \
+          cargo test -p reims-vgpu --features testkit --lib \
             graphics::decode::render::tests::an_alpha_test_reference_keeps_its_float_bits_and_requires_its_whole_body \
             -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-decode.log
           grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-decode.log
