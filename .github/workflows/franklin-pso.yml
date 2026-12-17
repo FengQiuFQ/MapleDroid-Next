@@ -13,20 +13,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: dc0a59266034b9b197ce1fb6e7ebc2fd1ab841f2
+          ref: cd03d31cff488ac34eaa7768b93f435ede6ac235
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: bf1d704f0fa6a1b00a28f082ffaba3304d4f0363
+          ref: f27ecbf347e78f8996e4671d75552186114db3ae
           fetch-depth: 12
           path: candidate
           persist-credentials: false
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "dc0a59266034b9b197ce1fb6e7ebc2fd1ab841f2"
-          test "$(git -C candidate rev-parse HEAD)" = "bf1d704f0fa6a1b00a28f082ffaba3304d4f0363"
+          test "$(git rev-parse HEAD)" = "cd03d31cff488ac34eaa7768b93f435ede6ac235"
+          test "$(git -C candidate rev-parse HEAD)" = "f27ecbf347e78f8996e4671d75552186114db3ae"
           git -C candidate diff --binary bea520ab843ca85a6c92871d0815dff020253c25 HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
           git apply --3way --index "$RUNNER_TEMP/mode.patch"
@@ -35,7 +35,7 @@ jobs:
           git write-tree
           git rev-parse :app/src/dev/idroid/panel/MainActivity.java
           python3 -B tests/android/test_screen_audio.py
-          echo 'Next dc0a59266034b9b197ce1fb6e7ebc2fd1ab841f2 + topic bf1d704f0fa6a1b00a28f082ffaba3304d4f0363'
+          echo 'Next cd03d31cff488ac34eaa7768b93f435ede6ac235 + topic f27ecbf347e78f8996e4671d75552186114db3ae'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
@@ -102,15 +102,32 @@ jobs:
                   static boolean granted,missing=true;
                   static boolean cpuAllowed(Context c,Object h){return granted;}
                   static void chooseCpu(Context c,boolean on){writes++;granted=on;}
-                  static Gpu probe(Context c){probes++;return new Gpu();}
+                  static boolean restartWhileProbing;
+                  static Gpu probe(Context c){
+                      probes++;
+                      assert !java.lang.Thread.holdsLock(Kernel.bootLock);
+                      if (restartWhileProbing) {
+                          java.lang.Thread watcher=new java.lang.Thread(()->{
+                              synchronized (Kernel.bootLock) {++Kernel.generation;}
+                          });
+                          watcher.start();
+                          try {watcher.join(2000);} catch (InterruptedException e){throw new AssertionError(e);}
+                          assert !watcher.isAlive();
+                      }
+                      return new Gpu();
+                  }
                   boolean cpuRendering(){return missing;}
               }
               static class Kernel {
                   enum State {RUNNING,FAILED,GPU_REQUIRED}
                   static int stops,boots,generation;
+                  static final Object bootLock=new Object();
                   static boolean hasFirmware(Context c){return true;}
                   static Object home(Context c){return c;}
-                  static void offline(Context c){stops++;}
+                  static void offline(Context c){
+                      assert !java.lang.Thread.holdsLock(bootLock);
+                      stops++;
+                  }
                   static State boot(Context c,boolean safe){assert safe;boots++;return State.RUNNING;}
                   SAFE
               }
@@ -173,8 +190,28 @@ jobs:
               void render(){renders++;}
               START
               PREFS
-              public static void main(String[] args){
+              public static void main(String[] args) throws Exception {
                   Recovery c=new Recovery();
+                  if (args.length!=0) {
+                      Gpu.restartWhileProbing=true;
+                      Gpu.missing=false;
+                      Kernel.State result=Kernel.safeBoot(c,0,false);
+                      if (args[0].equals("old")) {
+                          assert result==Kernel.State.RUNNING && Kernel.stops==1;
+                          System.out.println("PASS reproduced old recovery taking over after restart");
+                          return;
+                      }
+                      assert result==Kernel.State.FAILED && Kernel.stops==0 && Kernel.boots==0;
+                      Gpu.missing=true;
+                      assert Kernel.safeBoot(c,1,false)==Kernel.State.FAILED;
+                      assert Kernel.stops==0 && Kernel.generation==2;
+                      Gpu.restartWhileProbing=false;
+                      assert Kernel.safeBoot(c,2,false)==Kernel.State.GPU_REQUIRED && Kernel.generation==2;
+                      assert Kernel.safeBoot(c,2,true)==Kernel.State.RUNNING && Kernel.generation==3;
+                      assert Kernel.stops==1 && Kernel.boots==1;
+                      System.out.println("PASS probe raced restart (GPU/CPU), cancellation and one fresh takeover");
+                      return;
+                  }
                   c.startSafeBoot(Kernel.generation,false);
                   AlertDialog d=Dialogs.last;
                   assert Gpu.probes==1 && !d.button.enabled && Kernel.stops==0;
@@ -211,8 +248,14 @@ jobs:
               }
           }
           """.replace("DIALOG",dialog).replace("SAFE",safe).replace("START",start).replace("PREFS",prefs)
-          Path("/tmp/Recovery.java").write_text(s)
-          subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
+          prev=subprocess.check_output(["git","-C","candidate","show","HEAD^:app/src/dev/idroid/panel/Kernel.java"],text=True)
+          i=prev.index("    static synchronized State safeBoot")
+          old=prev[i:prev.index("\n    }",i)+6]
+          assert old!=safe and safe in s
+          for label,code in [("old",s.replace(safe,old)),("new",s)]:
+              Path("/tmp/Recovery.java").write_text(code)
+              subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
+              subprocess.run(["java","-ea","-cp","/tmp","Recovery",label],check=True)
           subprocess.run(["java","-ea","-cp","/tmp","Recovery"],check=True)
 
           external=method("Kernel","static boolean externalGpu")+method("Kernel","static boolean customProgram")
