@@ -1189,8 +1189,11 @@ func mapFile(path string, fn func(b []byte) error) error {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() < 0x200 {
+	if err != nil {
 		return err
+	}
+	if info.Size() < 0x200 {
+		return fmt.Errorf("cache file is too small: %d bytes", info.Size())
 	}
 	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
@@ -1206,6 +1209,20 @@ func patchCache(dir string) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
+	}
+	// A short later subcache must not strand the originals of patches already
+	// applied to an earlier file before saveRestoreFiles can persist them.
+	for _, p := range all {
+		if !cacheFileName.MatchString(filepath.Base(p)) {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		if info.Size() < 0x200 {
+			return fmt.Errorf("%s: cache file is too small: %d bytes", filepath.Base(p), info.Size())
+		}
 	}
 	for _, p := range all {
 		if !cacheFileName.MatchString(filepath.Base(p)) {
