@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Immutable snapshot spans
+on:
+  pull_request:
+    paths:
+      - 'kernel/memobj.cpp'
+      - 'tests/host/memobjtest.cpp'
+      - 'tests/host/memobjsnapshotpintest.cpp'
+      - 'tests/host/memobjsharedsnapshottest.cpp'
+      - '.github/workflows/memobj-snapshot-span.yml'
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Reproduce the old recopy and check snapshot boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=29981a647b86a5e6efa683b8fa2b6cd52ff869fe
+          git fetch --no-tags --depth=1 origin "$base"
+          git show "$base:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          for variant in base candidate; do
+            src=kernel/memobj.cpp
+            [ "$variant" != base ] || src="$RUNNER_TEMP/memobj-base.cpp"
+            c++ "${flags[@]}" tests/host/memobjtest.cpp "$src" \
+              kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobj-$variant"
+          done
+          set +e
+          timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-base" > "$RUNNER_TEMP/memobj-base.log" 2>&1
+          status=$?
+          set -e
+          test "$status" = 1
+          printf '%s\n' \
+            'FAIL split CoW vm_copy reuses the immutable backing' \
+            'FAIL split VM_COPY entry reuses the immutable backing' \
+            'FAIL split VM_COPY entry retains both source protections' > "$RUNNER_TEMP/expected-failures"
+          grep '^FAIL ' "$RUNNER_TEMP/memobj-base.log" > "$RUNNER_TEMP/actual-failures"
+          diff -u "$RUNNER_TEMP/expected-failures" "$RUNNER_TEMP/actual-failures"
+          for pass in 1 2 3; do
+            timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-candidate" 2>&1 | tee "$RUNNER_TEMP/memobj-candidate-$pass.log"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memobj-span
+          path: ${{ runner.temp }}/memobj-*.log
+          retention-days: 7
+  pin:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check lookup lifetime across unmap and collection
+        shell: bash
+        run: |
+          set -euo pipefail
+          before_pin=2e3be156fa7f09ec3e582df27c83bb62e2954480
+          git fetch --no-tags --depth=1 origin "$before_pin"
+          git show "$before_pin:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-pin-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          c++ "${flags[@]}" -DMEMOBJ_SNAPSHOT_SOURCE="\"$RUNNER_TEMP/memobj-pin-base.cpp\"" \
+            tests/host/memobjsnapshotpintest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobj-pin-base"
+          c++ "${flags[@]}" tests/host/memobjsnapshotpintest.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-pin-candidate"
+          set +e
+          timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-pin-base" > "$RUNNER_TEMP/memobj-pin-base.log" 2>&1
+          status=$?
+          set -e
+          test "$status" = 1
+          test "$(grep -c '^FAIL ' "$RUNNER_TEMP/memobj-pin-base.log")" = 6
+          grep -Fx 'memobjsnapshotpintest: 0 passed, 6 failed' "$RUNNER_TEMP/memobj-pin-base.log"
+          for pass in 1 2 3; do
+            timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-pin-candidate" 2>&1 | tee "$RUNNER_TEMP/memobj-pin-candidate-$pass.log"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memobj-snapshot-pin
+          path: ${{ runner.temp }}/memobj-pin-*.log
+          retention-days: 7
+  shared:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check snapshot lookup during shared replacement
+        shell: bash
+        run: |
+          set -euo pipefail
+          before_shared=532e268f5cc2aa6a3945ba1d87538009acd2cfa3
+          git fetch --no-tags --depth=1 origin "$before_shared"
+          git show "$before_shared:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-shared-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          c++ "${flags[@]}" -DMEMOBJ_SNAPSHOT_SOURCE="\"$RUNNER_TEMP/memobj-shared-base.cpp\"" \
+            tests/host/memobjsharedsnapshottest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobj-shared-base"
+          c++ "${flags[@]}" tests/host/memobjsharedsnapshottest.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-shared-candidate"
+          set +e
+          timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-shared-base" > "$RUNNER_TEMP/memobj-shared-base.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/memobj-shared-base.log"
+          test "$status" = 1
+          test "$(grep -c '^FAIL ' "$RUNNER_TEMP/memobj-shared-base.log")" = 6
+          grep -Fx 'memobjsharedsnapshottest: 4 passed, 6 failed' "$RUNNER_TEMP/memobj-shared-base.log"
+          for pass in 1 2 3; do
+            timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-shared-candidate" 2>&1 | tee "$RUNNER_TEMP/memobj-shared-candidate-$pass.log"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: memobj-snapshot-shared
+          path: ${{ runner.temp }}/memobj-shared-*.log
+          retention-days: 7
