@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Thu, 17 Dec 2026 04:41:15 +0000
+Subject: [PATCH] Runtime: reuse whole texture blocks returned during buffer
+ preparation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Separate unbound buffer preparation from allocation. Before allocating a whole Private texture block, retry the ordinary fit if a long return advanced wakes, or a unit could have been stocked. Destroy the unused unbound buffer on a late hit or stop, without another event, allocation, mapping or wait. Preserve caps, spills, retirement, first-use synchronization and pool retention.
+
+Adapt the independent 53458059 late-return window to the current Pool::land/Make path; preserve #191, #220 and #248. Cover both 16 MiB and 24,248,320-byte blocks, allocation-cap reuse, pressure and stop boundaries.
+
+Refs #5, #4
+
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     | 239 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/places.rs  | 129 ++++++++++
+ 2 files changed, 362 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index bd81c43d9fe4510fcae4c668386af743c0ec5ffe..28dfff675a2e16d04c3ce5ca2b2fab410b6810c1 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1097,6 +1097,134 @@ fn a_pool_stop_in_the_miss_window_prevents_a_foreground_make() {
+     }
+ }
+ 
++/// A return after the numbered miss still counts just one take and no make.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn a_texture_return_after_buffer_preparation_uses_the_original_take() {
++    let class = MemoryClass::Private;
++    for len in [ALLOCATION_LEN, 24_248_320] {
++        let pool = Pool::new(None, Counters::new(), 1, 16);
++        pool.stock_sized_for_test(class, 1, len);
++        let old = pool.land_for_test(class, len).unwrap();
++        let reuses = pool.counters.metrics().private_long_reuses;
++        let (_, align) = pool.shape(len, u64::MAX).unwrap();
++        let started = crate::host_time();
++        let make = pool
++            .land(class, len, align, Site::TextureBlock, started, || {})
++            .unwrap()
++            .err()
++            .unwrap();
++        let next = pool.lock().next_allocation;
++        std::thread::scope(|scope| {
++            scope.spawn(|| pool.give_back(old));
++        });
++        let memory = pool.reuse_prepared(len, align, &make).unwrap().unwrap();
++        let memory = pool.took(class, memory, started, false);
++        {
++            let mut state = pool.lock();
++            pool.settle(&mut state, class);
++            pool.wake(&mut state);
++        }
++        assert_eq!(memory.allocation, old.allocation);
++        assert_eq!(memory.id, make.block);
++        assert_eq!(pool.lock().next_allocation, next);
++        assert_eq!(pool.events(), 2);
++        let metrics = pool.counters.metrics();
++        assert_eq!(metrics.takes.count, 2);
++        assert_eq!(metrics.take_makes.count, 0);
++        assert_eq!(
++            metrics.private_long_reuses - reuses,
++            u64::from(len > ALLOCATION_LEN)
++        );
++        pool.give_back(memory);
++        assert_eq!(pool.lock().shares[class.index()].idle, len);
++    }
++}
++
++/// A late check does not borrow a live, differently sized, retiring or unmapped allocation.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn a_late_texture_check_keeps_the_existing_reuse_boundaries() {
++    let class = MemoryClass::Private;
++    for len in [ALLOCATION_LEN, 24_248_320] {
++        for boundary in 0..6 {
++            let pool = Pool::new(None, Counters::new(), 1, 16);
++            let size = if boundary == 1 { len + GRANULE } else { len };
++            pool.stock_sized_for_test(class, 1, size);
++            let old = pool.land_for_test(class, size).unwrap();
++            let reuses = pool.counters.metrics().private_long_reuses;
++            let (_, align) = pool.shape(len, u64::MAX).unwrap();
++            let make = pool
++                .land(
++                    class,
++                    len,
++                    align,
++                    Site::TextureBlock,
++                    crate::host_time(),
++                    || {},
++                )
++                .unwrap()
++                .err()
++                .unwrap();
++            if boundary != 0 {
++                if boundary == 2 {
++                    pool.lock().find(class, old.memory).unwrap().spilled = true;
++                }
++                pool.give_back(old);
++            }
++            if boundary == 3 {
++                pool.lock().unmapped = true;
++            }
++            if boundary == 4 {
++                pool.stop();
++            }
++            if boundary == 5 {
++                pool.lock().find(class, old.memory).unwrap().retiring = true;
++            }
++            let reused = pool.reuse_prepared(len, align, &make);
++            if boundary == 4 {
++                assert!(matches!(reused, Err(Error::Quiesced)));
++            } else {
++                assert!(matches!(reused, Ok(None)), "{len}: boundary {boundary}");
++            }
++            assert_eq!(pool.counters.metrics().private_long_reuses, reuses);
++        }
++    }
++}
++
++/// The maker stocks a unit without advancing wakes: the prepared take can still use it.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn a_stocked_unit_can_replace_a_prepared_texture_make_without_a_wake() {
++    let class = MemoryClass::Private;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    let len = ALLOCATION_LEN;
++    let (_, align) = pool.shape(len, u64::MAX).unwrap();
++    let make = pool
++        .land(
++            class,
++            len,
++            align,
++            Site::TextureBlock,
++            crate::host_time(),
++            || {},
++        )
++        .unwrap()
++        .err()
++        .unwrap();
++    pool.stock_for_test(class, 1);
++    pool.lock().allocations[class.index()][0].ahead = true;
++    assert_eq!(pool.lock().wakes, make.wakes);
++    assert!(pool.reuse_prepared(len, align, &make).unwrap().is_some());
++    assert_eq!(
++        pool.counters
++            .metrics()
++            .texture_block_allocations
++            .takes_ahead,
++        1
++    );
++}
++
+ /// What one allocation adds to its class's gauges ([`Pool::settle`]): its bytes where it is idle;
+ /// one where it holds a block; its bytes where it is a long allocation a later take reused; where
+ /// it holds a block and no texture block, its bytes, its blocks' bytes, and its bytes and one
+@@ -1248,6 +1376,10 @@ pub(crate) struct Pool {
+     /// meets once before its own pass ([`gate_failed`](Self::gate_failed)).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     failed: Mutex<Option<WindowGate>>,
++    /// For the device tests: a whole Private texture take after preparing its unbound buffer,
++    /// before checking for a block returned in that window.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) prepared: Mutex<Option<WindowGate>>,
+     /// For the device tests: the gate the give-back of one block meets once, before it takes the
+     /// pool's lock ([`gate_give_back`](Self::gate_give_back)).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1790,6 +1922,7 @@ struct Make {
+     allocation: AllocationId,
+     freed_at: u64,
+     started: u64,
++    wakes: u64,
+ }
+ 
+ /// What a block is: a range of an allocation.
+@@ -1910,6 +2043,8 @@ impl Pool {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             failed: Mutex::new(None),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            prepared: Mutex::new(None),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             give_back_gate: Mutex::new(None),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             mark_gate: Mutex::new(None),
+@@ -2520,11 +2655,11 @@ impl Pool {
+             Ok(memory) => return Ok(memory),
+             Err(make) => make,
+         };
+-        let memory = self.own(core, class, len, align, make, site)?;
++        let (memory, made) = self.own(core, class, len, align, make, site)?;
+         let mut state = self.lock();
+         self.settle(&mut state, class);
+         self.wake(&mut state);
+-        Ok(self.took(class, memory, started, true))
++        Ok(self.took(class, memory, started, made))
+     }
+ 
+     /// A take's block counted: its bytes placed, and its time from `started`, `made` where the
+@@ -2629,9 +2764,47 @@ impl Pool {
+             allocation: allocation_number(&mut state),
+             freed_at: state.freed_at[index],
+             started: make_started,
++            wakes: state.wakes,
+         }))
+     }
+ 
++    /// A whole Private texture take after its buffer was prepared: reuse only a block the
++    /// ordinary fit now accepts. No event or take is counted twice. A stocked unit need not wake
++    /// the maker; a long allocation can only become available on a give-back, which does.
++    fn reuse_prepared(&self, len: u64, align: u64, make: &Make) -> Result<Option<Memory>, Error> {
++        let class = MemoryClass::Private;
++        let mut state = self.lock();
++        if state.stop {
++            return Err(Error::Quiesced);
++        }
++        if state.unmapped || (len > ALLOCATION_LEN && state.wakes == make.wakes) {
++            return Ok(None);
++        }
++        let Some((carve, idle_since, long, ahead)) = state.fit(class, len, align, true) else {
++            return Ok(None);
++        };
++        if ahead {
++            self.counters.site_take_ahead(Site::TextureBlock, len);
++        }
++        if let Some(since) = idle_since {
++            self.counters
++                .reused_idle(self.clock().saturating_sub(since.at));
++        }
++        if long {
++            self.counters.long_reuse(false);
++        }
++        self.counters.carved();
++        let hit = idle_since.and_then(|since| {
++            self.watch(class, carve.allocation, len)
++                .map(|watch| (watch, since, crate::host_time()))
++        });
++        drop(state);
++        if let Some((watch, since, at)) = hit {
++            watch.emit(at, "vrhit", [since.at, len, make.block.0]);
++        }
++        Ok(Some(carve.block(make.block, class, len)))
++    }
++
+     /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
+     /// allocations the pool holds ([`land`](Self::land)), with no device; `None` where none fits.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2687,7 +2860,9 @@ impl Pool {
+ 
+     /// Makes a block of `len` bytes at a multiple of `align` at the start of an allocation of
+     /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
+-    /// counted at `site`; the consumer maps the allocation first.
++    /// counted at `site`; the consumer maps the allocation first. A whole Private texture block
++    /// returned during buffer preparation is reused instead. Returns the block and whether its
++    /// allocation was made here.
+     fn own(
+         &self,
+         core: &Core,
+@@ -2696,16 +2871,40 @@ impl Pool {
+         align: u64,
+         make: Make,
+         site: Site,
+-    ) -> Result<Memory, Error> {
++    ) -> Result<(Memory, bool), Error> {
+         let started = make.started;
+         let length = len.max(ALLOCATION_LEN);
+-        let mut allocation = make_allocation(
++        let (buffer, requirements) =
++            allocation_buffer(core, class, length, Some(site), make.allocation)?;
++        if class == MemoryClass::Private
++            && matches!(site, Site::TextureBlock)
++            && len >= ALLOCATION_LEN
++        {
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            meet(&self.prepared);
++            match self.reuse_prepared(len, align, &make) {
++                Ok(None) => {}
++                Ok(Some(memory)) => {
++                    // SAFETY: the spare buffer has no bound memory and was never submitted.
++                    unsafe { core.device.destroy_buffer(buffer, None) };
++                    return Ok((memory, false));
++                }
++                Err(error) => {
++                    // SAFETY: as for the late hit, nothing uses the spare buffer.
++                    unsafe { core.device.destroy_buffer(buffer, None) };
++                    return Err(error);
++                }
++            }
++        }
++        let mut allocation = finish_allocation(
+             core,
+             class,
+             length,
+             Some(site),
+             make.allocation,
+             make.freed_at,
++            buffer,
++            requirements,
+         )?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+@@ -2725,7 +2924,7 @@ impl Pool {
+         allocation.placed = len;
+         allocation.texture = matches!(site, Site::TextureBlock);
+         self.lock().push(allocation);
+-        Ok(memory)
++        Ok((memory, true))
+     }
+ 
+     /// [`Pool::map`] of `allocation`, just made: the allocation, and whether the consumer mapped
+@@ -4300,6 +4499,19 @@ fn make_allocation(
+     id: AllocationId,
+     freed_at: u64,
+ ) -> Result<Allocation, Error> {
++    let (buffer, requirements) = allocation_buffer(core, class, len, site, id)?;
++    finish_allocation(core, class, len, site, id, freed_at, buffer, requirements)
++}
++
++/// Prepares an unused buffer, with no memory allocated or bound to it. The caller must either
++/// finish its allocation or destroy the buffer, including when a late pool hit avoids the make.
++fn allocation_buffer(
++    core: &Core,
++    class: MemoryClass,
++    len: u64,
++    site: Option<Site>,
++    id: AllocationId,
++) -> Result<(vk::Buffer, vk::MemoryRequirements), Error> {
+     if let Some(watch) = core.pool.watch(class, id, len) {
+         let source = match site {
+             None => 0,
+@@ -4319,6 +4531,21 @@ fn make_allocation(
+         unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
+     // SAFETY: the buffer is the device's.
+     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
++    Ok((buffer, requirements))
++}
++
++/// Finishes an allocation prepared by [`allocation_buffer`], taking ownership of its buffer.
++fn finish_allocation(
++    core: &Core,
++    class: MemoryClass,
++    len: u64,
++    site: Option<Site>,
++    id: AllocationId,
++    freed_at: u64,
++    buffer: vk::Buffer,
++    requirements: vk::MemoryRequirements,
++) -> Result<Allocation, Error> {
++    let device = &core.device;
+     let mut flags =
+         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+     let allocate_info = vk::MemoryAllocateInfo::default()
+diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
+index dd5a853a0cbe484babd03c9390e381ffa1d08106..3dd2d384ed1dab31be94b4af76659a59f6cae4a3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/places.rs
++++ b/crates/metal2vulkan-runtime/src/tests/places.rs
+@@ -110,6 +110,135 @@ mod on_device {
+         }
+     }
+ 
++    #[test]
++    fn every_device_reuses_a_whole_texture_returned_after_buffer_preparation() {
++        use crate::device::lock;
++        use crate::{Error, Limit};
++        use std::sync::atomic::Ordering::Relaxed;
++        use std::sync::mpsc;
++
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "no device of this cfg's kind");
++        for (name, physical) in &devices {
++            for bytes in [MemoryClass::Private.block_len(), 24_248_320] {
++                let device = Device::new(physical, DeviceOptions::default()).unwrap();
++                let core = device.core();
++                let pool = &core.pool;
++                let places = &core.places;
++                let counters = device.counters();
++                crate::tests::allocation_retries::settle(&device);
++                let ahead = pool.hold_ahead();
++                let clock = pool.hold_idle_clock();
++                let base = counters.gauges();
++                let (mut old, memory) = places.place(core, bytes - 1, 65536).unwrap();
++                let allocation = memory.info().allocation;
++                let cap = u32::try_from(counters.gauges().blocks).unwrap();
++                core.allocation_cap.store(cap, Relaxed);
++                let before = counters.metrics();
++                for _ in 0..32 {
++                    let (arrived, waiting) = mpsc::channel();
++                    let (go, gate) = mpsc::channel();
++                    *lock(&pool.prepared) = Some((arrived, gate));
++                    let (next, block) = thread::scope(|scope| {
++                        let take = scope.spawn(|| places.place(core, bytes - 1, 65536));
++                        waiting
++                            .recv_timeout(PATIENCE)
++                            .expect("an unbound buffer prepared");
++                        places.release(core, old);
++                        drop(go);
++                        take.join().unwrap().unwrap()
++                    });
++                    assert_eq!(
++                        block.info().allocation,
++                        allocation,
++                        "{name}: {bytes}: reuse"
++                    );
++                    assert_eq!(counters.gauges().blocks, u64::from(cap));
++                    old = next;
++                }
++                let after = counters.metrics();
++                assert_eq!(after.takes.count - before.takes.count, 32);
++                assert_eq!(after.take_makes.count, before.take_makes.count);
++                assert_eq!(after.allocation_retries, before.allocation_retries);
++                assert_eq!(
++                    after.texture_block_allocations.count,
++                    before.texture_block_allocations.count
++                );
++                assert_eq!(after.blocks_made, before.blocks_made);
++                assert_eq!(
++                    after.private_long_reuses - before.private_long_reuses,
++                    if bytes > MemoryClass::Private.block_len() {
++                        32
++                    } else {
++                        0
++                    }
++                );
++                // Still live, or the wrong length: the ordinary error and cap still apply.
++                for want in [bytes - 1, bytes + 1] {
++                    assert!(matches!(
++                        places.place(core, want, 65536),
++                        Err(Error::Limit(Limit::MemoryAllocations { .. }))
++                    ));
++                }
++                places.release(core, old);
++                assert!(pool.free_idle_now(Instant::now() + PATIENCE));
++                let end = counters.gauges();
++                assert!(end.private_allocation_bytes <= base.private_allocation_bytes);
++                assert_eq!(end.host_bytes, base.host_bytes);
++                assert_eq!(end.texture_block_held_bytes, 0);
++                core.allocation_cap.store(0, Relaxed);
++                drop(clock);
++                drop(ahead);
++                drop(device);
++                wait_until("all gauges zero", || counters.gauges() == Gauges::default());
++                println!(
++                    "{name}: {bytes}: 32 late returns, zero new allocations, pressure reclaimed"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn every_device_drops_a_prepared_texture_buffer_when_the_pool_stops() {
++        use crate::device::lock;
++        use crate::Error;
++        use std::sync::mpsc;
++
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "no device of this cfg's kind");
++        for (name, physical) in &devices {
++            let device = Device::new(physical, DeviceOptions::default()).unwrap();
++            let core = device.core();
++            let pool = &core.pool;
++            let counters = device.counters();
++            crate::tests::allocation_retries::settle(&device);
++            let ahead = pool.hold_ahead();
++            let before = counters.metrics();
++            let (arrived, waiting) = mpsc::channel();
++            let (go, gate) = mpsc::channel();
++            *lock(&pool.prepared) = Some((arrived, gate));
++            thread::scope(|scope| {
++                let take = scope.spawn(|| core.places.place(core, 24_248_320, 65536));
++                waiting
++                    .recv_timeout(PATIENCE)
++                    .expect("an unbound buffer prepared");
++                pool.stop();
++                drop(go);
++                assert!(matches!(take.join().unwrap(), Err(Error::Quiesced)));
++            });
++            assert_eq!(counters.metrics().blocks_made, before.blocks_made);
++            assert_eq!(counters.metrics().take_makes.count, before.take_makes.count);
++            drop(ahead);
++            drop(device);
++            wait_until("all gauges zero after stop", || {
++                counters.gauges() == Gauges::default()
++            });
++            println!("{name}: a stopped prepared take allocated no memory");
++        }
++    }
++
+     #[test]
+     fn every_device_places_textures_in_blocks() {
+         const MIB: u64 = 1 << 20;
