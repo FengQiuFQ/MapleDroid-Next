@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/tcp.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -28,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <time.h>
 #include <vector>
 
 #include "commpage.h"
@@ -43,11 +45,16 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "signals.h"
 #include "store_net.h"
 #include "trap.h"
 #include "vm.h"
 
 namespace idroid::trap {
+#ifndef IDROID_RESOLVER_TIMEOUT_MS
+#define IDROID_RESOLVER_TIMEOUT_MS 5000
+#endif
+
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
@@ -2733,8 +2740,51 @@ Sys resolve4(const uint64_t* a) {
   bool used_android_dns = false;
   if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
     used_android_dns = true;
-    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-        !memcmp(status, "222", 4)) {
+    auto send_exact = [fd](const void* data, size_t size) {
+      const auto* p = static_cast<const uint8_t*>(data);
+      while (size) {
+        ssize_t written = send(fd, p, size, MSG_NOSIGNAL);
+        if (written < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+        if (written <= 0) return false;
+        p += written;
+        size -= static_cast<size_t>(written);
+        if (size && guest_signal_has_pending(current_thread())) return false;
+      }
+      return true;
+    };
+    auto recv_exact = [fd](void* data, size_t size) {
+      auto* p = static_cast<uint8_t*>(data);
+      timespec start{};
+      if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
+      const uint64_t deadline = static_cast<uint64_t>(start.tv_sec) * 1000000000ull +
+                                static_cast<uint64_t>(start.tv_nsec) +
+                                static_cast<uint64_t>(IDROID_RESOLVER_TIMEOUT_MS) * 1000000ull;
+      while (size) {
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+        const uint64_t current = static_cast<uint64_t>(now.tv_sec) * 1000000000ull +
+                                 static_cast<uint64_t>(now.tv_nsec);
+        if (current >= deadline) return false;
+        const uint64_t remaining_ns = deadline - current;
+        const uint64_t timeout_ms = (remaining_ns + 999999ull) / 1000000ull;
+        pollfd wait{fd, POLLIN, 0};
+        int ready = poll(&wait, 1, timeout_ms > INT_MAX ? INT_MAX : static_cast<int>(timeout_ms));
+        if (ready < 0) {
+          if (errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+          return false;
+        }
+        if (!ready) return false;
+        ssize_t received = recv(fd, p, size, MSG_DONTWAIT);
+        if (received < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+        if (received <= 0) return false;
+        p += received;
+        size -= static_cast<size_t>(received);
+        if (size && guest_signal_has_pending(current_thread())) return false;
+      }
+      return true;
+    };
+    if (send_exact(query, n) && recv_exact(status, sizeof status) &&
+        !memcmp(status, "222", sizeof status)) {
       *len = read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap);
     }
   }

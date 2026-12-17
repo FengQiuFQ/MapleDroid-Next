@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           build() {
             c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-              -Wl,--wrap=unlink -Wl,--wrap=connect tests/host/socktest.cpp kernel/bsd_net.cpp \
+              -Wl,--wrap=unlink,--wrap=connect,--wrap=send,--wrap=recv,--wrap=__recv_chk tests/host/socktest.cpp kernel/bsd_net.cpp \
               kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"
           }
           cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
