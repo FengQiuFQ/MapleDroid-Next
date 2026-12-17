@@ -25,7 +25,7 @@ def program(source):
     assert 'auto& reply = struct_out;' in submit
     drop = between(source, '        if (reply_scratch.capacity() > kLifecycleReplyMax)',
                    '\n        if (copied) {')
-    code = PREAMBLE + capture + CAPTURE_END + donate + DONATE_END + drop + recycle + RECYCLE_END + limit + TESTS
+    code = PREAMBLE + capture + CAPTURE_END + donate + DONATE_END + '{\n' + drop + '\n}\n' + recycle + RECYCLE_END + limit + TESTS
     return code.replace('std::vector<uint8_t>', 'ByteVector')
 
 
