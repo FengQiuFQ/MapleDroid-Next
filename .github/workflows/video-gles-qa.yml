@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Video GLES discovery QA
+on:
+  pull_request:
+    paths: ['kernel/iokit.cpp', 'kernel/fairplay.cpp', 'kernel/fairplay.h', 'tests/host/iokittest.cpp', '.github/workflows/video-gles-qa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: video-gles-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  discovery:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real IOKit discovery and existing dispatch regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/video-gles-qa
+          mkdir -p "$out"
+          flags=(-std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel)
+          for unit in iokit fairplay path darwin shm counter log; do
+            c++ "${flags[@]}" -c "kernel/$unit.cpp" -o "$out/$unit.o"
+          done
+          c++ "${flags[@]}" tests/host/iokittest.cpp "$out/"*.o -Wl,--gc-sections -o "$out/current"
+          "$out/current" 2>&1 | tee "$out/current.log"
+          git rev-parse HEAD > "$out/SOURCE_SHA"
+      - name: Missing discovery properties must fail the same actual IOKit test
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/video-gles-qa
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('kernel/iokit.cpp').read_text()
+          start = source.index('{"MetalPluginClassName", str("RgfxMetalDevice")}')
+          end = source.index('flag(true)}};', start) + len('flag(true)}};')
+          block = source[start:end]
+          assert all(name in block for name in (
+              'IOGLESBundleName', 'IOGLESMetalBundleName', 'IOGLESDefaultUseMetal'))
+          source = source[:start] + '{"MetalPluginClassName", str("RgfxMetalDevice")}};' + source[end:]
+          Path('build/video-gles-qa/before.cpp').write_text(source)
+          PY
+          c++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel \
+            -c "$out/before.cpp" -o "$out/before.o"
+          c++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel \
+            tests/host/iokittest.cpp "$out/"{before,fairplay,path,darwin,shm,counter,log}.o \
+            -Wl,--gc-sections -o "$out/before"
+          if "$out/before" > "$out/before.log" 2>&1; then
+            cat "$out/before.log"; echo 'missing renderer properties unexpectedly passed'; exit 1
+          fi
+          cat "$out/before.log"
+          grep -F 'FAIL GLES-to-Metal properties' "$out/before.log"
+          grep -F 'GLES discovery: missing or incorrect IOGLESBundleName' "$out/before.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: video-gles-discovery-qa
+          path: |
+            build/video-gles-qa/SOURCE_SHA
+            build/video-gles-qa/*.log
+          if-no-files-found: error

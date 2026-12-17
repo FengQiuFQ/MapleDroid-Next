@@ -21,6 +21,7 @@
 
 #include "../../kernel/battery.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/fairplay.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
@@ -165,8 +166,15 @@ uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) {
 }  // namespace battery
 
 namespace trap {
-// No guest memory is mapped by the registry test.
-bool copy_out(uint64_t, const void*, size_t) { return false; }
+// Only the explicit output fixture accepts a copy. Other registry tests have no
+// writable guest mapping, including addresses that happen to fall in its range.
+static uint8_t* output;
+static size_t output_size;
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!output || dst != reinterpret_cast<uint64_t>(output) || n > output_size) return false;
+  if (n) memcpy(output, src, n);
+  return true;
+}
 }  // namespace trap
 
 namespace wifi {
@@ -641,6 +649,48 @@ static void gpu_replies() {
   }
 }
 
+// Struct output uses either MIG inline bytes or the caller's out-of-line buffer.
+static void fairplay_replies() {
+  const auto conn = ask_port(2862, mig::Kobj::kIoObject, service_node("FairPlayIOKit"), std::string(4, 0));
+  expect("open FairPlay output fixture", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto call = [&](uint32_t selector, uint32_t inline_room, uint64_t addr, uint64_t room, std::string* reply) {
+    std::string req;
+    put32(req, selector);
+    req.append(24, 0);  // no scalars, inline bytes or out-of-line input
+    put32(req, inline_room);
+    put32(req, 0);
+    put64(req, addr);
+    put64(req, room);
+    return ask(2865, conn, req, reply, mig::Kobj::kIoConnect);
+  };
+  std::string reply;
+  expect("FairPlay inline identity", call(22, fairplay::kIdentitySize, 0, 0, &reply), 0);
+  const std::string identity = inbandFrom(reply);
+  expect("FairPlay inline identity size", identity.size(), fairplay::kIdentitySize);
+  std::vector<uint8_t> output(8192, 0xa5);
+  trap::output = output.data();
+  trap::output_size = output.size();
+  const uint64_t addr = reinterpret_cast<uint64_t>(output.data());
+  expect("FairPlay OOL identity with no inline room", call(22, 0, addr, output.size(), &reply), 0);
+  std::string want;
+  put32(want, 0);  // no inline bytes
+  put32(want, 0);  // no scalars
+  put64(want, fairplay::kIdentitySize);
+  expect("FairPlay OOL written length", reply == want, 1);
+  expect("FairPlay inline and OOL bytes agree", identity.size() == fairplay::kIdentitySize &&
+         !memcmp(output.data(), identity.data(), identity.size()), 1);
+  expect("FairPlay does not overwrite OOL tail", output[fairplay::kIdentitySize], 0xa5);
+  expect("FairPlay short OOL capacity", call(22, 0, addr, fairplay::kStatusWordSize - 1, &reply),
+         static_cast<int32_t>(fairplay::kIOReturnNoSpace));
+  expect("FairPlay invalid OOL destination", call(22, 0, 1, output.size(), &reply),
+         static_cast<int32_t>(fairplay::kIOReturnBadArgument));
+  expect("FairPlay empty OOL output", call(0, 0, addr, output.size(), &reply), 0);
+  expect("FairPlay empty reply", reply == std::string(16, 0), 1);
+  trap::output = nullptr;
+  trap::output_size = 0;
+}
+
 // Threads that look services up and open them all at once, from the process's first call on, which
 // loads the registry: each gets its own iterator and its own connection, to the service it asked for.
 static constexpr int kThreads = 8, kRounds = 4000;
@@ -796,7 +846,8 @@ int main() {
                               serviceNode("IOMedia", 12, Val::dictOf({{"Size", Val(1)}})),
                               serviceNode("AppleAPFSVolume", 13, Val::dictOf({{"Size", Val(2)}})),
                               serviceNode("AppleARMBacklight", 14, Val::dictOf({})),
-                              serviceNode("IOSurfaceRoot", 15, Val::dictOf({}))})},
+                              serviceNode("IOSurfaceRoot", 15, Val::dictOf({})),
+                              serviceNode("FairPlayIOKit", 16, Val::dictOf({}))})},
   });
   shm::init();
   iokit::init();
@@ -829,6 +880,57 @@ int main() {
 
   std::string registry("\xd3\0\0\0", 4);
   encode(rootVal, true, registry);
+  // Start each GPU mode before its first registry load, with only the platform
+  // fixture. The production code, not the fixture accelerator above, publishes
+  // the renderer that EAGL discovers before a video layer can be submitted.
+  std::string discovery("\xd3\0\0\0", 4);
+  encode(Val::dictOf({
+      {"name", Val("Root")}, {"class", Val("IOResources")}, {"planes", Val(1)},
+      {"children", Val::arrOf({platform})},
+  }), true, discovery);
+  if (!write_registry(discovery)) return 2;
+  for (int mode : {0, 1, 2}) {
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = mode != 0;
+      gpu::excluded = mode == 2;
+      std::string match;
+      putCStr(match, "<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>");
+      const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+      const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+      if (mode != 1) _exit(node == ~0ull ? 0 : 1);
+      if (node == ~0ull) _exit(1);
+      for (const auto& [key, want] : {
+               std::pair{"IOGLESBundleName", "AppleMetalGLRenderer"},
+               std::pair{"IOGLESMetalBundleName", "AppleMetalGLRenderer"},
+               std::pair{"MetalPluginName", "reims-graphics"},
+               std::pair{"MetalPluginClassName", "RgfxMetalDevice"},
+               std::pair{"IOGLESDefaultUseMetal", "Yes"},
+           }) {
+        std::string request, reply;
+        putCStr(request, key);
+        put32(request, 64);
+        if (ask(2812, static_cast<uint32_t>(node), request, &reply) != 0 ||
+            inbandFrom(reply) != std::string(want, strlen(want) + 1)) {
+          fprintf(stderr, "GLES discovery: missing or incorrect %s\n", key);
+          _exit(1);
+        }
+      }
+      // CF property clients need a boolean, not the bytes/string "Yes".
+      std::string key, xml;
+      putCStr(key, "IOGLESDefaultUseMetal");
+      if (ask(2805, static_cast<uint32_t>(node), key, nullptr, mig::Kobj::kIoObject, nullptr, &xml) != 0 ||
+          xml.find("<true/>") == std::string::npos) {
+        fprintf(stderr, "GLES discovery: Metal selection is not a boolean\n");
+        _exit(1);
+      }
+      _exit(0);
+    }
+    int status = 0;
+    const char* label = mode == 0 ? "no virtual renderer without GPU" :
+                        mode == 1 ? "GLES-to-Metal properties" : "excluded process has no virtual renderer";
+    expect(label, child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
   if (!write_registry(registry)) {
     fprintf(stderr, "cannot write %s\n", file);
     return 2;
@@ -940,6 +1042,7 @@ int main() {
 
   test_touch_startup();
   gpu_replies();
+  fairplay_replies();
   test_method_fallbacks();
 
   // Battery interest registration must succeed when the battery link is enabled even

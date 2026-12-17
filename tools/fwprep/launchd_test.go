@@ -161,9 +161,10 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, v15 duetexpertd and mobileassetd, v16 the Apple Account, iCloud
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
-// services, and v19 dmd (which ScreenTimeAgent connects to).
+// services, v19 dmd (which ScreenTimeAgent connects to), v22 searchd and rapportd, and v23
+// kept lskdd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -241,6 +242,13 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
+	playbackKey := "/System/Library/LaunchDaemons/com.apple.mediaplaybackd.plist"
+	original[playbackKey] = map[string]any{
+		"Label": "com.apple.mediaplaybackd", "RunAtLoad": true,
+		"MachServices": map[string]any{"com.example.playback": true}}
+	const lskdd = "com.apple.lskdd"
+	original[jobKey(lskdd)] = map[string]any{
+		"Label": lskdd, "MachServices": map[string]any{"com.apple.lskdd.xpc": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -261,6 +269,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if !fresh {
 		// 旧根目录的缓存已被裁剪，原始固件只保存在 .orig 中。
 		previous := map[string]any{}
+		if stamp == "p1-2-v23\n" {
+			// A usable pre-upgrade table: a stale stamp must force a rebuild
+			// even though the live cache still has native jobs.
+			previous[jobKey(lskdd)] = original[jobKey(lskdd)]
+			previous[playbackKey] = original[playbackKey]
+		}
 		if stamp == "p1-2-v22\n" {
 			// A healthy v22 cache keeps the IndexAgent job but has lost
 			// the searchd and rapportd service owners.
@@ -323,6 +337,13 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[jobKey(fairplay)] == nil {
 		t.Error("phone Apple Services job missing")
 	}
+	if jobs[jobKey(lskdd)] != nil {
+		t.Error("lskdd still holds its Mach services")
+	}
+	if playback, ok := jobs[playbackKey].(map[string]any); !ok ||
+		!reflect.DeepEqual(playback["MachServices"], map[string]any{"com.example.playback": true}) {
+		t.Errorf("mediaplaybackd service lost: %v", jobs[playbackKey])
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -341,6 +362,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if disabled[fairplay] == true {
 		t.Error("phone Apple Services job disabled again")
+	}
+	if disabled[lskdd] != true {
+		t.Error("lskdd not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -959,6 +983,81 @@ func TestBookassetdReenabled(t *testing.T) {
 		if _, present := job[eager]; present {
 			t.Errorf("%s kept eager key %s after prune", label, eager)
 		}
+	}
+}
+
+// lskdd relies on SEP FairPlay and crash-loops without it, so it stays disabled and stripped
+// from launchd.plist so launchd never holds com.apple.lskdd.xpc open.
+func TestLskddDisabled(t *testing.T) {
+	const label = "com.apple.lskdd"
+	found := false
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("%s missing from launchdDisabledLabels", label)
+	}
+
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchDaemons/com.apple.lskdd.plist"
+	const playback = "/System/Library/LaunchDaemons/com.apple.mediaplaybackd.plist"
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{
+		"LaunchDaemons": map[string]any{
+			playback: map[string]any{
+				"Label":        "com.apple.mediaplaybackd",
+				"MachServices": map[string]any{"com.example.playback": true},
+			},
+			key: map[string]any{
+				"Label":        label,
+				"MachServices": map[string]any{"com.apple.lskdd.xpc": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache: %v", err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	jobs := doc["LaunchDaemons"].(map[string]any)
+	if jobs[key] != nil {
+		t.Errorf("%s was not stripped from launchd.plist", label)
+	}
+	job, _ := jobs[playback].(map[string]any)
+	if !reflect.DeepEqual(job["MachServices"], map[string]any{"com.example.playback": true}) {
+		t.Errorf("playback service lost: %v", job)
+	}
+
+	db := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	if err := disableDaemons(db, false, nil); err != nil {
+		t.Fatalf("disableDaemons: %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if disabled[label] != true {
+		t.Errorf("%s not marked disabled in disabled.plist", label)
 	}
 }
 
@@ -1787,7 +1886,7 @@ func TestRefreshMacLoginHint(t *testing.T) {
 		if err := os.MkdirAll(dyldDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), []byte("not-a-cache"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), make([]byte, 0x200), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		stampPath := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
@@ -1924,7 +2023,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 	if err := os.MkdirAll(dyldDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), []byte("not-a-cache"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), make([]byte, 0x200), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	stampPath := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
