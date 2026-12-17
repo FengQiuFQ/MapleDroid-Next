@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Alert startup recovery
+on:
+  pull_request:
+    paths:
+      - 'tools/fwprep/**'
+      - '.github/workflows/alert-startup-recovery.yml'
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Old alert stamp migration must reproduce the recovery failures
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 8efe2642accb27d15649e5213f62a1029a90a75a
+          git worktree add --detach "$RUNNER_TEMP/unfixed" 8efe2642accb27d15649e5213f62a1029a90a75a
+          cp tools/fwprep/alert_recovery_test.go tools/fwprep/launchd_recovery_test.go "$RUNNER_TEMP/unfixed/tools/fwprep/"
+          if (cd "$RUNNER_TEMP/unfixed/tools/fwprep" && ./with-apfs.sh test -count=1 -run '^TestAlertStartup' .) > "$RUNNER_TEMP/alert-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/alert-before.log"
+            echo 'The unfixed migration unexpectedly preserved every obligation'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupLegacyOwnOnlyRegistration' "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupLegacyCacheMaintenance' "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupLegacyDeferredOverlay' "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupWatchBackupMustHaveJobs' "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupRetiresOldStampBeforeCacheWrite' "$RUNNER_TEMP/alert-before.log"
+      - name: Invalid stamp directories must reproduce the publication failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin cb3a350c2ceba6063cd8e08c64cb311ef63115cf
+          git worktree add --detach "$RUNNER_TEMP/stamp-before" cb3a350c2ceba6063cd8e08c64cb311ef63115cf
+          if (cd "$RUNNER_TEMP/stamp-before/tools/fwprep" && ./with-apfs.sh test -count=1 -run '^TestJobCommCenterRollback$' .) > "$RUNNER_TEMP/stamp-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/stamp-before.log"
+            echo 'The unfixed writer unexpectedly preserved its stamp error'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/stamp-before.log"
+          grep -q -- 'FAIL: TestJobCommCenterRollback' "$RUNNER_TEMP/stamp-before.log"
+          grep -q -- 'expected a stamp error, got <nil>' "$RUNNER_TEMP/stamp-before.log"
+      - name: Atomic replacement failure must reproduce the skipped maintenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 6a8a09b7d918eef38c97626791c64a3310696c04
+          git worktree add --detach "$RUNNER_TEMP/write-before" 6a8a09b7d918eef38c97626791c64a3310696c04
+          cp tools/fwprep/alert_write_recovery_linux_test.go "$RUNNER_TEMP/write-before/tools/fwprep/"
+          if (cd "$RUNNER_TEMP/write-before/tools/fwprep" && ./with-apfs.sh test -count=1 -v -run '^TestAlertStartupCacheWriteFailureMaintenance$' .) > "$RUNNER_TEMP/write-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/write-before.log"
+            echo 'The old migration unexpectedly completed independent maintenance'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/write-before.log"
+          grep -q -- 'independent cache maintenance native=true' "$RUNNER_TEMP/write-before.log"
+          grep -q -- 'FAIL: TestAlertStartupCacheWriteFailureMaintenance' "$RUNNER_TEMP/write-before.log"
+      - name: Final marker failure must reproduce the skipped maintenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin c9b75318a012c3e8a907c266d00a8879513f37b0
+          git worktree add --detach "$RUNNER_TEMP/marker-before" c9b75318a012c3e8a907c266d00a8879513f37b0
+          cp tools/fwprep/alert_publication_test.go "$RUNNER_TEMP/marker-before/tools/fwprep/"
+          if (cd "$RUNNER_TEMP/marker-before/tools/fwprep" && ./with-apfs.sh test -count=1 -v -run '^TestAlertStartupMarkerFailureMaintenance$' .) > "$RUNNER_TEMP/marker-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/marker-before.log"
+            echo 'The old marker writer unexpectedly completed independent maintenance'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/marker-before.log"
+          grep -q -- 'marker failure skipped independent cache maintenance' "$RUNNER_TEMP/marker-before.log"
+          grep -q -- 'FAIL: TestAlertStartupMarkerFailureMaintenance' "$RUNNER_TEMP/marker-before.log"
+      - name: Rebuilding a policy must reproduce the lost optional sapd registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 1c6dfe5a7c076cf58bf229ca25f880f296f88555
+          git worktree add --detach "$RUNNER_TEMP/sapd-before" 1c6dfe5a7c076cf58bf229ca25f880f296f88555
+          cp tools/fwprep/alert_publication_test.go "$RUNNER_TEMP/sapd-before/tools/fwprep/"
+          if (cd "$RUNNER_TEMP/sapd-before/tools/fwprep" && ./with-apfs.sh test -count=1 -v -run '^TestAlertStartupSapdPublication$' .) > "$RUNNER_TEMP/sapd-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/sapd-before.log"
+            echo 'The previous policy unexpectedly retained the optional registration'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/sapd-before.log"
+          grep -q -- 'sapd registration changed across policy publication: want=true' "$RUNNER_TEMP/sapd-before.log"
+          grep -q -- 'FAIL: TestAlertStartupSapdPublication/iPhone_OS/registered/marker-error' "$RUNNER_TEMP/sapd-before.log"
+      - name: Prepared roots retain independent repairs without publishing a new policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/fwprep/with-apfs.sh test -count=1 -v -run 'TestAlert|TestJobCommCenterRollback|TestJob(V23|Pending|Preferences|OldStamp)|Test(JobInvalid|JobMissing)BackupReadOnly' . | tee "$RUNNER_TEMP/alert-after.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: alert-startup-recovery
+          path: |
+            ${{ runner.temp }}/alert-before.log
+            ${{ runner.temp }}/stamp-before.log
+            ${{ runner.temp }}/write-before.log
+            ${{ runner.temp }}/marker-before.log
+            ${{ runner.temp }}/sapd-before.log
+            ${{ runner.temp }}/alert-after.log
