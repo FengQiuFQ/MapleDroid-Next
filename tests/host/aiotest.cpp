@@ -285,6 +285,16 @@ static void test_clean_reset(int fd) {
   const auto begin = reinterpret_cast<uintptr_t>(g_entries);
   const auto lo = (begin + page - 1) / page * page;
   const auto hi = (begin + sizeof g_entries) / page * page;
+  const auto tail = (begin + sizeof(Entry) + page - 1) / page * page;
+  if (tail < hi && mprotect(reinterpret_cast<void*>(tail), hi - tail, PROT_NONE)) abort();
+  char byte;
+  auto first = make_cb(fd, 0, &byte, 0);
+  check(!run(B_aio_read, ptr(&first)).err && g_entry_end == 1 &&
+            run(B_aio_error, ptr(&byte)).err == d::EINVAL_ &&
+            !run(B_aio_return, ptr(&first)).err && !g_entry_end,
+        "reserve, miss and reap with the inactive tail inaccessible");
+  if (tail < hi && mprotect(reinterpret_cast<void*>(tail), hi - tail, PROT_READ | PROT_WRITE)) abort();
+  reset();
   const auto seq = g_seq.load();
   if (lo < hi && mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE)) abort();
   reset();
@@ -296,8 +306,9 @@ static void test_clean_reset(int fd) {
   pid_t child = fork();
   if (child == 0) {
     g_entries[kMaxEntries - 1].ino = 1;
+    g_entry_end = kMaxEntries;
     reset();
-    _exit(g_entries[kMaxEntries - 1].ino != 0);
+    _exit(g_entry_end || g_entries[kMaxEntries - 1].ino != 0);
   }
   int status = 0;
   pid_t waited = -1;
@@ -325,12 +336,18 @@ static void test_full_reset(int fd) {
     bool filled = true;
     for (auto& cb : table) filled &= run(B_aio_read, ptr(&cb)).err == 0;
     check(filled && run(B_aio_read, ptr(&extra)).err == d::EAGAIN_, "all 256 slots filled");
-    check(!run(B_aio_return, ptr(&table[127])).err && !run(B_aio_read, ptr(&extra)).err,
-          "reuse a hole in the full table");
+    check(!run(B_aio_return, ptr(&table[127])).err &&
+              run(B_aio_read, ptr(&table[255])).err == d::EAGAIN_ && !run(B_aio_read, ptr(&extra)).err,
+          "reuse a hole without admitting a duplicate beyond it");
+    if (round) {
+      for (int i = 128; i < 256; ++i) if (run(B_aio_return, ptr(&table[i])).err) abort();
+      check(g_entry_end == 128 && !run(B_aio_error, ptr(&extra)).err,
+            "trimming a sparse tail preserves earlier requests");
+    }
     reset();
     bool cleared = run(B_aio_return, ptr(&extra)).err == d::EINVAL_;
     for (auto& cb : table) cleared &= run(B_aio_error, ptr(&cb)).err == d::EINVAL_;
-    check(cleared, "reset discards every completion including the reused slot");
+    check(cleared && !g_entry_end, "reset discards every completion including the reused slot");
     reset();
   }
 }

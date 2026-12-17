@@ -349,6 +349,37 @@ int main() {
   auto ev_res = kevent::kevent(ctx, 369, args);
   check(ev_res.err == 0 && ev_res.v0 == 1 && out.ident == 42, "one-shot EVFILT_TIMER wakes sleeping timer_main");
 
+  // A failed rearm must leave both the previous registration and its cookie intact.
+  ch.flags = 0x41;  // EV_ADD | EV_RECEIPT
+  ch.fflags = 0x108;  // NOTE_ABSOLUTE | NOTE_MACHTIME
+  ch.data = 1;
+  ch.udata = 42;
+  auto receipt = kevent::kevent(ctx, 369, args);
+  check(!receipt.err && receipt.v0 == 1 && out.flags == 0x4041 && !out.data, "timer receipt retains input flags");
+  ch.flags = 1;
+  ch.udata = 43;
+  ch.fflags = 0x104;  // NOTE_MACHTIME | NOTE_NSECONDS
+  uint64_t timer_only[8] = {kq, reinterpret_cast<uint64_t>(&ch), 1};
+  check(kevent::kevent(ctx, 369, timer_only).err == darwin::EINVAL_, "invalid timer returns EINVAL without a list");
+  Kevent64 batch[] = {ch, ch};
+  batch[0].flags = 0x41;
+  batch[0].filter = -10;  // EVFILT_USER, no trigger
+  batch[0].fflags = 0;
+  uint64_t one_receipt[8] = {kq, reinterpret_cast<uint64_t>(batch), 2, reinterpret_cast<uint64_t>(&out), 1};
+  auto exhausted = kevent::kevent(ctx, 369, one_receipt);
+  check(exhausted.err == darwin::EINVAL_ && out.filter == -10 && out.flags == 0x4041 && !out.data,
+        "invalid timer returns EINVAL after a successful receipt fills the list");
+  uint64_t collect_timer[8] = {kq, 0, 0, reinterpret_cast<uint64_t>(&out), 1, 0, reinterpret_cast<uint64_t>(&to)};
+  auto original = kevent::kevent(ctx, 369, collect_timer);
+  check(!original.err && original.v0 == 1 && out.udata == 42 && out.data == 1 && out.flags == 0x30,
+        "invalid rearm preserves the expired absolute one-shot and its cookie");
+  ch.fflags = 0;
+  ch.flags = 0x11;
+  ch.data = -1;
+  auto due = kevent::kevent(ctx, 369, args);
+  check(!due.err && due.v0 == 1 && out.ident == 42 && (out.flags & 0x4030) == 0x30 && out.data == 1,
+        "negative timer fires once with EV_CLEAR");
+
   // Confirm helper threads return to zero wakeups once the one-shot timer has fired.
   sleep_ms(150);
   const uint64_t vcs2 = total_other_thread_vcs();
@@ -422,6 +453,24 @@ int main() {
   check(silent.err == darwin::EAGAIN_ && helpers == 2,
         "a failed process watch without an output slot returns EAGAIN");
   KeventQos changes[2]{}, results[16]{};
+  changes[0].ident = 84;
+  changes[0].filter = -7;  // EVFILT_TIMER
+  changes[0].flags = 1;
+  changes[0].fflags = 3;   // NOTE_SECONDS | NOTE_USECONDS
+  changes[1] = changes[0];
+  changes[1].ident = 85;
+  uint64_t failed_timers[8] = {48, reinterpret_cast<uint64_t>(changes), 2, reinterpret_cast<uint64_t>(results), 1};
+  auto exhausted_id = kevent::kevent(ctx, 375, failed_timers);
+  check(exhausted_id.err == darwin::EINVAL_ && results[0].ident == 84 && results[0].data == darwin::EINVAL_,
+        "kevent_id reports invalid timer after an error fills the list");
+  int rejected = kevent::workq_collect(reinterpret_cast<uint64_t>(changes), 2,
+                                       reinterpret_cast<uint64_t>(results), reinterpret_cast<uint64_t>(data_buf),
+                                       sizeof data_buf, &data_left, false);
+  check(rejected == 2 && results[0].ident == 84 && results[1].ident == 85 &&
+            results[0].flags == 0x4001 && results[1].flags == 0x4001 &&
+            results[0].data == darwin::EINVAL_ && results[1].data == darwin::EINVAL_ && data_left == sizeof data_buf,
+        "workqueue reports both invalid timers as EV_ERROR");
+  changes[0] = {};
   changes[0].ident = 102;  // ESRCH takes the only output slot.
   changes[0].filter = -5;
   changes[0].flags = 1;
@@ -443,10 +492,10 @@ int main() {
   watch.flags = 0x41;
   fail_starts = 1;
   auto failed = kevent::kevent(ctx, 369, proc_args);
-  check(!failed.err && failed.v0 == 1 && event.flags == 0x4000 && event.data == darwin::EAGAIN_,
+  check(!failed.err && failed.v0 == 1 && event.flags == (watch.flags | 0x4000) && event.data == darwin::EAGAIN_,
         "watcher startup failure is reported to the caller");
   auto added = kevent::kevent(ctx, 369, proc_args);
-  check(!added.err && added.v0 == 1 && event.flags == 0x4000 && !event.data, "EVFILT_PROC registered");
+  check(!added.err && added.v0 == 1 && event.flags == (watch.flags | 0x4000) && !event.data, "EVFILT_PROC registered");
   // Send immediately: the watcher may not have entered its first scan.
   ++proc::g_execs;
   shm::wake_all(&proc::g_proc_events);

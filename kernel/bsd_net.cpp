@@ -54,8 +54,8 @@ Sys net_ctl_write(int fd, const void* buf, size_t len);
 
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
-NetworkRoute network_route() {
-  NetworkRoute route{net_ipv4_source()};
+static NetworkRoute route_for_source(uint32_t addr) {
+  NetworkRoute route{addr};
   if (!route.addr) return route;
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
@@ -72,6 +72,10 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+NetworkRoute network_route() {
+  return route_for_source(net_ipv4_source());
 }
 
 uint32_t dns_scope_id(const char* zone) {
@@ -2002,6 +2006,7 @@ NetworkRoute g_route_last;        // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
+  constexpr uint32_t kPsRegistered = 0x80;
   auto route = network_route();
   // A later open can consume the probe's last slot. Drop only the
   // optional retry watch and sample again before applying route grace.
@@ -2010,6 +2015,7 @@ void refresh_route() {
     g_route_source = -1;
     route = network_route();
   }
+  std::vector<std::unique_lock<shm::Lock>> grace_locks;
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -2019,6 +2025,42 @@ void refresh_route() {
     const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
     if (recent) {
+      if (g_route_last.functional_type() == 5) {
+        // Fork copies the cache but shares descriptors. A peer can recover
+        // while we read an older panel inode. Keep file I/O outside the
+        // shared locks and validate every generation before publishing.
+        NetworkRoute panel{};
+        std::vector<uint32_t> before(g_necp.size());
+        grace_locks.reserve(g_necp.size());
+        for (int attempt = 0; ; ++attempt) {
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            shm::Hold hold(g_necp[i].state->lock);
+            before[i] = g_necp[i].state->generation;
+          }
+          panel = route_for_source(g_route_last.addr);
+          // Descriptors are appended and erased in place. All processes
+          // acquire the shared subset in the same creation order.
+          bool stable = true;
+          for (size_t i = 0; i < g_necp.size(); ++i) {
+            grace_locks.emplace_back(g_necp[i].state->lock);
+            if (before[i] != g_necp[i].state->generation) stable = false;
+          }
+          if (stable) break;
+          if (attempt) return;  // Continued churn: defer to the next event or timer tick.
+          grace_locks.clear();
+        }
+        uint32_t sampled = 0;
+        for (auto& desc : g_necp) {
+          auto& state = *desc.state;
+          if (state.generation <= sampled || state.route.addr != g_route_last.addr ||
+              (state.route.flags >> 8) != (g_route_last.flags >> 8)) continue;
+          sampled = state.generation;
+          g_route_last.flags = (g_route_last.flags & ~kPsRegistered) | (state.route.flags & kPsRegistered);
+        }
+        // Only a live probe can grant PS. The panel alone can withdraw it.
+        if (!(panel.flags & kPsRegistered) || (panel.flags >> 8) != (g_route_last.flags >> 8))
+          g_route_last.flags &= ~kPsRegistered;
+      }
       route = g_route_last;
     } else {
       g_route_seen_up = false;
@@ -2027,11 +2069,14 @@ void refresh_route() {
   }
   // A duplicate inherited across fork may already have seen this handover.
   // Take the generation from shared states, including for new subscribers.
+  auto lock_state = [&](NecpState& state) {
+    return grace_locks.empty() ? std::unique_lock(state.lock) : std::unique_lock<shm::Lock>{};
+  };
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     bool different = state.route != route;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -2039,7 +2084,7 @@ void refresh_route() {
   if (!changed) return;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
-    shm::Hold hold(state.lock);
+    auto hold = lock_state(state);
     // A Wi-Fi/cellular handover can keep the same source address. The
     // result's interface generation lets clients notice that change too.
     if (state.generation > generation || (state.route == route && state.generation == generation)) continue;
@@ -2622,6 +2667,37 @@ void net_lo_closed(int port) {
   if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
+// dnsproxyd prefixes each native sockaddr and canonical name with a
+// big-endian length. A name can be returned even without AI_CANONNAME.
+static size_t read_dnsproxyd_answers(int fd, uint8_t* out, size_t cap) {
+  auto read_exact = [fd](void* dst, size_t size) {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (size) {
+      ssize_t n = recv(fd, p, size, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      p += n;
+      size -= n;
+    }
+    return true;
+  };
+  size_t written = 0;
+  // Bound ignored records too, since they consume no output space.
+  for (unsigned i = 0; i < 256 && cap - written >= 4; ++i) {
+    uint32_t present, header[5], name_len;
+    if (!read_exact(&present, sizeof present) || !present || !read_exact(header, sizeof header)) break;
+    const size_t size = ntohl(header[4]);
+    sockaddr_storage addr{};
+    if (size > sizeof addr || !read_exact(&addr, size) || !read_exact(&name_len, sizeof name_len)) break;
+    char name[1024];
+    if (ntohl(name_len) > sizeof name || !read_exact(name, ntohl(name_len))) break;
+    if (size != sizeof(sockaddr_in) || addr.ss_family != AF_INET) continue;
+    memcpy(out + written, &reinterpret_cast<const sockaddr_in*>(&addr)->sin_addr, 4);
+    written += 4;
+  }
+  return written;
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -2652,18 +2728,7 @@ Sys resolve4(const uint64_t* a) {
     used_android_dns = true;
     if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
         !memcmp(status, "222", 4)) {
-      // Presence, flags, family, type, protocol and address length are big-endian.
-      // The sockaddr itself is native. No canonical name was requested.
-      uint32_t present;
-      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-      static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-             result.addr.sin_family == AF_INET && !result.canon_len) {
-        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-        *len += 4;
-      }
+      *len = read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap);
     }
   }
   close(fd);
