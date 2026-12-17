@@ -31,7 +31,7 @@
 @end
 @interface CTTestClient : NSObject
 - (instancetype)initWithQueue:(dispatch_queue_t)queue;
-- (id)getInternetDataStatus:(NSError **)error;
+- (void)getInternetDataStatus:(void (^)(id, NSError *))completion;
 @end
 
 static id local_endpoint;
@@ -188,14 +188,18 @@ static BOOL native_data_boundary(CTMissingContext *owner) {
       [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(getter)] : nil;
   printf("ctnative client_selector=getInternetDataStatus: encoding=%s\n",
          getter ? method_getTypeEncoding(getter) : "absent");
-  if (!sig || sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "@") ||
-      strcmp([sig getArgumentTypeAtIndex:2], "^@")) return NO;
+  if (!sig || sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "v") ||
+      strcmp([sig getArgumentTypeAtIndex:2], "@?")) return NO;
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.tests.ctdata", NULL);
   CTTestClient *client = [(CTTestClient *)[clientClass alloc] initWithQueue:queue];
-  NSError *error = nil;
-  id status = [client getInternetDataStatus:&error];
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  __block BOOL missing = NO;
+  [client getInternetDataStatus:^(id status, NSError *error) {
+    missing = !status && [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODATA;
+    dispatch_semaphore_signal(done);
+  }];
+  if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return NO;
   @synchronized(owner) {
-    BOOL missing = !status && [error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENODATA;
     printf("ctnative actual_data_requests=%u context_present=%u envelopes=%u missing_mapping_error=%d\n",
            owner.dataRequests, owner.dataWithContext, owner.requestEnvelopes, missing);
     return owner.dataRequests && !owner.unsupported && missing;
