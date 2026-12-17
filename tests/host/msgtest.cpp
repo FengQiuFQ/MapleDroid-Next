@@ -2565,7 +2565,7 @@ int main() {
     bool ok = !ipc::mach_msg(ctx, a) && buf[1] == mig::kTestSize && buf[5] == a.id + 100;
     for (uint32_t i = 6; i < mig::kTestSize / 4; ++i) ok &= buf[i] == 0x12121212;
     check(ok, "full kobject reply survives handler return");
-    ipc::kobject_destroy(a.remote);
+    ipc::port_deallocate(a.remote);
     ipc::port_destruct(a.local, 0, 0);
   }
 
