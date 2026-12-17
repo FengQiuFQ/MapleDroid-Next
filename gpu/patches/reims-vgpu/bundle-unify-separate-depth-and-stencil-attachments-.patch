@@ -30,7 +30,7 @@ Signed-off-by: iamr0s <41138521+iamr0s@users.noreply.github.com>
  create mode 100644 guest/bundle/src/RgfxSeparateDepthStencil.mm
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861f6b89323 100644
+index 876dab219e6a8547bfb4ccf647642a698340b453..2fd23dfa376d759c723b47e82c9b2e40e3d53126 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -68,6 +68,7 @@
@@ -41,7 +41,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1800,6 +1801,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+@@ -1809,6 +1810,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
  // command buffer vends them.
  @interface RgfxRenderCommandEncoder ()
  @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
@@ -49,7 +49,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
  // a draw calls it with no message.
  - (void)rgfxNoteDrawWrites __attribute__((objc_direct));
-@@ -1832,6 +1834,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+@@ -1841,6 +1843,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
  @end
  @interface RgfxParallelRenderCommandEncoder ()
  @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
@@ -57,7 +57,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  // The command buffer that made it (commandBuffer).
  - (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
  - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads;
-@@ -2215,6 +2218,8 @@ enum RgfxStage : unsigned {
+@@ -2224,6 +2227,8 @@ enum RgfxStage : unsigned {
  	MTLRenderPassDescriptor *stores = nil;
  	if (rotate)
  		renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
@@ -66,7 +66,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	RgfxRenderPassDesc desc = {};
  	std::vector<RgfxRenderPassColorAttachment> colors;
  	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
-@@ -2233,6 +2238,8 @@ enum RgfxStage : unsigned {
+@@ -2242,6 +2247,8 @@ enum RgfxStage : unsigned {
  	[enc rgfxSetUploads:_uploads];
  	if (stores != nil)
  		enc.rgfxRotatedStores = stores;
@@ -75,7 +75,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
  	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot] begin:YES];
  	return enc;
-@@ -2355,6 +2362,8 @@ enum RgfxStage : unsigned {
+@@ -2364,6 +2371,8 @@ enum RgfxStage : unsigned {
  		return nil;
  	MTLRenderPassDescriptor *stores = nil;
  	renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
@@ -84,7 +84,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	RgfxRenderPassDesc desc = {};
  	std::vector<RgfxRenderPassColorAttachment> colors;
  	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
-@@ -2372,6 +2381,8 @@ enum RgfxStage : unsigned {
+@@ -2381,6 +2390,8 @@ enum RgfxStage : unsigned {
  	[enc rgfxSetUploads:_uploads];
  	if (stores != nil)
  		enc.rgfxRotatedStores = stores;
@@ -93,7 +93,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
  	[enc rgfxSetPass:renderPassDescriptor];
  	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
-@@ -4486,6 +4497,11 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4496,6 +4507,11 @@ RGFX_LOG_UNRECOGNIZED
  		rgfxRotatedStore((RgfxCmdBuffer *)_commandBufferHold, _rgfxRotatedStores);
  		_rgfxRotatedStores = nil;
  	}
@@ -105,7 +105,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	// Last: the buffer may go with it, and its RgfxEncoder with it.
  	_commandBufferHold = nil;
  }
-@@ -4610,10 +4626,15 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4620,10 +4636,15 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setDepthStoreAction:(MTLStoreAction)storeAction
  {
@@ -121,7 +121,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	_enc->renderSetStencilStoreAction(static_cast<uint64_t>(storeAction));
  }
  - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
-@@ -7369,6 +7390,11 @@ RGFX_LOG_UNRECOGNIZED
+@@ -7379,6 +7400,11 @@ RGFX_LOG_UNRECOGNIZED
  			rgfxRotatedStore((RgfxCmdBuffer *)_commandBufferHold, _rgfxRotatedStores);
  			_rgfxRotatedStores = nil;
  		}
@@ -133,7 +133,7 @@ index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861
  	}
  	// Last: the buffer may go with it, and its RgfxEncoder with it.
  	_commandBufferHold = nil;
-@@ -7382,10 +7408,15 @@ RGFX_LOG_UNRECOGNIZED
+@@ -7392,10 +7418,15 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setDepthStoreAction:(MTLStoreAction)storeAction
  {
@@ -1371,7 +1371,7 @@ index c9bcb89d0720ef1e52a243ece1fb4c912f132d8a..55254d80b43070dd00b12c77d874259b
  - (void)rgfxSetRotatedTarget:(RgfxTexture *)target
                      rotation:(NSUInteger)rotation
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..c0e57575c55cbda203ddfe4190b753f8dc825914 100644
+index 31095aa057c42f63608f5d4d4c880ea54bea865e..2c25a6a3ccd118032e1f8542e4d415cc88090901 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
 @@ -1500,6 +1500,24 @@ namespace {
@@ -1488,7 +1488,7 @@ index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..c0e57575c55cbda203ddfe4190b753f8
  		view->_isDrawable = _isDrawable;
  		// A view keeps the turn too (measured on the M4). Mirror its format and range on
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index 4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b..a56fe4f7a1b252fceaed45c7e6115b927ab334a6 100644
+index 7bb4c60a5060512041c4e6e3ea8345b40ab2d9f3..546a00fccd2016cbbbbfa893c6a506dc85ecc3e8 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
 @@ -57,6 +57,7 @@
@@ -1499,7 +1499,7 @@ index 4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b..a56fe4f7a1b252fceaed45c7e6115b92
  #include <set>
  #include <vector>
  #import "RgfxCommandObjects.h"
-@@ -483,6 +484,103 @@ void syncAsCommitted(std::initializer_list<id> textures);
+@@ -493,6 +494,103 @@ void syncAsCommitted(std::initializer_list<id> textures);
  // The copy reserve's death (tests/pool_less_tests.mm), which dies_case runs.
  int rgfxPoolLessDies(const char *name);
  
@@ -1603,7 +1603,7 @@ index 4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b..a56fe4f7a1b252fceaed45c7e6115b92
  namespace {
  
  // A ring + id space + serialiser over a plain-buffer region, the fixture every
-@@ -5733,6 +5831,36 @@ void test_render_pipeline_routing()
+@@ -5767,6 +5865,36 @@ void test_render_pipeline_routing()
  	CHECK(va.format == static_cast<uint32_t>(MTLVertexFormatFloat3));
  	CHECK(va.buffer_index == 0);
  
@@ -1640,7 +1640,7 @@ index 4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b..a56fe4f7a1b252fceaed45c7e6115b92
  	// Reflection getters are documented placeholders until the reply reader lands.
  	CHECK([ps maxTotalThreadsPerThreadgroup] == 1024);
  	CHECK(ps.gpuResourceID._impl == 0);
-@@ -25352,6 +25480,359 @@ static const char *testArch()
+@@ -25461,6 +25589,359 @@ static const char *testArch()
  #endif
  }
  
@@ -2000,7 +2000,7 @@ index 4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b..a56fe4f7a1b252fceaed45c7e6115b92
  int main(int argc, char **argv)
  {
  	g_self = argv[0];
-@@ -25616,6 +26097,7 @@ int main(int argc, char **argv)
+@@ -25727,6 +26208,7 @@ int main(int argc, char **argv)
  		test_no_copy_shadows_lie_in_slabs();
  		test_binds_note_shadow_writes();
  		test_block_call();
