@@ -59,14 +59,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-            -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel \
-            tests/host/memobjsnapshotpintest.cpp kernel/shm.cpp kernel/counter.cpp \
-            -o "$RUNNER_TEMP/memobj-pin"
-          timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-pin" 2>&1 | tee "$RUNNER_TEMP/memobj-pin.log"
+          before_pin=2e3be156fa7f09ec3e582df27c83bb62e2954480
+          git fetch --no-tags --depth=1 origin "$before_pin"
+          git show "$before_pin:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-pin-base.cpp"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          c++ "${flags[@]}" -DMEMOBJ_SNAPSHOT_SOURCE="\"$RUNNER_TEMP/memobj-pin-base.cpp\"" \
+            tests/host/memobjsnapshotpintest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobj-pin-base"
+          c++ "${flags[@]}" tests/host/memobjsnapshotpintest.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-pin-candidate"
+          set +e
+          timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-pin-base" > "$RUNNER_TEMP/memobj-pin-base.log" 2>&1
+          status=$?
+          set -e
+          test "$status" = 1
+          test "$(grep -c '^FAIL ' "$RUNNER_TEMP/memobj-pin-base.log")" = 6
+          grep -Fx 'memobjsnapshotpintest: 0 passed, 6 failed' "$RUNNER_TEMP/memobj-pin-base.log"
+          for pass in 1 2 3; do
+            timeout 60 stdbuf -oL -eL "$RUNNER_TEMP/memobj-pin-candidate" 2>&1 | tee "$RUNNER_TEMP/memobj-pin-candidate-$pass.log"
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: memobj-snapshot-pin
-          path: ${{ runner.temp }}/memobj-pin.log
+          path: ${{ runner.temp }}/memobj-pin-*.log
           retention-days: 7

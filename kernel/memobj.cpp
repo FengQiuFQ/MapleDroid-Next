@@ -701,8 +701,12 @@ bool find_local_covering(uint64_t addr, uint64_t len, LocalMap* out) {
 }
 
 struct SnapshotBacking {
-  int entry_id;
-  uint64_t file_off;
+  SnapshotBacking() = default;
+  SnapshotBacking(const SnapshotBacking&) = delete;
+  SnapshotBacking& operator=(const SnapshotBacking&) = delete;
+  ~SnapshotBacking() { if (entry_id > 0) port_gone(static_cast<uint64_t>(entry_id)); }
+  int entry_id = 0;
+  uint64_t file_off = 0;
 };
 
 // Protection changes split LocalMaps without changing the immutable bytes. The records
@@ -711,8 +715,8 @@ bool find_local_snapshot(uint64_t addr, uint64_t len, SnapshotBacking* out) {
   if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
   LocalGuard lg;
   const uint64_t end = addr + len;
-  uint64_t covered = 0;
-  SnapshotBacking backing{};
+  uint64_t covered = 0, file_off = 0;
+  int entry_id = 0;
   for (int i = 0; i < g_local_used; ++i) {
     const LocalMap& m = g_local[i];
     if (m.hi <= addr || m.lo >= end) continue;
@@ -720,11 +724,22 @@ bool find_local_snapshot(uint64_t addr, uint64_t len, SnapshotBacking* out) {
     const uint64_t lo = std::max(addr, m.lo), hi = std::min(end, m.hi);
     const uint64_t off = m.file_off + (lo - m.lo), before = lo - addr;
     if (off < before) return false;
-    if (!covered) backing = {m.entry_id, off - before};
-    else if (m.entry_id != backing.entry_id || off - before != backing.file_off) return false;
+    if (!covered) {
+      entry_id = m.entry_id;
+      file_off = off - before;
+    } else if (m.entry_id != entry_id || off - before != file_off) return false;
     covered += hi - lo;
     if (covered == len) {
-      *out = backing;
+      // Unmap needs LocalGuard to remove the last mapping. Pin while it is still
+      // held, so the table cannot recycle this ID before either caller uses it.
+      bool immutable = false;
+      if (!retain(entry_id, &immutable)) return false;
+      if (!immutable) {
+        port_gone(static_cast<uint64_t>(entry_id));
+        return false;
+      }
+      out->entry_id = entry_id;
+      out->file_off = file_off;
       return true;
     }
   }
@@ -1514,37 +1529,31 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   // Fast path 1: src is already backed by a clean immutable CoW snapshot.
   SnapshotBacking sm;
   if (find_local_snapshot(src, size, &sm)) {
-    bool imm = false;
-    if (retain(sm.entry_id, &imm) && imm) {
-      int fd = fd_for(sm.entry_id, /*rdonly=*/true);
-      if (fd >= 0) {
-        uint64_t foff = sm.file_off;
-        bool mapped_ok = false;
-        {
-          LocalGuard lg;
-          remove_overlap_locked(dst, dst + size);
-          LocalMap dm{dst, dst + size, sm.entry_id, foff, dst_prot, true, false, true};
-          if (insert_slot_locked(dm)) {
-            vm::note_ro_cache_write(dst, size);
-            void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED,
-                           fd, static_cast<off_t>(foff));
-            if (r != MAP_FAILED) {
-              mapped_ok = true;
-            } else {
-              remove_overlap_locked(dst, dst + size);
-            }
+    int fd = fd_for(sm.entry_id, /*rdonly=*/true);
+    if (fd >= 0) {
+      uint64_t foff = sm.file_off;
+      bool mapped_ok = false;
+      {
+        LocalGuard lg;
+        remove_overlap_locked(dst, dst + size);
+        LocalMap dm{dst, dst + size, sm.entry_id, foff, dst_prot, true, false, true};
+        if (insert_slot_locked(dm)) {
+          vm::note_ro_cache_write(dst, size);
+          void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED,
+                         fd, static_cast<off_t>(foff));
+          if (r != MAP_FAILED) {
+            mapped_ok = true;
+          } else {
+            remove_overlap_locked(dst, dst + size);
           }
         }
-        close(fd);
-        port_gone(static_cast<uint64_t>(sm.entry_id));
-        if (mapped_ok) {
-          bump_maps_gen();
-          ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
-               (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
-          return 0;
-        }
-      } else {
-        port_gone(static_cast<uint64_t>(sm.entry_id));
+      }
+      close(fd);
+      if (mapped_ok) {
+        bump_maps_gen();
+        ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
+             (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
+        return 0;
       }
     }
   }
