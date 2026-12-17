@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Interface declarations: tiann/iDroid #2419 (30eb288d), and
 // DevelopCubeLab/CellularInfo (9a8cf71b), Head/CTServiceDescriptor.h,
-// CTServiceDescriptorContainer.h and CTXPCServiceSubscriptionContext.h.
+// CTServiceDescriptorContainer.h, CTXPCServiceSubscriptionContext.h and
+// CTXPCServiceSubscriptionInfo.h.
 // Implemented independently. No modem, SIM properties or SystemStatus setters.
 #import "native_service.h"
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
@@ -34,6 +35,7 @@
 @property(readonly) NSInteger domain;
 @property(readonly) NSInteger slotID;
 @property(readonly) NSUUID *uuid;
+@property(strong) NSArray *subscriptions;
 @end
 
 static struct objc_method_description ct_method(Protocol *protocol, SEL selector) {
@@ -74,6 +76,7 @@ static NSError *ct_error(int code) {
   for (NSString *name in @[@"getDescriptorsForDomain:completion:",
                            @"getCurrentDataSubscriptionContext:",
                            @"getCurrentDataServiceDescriptor:",
+                           @"getSubscriptionInfo:", @"getStewieSupport:",
                            @"registerForNotifications:completion:",
                            @"getDataStatus:completion:", @"sendRequest:completionHandler:"]) {
     SEL sel = NSSelectorFromString(name);
@@ -91,7 +94,27 @@ static NSError *ct_error(int code) {
   return [NSClassFromString(@"CTServiceDescriptor") respondsToSelector:@selector(telephonyDescriptorWithInstance:)] &&
       [NSClassFromString(@"CTServiceDescriptor") respondsToSelector:@selector(descriptorWithSubscriptionContext:)] &&
       [NSClassFromString(@"CTXPCServiceSubscriptionContext") respondsToSelector:@selector(contextWithServiceDescriptor:)] &&
+      [NSClassFromString(@"CTXPCServiceSubscriptionInfo") instancesRespondToSelector:@selector(setSubscriptions:)] &&
       [NSClassFromString(@"CTServiceDescriptorContainer") instancesRespondToSelector:@selector(initWithDescriptors:)];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+  NSMethodSignature *signature = [super methodSignatureForSelector:selector];
+  if (signature) return signature;
+  struct objc_method_description d = ct_method(NSProtocolFromString(@"CTXPCServiceInterface"), selector);
+  return d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation {
+  // The native protocol has more operations than this read-only bridge. Do
+  // not guess arbitrary reply-block signatures or let a missing handler kill
+  // every client. End only this call's connection with a real transport error.
+  IDCTConnection *peer = [(id)NSClassFromString(@"NSXPCConnection") currentConnection];
+  if (peer && ct_method(NSProtocolFromString(@"CTXPCServiceInterface"), invocation.selector).types) {
+    [peer invalidate];
+    return;
+  }
+  [super forwardInvocation:invocation];
 }
 
 - (instancetype)init {
@@ -234,6 +257,21 @@ static NSError *ct_error(int code) {
     BOOL live = [self liveLocked];
     reply(live ? self->_descriptor : nil, live ? nil : ct_error(ENODATA));
   });
+}
+
+- (void)getSubscriptionInfo:(void (^)(id, NSError *))reply {
+  dispatch_async(_queue, ^{
+    if (![self liveLocked]) { reply(nil, ct_error(ENODATA)); return; }
+    IDCTModel *info = [NSClassFromString(@"CTXPCServiceSubscriptionInfo") new];
+    info.subscriptions = @[self->_context];
+    // Only the source's live context is known. Leave SIM validity and other
+    // native subscription classifications unset, rather than claiming them.
+    reply(info, info ? nil : ct_error(ENOTSUP));
+  });
+}
+
+- (void)getStewieSupport:(void (^)(id, NSError *))reply {
+  reply(nil, ct_error(ENOTSUP));
 }
 
 - (BOOL)matchesLocked:(id)context {

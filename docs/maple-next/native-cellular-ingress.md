@@ -22,6 +22,8 @@ selected handler ABIs before accepting connections.
 | `getDescriptorsForDomain:completion:` with domain 1 | Native `CTServiceDescriptorContainer` for the live real source |
 | `getCurrentDataSubscriptionContext:` | The canonical native context for that descriptor |
 | `getCurrentDataServiceDescriptor:` | That same live descriptor |
+| `getSubscriptionInfo:` | Native `CTXPCServiceSubscriptionInfo` containing only the live source context; validity and other SIM classifications stay unset |
+| `getStewieSupport:` | `ENOTSUP`; no claimed satellite capability |
 | `registerForNotifications:completion:` | Registers the accepted peer for lifecycle invalidations |
 | `sendRequest:completionHandler:` / native `CTXPCGetRadioAccessTechnologyRequest` | Native request model dispatch to the context-scoped read handler; real known LTE/NR, otherwise `ENODATA` |
 | `getDataStatus:completion:` | `ESTALE` for a retired context; otherwise `ENODATA` because attachment/roaming are unknown |
@@ -70,6 +72,14 @@ our context-scoped handler and builds its own response. This path is executed
 by the installed-firmware regression, rather than inferring support from the
 legacy selector. Unknown request methods remain errors.
 
+The runtime protocol contains operations that this bridge does not implement.
+For one of these direct NSXPC calls, the receiver uses the protocol's actual
+method signature for Objective-C forwarding and invalidates only that call's
+connection. The client receives a transport error; the daemon and other
+connections remain alive. It does not guess an arbitrary reply-block ABI or
+report success for an unsupported operation. Non-protocol programming errors
+retain the normal Objective-C exception behavior.
+
 ## Reversible activation
 
 The signed program is built by `scripts/build-cellular.sh`, archived by the
@@ -109,6 +119,17 @@ heartbeat identity, ordered replacement, retired context, explicit no-service,
 loss, reconnect, timeout and stale replay. Only selectors, counts and fixed
 verdicts are logged. It is not a device UI test. The guest cache includes the
 production module so a changed implementation forces a fresh binary.
+
+The first unified `b97f047d` native opt-in boot exposed missing
+`getSubscriptionInfo:` and `getStewieSupport:` handlers: actual system requests
+raised `NSInvalidArgumentException` and restarted the daemon. This is a device
+failure, not native UI acceptance. `ctreject` replays both selectors plus an
+unimplemented protocol selector over actual anonymous NSXPC, requiring honest
+errors and a surviving second client. Actions also compiles the same test with
+the previous production receiver and requires each separate call to fail with
+its exact unrecognized selector. `ctpublish` checks that subscription info
+roundtrips the real leased context and becomes unavailable after withdrawal.
+These firmware checks do not replace a new unified device boot.
 
 `TestCellularNativeOptIn`/`Flags` exercise defaults, opt-in/out, existing-owner
 preservation, provider/program prerequisites, raw coexistence, Wi-Fi, non-phone
