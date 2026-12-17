@@ -52,8 +52,8 @@ static int qa_shutdown(int fd, int how) { (void)fd; (void)how; ++stops; return 0
 #define shutdown qa_shutdown
 GLOBALS
 FUNCTIONS
-static void connect_link(int fd) { CONNECT send_display_refresh(); }
-static void disconnect_link(int fd) { DISCONNECT }
+static void connect_link(int fd) { __OPEN_LINK__ send_display_refresh(); }
+static void disconnect_link(int fd) { __CLOSE_LINK__ }
 static void frame(int64_t t0) { int had_frame=1; RECORD }
 static void rate(int id, float mode, float live, int cap) {
   Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(NULL, NULL, id, mode, live, cap);
@@ -174,7 +174,7 @@ def test_live_refresh():
 
     record = native[native.index("      if (had_frame) {"):native.index("      send_display_refresh_locked();")]
     c = (NATIVE.replace("GLOBALS", globals_).replace("FUNCTIONS", functions)
-         .replace("CONNECT", block("g_client = fd;")).replace("DISCONNECT", block("g_client = -1;"))
+         .replace("__OPEN_LINK__", block("g_client = fd;")).replace("__CLOSE_LINK__", block("g_client = -1;"))
          .replace("RECORD", record))
     listener = main.index("    private final DisplayManager.DisplayListener displayListener =")
     java = (JAVA.replace("ROTATION", function(main, "private static int displayRotationState(", "    "))
