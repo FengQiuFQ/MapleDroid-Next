@@ -396,26 +396,38 @@ struct PlaneCopy {
 };
 
 #if defined(__aarch64__)
-// Full-size NV12 preview. Chroma centres lie between luma pixels, so each
-// component takes three quarters of this pair and one quarter of its neighbour.
-// Preserve sample()'s two truncations, including at a clamped edge.
-struct Chroma {
-  uint16x8_t even, odd;  // four interleaved CbCr pairs for each parity
+// Preview chroma and pixel-centred 2x zoom use the same quarter-texel
+// filter. Keep sample()'s horizontal then vertical truncation at surface edges.
+struct ZoomPair {
+  uint16x8_t even, odd;  // eight Y codes or four CbCr pairs per parity
 };
 
-inline Chroma horizontal(const uint8_t* row, int x, int width) {
+template <int channels>
+inline ZoomPair horizontal(const uint8_t* row, int x, int width) {  // byte coordinates
   const uint8x8_t cur = vld1_u8(row + x);
-  const uint16x4_t pairs = vreinterpret_u16_u8(cur);
-  const uint8x8_t left = x ? vld1_u8(row + x - 2)
-                           : vreinterpret_u8_u16(vext_u16(vdup_lane_u16(pairs, 0), pairs, 3));
-  const uint8x8_t right = x + 8 < width ? vld1_u8(row + x + 2)
-                                       : vreinterpret_u8_u16(vext_u16(pairs, vdup_lane_u16(pairs, 3), 1));
+  uint8x8_t left, right;
+  if constexpr (channels == 1) {
+    left = x ? vld1_u8(row + x - 1) : vext_u8(vdup_lane_u8(cur, 0), cur, 7);
+    right = x + 8 < width ? vld1_u8(row + x + 1) : vext_u8(cur, vdup_lane_u8(cur, 7), 1);
+  } else {
+    const uint16x4_t pairs = vreinterpret_u16_u8(cur);
+    left = x ? vld1_u8(row + x - 2) : vreinterpret_u8_u16(vext_u16(vdup_lane_u16(pairs, 0), pairs, 3));
+    right = x + 8 < width ? vld1_u8(row + x + 2)
+                          : vreinterpret_u8_u16(vext_u16(pairs, vdup_lane_u16(pairs, 3), 1));
+  }
   const uint16x8_t three = vmull_u8(cur, vdup_n_u8(3));
   auto mix = [&](uint8x8_t adjacent) {
     const uint16x8_t sum = vaddw_u8(three, adjacent);
     return vaddq_u16(vshlq_n_u16(sum, 6), vshrq_n_u16(sum, 2));  // sum * 257 / 4
   };
   return {mix(left), mix(right)};
+}
+
+template <int channels>
+inline ZoomPair zoom_pair(const uint8_t* current, const uint8_t* adjacent, int x, int width) {
+  const auto a = horizontal<channels>(current, x, width), b = horizontal<channels>(adjacent, x, width);
+  auto mix = [](uint16x8_t v, uint16x8_t w) { return vhaddq_u16(v, vhaddq_u16(v, w)); };
+  return {mix(a.even, b.even), mix(a.odd, b.odd)};
 }
 
 void preview_rows(void* ctx, int first, int last) {
@@ -434,9 +446,7 @@ void preview_rows(void* ctx, int first, int last) {
       // Repeat a few pixels in the last vector instead of reading row padding.
       const int x = std::min(end, y.w - 8);
       end = x + 8;
-      const Chroma a = horizontal(current, x, y.w), b = horizontal(adjacent, x, y.w);
-      auto mix = [](uint16x8_t v, uint16x8_t w) { return vhaddq_u16(v, vhaddq_u16(v, w)); };
-      const uint16x8_t even = mix(a.even, b.even), odd = mix(a.odd, b.odd);
+      const auto [even, odd] = zoom_pair<2>(current, adjacent, x, y.w);
       const uint16x8_t u = vzip1q_u16(vuzp1q_u16(even, even), vuzp1q_u16(odd, odd));
       const uint16x8_t v = vzip1q_u16(vuzp2q_u16(even, even), vuzp2q_u16(odd, odd));
       const uint16x8_t l = vmulq_n_u16(vmovl_u8(vld1_u8(luma + x)), 257);
@@ -454,6 +464,48 @@ void preview_rows(void* ctx, int first, int last) {
       };
       const uint8x8x4_t bgra = {{channel(2), channel(1), channel(0), vdup_n_u8(255)}};
       vst4_u8(dst + 4 * x, bgra);
+    }
+  }
+}
+// Called only for an unturned, same-format 2x walk with quarter-texel phase.
+// The original enlargement cache remains the fallback for every other walk.
+template <int channels>
+void zoom_yuv8_rows(void* ctx, int first, int last) {
+  const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
+  const Plane& src = c.s->pl[c.plane];
+  const Plane& dst = c.d->pl[c.plane];
+  const Walk& w = c.walk[c.plane];
+  static constexpr int at[2] = {0, 1};
+  for (int row = first; row < last; ++row) {
+    int64_t fx = w.x0, fy = w.y0 + w.dyy * row;
+    const int y = int((fy + 16384) >> 16);
+    const int other = y + ((fy & 32768) ? -1 : 1);
+    const uint8_t* a = src.p + std::clamp(y, 0, src.h - 1) * src.stride;
+    const uint8_t* b = src.p + std::clamp(other, 0, src.h - 1) * src.stride;
+    uint8_t* out = dst.p + (c.y0 + row) * dst.stride + c.x0 * channels;
+    auto narrow = [](uint16x8_t v) {
+      return vmovn_u16(vcombine_u16(vrshrn_n_u32(vmull_n_u16(vget_low_u16(v), 255), 16),
+                                    vrshrn_n_u32(vmull_n_u16(vget_high_u16(v), 255), 16)));
+    };
+    int i = 0, x = int((fx + 16384) >> 16) * channels;
+    const int count = c.x1 - c.x0;
+    for (; i + 16 / channels <= count && x + 8 <= src.w * channels;
+         i += 16 / channels, out += 16, x += 8) {
+      const auto pair = zoom_pair<channels>(a, b, x, src.w * channels);
+      const uint8x8_t even = narrow(pair.even), odd = narrow(pair.odd);
+      if constexpr (channels == 1) {
+        const uint8x8x2_t luma = {{even, odd}};
+        vst2_u8(out, luma);
+      } else {
+        const auto uv = vzip_u16(vreinterpret_u16_u8(even), vreinterpret_u16_u8(odd));
+        vst1q_u8(out, vreinterpretq_u8_u16(vcombine_u16(uv.val[0], uv.val[1])));
+      }
+    }
+    fx += i * w.dxx;
+    for (; i < count; ++i, out += channels, fx += w.dxx) {
+      uint32_t in[channels];
+      sample(src, int32_t(fx), int32_t(fy), at, channels, false, in);
+      for (int n = 0; n < channels; ++n) out[n] = code8(in[n]);
     }
   }
 }
@@ -570,6 +622,17 @@ bool try_copy_or_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
              src.p + ((w.y0 >> 16) + y) * src.stride + (w.x0 >> 16) * src.bpe, width * src.bpe);
     return true;
   }
+#if defined(__aarch64__)
+  // Check each plane's actual walk; odd crops or chroma layouts can change its phase.
+  const int channels = c.plane + 1;
+  if (!turn && !w.dxy && !w.dyx && w.dxx == 32768 && w.dyy == 32768 &&
+      (w.x0 & 65535) == 49152 && (w.y0 & 32767) == 16384 && w.x0 >= -16384 &&
+      width >= 16 / channels && ((w.x0 + 16384) >> 16) * channels + 8 <= src.w * channels) {
+    PlaneCopy job = c;
+    Pool::run(rows, c.plane ? zoom_yuv8_rows<2> : zoom_yuv8_rows<1>, &job);
+    return true;
+  }
+#endif
   // Cache filtered rows for enlargement along the source vertical axis.
   // A quarter turn advances along that axis across a destination row.
   const int64_t step = turn ? w.dxy : w.dyy;

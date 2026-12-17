@@ -362,6 +362,48 @@ int main() {
     expect(same, fmt == k420v ? "420v preview matches general sampler" : "420f preview matches general sampler");
   }
 
+  // Compare 2x recording zoom with the scalar matching-plane path. Disjoint planes
+  // in one allocation disable the separate-base row/zoom optimizations for the control.
+  for (uint32_t fmt : {k420v, k420f}) {
+    bool same = true;
+    auto compare = [&](int sw, int sh, int dw, int dh, scaler::Rect from, scaler::Box to, uint32_t transform) {
+      auto source = yuv(sw, sh, fmt), destination = yuv(dw, dh, fmt);
+      for (int p = 0; p < 2; ++p) {
+        source.planes[p].offset += 24;
+        destination.planes[p].offset += 40;
+      }
+      source.alloc_size += 24;
+      destination.alloc_size += 40;
+      auto control = destination;
+      for (int p = 0; p < 2; ++p) control.planes[p].offset += source.alloc_size;
+      control.alloc_size += source.alloc_size;
+      std::vector<uint8_t> reference(control.alloc_size, 0xab), actual(destination.alloc_size, 0xab);
+      uint32_t seed = 31;
+      for (size_t i = 0; i < source.alloc_size; ++i)
+        reference[i] = (seed = seed * 1664525u + 1013904223u) >> 24;
+      scaler::copy(source, reference.data(), from, destination, actual.data(), to, transform);
+      scaler::copy(source, reference.data(), from, control, reference.data(), to, transform);
+      same = same && std::equal(actual.begin(), actual.end(), reference.begin() + source.alloc_size);
+    };
+    compare(64, 32, 64, 32, {16, 8, 32, 16}, {0, 0, 64, 32}, 0);
+    compare(32, 16, 64, 32, {0, 0, 32, 16}, {0, 0, 64, 32}, 0);
+    compare(1280, 720, 1280, 720, {320, 180, 640, 360}, {0, 0, 1280, 720}, 0);
+    compare(34, 16, 74, 38, {0, 0, 34, 16}, {2, 4, 68, 32}, 0);
+    compare(37, 17, 71, 39, {1, 1, 35, 15}, {1, 3, 70, 30}, 0);
+    for (int width = 2; width <= 38; ++width) {
+      const int sw = (width + 3) & ~1, sh = 20;
+      compare(sw, sh, width * 2 + 4, 40, {0, 0, float(width), 18},
+              {2, 2, uint32_t(width * 2), 36}, 0);
+    }
+    // Mirror/turn and non-quarter-texel/odd-plane walks must keep their old fallback.
+    for (uint32_t t = 0; t < 8; ++t) {
+      compare(38, 20, 76, 40, {.25f, .5f, 37.5f, 19}, {1, 1, 74, 38}, t);
+      compare(37, 17, 71, 39, {1, 1, 35, 15}, {1, 3, 70, 30}, t);
+    }
+    expect(same, fmt == k420v ? "420v centred 2x zoom matches scalar planes" :
+                              "420f centred 2x zoom matches scalar planes");
+  }
+
   // RGB to Y'CbCr and back keeps a colour.
   {
     const iosurface::Props a = bgra(64, 32), y = yuv(64, 32, k420v);
