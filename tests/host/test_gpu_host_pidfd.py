@@ -89,7 +89,7 @@ int chdir(const char* p) { return ::chdir(p); }
 const char* process_cwd() { return "."; }
 }
 namespace darwin { int open_flags_to_linux(int flags, const char*) { return flags; } }
-namespace proc { bool is_image_fd(int) { return false; } void set_cwd(const char*) {} }
+namespace proc { namespace d = idroid::darwin; bool is_image_fd(int) { return false; } void set_cwd(const char*) {} }
 namespace trap {
 namespace d = idroid::darwin;
 struct Ctx {};
@@ -101,7 +101,7 @@ void necp_duplicated(int, int) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, fd_slots[256];
 std::vector<int> g_pending_opens;
-''' + function(bsd, "Lock& fd_slot(") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
+''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {
 void file_actions(uint64_t fa, bool setexec, unsigned flags) {
