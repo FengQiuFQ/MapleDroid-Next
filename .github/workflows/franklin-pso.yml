@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Franklin render selection
+name: Franklin PSO regression
 on:
   push:
     branches: ['qa/franklin-pso-169-149']
@@ -7,326 +7,128 @@ on:
 permissions:
   contents: read
 jobs:
-  rendering:
+  replies:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 7b88a1d1972bcee0c0beff0e3e62c78f00437ea1
-          fetch-depth: 4
+          ref: 6e0b228f13f5a3a280fabd38d46675282d6e0ec9
           persist-credentials: false
-      - name: Evaluate upstream 128028305988e6a1817b979316ea922fbf3a53cb on the merged guide
+      - name: Replay the actual series and run the two native tests
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "7b88a1d1972bcee0c0beff0e3e62c78f00437ea1"
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          p=Path('app/src/dev/idroid/panel/SetupActivity.java')
-          helper="    /**\n     * The way to chooseCpu, as the page's last and least word: a small line under all the\n     * step says, not a button beside its verdict. There for who looks for it, and nothing\n     * that reads as the next thing to press.\n     */\n    private void offerCpu() {\n        TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);\n        link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);\n        link.setAlpha(0.7f);\n        link.setPadding(0, dp(32), 0, dp(16));  // apart from what is above, and tall enough to touch\n        link.setOnClickListener(v -> chooseCpu());\n    }\n\n"
-          s=p.read_text()
-          anchor="    private void chooseCpu() {"
-          old="flat(button(body, getString(R.string.gpu_cpu_anyway), v -> chooseCpu()));"
-          assert s.count(old)==2 and s.count(anchor)==1 and 'private void offerCpu()' not in s
-          s=s.replace(anchor,helper+anchor).replace(old,'offerCpu();')
-          assert len(re.findall(r"offerCancelDownload\(\);\s*offerCpu\(\);\s*next.setEnabled\(false\);",s))==2
-          p.write_text(s)
-          print("PASS both blocked branches retain cancel and disable next")
-          colors={x.attrib['name']:x.text for x in ET.parse('app/res/values/colors.xml').iter('color')}
-          assert colors['bg']=='#FF000000' and colors['text_secondary']=='#FF8E8E93'
-          def ratio(alpha):
-              rgb=[round(v*alpha) for v in (142,142,147)]
-              l=sum(w*((n/255+.055)/1.055)**2.4 for n,w in zip(rgb,(.2126,.7152,.0722)))
-              return round((l+.05)/.05,2)
-          print("PASS nominal sRGB on black, 0.7/1.0 contrast",ratio(.7),ratio(1))
-          PY
-          git diff --check
-          git diff --stat
-          git hash-object app/src/dev/idroid/panel/SetupActivity.java
-      - name: Link Android resources and run the panel tests
-        run: |
-          set -euo pipefail
-          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
-          if [ ! -f "$JAR" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null
-          fi
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          OUT="$RUNNER_TEMP/panel"
-          mkdir -p "$OUT/gen" "$OUT/classes"
-          "$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
-          "$BT/aapt2" link --debug-mode -o "$OUT/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$OUT/gen" --version-code 350 --version-name Next "$OUT/res.zip"
-          find app/src "$OUT/gen" -name '*.java' > "$OUT/sources"
-          tests="GpuDriverTest BootStatsTest AmbientLevelTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest PenContactTest"
-          for name in $tests; do echo "tests/android/$name.java" >> "$OUT/sources"; done
-          javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" "@$OUT/sources"
-          for name in $tests; do
-            java -ea -cp "$OUT/classes:$JAR" "dev.idroid.panel.$name"
-            echo "PASS $name"
+          IDROID_GPU_PATCH_REPOS=reims-vgpu scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/reims-vgpu
+          git show -s --format='%H %T %s'
+          test "$(git rev-parse HEAD:guest/kext/src/RgfxDeferredAnswers.hpp)" = "$(git hash-object guest/kext/src/RgfxDeferredAnswers.hpp)"
+          git show HEAD^:guest/kext/src/RgfxDeferredAnswers.hpp > /tmp/before.hpp
+          test "$(git hash-object /tmp/before.hpp)" = b229ef7b46e2d1bf1bad4b8b640756a22f29049b
+          for name in shared_pipelines deferred_answers; do
+            clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Iguest/kext/src -Icrates/reims-vgpu-graphics/include guest/kext/tests/${name}_test.cpp -o /tmp/native
+            /tmp/native
           done
-      - name: Validate locales and related screen lifecycle paths
-        run: |
-          set -euo pipefail
-          python3 -B scripts/check-translations.py
-          python3 -B tests/android/test_window_brightness.py
-          python3 -B tests/android/test_panel_input.py
-      - name: Exercise safe recovery and guide consent with virtual time
+      - name: Check identical traffic and count slot probes on the same input
+        working-directory: build/gpu-patches/reims-vgpu
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
-          import subprocess
-          panel=Path("app/src/dev/idroid/panel")
-          def method(cls,prefix):
-              s=(panel/(cls+".java")).read_text()
-              i=s.index("    "+prefix)
-              return s[i:s.index("\n    }",i)+6]
-          dialog=method("Dialogs","static void confirmCpu").replace("android.R.string.cancel","0")
-          ds=(panel/"Dialogs.java").read_text()
-          dialog=next(line for line in ds.splitlines() if "private static final int CPU_CONFIRM_SECONDS" in line)+"\n"+dialog
-          safe=method("Kernel","static synchronized State safeBoot")
-          offer=method("SetupActivity","private void offerCpu").replace("android.graphics.Paint.UNDERLINE_TEXT_FLAG","8")
-          prefs=method("SetupActivity","private void chooseCpu")
-          start=method("SettingsActivity","private void startSafeBoot").replace("android.content.Context","Context").replace("android.widget.Toast","Toast")
-          s="""
-          import java.io.IOException;
-          class Context {
-              String getString(int id){return "reason";}
-              String getString(int id,int n){return Integer.toString(n);}
-              String getText(int id){return "detail";}
-          }
-          class Recovery extends Context {
-              static class R {static class string {static int gpu_cpu_anyway,gpu_cpu_title, gpu_cpu_detail,gpu_cpu_wait,gpu_cpu_confirm,
-                  safe_failed,safe_setup,settings_device_busy,settings_delete_system_installing;}}
-              static class Device {
-                  static Device PHONE=new Device();
-                  static Device current(Context c){return PHONE;}
-                  String words(String s){return s;}
-              }
-              static class DownloadService {static boolean running(){return false;}}
-              static class Installer {static boolean running;static boolean busy(){return running;}}
-              static class Setup {static boolean needed(Context c){return false;}}
-              static class Gpu {
-                  static int probes,writes;
-                  static boolean granted,missing=true;
-                  static boolean cpuAllowed(Context c,Object h){return granted;}
-                  static void chooseCpu(Context c,boolean on){writes++;granted=on;}
-                  static boolean restartWhileProbing;
-                  static Gpu probe(Context c){
-                      probes++;
-                      assert !java.lang.Thread.holdsLock(Kernel.bootLock);
-                      if (restartWhileProbing) {
-                          java.lang.Thread watcher=new java.lang.Thread(()->{
-                              synchronized (Kernel.bootLock) {++Kernel.generation;}
-                          });
-                          watcher.start();
-                          try {watcher.join(2000);} catch (InterruptedException e){throw new AssertionError(e);}
-                          assert !watcher.isAlive();
-                      }
-                      return new Gpu();
-                  }
-                  boolean cpuRendering(){return missing;}
-              }
-              static class Kernel {
-                  enum State {RUNNING,FAILED,GPU_REQUIRED}
-                  static int stops,boots,generation;
-                  static final Object bootLock=new Object();
-                  static boolean hasFirmware(Context c){return true;}
-                  static Object home(Context c){return c;}
-                  static void offline(Context c){
-                      assert !java.lang.Thread.holdsLock(bootLock);
-                      stops++;
-                  }
-                  static State boot(Context c,boolean safe){assert safe;boots++;return State.RUNNING;}
-                  SAFE
-              }
-              static class Toast {
-                  static int errors,LENGTH_LONG;
-                  static Toast makeText(Context c,String s,int n){errors++;return new Toast();}
-                  void show(){}
-              }
-              static class DialogInterface {static int BUTTON_POSITIVE;}
-              interface Listener {void onClick(AlertDialog d,int which);}
-              static class Button {
-                  boolean enabled=true;
-                  String label;
-                  Runnable task;
-                  void setEnabled(boolean b){enabled=b;}
-                  void setAlpha(float f){}
-                  void setText(Object text){label=""+text;}
-                  void postDelayed(Runnable r,int ms){assert ms==1000 && task==null;task=r;}
-                  void tick(){Runnable next=task;task=null;next.run();}
-              }
-              static class AlertDialog {
-                  Button button=new Button();
-                  boolean open;
-                  Listener positive;
-                  AlertDialog setTitle(int id){return this;}
-                  AlertDialog setMessage(String msg){return this;}
-                  AlertDialog setNegativeButton(int id,Listener cb){assert cb==null;return this;}
-                  AlertDialog setPositiveButton(int id,Listener cb){positive=cb;return this;}
-                  AlertDialog show(){open=true;return this;}
-                  boolean isShowing(){return open;}
-                  Button getButton(int id){return button;}
-                  void confirm(){
-                      for(int i=8;i>=1;i--){
-                          assert !button.enabled && button.label.equals(Integer.toString(i));
-                          button.tick();
-                      }
-                      assert button.enabled && button.task==null;
-                      positive.onClick(this,1);
-                  }
-              }
-              static class Dialogs {
-                  static AlertDialog last;
-                  static AlertDialog builder(Context c){return last=new AlertDialog();}
-                  static AlertDialog danger(AlertDialog d){return d;}
-                  DIALOG
-              }
-              static class Thread {
-                  Runnable r;
-                  Thread(Runnable r,String name){this.r=r;}
-                  void start(){r.run();}
-              }
-              boolean startingSafe,deleting,probing;
-              int starts,renders;
-              Object gpu=new Object();
-              boolean isDestroyed(){return false;}
-              boolean isFinishing(){return false;}
-              Context getApplicationContext(){return this;}
-              void runOnUiThread(Runnable r){r.run();}
-              void reopenMainActivityAfterRestart(){starts++;}
-              void render(){renders++;}
-              TextView body=new TextView();
-              int GREY=1;
-              static class TextView {
-                  Runnable tap;
-                  int flags=1;
-                  void setPaintFlags(int i){flags=i;}
-                  int getPaintFlags(){return flags;}
-                  void setAlpha(float a){assert a==0.7f;}
-                  void setPadding(int a,int b,int c,int d){assert a==0 && b==32 && c==0 && d==16;}
-                  void setOnClickListener(java.util.function.Consumer<TextView> call){tap=()->call.accept(this);}
-              }
-              int dp(int x){return x;}
-              TextView text(TextView v,String t,int sp,int color){assert sp==13 && color==GREY;return v;}
-              OFFER
-              START
-              PREFS
-              public static void main(String[] args) throws Exception {
-                  Recovery c=new Recovery();
-                  if (args.length!=0) {
-                      Gpu.restartWhileProbing=true;
-                      Gpu.missing=false;
-                      Kernel.State result=Kernel.safeBoot(c,0,false);
-                      if (args[0].equals("old")) {
-                          assert result==Kernel.State.RUNNING && Kernel.stops==1;
-                          System.out.println("PASS reproduced old recovery taking over after restart");
-                          return;
-                      }
-                      assert result==Kernel.State.FAILED && Kernel.stops==0 && Kernel.boots==0;
-                      Gpu.missing=true;
-                      assert Kernel.safeBoot(c,1,false)==Kernel.State.FAILED;
-                      assert Kernel.stops==0 && Kernel.generation==2;
-                      Gpu.restartWhileProbing=false;
-                      assert Kernel.safeBoot(c,2,false)==Kernel.State.GPU_REQUIRED && Kernel.generation==2;
-                      assert Kernel.safeBoot(c,2,true)==Kernel.State.RUNNING && Kernel.generation==3;
-                      assert Kernel.stops==1 && Kernel.boots==1;
-                      System.out.println("PASS probe raced restart (GPU/CPU), cancellation and one fresh takeover");
-                      return;
-                  }
-                  c.startSafeBoot(Kernel.generation,false);
-                  AlertDialog d=Dialogs.last;
-                  assert Gpu.probes==1 && !d.button.enabled && Kernel.stops==0;
-                  d.open=false;d.button.tick();
-                  assert d.button.task==null && Gpu.writes==0 && Kernel.stops==0 && c.starts==0;
-                  c.startSafeBoot(Kernel.generation,false);
-                  Installer.running=true;
-                  Dialogs.last.confirm();
-                  assert Kernel.stops==0 && Toast.errors==1 && Gpu.probes==2;
-                  Installer.running=false;
-                  c.startSafeBoot(Kernel.generation,false);
-                  assert Kernel.stops==0;
-                  Dialogs.last.confirm();
-                  assert Gpu.probes==3 && Kernel.stops==1 && Kernel.boots==1 && c.starts==1 && Gpu.writes==0;
-                  c.startSafeBoot(Kernel.generation,false);
-                  assert Gpu.probes==4 && Kernel.stops==1 && !Dialogs.last.button.enabled;
-                  Dialogs.last.open=false;
-                  Gpu.missing=false;
-                  c.startSafeBoot(Kernel.generation,false);
-                  assert Kernel.stops==2 && c.starts==2 && Gpu.writes==0;
-                  Gpu.missing=true;
-                  c.offerCpu();
-                  assert c.body.flags==9 && Gpu.writes==0;
-                  c.body.tap.run();
-                  assert !Dialogs.last.button.enabled && Gpu.writes==0;
-                  Dialogs.last.open=false;
-                  c.body.tap.run();
-                  assert Gpu.writes==0;
-                  System.out.println("PASS link underline, padding, cancellation and second tap before countdown");
-                  Dialogs.last.confirm();
-                  assert Gpu.writes==1 && c.renders==1 && c.gpu==null;
-                  c.startSafeBoot(Kernel.generation,false);
-                  assert Gpu.probes==5 && Kernel.stops==3 && c.starts==3;
-                  Gpu.granted=false;
-                  c.startSafeBoot(Kernel.generation,false);
-                  Kernel.generation++;
-                  Dialogs.last.confirm();
-                  assert Kernel.stops==3 && Kernel.boots==3 && c.starts==3 && Toast.errors==2;
-                  System.out.println("PASS stale generation did not stop the replacement guest");
-                  System.out.println("PASS safe boot cancel, 8s, busy recheck, one-shot retry, GPU available, guide consent");
-              }
-          }
-          """.replace("DIALOG",dialog).replace("SAFE",safe).replace("START",start).replace("PREFS",prefs).replace("OFFER",offer)
-          prev=subprocess.check_output(["git","show","HEAD^2^^:app/src/dev/idroid/panel/Kernel.java"],text=True)
-          i=prev.index("    static synchronized State safeBoot")
-          old=prev[i:prev.index("\n    }",i)+6]
-          assert old!=safe and safe in s
-          for label,code in [("old",s.replace(safe,old)),("new",s)]:
-              Path("/tmp/Recovery.java").write_text(code)
-              subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
-              subprocess.run(["java","-ea","-cp","/tmp","Recovery",label],check=True)
-          subprocess.run(["java","-ea","-cp","/tmp","Recovery"],check=True)
-
-          external=method("Kernel","static boolean externalGpu")+method("Kernel","static boolean customProgram")
-          args=method("Kernel","private static java.util.List<String> withProgram")
-          decoders=method("Kernel","private static java.util.List<String> takeDecoderOptions")
-          read=method("Kernel","static java.util.List<String> lines")
-          consts=" ".join(l for l in (panel/"Kernel.java").read_text().splitlines() if "private static final String" in l and "_DECODER =" in l)
-          boot=" ".join([method("BootStats","static int optionWidth"),method("BootStats","static boolean requestsGpu")])
-          test='''
-          import java.io.*;
-          import java.nio.file.*;
-          import java.util.*;
-          class External {
-              static final String TAG="";
-              static class Log {static void w(String a,String b,Throwable t){throw new AssertionError(t);}}
-              static class BootStats { BOOT }
-              REAL
-              public static void main(String[] args) throws Exception {
-                  File home=Files.createTempDirectory("gpu-guide").toFile();
-                  assert !externalGpu(home);
-                  Path run=new File(home,"ikernel.run").toPath();
-                  assert !customProgram(home);
-                  Files.write(run,Arrays.asList("  ",""));
-                  assert !customProgram(home);
-                  Files.write(run,Arrays.asList(""," /bin/example ","--gpu","@guest"));
-                  assert customProgram(home);
-                  assert !externalGpu(home);
-                  System.out.println("PASS missing and blank ikernel.run keep GPU gate; nonempty selects alternate program");
-                  for(String cmd: new String[]{"--gpu @external","--avc-decoder --gpu @external","--hevc-decoder --no-qos-nice --gpu @external"}){
-                      Files.write(new File(home,"ikernel.args").toPath(),Arrays.asList(cmd.split(" ")));
-                      assert externalGpu(home):cmd;
-                  }
-                  for(String cmd: new String[]{"--gpu","--only --gpu","--root dir /bin/program --gpu @external","--gpu-not camera","--avc-decoder --gpu"}){
-                      Files.write(new File(home,"ikernel.args").toPath(),Arrays.asList(cmd.split(" ")));
-                      assert !externalGpu(home):cmd;
-                  }
-                  System.out.println("PASS external GPU 3 positive and 6 negative cases");
-              }
-          }
-          '''.replace("BOOT",boot).replace("REAL",consts+external+args+decoders+read)
-          Path("/tmp/External.java").write_text(test)
-          subprocess.run(["java","-ea","/tmp/External.java"],check=True)
+          for f, name in [('/tmp/before.hpp','Before'), ('guest/kext/src/RgfxDeferredAnswers.hpp','After')]:
+              code=Path(f).read_text().replace('RGFX_DEFERRED_ANSWERS_HPP_',name+'_H').replace('RgfxDeferredAnswers',name)
+              # Account for every loop iteration, including the first-hole search.
+              for bound in ('N', 'm_end'):
+                  code=code.replace('i < '+bound+';', 'i < '+bound+' && (++visits, true);')
+              assert code.count('++visits') == 7
+              code=code.replace('m_end && m_slots[m_end - 1].context == 0','m_end && (++visits, m_slots[m_end - 1].context == 0)')
+              code=code.replace('public:', 'public:\n    static inline uint64_t visits = 0;')
+              Path('/tmp/'+name+'.hpp').write_text(code)
           PY
+          cat >/tmp/diff.cpp <<'EOF'
+          #include "Before.hpp"
+          #include "After.hpp"
+          #include <array>
+          #include <cassert>
+          #include <cstdio>
+          #include <random>
+          using A=Before<256,64,128>;
+          using B=After<256,64,128>;
+          A a;
+          B b;
+          uint64_t seq[256]{};
+          int reserve(unsigned c,uint64_t s,bool keyed=true) {
+            uint8_t key[32]={uint8_t(c),uint8_t(s)};
+            auto k=keyed ? key : nullptr;
+            int i=a.reserve(c,k);
+            assert(b.reserve(c,k)==i);
+            if(i>=0) {
+              seq[i]=s;
+              __atomic_store_n(a.seqnoOf(i),s,__ATOMIC_RELEASE);
+              __atomic_store_n(b.seqnoOf(i),s,__ATOMIC_RELEASE);
+            }
+            return i;
+          }
+          void answer(uint64_t s,int n,int status=RGFX_PIPELINE_OK) {
+            RgfxMsgHeader h{}; h.type=RGFX_EVT_PIPELINE_REFLECTION; h.size=n+sizeof(h); h.seqno=s;
+            uint8_t body[192]{};
+            memcpy(body+offsetof(RgfxPipelineReflection,status)-sizeof(h),&status,4);
+            std::array<uint8_t,32> ka{},kb{};
+            bool ra=false,rb=false;
+            bool found=a.answer(h,body,n,&ra,ka.data());
+            assert(b.answer(h,body,n,&rb,kb.data())==found);
+            assert(ra==rb && ka==kb);
+          }
+          unsigned take(unsigned c,unsigned cap) {
+            std::array<uint8_t,8192> x{},y{};
+            uint32_t p=0,q=0;
+            auto n=a.take(c,x.data(),cap,&p);
+            assert(b.take(c,y.data(),cap,&q)==n && p==q && x==y);
+            return p;
+          }
+          int main() {
+            for(int n : {1,16,32,64}) {
+              A::visits=B::visits=0;
+              for(int i=0;i<n;i++) assert(reserve(1,i+1,i%2)==i);
+              auto ax=A::visits,bx=B::visits;
+              for(int i=n;i>0;i--) answer(i,112);
+              auto ac=A::visits,bc=B::visits;
+              unsigned drained=0,k;
+              do {k=take(1,4096);drained+=k;} while(k);
+              assert(drained==unsigned(n));
+              printf("batch=%d reserve=%llu/%llu drain=%llu/%llu bytes=%zu/%zu\n",n,
+                  (unsigned long long)ax,(unsigned long long)bx,
+                  (unsigned long long)(A::visits-ac),(unsigned long long)(B::visits-bc),sizeof(a),sizeof(b));
+              assert(bx==ax && B::visits-bc<=A::visits-ac && sizeof(a)==sizeof(b));
+            }
+            for(int n : {1,16,32,64}) {
+              for(int i=0;i<n;i++) assert(reserve(1,n-i)==i);
+              for(int i=n;i>0;i--) answer(i,112);
+              A::visits=B::visits=0;
+              assert(take(1,8192)==unsigned(n));
+              printf("reverse n=%d probes=%llu/%llu\n",n,(unsigned long long)A::visits,(unsigned long long)B::visits);
+              assert(B::visits<=A::visits);
+            }
+            for(unsigned i=0;i<256;i++) assert(reserve(1+i%4,i+1000)==int(i));
+            assert(reserve(5,2000)<0);
+            for(int i=255;i>=0;i--) answer(i+1000,112);
+            for(unsigned i=1;i<=4;i++) assert(take(i,8192)==64);
+            std::mt19937 g(194);
+            for(unsigned round=0;round<100000;round++) {
+              unsigned c=g()%9,slot=g()%256;
+              uint64_t s=seq[slot];
+              switch(g()%12) {
+                case 0:a.drop(c); b.drop(c);break;
+                case 1:a.cancel(slot); b.cancel(slot);break;
+                case 2:a.forget(s); b.forget(s);break;
+                case 3:case 4:take(c,g()%4100);break;
+                case 5:case 6:case 7:answer(s,g()%170,g()%2);break;
+                default:reserve(c,round+2048,g()%2);
+              }
+              assert(int(a.state(c,s))==int(b.state(c,s)));
+              assert(a.held(0)==b.held(0) && a.held(c)==b.held(c));
+            }
+            puts("PASS 100000 differential operations");
+          }
+          EOF
+          clang++ -std=c++17 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Icrates/reims-vgpu-graphics/include /tmp/diff.cpp -o /tmp/diff
+          /tmp/diff
