@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - 'scripts/build-store-components.py'
+      - 'scripts/store-components/**'
+      - 'scripts/test-sapd-http.py'
+      - 'tests/host/sapd-http/**'
       - 'tests/host/test_store_components.py'
       - 'tests/host/fairplayrelaytest.cpp'
       - '.github/workflows/store-components.yml'
@@ -43,6 +46,23 @@ jobs:
           result=$?
           set -e
           test "$result" -eq 1
+      - uses: actions/checkout@v7
+        with:
+          repository: akshaynexus/OneiOS
+          ref: 8e4f942efdbedd21ca0b25b6224dae0656f706f8
+          path: build/store-http-source
+          sparse-checkout: tools/sapd
+          persist-credentials: false
+      - name: Reproduce truncated requests and verify the actual patched HTTP handler
+        run: |
+          python3 scripts/test-sapd-http.py --oneios build/store-http-source --work "$RUNNER_TEMP/sapd-http"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sapd-http-contract
+          path: ${{ runner.temp }}/sapd-http/*.log
+          if-no-files-found: error
+          retention-days: 7
   sapd-ios:
     needs: source-contract
     runs-on: macos-15

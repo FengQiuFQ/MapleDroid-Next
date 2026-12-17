@@ -2683,18 +2683,8 @@ void net_lo_closed(int port) {
 
 // dnsproxyd prefixes each native sockaddr and canonical name with a
 // big-endian length. A name can be returned even without AI_CANONNAME.
-static size_t read_dnsproxyd_answers(int fd, uint8_t* out, size_t cap) {
-  auto read_exact = [fd](void* dst, size_t size) {
-    auto* p = static_cast<uint8_t*>(dst);
-    while (size) {
-      ssize_t n = recv(fd, p, size, 0);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) return false;
-      p += n;
-      size -= n;
-    }
-    return true;
-  };
+template <class ReadExact>
+static size_t read_dnsproxyd_answers(ReadExact&& read_exact, uint8_t* out, size_t cap) {
   size_t written = 0;
   // Bound ignored records too, since they consume no output space.
   for (unsigned i = 0; i < 256 && cap - written >= 4; ++i) {
@@ -2752,13 +2742,19 @@ Sys resolve4(const uint64_t* a) {
       }
       return true;
     };
-    auto recv_exact = [fd](void* data, size_t size) {
+    // Start at the first status read, then share the receive budget with
+    // every answer field. No successful fragment or record restarts it.
+    uint64_t deadline = 0;
+    auto recv_exact = [fd, &deadline](void* data, size_t size) {
       auto* p = static_cast<uint8_t*>(data);
-      timespec start{};
-      if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
-      const uint64_t deadline = static_cast<uint64_t>(start.tv_sec) * 1000000000ull +
-                                static_cast<uint64_t>(start.tv_nsec) +
-                                static_cast<uint64_t>(IDROID_RESOLVER_TIMEOUT_MS) * 1000000ull;
+      if (size && guest_signal_has_pending(current_thread())) return false;
+      if (!deadline) {
+        timespec start{};
+        if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
+        deadline = static_cast<uint64_t>(start.tv_sec) * 1000000000ull +
+                   static_cast<uint64_t>(start.tv_nsec) +
+                   static_cast<uint64_t>(IDROID_RESOLVER_TIMEOUT_MS) * 1000000ull;
+      }
       while (size) {
         timespec now{};
         if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
@@ -2785,7 +2781,7 @@ Sys resolve4(const uint64_t* a) {
     };
     if (send_exact(query, n) && recv_exact(status, sizeof status) &&
         !memcmp(status, "222", sizeof status)) {
-      *len = read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap);
+      *len = read_dnsproxyd_answers(recv_exact, gp<uint8_t>(a[2]), cap);
     }
   }
   close(fd);
