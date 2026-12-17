@@ -48,10 +48,49 @@ jobs:
           name: sparse-first-snapshots
           path: ${{ runner.temp }}/sparse*.log
           retention-days: 7
+  guest-clock:
+    # Temporary diagnostic programs, compiled only in Actions. Never installed on
+    # a phone or substituted into the standard guest suite.
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build classified sample-order controls from the unchanged guest test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+          mkdir -p build/ct-clock
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('tests/guest/ctpublish.m').read_text()
+          sample = 'queued.sampled = idroid_line_now();'
+          observe = 'id replacement = read_value(proxy, 1, nil, &code);'
+          report = observe + '\n  printf("ctpublish renewal_sample_relation=%d replacement_present=%d error=%ld\\n", (queued.sampled > timely.sampled) - (queued.sampled < timely.sampled), replacement != nil, (long)code);'
+          assert source.count(sample) == 1 and source.count(observe) == 2
+          for mode in ('observe', 'equal', 'new'):
+              text = source.replace(observe, report, 1)
+              if mode == 'equal':
+                  text = text.replace(sample, 'queued.sampled = timely.sampled;')
+              if mode == 'new':
+                  text = text.replace(sample, sample + '\n  for (unsigned i = 0; i < 1024 && queued.sampled <= timely.sampled; ++i) queued.sampled = idroid_line_now();\n  CHECK(queued.sampled > timely.sampled);')
+              Path(f'tests/guest/.boole-ct-{mode}.m').write_text(text)
+          PY
+          for mode in observe equal new; do
+            xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g \
+              -fobjc-arc -framework Foundation -framework IOKit -framework CoreTelephony \
+              -lsqlite3 "tests/guest/.boole-ct-$mode.m" -o "build/ct-clock/ct-clock-$mode"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sparse-snapshot-ct-clock
+          path: build/ct-clock/*
+          retention-days: 7
   guest-control:
     # Reuse the exact base/head binaries and guest programs of the failed standard
     # run. This is a differential diagnosis, not a replacement for standard Test.
     runs-on: ubuntu-24.04-arm
+    needs: guest-clock
     timeout-minutes: 30
     permissions:
       contents: read
@@ -77,6 +116,10 @@ jobs:
           name: guest
           run-id: 50037256994
           github-token: ${{ github.token }}
+          path: build/guest
+      - uses: actions/download-artifact@v8
+        with:
+          name: sparse-snapshot-ct-clock
           path: build/guest
       - name: Prepare the same firmware and already built programs
         shell: bash
@@ -150,6 +193,29 @@ jobs:
             cat "$out"
             if [ "$status" != 0 ] && [ "$status" != 1 ]; then unexpected=1; fi
           done
+          # Observe only the ordering relation after the read has completed. The
+          # equality case is deliberately invalid; the new-sample case enforces
+          # the production fence's existing precondition rather than relaxing it.
+          for mode in observe equal new; do
+            for pass in base head head base; do
+              file=ikernel; [ "$pass" != base ] || file=ikernel-base
+              cp "build/controls/$file" "$IDROID_LOCAL_DIR/ikernel"
+              chmod 755 "$IDROID_LOCAL_DIR/ikernel"
+              ordinal=$((ordinal + 1))
+              out="$RUNNER_TEMP/clock-$ordinal-$pass-$mode.log"
+              status=0
+              IDROID_PREPARE=skip scripts/run.sh "/usr/local/bin/ct-clock-$mode" > "$out" 2>&1 || status=$?
+              grep -E '^ctpublish (failed:|delayed_renewal=|checks=|renewal_sample_relation=)' "$out"
+              printf 'clock_control=%s mode=%s exit=%s\n' "$pass" "$mode" "$status"
+              case "$mode" in
+                equal) test "$status" = 1; grep -Fx 'ctpublish renewal_sample_relation=0 replacement_present=0 error=96' "$out" ;;
+                new) test "$status" = 0; grep -Fx 'ctpublish renewal_sample_relation=1 replacement_present=1 error=0' "$out" ;;
+                observe) if [ "$status" != 0 ]; then
+                  test "$status" = 1; grep -Fx 'ctpublish renewal_sample_relation=0 replacement_present=0 error=96' "$out"
+                fi ;;
+              esac
+            done
+          done
           test "$unexpected" = 0
           test "$mismatch" = 0
       - uses: actions/upload-artifact@v7
@@ -159,6 +225,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ct-*.log
             ${{ runner.temp }}/vm-*.log
+            ${{ runner.temp }}/clock-*.log
             ${{ runner.temp }}/failures-*
             ${{ runner.temp }}/control-status.log
             ${{ runner.temp }}/kernel-hashes.log
