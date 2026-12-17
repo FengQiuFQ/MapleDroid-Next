@@ -48,6 +48,23 @@ This workflow never executes `sapd serve`, `sapd assets fetch`, account operatio
 or external service requests. There is no APK dispatch or device operation.
 The final APK remains a release-owner action after the remaining dependencies.
 
+## HTTP request integrity delta
+
+The kit applies `scripts/store-components/sapd-reject-incomplete-body.patch`
+to `tools/sapd/src/service.rs` in the fixed OneiOS export before compiling.
+The original MIT implementation reached `/sign` with a truncated body after
+EOF. The delta returns HTTP 400 before entering that handler; complete requests,
+zero-length bodies, the size limit and existing signer errors keep their paths.
+The manifest records the patch SHA-256 and the corresponding-source archive
+contains both the original source and the exact applied patch.
+
+Actions compiles the actual HTTP module with a counted, unavailable signer
+fixture. A local synthetic TCP half-close reproduces both incomplete-body
+failures on the unpatched module, then runs the same checks after patching.
+No native signer, Apple inputs or external service is linked or executed by
+that fixture. This transport fix is not evidence that Today, Search, Music or
+account login has worked, and does not map the missing Unix selector provider.
+
 ## Separate runtime modes, not interchangeable libraries
 
 | Component | Public source / mode | Current Next integration boundary |

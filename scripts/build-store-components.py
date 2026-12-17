@@ -14,6 +14,7 @@ import tempfile
 
 ONEIOS = "8e4f942efdbedd21ca0b25b6224dae0656f706f8"
 UNICORN_SHA256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4"
+HTTP_PATCH = Path(__file__).resolve().parent / "store-components/sapd-reject-incomplete-body.patch"
 
 
 def run(*args, **kwargs):
@@ -75,6 +76,9 @@ def build(source, archive, output):
         work = Path(temporary)
         source_snapshot = work / "oneios"
         source_archive = export_source(source, source_snapshot)
+        http_patch = work / HTTP_PATCH.name
+        shutil.copy2(HTTP_PATCH, http_patch)
+        run("patch", "--batch", "--fuzz=0", "-d", source_snapshot, "-p1", "-i", http_patch)
         archive_snapshot = work / "unicorn-2.1.4.tar.gz"
         snapshot_archive(archive, archive_snapshot)
         with tarfile.open(archive_snapshot) as bundle:
@@ -121,6 +125,8 @@ def build(source, archive, output):
         shutil.copy2(source_archive, original)
         shutil.copy2(archive_snapshot, corresponding / "unicorn-2.1.4.tar.gz")
         shutil.copy2(Path(__file__), corresponding / "build-store-components.py")
+        (corresponding / "store-components").mkdir()
+        shutil.copy2(http_patch, corresponding / "store-components" / http_patch.name)
         vendor_config = run("cargo", "vendor", "--locked", "--manifest-path", manifest,
                             corresponding / "vendor")
         (corresponding / "vendor-config.toml").write_text(
@@ -131,6 +137,8 @@ def build(source, archive, output):
         shutil.copy2(unicorn / "COPYING", kit / "COPYING.Unicorn")
         (kit / "manifest.json").write_text(json.dumps({
             "schema": 1, "oneios_commit": ONEIOS, "unicorn_archive_sha256": UNICORN_SHA256,
+            "oneios_patches": [{"file": "store-components/" + http_patch.name,
+                                "sha256": hashlib.sha256(http_patch.read_bytes()).hexdigest()}],
             "artifacts": records, "apple_assets_included": False,
             "runtime_enabled": False, "apk_ready": False,
             "remaining_dependencies": ["catalogue consumer with resolved source license",

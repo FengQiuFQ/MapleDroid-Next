@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "sapd-http-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "harness.rs"
+
+[workspace]
+
+[dependencies]
+anyhow = "=1.0.105"
