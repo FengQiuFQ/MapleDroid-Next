@@ -2539,6 +2539,54 @@ int main() {
     ipc::task_destroy(broker, bpid);
   }
 
+  // A dead inherited bootstrap must never resolve to a recycled receiver.
+  {
+    constexpr int bootstrap = 4;
+    const int parent = ipc::current_task();
+    uint32_t old = ipc::port_allocate(1);
+    check(old && !ipc::special_port_set(parent, bootstrap, old), "install bootstrap");
+    int child = ipc::task_create_for_spawn(206, parent);
+    if (child < 0) fatal("msgtest: no bootstrap client");
+    check(!ipc::port_destruct(old, 0, 0), "bootstrap receiver exits");
+    uint32_t name = 0;
+    check(!ipc::special_port_get(child, bootstrap, &name) && name == UINT32_MAX,
+          "inherited bootstrap is dead");
+
+    // Cycle the complete port-slot capacity. The test needs no internal port-key
+    // accessor: every allocation must leave the old client's right dead.
+    bool stayed_dead = true;
+    uint32_t fresh = 0;
+    for (int i = 0; i < 65536; ++i) {
+      fresh = ipc::port_allocate(1);
+      if (!fresh) fatal("msgtest: no temporary receiver");
+      int err = ipc::special_port_get(child, bootstrap, &name);
+      stayed_dead &= !err && name == UINT32_MAX;
+      if (name && name != UINT32_MAX) ipc::port_deallocate(name);
+      if (i + 1 < 65536 && ipc::port_destruct(fresh, 0, 0))
+        fatal("msgtest: release temporary receiver");
+    }
+    check(stayed_dead, "slot reuse never reconnects an orphaned bootstrap client");
+    int late = ipc::task_create_for_spawn(207, parent);
+    if (late < 0) fatal("msgtest: no later bootstrap client");
+    check(!ipc::special_port_get(late, bootstrap, &name) && !name,
+          "spawn skips an expired bootstrap");
+    if (name && name != UINT32_MAX) ipc::port_deallocate(name);
+    ipc::task_destroy(late, 207);
+    auto has_send = [](uint32_t port) {
+      int32_t st[10]{};
+      uint32_t count = 10;
+      return !ipc::port_get_attributes(port, 2, reinterpret_cast<uint64_t>(st),
+                                       reinterpret_cast<uint64_t>(&count)) && st[6];
+    };
+    check(!ipc::special_port_set(parent, bootstrap, fresh) && has_send(fresh),
+          "explicit bootstrap replacement holds a send right");
+    ipc::task_destroy(child, 206);
+    check(has_send(fresh), "old client exit leaves the replacement intact");
+    check(!ipc::special_port_set(parent, bootstrap, 0) && !has_send(fresh),
+          "only the current holder releases the replacement");
+    ipc::port_destruct(fresh, 0, 0);
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;
