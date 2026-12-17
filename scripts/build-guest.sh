@@ -11,7 +11,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
-    ctgetter|ctnative|ctpublish|ctwatch) extra="-framework CoreTelephony" ;;
+    ctgetter|ctnative|ctpublish|ctreject|ctwatch) extra="-framework CoreTelephony" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot|displaycaps) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;

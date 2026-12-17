@@ -72,10 +72,98 @@
 +        400 => "Bad Request",
 --- a/tools/sapd/compat/OneiOSAppleID.mm
 +++ b/tools/sapd/compat/OneiOSAppleID.mm
-@@ -521 +521 @@
+@@ -23,0 +24 @@
++#include <errno.h>
+@@ -507,0 +509,80 @@
++// Explicit existing diagnostic mode only. Never serialize request/error objects.
++struct MapleMescalTrace {
++    unsigned role = 0, entry = 0, seq = 0;
++    NSUInteger input = 0;
++    uint64_t start = 0;
++};
++
++static uint64_t maple_mescal_milliseconds(void)
++{
++    struct timespec now;
++    return clock_gettime(CLOCK_MONOTONIC, &now) == 0
++               ? (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000 : 0;
++}
++
++static void maple_mescal_emit(MapleMescalTrace trace, unsigned phase, long status, NSError *error,
++                               NSUInteger output, int accepted, unsigned fallback = 0)
++{
++    if (!trace.seq)
++        return;
++    int savedErrno = errno;
++    unsigned domain = 0;
++    NSInteger code = 0;
++    NSString *name = error.domain;
++    if ([name isEqualToString:@"AMSErrorDomain"]) domain = 1;
++    else if ([name isEqualToString:NSURLErrorDomain]) domain = 2;
++    else if ([name isEqualToString:NSCocoaErrorDomain]) domain = 3;
++    else if ([name isEqualToString:@"ASDErrorDomain"]) domain = 4;
++    else if ([name isEqualToString:oneios_store_error_domain]) domain = 5;
++    if (domain && error.code >= -65535 && error.code <= 65535)
++        code = error.code;
++    if (phase == 4)
++        code = fallback;
++    uint64_t now = maple_mescal_milliseconds();
++    uint64_t elapsed = trace.start && now >= trace.start ? now - trace.start : 0;
++    char line[192];
++    int count = snprintf(line, sizeof line, "store-mescal 1 %u %u %u %u %lu %ld %u %ld %llu %lu %d\n",
++                         trace.role, trace.entry, phase, trace.seq, (unsigned long)trace.input,
++                         status >= 100 && status <= 599 ? status : 0, domain, (long)code,
++                         (unsigned long long)(elapsed <= 600000 ? elapsed : 600000),
++                         (unsigned long)(output <= (1u << 20) ? output : 0), accepted);
++    if (count > 0 && (size_t)count < sizeof line)
++        (void)write(STDERR_FILENO, line, (size_t)count);
++    errno = savedErrno;
++}
++
++static MapleMescalTrace maple_mescal_begin(unsigned entry, id data)
++{
++    int savedErrno = errno;
++    MapleMescalTrace trace;
++    const char *mode = getenv("OS_ACTIVITY_DT_MODE");
++    const char *process = getprogname();
++    if (mode && strcmp(mode, "1") == 0 && process) {
++        if (strcmp(process, "AppStore") == 0) trace.role = 1;
++        else if (strcmp(process, "appstored") == 0 || strcmp(process, "appstored.real") == 0) trace.role = 2;
++        else if (strcmp(process, "itunesstored") == 0) trace.role = 3;
++        else if (strcmp(process, "Music") == 0) trace.role = 4;
++        else if (strcmp(process, "amsaccountsd") == 0) trace.role = 5;
++    }
++    if (trace.role) {
++        static unsigned count;
++        unsigned seq = __atomic_load_n(&count, __ATOMIC_RELAXED);
++        while (seq < 65 && !__atomic_compare_exchange_n(&count, &seq, seq + 1, false,
++                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++        if (seq < 65) {
++            trace.entry = entry;
++            trace.seq = seq + 1;
++            if (trace.seq <= 64) {
++                trace.input = [data isKindOfClass:NSData.class] && [data length] <= (1u << 20)
++                                  ? [data length] : 0;
++                trace.start = maple_mescal_milliseconds();
++            }
++            maple_mescal_emit(trace, trace.seq == 65 ? 9 : 1, 0, nil, 0, -1);
++        }
++        if (trace.seq == 65)
++            trace.seq = 0;
++    }
++    errno = savedErrno;
++    return trace;
++}
++
+@@ -509 +590,2 @@
+-                                   void (^completion)(NSData *signature, NSError *error))
++                                   void (^completion)(NSData *signature, NSError *error),
++                                   MapleMescalTrace trace = {})
+@@ -521 +603,2 @@
 -                                  if (status == 200 && body.length > 0) {
++                                  maple_mescal_emit(trace, 2, status, taskError, body.length, -1);
 +                                  if (!taskError && status == 200 && body.length > 0) {
-@@ -531,0 +532,94 @@
+@@ -531,0 +615,102 @@
 +}
 +
 +/* Independently authored Mescal consumer. Only selector/ABI facts are taken from
@@ -92,40 +180,46 @@
 +static BOOL maple_mescal_session_hooked;
 +static BOOL maple_mescal_signature_hooked;
 +
-+static id maple_mescal_promise(id data)
++static id maple_mescal_promise(id data, MapleMescalTrace trace)
 +{
 +    // The HTTP service accepts at most 1 MiB. Preserve native handling of all
 +    // other input shapes, including nil and zero-length data.
-+    if (![data isKindOfClass:NSData.class] || [data length] == 0 || [data length] > (1u << 20))
++    if (![data isKindOfClass:NSData.class] || [data length] == 0 || [data length] > (1u << 20)) {
++        maple_mescal_emit(trace, 4, 0, nil, 0, -1, 1);
 +        return nil;
++    }
 +    Class promiseClass = objc_getClass("AMSMutablePromise");
-+    if (!promiseClass)
++    if (!promiseClass) {
++        maple_mescal_emit(trace, 4, 0, nil, 0, -1, 2);
 +        return nil;
++    }
 +    static const char *const kFinishArgs[] = {"@", ":", "@"};
 +    Method result = class_getInstanceMethod(promiseClass, sel_registerName("finishWithResult:"));
 +    Method failure = class_getInstanceMethod(promiseClass, sel_registerName("finishWithError:"));
 +    if (!result || !failure ||
 +        !oneios_matches_signature(result, "BOOL", kFinishArgs, 3) ||
 +        !oneios_matches_signature(failure, "BOOL", kFinishArgs, 3) ||
-+        !class_getInstanceMethod(promiseClass, sel_registerName("thenWithBlock:")))
++        !class_getInstanceMethod(promiseClass, sel_registerName("thenWithBlock:"))) {
++        maple_mescal_emit(trace, 4, 0, nil, 0, -1, 3);
 +        return nil;
++    }
 +    id<MapleMescalMutablePromise> promise = [[promiseClass alloc] init];
-+    if (!promise)
++    if (!promise) {
++        maple_mescal_emit(trace, 4, 0, nil, 0, -1, 4);
 +        return nil;
++    }
 +    // NSURLSession owns one completion; retaining the actual promise in that
 +    // block keeps it alive without blocking its caller or inventing readiness.
 +    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
-+        if (signature)
-+            [promise finishWithResult:signature];
-+        else
-+            [promise finishWithError:error];
-+    });
++        BOOL accepted = signature ? [promise finishWithResult:signature] : [promise finishWithError:error];
++        maple_mescal_emit(trace, 3, 0, error, signature.length, accepted ? 1 : 0);
++    }, trace);
 +    return promise;
 +}
 +
 +static id maple_mescal_session_sign(id self, SEL selector, id data, id bag)
 +{
-+    id promise = maple_mescal_promise(data);
++    id promise = maple_mescal_promise(data, maple_mescal_begin(1, data));
 +    if (promise)
 +        return promise;
 +    auto original = reinterpret_cast<id (*)(id, SEL, id, id)>(maple_original_mescal_session);
@@ -136,11 +230,13 @@
 +{
 +    // The pinned public SAP caller evidence uses mode 1. Other modes keep their
 +    // own native signing semantics; an NSInteger is never retained as an object.
++    MapleMescalTrace trace = maple_mescal_begin(2, data);
 +    if (type == 1) {
-+        id promise = maple_mescal_promise(data);
++        id promise = maple_mescal_promise(data, trace);
 +        if (promise)
 +            return promise;
-+    }
++    } else
++        maple_mescal_emit(trace, 4, 0, nil, 0, -1, 5);
 +    auto original = reinterpret_cast<id (*)(id, SEL, id, NSInteger, id)>(maple_original_mescal_signature);
 +    return original(self, selector, data, type, bag);
 +}
@@ -170,7 +266,7 @@
 +    if (!ok && error)
 +        *error = first;
 +    return ok;
-@@ -1817,2 +1911,7 @@
+@@ -1817,2 +2002,7 @@
 -    if (!ssvFairPlaySAPSession)
 -        return YES;
 +    NSError *mescalError = nil;
@@ -180,12 +276,12 @@
 +            *error = mescalError;
 +        return mescalOk;
 +    }
-@@ -1822,2 +1921,2 @@
+@@ -1822,2 +2012,2 @@
 -    BOOL ok = YES;
 -    NSError *first = nil;
 +    BOOL ok = mescalOk;
 +    NSError *first = mescalError;
-@@ -2107,0 +2207,5 @@
+@@ -2107,0 +2298,5 @@
 +        if (oneios_active_roles & kOneiOSAppleIDRoleMescal) {
 +            error = nil;
 +            if (!maple_mescal_activate(&error))

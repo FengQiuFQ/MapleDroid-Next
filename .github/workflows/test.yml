@@ -529,6 +529,15 @@ jobs:
         run: |
           scripts/build-guest.sh
           rm -rf build/guest/*.dSYM
+      - name: Native CT selector control with the previous production receiver
+        run: |
+          cp guest/cellular/native_service.m "$RUNNER_TEMP/ct-native-head.m"
+          trap 'cp "$RUNNER_TEMP/ct-native-head.m" guest/cellular/native_service.m' EXIT
+          git fetch --no-tags --depth=1 origin 5ea61ed95792057b104857085e98f57a99839bcc
+          git show 5ea61ed95792057b104857085e98f57a99839bcc:guest/cellular/native_service.m > guest/cellular/native_service.m
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 \
+            -fobjc-arc -framework Foundation -framework CoreTelephony \
+            tests/guest/ctreject.m -o build/guest/ctreject-before
       # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
       - name: ABI tests on XNU
         run: |
@@ -620,6 +629,26 @@ jobs:
           IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           # Host tests already ran in the `local` job.
           time IDROID_PREPARE=skip scripts/test-guest.sh --no-host
+      - name: Old native receiver rejects each device-abort selector by crashing
+        run: |
+          for mode in subscription stewie unsupported; do
+            case "$mode" in
+              subscription) selector='getSubscriptionInfo:' ;;
+              stewie) selector='getStewieSupport:' ;;
+              unsupported) selector= ;;
+            esac
+            rc=0
+            IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/ctreject-before "$mode" \
+              > "$RUNNER_TEMP/ctreject-before-$mode.log" 2>&1 || rc=$?
+            test "$rc" -ne 0
+            if [ "$mode" = unsupported ]; then
+              selector=$(sed -n 's/^ctreject unsupported_selector_requested=//p' "$RUNNER_TEMP/ctreject-before-$mode.log")
+              test -n "$selector"
+            fi
+            grep -Fx "ctreject unrecognized_selector=$selector" "$RUNNER_TEMP/ctreject-before-$mode.log"
+            if grep -Fxq done "$RUNNER_TEMP/ctreject-before-$mode.log"; then exit 1; fi
+            echo "ctreject previous_receiver=$mode unrecognized_selector=confirmed exit=$rc"
+          done
       - name: Isolated CoreTelephony lookup has no system bootstrap
         run: |
           # This is a separate ikernel, not a service availability check.
