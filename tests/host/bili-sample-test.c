@@ -26,6 +26,7 @@ struct timer_call {
 
 static const char *program_name;
 static const char *video_mode;
+static const char *missing_class;
 static int config_lookups;
 static int failures, class_lookups, async_calls, switch_count;
 static unsigned long app_state;
@@ -77,6 +78,7 @@ char *bili_test_getenv(const char *name) {
 
 Class objc_getClass(const char *name) {
   class_lookups++;
+  if (missing_class && !strcmp(name, missing_class)) return NULL;
   if (!strcmp(name, "BFCPlayerControllerV2")) return &player;
   if (!strcmp(name, "IJKVideoRenderer")) return &view_class;
   if (!strcmp(name, "IJKMediaConfigParams")) {
@@ -117,7 +119,7 @@ void dispatch_after_f(unsigned long long when, void *queue, void *context,
 
 static void reset(const char *name) {
   program_name = name; class_lookups = 0; switch_count = 0; app_state = 0;
-  video_mode = "sample"; config_lookups = 0;
+  video_mode = "sample"; config_lookups = 0; missing_class = NULL;
   config_present = 1; timer = (struct timer_call){0}; view = (struct test_object){0};
   config = (struct test_object){0}; parent = (struct test_class){0};
   player = (struct test_class){.own = {&policy}, .count = 1};
@@ -167,6 +169,13 @@ static void test_rejections(void) {
   expect(class_lookups == 0 && unchanged(), "null process name is ignored");
   reset("bili-universal-extra"); video_mode = "sample-software"; configure();
   expect(class_lookups == 0 && unchanged(), "other process name is ignored");
+  const char *required[] = {"BFCPlayerControllerV2", "IJKVideoRenderer",
+                            "IJKSampleBufferWrapView", "IJKBGROffscreenWrapView"};
+  for (size_t i = 0; i < sizeof required / sizeof required[0]; ++i) {
+    reset("bili-universal"); missing_class = required[i]; video_mode = "sample-software";
+    reject("missing renderer dependency leaves both policies intact");
+    expect(config_lookups == 0, "incompatible player never requests a software decoder");
+  }
   struct abi_case { Method method; const char *encoding, *what; } abi[] = {
       {&policy, "B16@0:16", "wrong policy ABI is ignored"},
       {&switcher, "B24@0:8I16", "wrong switchRenderer ABI is ignored"},

@@ -11,6 +11,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -98,13 +99,62 @@ static int interfaces(void) {
 
 // A route reply follows the socket through dup and fork, including after the
 // original descriptor closes. A timeout bounds the test if there is no reply.
+static int check_route_type(int fd) {
+  const int expected = SOCK_RAW;
+  for (socklen_t size = 0; size <= sizeof expected; ++size) {
+    unsigned char buf[sizeof expected + 1];
+    memset(buf, 0xa5, sizeof buf);
+    socklen_t len = size;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, buf, &len) || len != size ||
+        memcmp(buf, &expected, size) || buf[size] != 0xa5) return 1;
+  }
+  return 0;
+}
+
+// Fork before opening any route socket so the receiver has no local route history.
+static int transferred_route(void) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 1;
+  char byte = 0;
+  struct iovec iov = {&byte, 1};
+  union { struct cmsghdr hdr; char buf[CMSG_SPACE(sizeof(int))]; } ctrl = {0};
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctrl.buf,
+                       .msg_controllen = sizeof ctrl.buf};
+  pid_t child = fork();
+  if (!child) {
+    close(pair[0]);
+    if (recvmsg(pair[1], &msg, 0) != 1) _exit(1);
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len != CMSG_LEN(sizeof(int))) _exit(1);
+    int fd;
+    memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    _exit(check_route_type(fd));
+  }
+  close(pair[1]);
+  if (child < 0) { close(pair[0]); return 1; }
+  int fd = socket(PF_ROUTE, SOCK_RAW, 0);
+  struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  int bad = fd < 0 || sendmsg(pair[0], &msg, 0) != 1;
+  if (fd >= 0) close(fd);
+  close(pair[0]);
+  int status;
+  return waitpid(child, &status, 0) != child || status || bad;
+}
+
 static int routing_socket(void) {
   int orig = socket(PF_ROUTE, SOCK_RAW, 0);
   if (orig < 0) { perror("PF_ROUTE"); return 1; }
+  int bad = check_route_type(orig);
   // Reuse a closed kqueue's number. Fork must not close the replacement.
   int fd = kqueue();
   if (fd < 0 || close(fd) || dup2(orig, fd) != fd) { close(orig); return 1; }
   close(orig);
+  bad |= check_route_type(fd);
   uint8_t query[92] = {92, 0, 5, 4};
   if (write(fd, query, 1) != -1 || errno != EINVAL) { close(fd); return 1; }
   pid_t child = fork();
@@ -112,9 +162,9 @@ static int routing_socket(void) {
   if (!child) _exit(write(fd, query, sizeof query) == sizeof query ? 0 : 1);
   int status = 0;
   struct pollfd ready = {.fd = fd, .events = POLLIN};
-  int bad = waitpid(child, &status, 0) != child || status || poll(&ready, 1, 3000) != 1 ||
-            read(fd, query, sizeof query) != sizeof query || !(query[8] & 0x40) ||
-            memcmp(query + 16, &child, sizeof child);
+  bad |= waitpid(child, &status, 0) != child || status || poll(&ready, 1, 3000) != 1 ||
+         read(fd, query, sizeof query) != sizeof query || !(query[8] & 0x40) ||
+         memcmp(query + 16, &child, sizeof child);
   // A full acknowledgement queue must fail instead of silently dropping a reply.
   int i = 0;
   while (i < 8192 && write(fd, query, sizeof query) == sizeof query) ++i;
@@ -162,6 +212,42 @@ static int refused(void) {
 }
 
 static int datagram(struct sockaddr* addr);
+extern kern_return_t mach_vm_copy(vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t);
+
+// Put the value and length on distinct snapshot pages. Neither result may
+// update the original mapping, including on a truncated read.
+static int snapshot_type(int fd, int expected, socklen_t requested) {
+  const size_t size = 128 * 1024;
+  unsigned char* src = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (src == MAP_FAILED) return 1;
+  unsigned char* dst = src + size;
+  memset(src, 0xa5, size);
+  memcpy(src + size / 2, &requested, sizeof requested);
+  socklen_t* len = (socklen_t*)(dst + size / 2);
+  int bad = mach_vm_copy(mach_task_self(), (mach_vm_address_t)src, size,
+                         (mach_vm_address_t)dst) != KERN_SUCCESS ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, dst, len) || *len != requested ||
+            memcmp(dst, &expected, requested) || dst[requested] != 0xa5 ||
+            src[0] != 0xa5 || memcmp(src + size / 2, &requested, sizeof requested);
+  munmap(src, 2 * size);
+  return bad;
+}
+
+static int socket_pair_type(int expected) {
+  int pair[2];
+  if (socketpair(AF_UNIX, expected, 0, pair) != 0) { perror("socketpair"); return 1; }
+  int type = -1;
+  socklen_t len = sizeof type;
+  int bad = getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &type, &len) != 0 ||
+            len != sizeof type || type != expected;
+  bad |= snapshot_type(pair[0], expected, sizeof type);
+  bad |= snapshot_type(pair[0], expected, 1);
+  close(pair[0]);
+  close(pair[1]);
+  printf("socketpair type %d: %s (type %d)\n", expected, bad ? "failed" : "ok", type);
+  return bad;
+}
+
 static int sockopts_and_close_reuse(void);
 static int listener(void);
 static int through_dup(int edge);
@@ -177,7 +263,8 @@ static int checked(const char* name, int bad) {
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-  int bad = checked("udp4", datagram((struct sockaddr*)&v4));
+  int bad = checked("route-transfer", transferred_route());
+  bad |= checked("udp4", datagram((struct sockaddr*)&v4));
   bad |= checked("udp6", datagram((struct sockaddr*)&v6));
   bad |= checked("sockopts", sockopts_and_close_reuse());
   bad |= checked("listener", listener());
@@ -186,6 +273,8 @@ int main(int argc, char** argv) {
   bad |= checked("evfilt-sock", evfilt_sock_through_dup());
   bad |= checked("interfaces", interfaces());
   bad |= checked("route", routing_socket());
+  bad |= checked("pair-stream", socket_pair_type(SOCK_STREAM));
+  bad |= checked("pair-dgram", socket_pair_type(SOCK_DGRAM));
   bad |= checked("refused", refused());
   if (argc == 2) bad |= checked("http", http(atoi(argv[1])));
   puts(bad ? "FAILED" : "done");

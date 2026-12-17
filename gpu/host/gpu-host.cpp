@@ -239,6 +239,18 @@ bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 bool g_early_frame_hint = false;
 
+// Only the numeric diagnostic calls the clock. These are Host boundaries, not Vulkan submits.
+uint64_t flow_now_ns() {
+  if (!g_surface_flow) return 0;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+struct PresentFlow {
+  uint64_t seq = 0, before = 0, posted = 0, done = 0;
+};
+
 void say(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -586,21 +598,38 @@ class Host {
           uint64_t now = 0;
           const double start = g_verbose ? trace_now_ms() : 0;
           double ready = 0, copied_at = 0;
+          const uint64_t flow_begin = flow_now_ns();
+          uint64_t flow_ready = 0, flow_signal = 0;
+          PresentFlow flow;
           rp.scalars_out = 1;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           const auto result = gpulink::run_swap(
-              [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now, true) == kIOReturnSuccess; },
+              [&] {
+                const bool ok = display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now, true) == kIOReturnSuccess;
+                flow_ready = flow_now_ns();
+                return ok;
+              },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
-                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch) == kIOReturnSuccess;
+                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch,
+                               g_surface_flow ? &flow : nullptr) == kIOReturnSuccess;
               },
               [&] {
                 if (g_verbose) copied_at = trace_now_ms();
+                flow_signal = flow_now_ns();
                 return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
               });
           rp.out[0] = static_cast<uint64_t>(result);
           if (g_verbose && result == gpulink::SwapResult::Released)
             swaps.note(start, ready, copied_at, trace_now_ms());
+          if (g_surface_flow)
+            say("swapflow %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                (unsigned long long)flow_begin, (unsigned long long)rq.in[1], (unsigned long long)rq.in[0],
+                (unsigned long long)rq.in[3], (unsigned long long)rq.in[4],
+                (unsigned long long)rq.in[6], (unsigned long long)rq.in[7],
+                (unsigned long long)flow_ready, (unsigned long long)flow.before, (unsigned long long)flow.posted,
+                (unsigned long long)flow.done, (unsigned long long)flow_signal, (unsigned long long)flow_now_ns(),
+                (unsigned long long)flow.seq, (unsigned long long)result);
           break;
         }
         case gpulink::kPresent:
@@ -3435,7 +3464,8 @@ class Host {
   // how long its frame took from there to the window's picture when it drew, or how long the
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, uint64_t epoch) {
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, uint64_t epoch,
+                  PresentFlow* flow = nullptr) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (!surface) {
@@ -3457,11 +3487,17 @@ class Host {
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
+    if (flow) flow->before = flow_now_ns();
     const uint64_t seqno = post_present(surface);
+    if (flow) {
+      flow->seq = seqno;
+      flow->posted = flow_now_ns();
+    }
     auto pending = copies_.try_emplace(seqno).first;
     auto& copy = pending->second;
     copy.changed.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
                           [&] { return copy.state != CopyState::kPending; });
+    if (flow) flow->done = flow_now_ns();
     const CopyState state = copy.state;
     copies_.erase(pending);
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
@@ -3514,6 +3550,7 @@ class Host {
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
+    uint64_t serial = 0;
     shown_block_ = 0;
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
@@ -3522,6 +3559,7 @@ class Host {
         cached = true;
         shown_block_ = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
+        if (g_surface_flow) serial = it->second.serial;
       }
     }
     uint64_t seqno = 0;
@@ -3529,6 +3567,9 @@ class Host {
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
+    if (g_surface_flow)
+      say("presentflow %llu %u %u %llu %llu", (unsigned long long)seqno, message.show.transaction_id,
+          surface, (unsigned long long)serial, (unsigned long long)message.gen.cpu_gen);
     return seqno;
   }
 
@@ -3881,6 +3922,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "gpu-host: --surface-flow is exclusive of verbose tracing\n");
     return 2;
   }
+  if (g_surface_flow) say("flow-session 1 %u %llu", static_cast<unsigned>(getpid()), (unsigned long long)flow_now_ns());
   const char* path = argv[arg];
   if ((driver || adapt) && !use_driver(driver, adapt)) return 1;
   signal(SIGPIPE, SIG_IGN);

@@ -6,6 +6,29 @@ the same phone guest, player build, stream quality, AVC/HEVC settings,
 orientation, display size and refresh policy across runs. Record thermal
 state and actual refresh. Do not change resolution, effects or decoder flags.
 
+## Phone preflight and short run
+
+Use a normal iPhone guest boot for each mode. Reattaching the panel or
+reopening the player alone does not reread the profile. Decoder-only
+`--avc-decoder` and `--hevc-decoder` options can stay as they are. Safe
+boot, other custom kernel arguments, an `ikernel.run` file or a competing
+loader suppress the comparison. Upstream tiann/iDroid#2281 covers AVC in
+macOS WebKit. The iPhone decoder bridge runs in `videocodecd` separately
+from the optional renderer in `bili-universal`.
+
+For the three-mode comparison, use A → B → C → A2 with one verified
+library. C replaces only the B profile with `sample-software.profile`
+while stopped. It is an explicit decoder comparison. Skip C in routine
+A/B runs. For each boot play the same test pattern inline, full screen,
+then inline again for 10 s each. Repeat once through PiP. Always finish
+by restoring A2, including after a failed comparison.
+
+The renderer requires a matching phone application image and the player
+classes and method signatures listed in `bili-sample.c`. If the renderer
+check fails, both overrides stay off. A missing or incompatible decoder
+getter can still leave the renderer selected in C. Record any unobserved
+backend as unknown.
+
 ## Pair the files
 
 1. Use the APK run's full commit and the corresponding **Bilibili playback

@@ -101,6 +101,16 @@ constexpr int kIpOutIf = 0x25e0;
 // follow the socket through dup and fork without another descriptor to close or inherit.
 std::atomic<bool> g_has_routes{false};
 
+bool route_address(int fd) {
+  sockaddr_un local{}, peer{};
+  socklen_t len = sizeof local, n = sizeof peer;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
+         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
+         len <= sizeof local && !local.sun_path[0] &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
+         !memcmp(&local, &peer, len);
+}
+
 Sys open_route_socket(int type) {
   if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
   int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -1572,6 +1582,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  if (get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX) {  // SOL_SOCKET/SO_TYPE
+    // A transferred route socket need not have been opened by this process.
+    // Copy both results through guest memory, including writable CoW pages.
+    int type = SOCK_RAW;
+    socklen_t len = sizeof type;
+    if (!route_address(fd) && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len))
+      return Sys::fail(d::err(errno));
+    return option_result(a, type);
+  }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -2361,14 +2380,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_route_fd(int fd) {
-  if (!g_has_routes) return false;
-  sockaddr_un local{}, peer{};
-  socklen_t len = sizeof local, n = sizeof peer;
-  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 &&
-         local.sun_family == AF_UNIX && len > offsetof(sockaddr_un, sun_path) + 1 &&
-         len <= sizeof local && !local.sun_path[0] &&
-         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &n) == 0 && n == len &&
-         !memcmp(&local, &peer, len);
+  return g_has_routes && route_address(fd);
 }
 
 // write and writev are sends too. Keep the whole vector in one datagram and
