@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Actions-only regression of boot selection, real registry publication and cache invalidation."""
+"""Actions-only regression of boot selection and real registry publication."""
 from pathlib import Path
 import argparse
 import os
@@ -23,26 +23,17 @@ def block(source, signature):
 NATIVE = r'''
 #include <algorithm>
 #include <cassert>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
-#include <unistd.h>
 #include "kernel/commpage.h"
 namespace commpage = idroid::commpage;
 namespace hostlink { int g_refresh_hz = 60; }
 namespace identity {
-bool is_phone = true;
-bool phone() { return is_phone; }
-bool mac() { return !is_phone; }
-struct Panel { unsigned panel_width = 1170, panel_height = 2532; } panel;
-const Panel& get() { return panel; }
-unsigned display_scale() { return 3; }
+bool mac() { return false; }
 }
 uint32_t g_panel_width = 0, g_panel_height = 0;
 constexpr uint32_t kPanelWidth = 1170, kPanelHeight = 2532, kPanelPpi = 460;
@@ -101,50 +92,7 @@ void registry() {
   check(!g_nodes[0].props.get("IOMFBDisplayRefresh"), "unknown rate advertised a capability");
   puts("registry: phone without timings, Mac timing, 30/60/90/120/144/240 Hz and guest tick units passed");
 }
-void boot_cache(const char* root, const char* scratch = nullptr) {
-  __CACHE__
-}
-void cache() {
-  namespace fs = std::filesystem;
-  char dir[] = "/tmp/idroid-guest-rate-XXXXXX";
-  check(mkdtemp(dir), "temporary root");
-  fs::path home(dir), root = home / "root";
-  fs::path cache = root / "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
-  fs::create_directories(cache.parent_path());
-  const auto seed = [&] { std::ofstream(cache) << "generated capability cache"; };
-  const auto boot = [&] { boot_cache(root.c_str()); };
-  identity::is_phone = true;
-  hostlink::g_refresh_hz = 60;
-  seed(); boot();
-  check(!fs::exists(cache), "first boot must invalidate the old capability cache");
-  seed(); boot();
-  check(fs::exists(cache), "same display must retain the cache");
-  hostlink::g_refresh_hz = 120; boot();
-  check(!fs::exists(cache), "refresh-only boot change retained the old capability cache");
-  seed(); boot();
-  check(fs::exists(cache), "same 120 Hz display invalidates on every boot");
-  std::ofstream(cache.parent_path() / "keep-user-file") << "user data";
-  hostlink::g_refresh_hz = 30; boot();
-  check(!fs::exists(cache) && fs::exists(cache.parent_path() / "keep-user-file"), "cache invalidation touched user data");
-  seed(); hostlink::g_refresh_hz = 120;
-  boot_cache(root.c_str(), "scratch");
-  check(fs::exists(cache), "scratch run changed the installed cache");
-  identity::is_phone = false; boot();
-  check(fs::exists(cache), "non-phone cache changed");
-  identity::is_phone = true;
-  // A failed unlink must not advance the marker, so the next boot retries it.
-  fs::remove(cache); fs::create_directory(cache);
-  std::ofstream(cache / "busy") << "not an unlinkable file";
-  boot();
-  fs::remove_all(cache); seed(); boot();
-  check(!fs::exists(cache), "failed invalidation advanced the marker");
-  fs::remove_all(home);
-  puts("cache: rate-only change, reuse, scratch/non-phone, failed-unlink retry and unrelated data passed");
-}
-int main(int argc, char** argv) {
-  check(argc == 2, "choose registry or cache");
-  if (!strcmp(argv[1], "registry")) registry(); else cache();
-}
+int main() { registry(); }
 '''
 
 JAVA = r'''
@@ -248,8 +196,7 @@ def main():
     source = read("kernel/iokit.cpp")
     values = "struct DictEntry;\n" + source[source.index("struct Value {"):source.index("bool equal(const Value&")]
     functions = "\n".join(block(source, s) for s in ("Value make_num(", "void set_prop(", "void sync_display_timing("))
-    native = (NATIVE.replace("__VALUES__", values).replace("__FUNCTIONS__", functions)
-              .replace("__CACHE__", block(read("kernel/main.cpp"), "if (identity::phone() && !scratch)")))
+    native = NATIVE.replace("__VALUES__", values).replace("__FUNCTIONS__", functions)
     gpu = read("app/src/dev/idroid/panel/Gpu.java")
     java = (JAVA.replace("__ENUM__", block(gpu, "enum RefreshMode {"))
             .replace("__ALLOWED__", block(gpu, "static float allowedRate("))
@@ -264,8 +211,7 @@ def main():
         (tmp / "GuestRefresh.java").write_text(java)
         subprocess.run(["javac", "--release", "8", "-d", str(tmp), str(tmp / "GuestRefresh.java")], check=True)
         for name, command, reason in (
-            ("registry", [str(binary), "registry"], "refresh dictionary missing"),
-            ("cache", [str(binary), "cache"], "refresh-only boot change"),
+            ("registry", [str(binary)], "refresh dictionary missing"),
             ("boot", ["java", "-cp", str(tmp), "GuestRefresh"], "fresh preference must default"),
         ):
             result = subprocess.run(command, text=True, capture_output=True, timeout=30)

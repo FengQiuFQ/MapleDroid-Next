@@ -34,10 +34,13 @@ The missing publication was in `iokit::sync_display_timing()`:
   maximum and the step is zero: this fixed virtual session does not claim
   hardware adaptive-sync support. Existing Android dynamic-mode tracking,
   power/thermal caps and ADPF messages remain independent.
-- The existing generated MobileGestalt cache marker now also includes the
-  refresh rate. A rate-only boot change invalidates that generated cache;
-  a failed unlink keeps the old marker for retry. No capability answer,
-  device identity, app setting or user data is rewritten.
+
+The existing generated MobileGestalt cache policy is unchanged. An earlier
+revision included refresh in its geometric cache marker, but there is no
+runtime evidence that a cached frame-rate answer causes this report. That
+speculative invalidation and its additional cleanup trigger were withdrawn
+after review. No capability answer, device identity, app setting or user data
+is rewritten. Future cache work requires an actual observed stale answer.
 
 The protocol field names/units are independently corroborated by
 [Asahi's display investigation](https://asahilinux.org/2021/08/progress-report-august-2021/)
@@ -65,13 +68,14 @@ particular game will unlock a mode, or that a game with a 120 option delivers
 ## Cloud regression
 
 Run `python3 -B tests/host/test_guest_refresh.py` on GitHub Actions. It compiles
-the real Java boot option/selection methods and C++ registry/cache functions,
+the real Java boot option/selection methods and C++ registry publication,
 checks 30/60/90/120/144/240 Hz and guest tick units under ASan/UBSan, retains
 explicit preferences, checks the small floor/system cap/external display,
-and exercises cache retry and unrelated-file preservation. With
+and retains explicitly saved legacy capped and uncapped choices. With
 `--baseline 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de`, the same assertions must
-reproduce the missing phone dictionary, stale rate-only cache and uncapped
-fresh preference separately.
+reproduce the missing phone dictionary and uncapped fresh preference
+separately. The former synthetic cache-signature assertion was not evidence
+of an actual stale UIKit/MobileGestalt answer and is no longer a claimed defect.
 
 The standard firmware guest test runs `mainpanel` at the default 60 Hz and
 explicit 30/90/120 Hz. It reads the property through real guest IOKit and

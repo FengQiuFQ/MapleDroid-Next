@@ -17,9 +17,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Reproduce the three independent capability defects on the reported source
+      - name: Reproduce the two independent capability defects on the reported source
         run: python3 -B tests/host/test_guest_refresh.py --baseline 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de
-      - name: Real boot options, registry and generated-cache regression under ASan and UBSan
+      - name: Real boot options and registry regression under ASan and UBSan
         run: python3 -B tests/host/test_guest_refresh.py
       - name: Existing live-rate and touch handoff contracts
         run: |
