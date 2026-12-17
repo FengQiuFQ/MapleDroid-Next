@@ -121,11 +121,19 @@ class Host {
   uint32_t import_status = RGFX_STATUS_OK;
   uint64_t import_value = 0;
   std::function<void()> import_hook;
+  std::vector<RgfxSharedEventSetValue> release_posts;
   struct Output { bool showing(bool) { return true; } } output, *display_out_ = &output;
   struct Hint { template<class F> void before_wait(F f) { (void)f(); } } frame_hint_;
   bool display_start() { return start_ok; }
-  void post(Bytes, uint32_t expected = 0, std::vector<uint8_t>* reply = nullptr) {
-    if (!expected) return;
+  void post(Bytes bytes, uint32_t expected = 0, std::vector<uint8_t>* reply = nullptr) {
+    if (!expected) {
+      const auto* h = static_cast<const RgfxMsgHeader*>(bytes.data);
+      if (h->type == RGFX_CMD_SHARED_EVENT_SET_VALUE) {
+        assert(bytes.size == sizeof(RgfxSharedEventSetValue));
+        release_posts.push_back(*static_cast<const RgfxSharedEventSetValue*>(bytes.data));
+      }
+      return;
+    }
     assert(expected == RGFX_EVT_SHARED_EVENT_VALUE && reply);
     if (import_hook) import_hook();
     RgfxSharedEventValue answer = {};
@@ -276,6 +284,60 @@ void failures() {
     assert(pending.get() == gpulink::SwapResult::WaitFailed && calls.empty() && "cancelled swap must not present or release");
   }
 }
+void preview_dependencies() {
+  Host h; h.ready(1, 101); h.ready(2, 202); h.ready(3, 303);
+  PeerWatcher::Watch peer;
+  auto wait_count = [&] {
+    std::lock_guard<std::mutex> hold(h.events_changed_.gate);
+    return h.events_changed_.waits;
+  };
+  auto swap = [&](uint64_t target, bool accepts, bool copied) {
+    return gpulink::run_swap(
+        [&] { uint64_t now = 0;
+          return h.display_wait(-1, &peer, 1, target, 1500, &now, true) == kIOReturnSuccess; },
+        [&](uint64_t* own) { *own = copied ? 1 : 0; return accepts; },
+        [&] { return h.display_signal(3, target) == kIOReturnSuccess; });
+  };
+  auto first = std::async(std::launch::async, [&] { return swap(5, true, true); });
+  h.events_changed_.await(1);
+  // An unrelated compositor is busy across the batch boundary. Its values do
+  // not complete the camera producer and cannot release that producer's slot.
+  for (uint64_t n = 1; n <= 70; ++n) h.signal(202, n);
+  h.take_display_ring(); h.events_changed_.await(2);
+  assert(first.wait_for(0ms) == std::future_status::timeout && h.release_posts.empty());
+  h.signal(101, 5); h.take_display_ring();
+  assert(first.get() == gpulink::SwapResult::Released);
+  assert(h.release_posts.size() == 1 && h.release_posts.back().obj_id == 303 &&
+         h.release_posts.back().value == 5 && "a copied preview releases only its matching event");
+  assert(swap(5, true, false) == gpulink::SwapResult::Held && h.release_posts.size() == 1);
+  assert(swap(5, false, true) == gpulink::SwapResult::Panel && h.release_posts.size() == 1);
+
+  // A consumed signal can be in the private batch when the old port is unnamed.
+  // Reusing that port name must not attach the old object's value to the new one.
+  h.signal(101, 9);
+  consumer_hook = [&](volatile uint8_t* at, uint64_t) {
+    if (at != h.ring() + kConsumer) return;
+    h.event_unname(1); h.ready(1, 111);
+  };
+  h.take_display_ring(); consumer_hook = {};
+  assert(h.events_.at(1).value == 0 && "a pending old object signal must not complete a reused port");
+  const auto before_reuse = wait_count();
+  auto reused = std::async(std::launch::async, [&] { return swap(9, true, true); });
+  h.events_changed_.await(before_reuse + 1);
+  h.signal(101, 999); h.take_display_ring();
+  assert(reused.wait_for(0ms) == std::future_status::timeout && h.release_posts.size() == 1);
+  h.signal(111, 9); h.take_display_ring();
+  assert(reused.get() == gpulink::SwapResult::Released && h.release_posts.size() == 2);
+  assert(h.release_posts.back().obj_id == 303 && h.release_posts.back().value == 9);
+
+  const auto before_close = wait_count();
+  auto closed = std::async(std::launch::async, [&] { return swap(10, true, true); });
+  h.events_changed_.await(before_close + 1);
+  { std::lock_guard<CountedMutex> hold(h.lock_);
+    peer.gone.store(true, std::memory_order_release); h.events_changed_.notify_all(); }
+  assert(closed.get() == gpulink::SwapResult::WaitFailed && h.release_posts.size() == 2);
+  puts("preview dependency: unrelated batches, producer wait, copied/held/refused, port reuse and disconnect passed");
+}
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "all";
   if (mode == "work") { work(true); return 0; }
@@ -283,7 +345,7 @@ int main(int argc, char** argv) {
   if (mode == "broken") { broken(); return 0; }
   if (mode == "reuse") { reuse(); return 0; }
   if (mode == "swaps") { swaps(); return 0; }
-  protocol(); reuse(); broken(); imports(); swaps(); failures(); work(false);
+  protocol(); reuse(); broken(); imports(); swaps(); failures(); preview_dependencies(); work(false);
   puts("real display drain/import/wait/swap: values, wrap, rearm, reuse, failure and disconnect passed");
 }
 '''
@@ -292,7 +354,7 @@ int main(int argc, char** argv) {
 def harness(source):
     methods = '\n'.join(function(source, signature) for signature in (
         'void take_display_ring()', 'uint64_t display_event(',
-        'int32_t display_wait(', 'void event_unname('))
+        'int32_t display_wait(', 'int32_t display_signal(', 'void event_unname('))
     # Count acquisitions without changing the production locking or predicates.
     methods = methods.replace('std::mutex', 'CountedMutex')
     return PREAMBLE + HOST + methods + '\n};\n' + TESTS
