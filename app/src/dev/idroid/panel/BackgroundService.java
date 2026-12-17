@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -23,6 +24,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 /**
  * Keeps the app's process, and with it iOS, running while the app is not on the screen: a
  * foreground service with a quiet notification. Without it the system ended the process
@@ -32,6 +35,7 @@ import android.util.Log;
  * stopped when the system ends: a failed boot, its end, a shut down or a device switch.
  */
 public final class BackgroundService extends Service {
+    static final String STOP_ON_REMOVE = "stopPhoneOnTaskRemoval";
     private static final String CHANNEL = "running";
     private static final int NOTIFICATION = 2;
 
@@ -41,6 +45,7 @@ public final class BackgroundService extends Service {
     private Playback playback;
     private AudioLink.Interruption interrupted;
     private volatile boolean stopping;
+    private final AtomicReference<Object> pendingRemoval = new AtomicReference<>();
 
     static void start(Context c) {
         try {
@@ -77,7 +82,14 @@ public final class BackgroundService extends Service {
         return false;
     }
 
+    static void cancelRemoval() {
+        BackgroundService s = running;
+        if (s != null) s.pendingRemoval.set(null);
+    }
+
     static AudioLink takeSpeaker(Context c) {
+        // Invalidate a deferred swipe even if the boot thread is waiting for Kernel.class.
+        cancelRemoval();
         BackgroundService s = running;
         Playback p = s != null ? s.playback : null;
         if (p != null) {
@@ -248,9 +260,52 @@ public final class BackgroundService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (playback != null && rootIntent != null
-                && new ComponentName(this, MainActivity.class).equals(rootIntent.getComponent()))
-            playback.stop();
+        // Settings has its own task. Removing it must never end the guest.
+        ComponentName panel = new ComponentName(this, MainActivity.class);
+        if (rootIntent == null || !panel.equals(rootIntent.getComponent())) return;
+        if (playback != null) playback.stop();
+        if (!stopOnRemoval()) return;
+        int removed = Kernel.generation();
+        Object removal = new Object();
+        pendingRemoval.set(removal);
+        Context app = getApplicationContext();
+        Installer.afterPending(() -> {
+            synchronized (Kernel.class) {
+                if (Kernel.generation() != removed || !stopOnRemoval()) return;
+                // A reattached guest has no BootStats. Verify its live panel under the boot lock.
+                if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
+                new InstallJobs(Device.PHONE.home(app)).whileGuestIdle(() -> {
+                    if (!stopOnRemoval() || !panelGone(app, panel)) return;
+                    Kernel.restart(app, () -> {
+                        // A task that predates this check may still be awaiting onStart.
+                        // Keep the token revocable through the system query and preference
+                        // read. Only the final CAS commits shutdown under both boot locks.
+                        return Kernel.generation() == removed && pendingRemoval.get() == removal
+                                && panelGone(app, panel) && stopOnRemoval()
+                                && pendingRemoval.compareAndSet(removal, null);
+                    });
+                });
+            }
+        });
+    }
+
+    private static boolean panelGone(Context app, ComponentName panel) {
+        try {
+            ActivityManager am = app.getSystemService(ActivityManager.class);
+            for (ActivityManager.AppTask task : am.getAppTasks()) {
+                Intent base = task.getTaskInfo().baseIntent;
+                if (base == null || base.getComponent() == null || panel.equals(base.getComponent())) return false;
+            }
+            return true;
+        } catch (RuntimeException e) {
+            return false;  // Cannot verify that the panel is gone.
+        }
+    }
+
+    private boolean stopOnRemoval() {
+        return running == this && !stopping && Device.current(this) == Device.PHONE
+                && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)
+                && !DownloadService.running() && !Installer.busy();
     }
 
     @Override
