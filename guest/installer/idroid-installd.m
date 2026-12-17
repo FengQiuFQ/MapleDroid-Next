@@ -99,6 +99,13 @@ static NSString* const kPkgClientBinary = @"/usr/libexec/idroid-pkgclient";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
+// Accessed only under g_install_lock; nil means startup journal recovery has not completed.
+static NSSet* g_packageBlocked;
+static int g_activity_gate = -1;
+static pthread_mutex_t g_activity_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_activity_count;
+static BOOL beginInstallActivity(void);
+static BOOL endInstallActivity(void);
 
 static IDroidAXServer* axSpringBoardServer(void) {
   static dispatch_once_t once;
@@ -646,11 +653,12 @@ static void ensureManagedHelpers(void) {
 // Read once before scheduling any workers. Missing or older kernels default to off.
 static BOOL packagesEnabled;
 
-static void registerJBApps(void) {
-  if (!packagesEnabled) return;
+static BOOL registerJBApps(void) {
+  if (!packagesEnabled) return YES;
   pthread_mutex_lock(&g_install_lock);
+  if (!g_packageBlocked) { pthread_mutex_unlock(&g_install_lock); return NO; }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  syncJailbreakApps(
+  BOOL complete = syncJailbreakApps(
       kJBApps, kJBRegisteredApps, kPkgClientBinary,
       ^NSURL*(NSString* bundleID, NSError** err) {
         NSURL* b = container(@"MCMAppContainer", bundleID, err);
@@ -663,8 +671,9 @@ static void registerJBApps(void) {
       rebuildRegistration,
       ^BOOL(NSString* bundleID, NSString* expectedPath, NSDictionary* info) {
         return [ws applicationIsInstalled:bundleID] && registeredAt(bundleID, expectedPath, info);
-      });
+      }, g_packageBlocked);
   pthread_mutex_unlock(&g_install_lock);
+  return complete;
 }
 
 // Preserve the original error across restarts, but never let a receipt skip journal recovery.
@@ -702,14 +711,14 @@ static void processClaim(NSString* entry, NSMutableSet* blocked) {
   if (why) alert([NSString stringWithFormat:@"Cannot install “%@”", name], why);
 }
 
-static void scan(void) {
+static BOOL scan(void) {
   NSFileManager* fm = NSFileManager.defaultManager;
-  if (mkdir(kTransactions.fileSystemRepresentation, 0700) != 0 && errno != EEXIST) return;
-  if (!realDirectory(kTransactions)) return;
+  if (mkdir(kTransactions.fileSystemRepresentation, 0700) != 0 && errno != EEXIST) return NO;
+  if (!realDirectory(kTransactions)) return NO;
   NSMutableSet* blocked = [NSMutableSet set];
   NSMutableArray* ready = [NSMutableArray array];
   NSArray* claims = [fm contentsOfDirectoryAtPath:kTransactions error:nil];
-  if (!claims) return;
+  if (!claims) return NO;
   for (NSString* n in [claims sortedArrayUsingSelector:@selector(compare:)]) {
     NSString* entry = [kTransactions stringByAppendingPathComponent:n];
     if (!realDirectory(entry)) continue;
@@ -738,7 +747,11 @@ static void scan(void) {
       if (claimInstall(drop, entry)) processClaim(entry, blocked);
     }
   }
-  registerJBApps();
+  pthread_mutex_lock(&g_install_lock);
+  g_packageBlocked = [blocked copy];
+  pthread_mutex_unlock(&g_install_lock);
+  (void)registerJBApps();
+  return YES;
 }
 
 // Only fixed actions and Settings pages are accepted.
@@ -831,6 +844,24 @@ static bool installLock(int fd, off_t byte, short type) {
   return result == 0;
 }
 
+// fcntl locks belong to the process: one worker must not unlock another's lease.
+static BOOL beginInstallActivity(void) {
+  pthread_mutex_lock(&g_activity_lock);
+  BOOL ok = g_activity_count || g_activity_gate < 0 || installLock(g_activity_gate, 0, F_WRLCK);
+  if (ok) ++g_activity_count;
+  pthread_mutex_unlock(&g_activity_lock);
+  return ok;
+}
+
+static BOOL endInstallActivity(void) {
+  pthread_mutex_lock(&g_activity_lock);
+  BOOL ok = g_activity_count != 0;
+  if (ok && --g_activity_count == 0 && g_activity_gate >= 0)
+    ok = installLock(g_activity_gate, 0, F_UNLCK);
+  pthread_mutex_unlock(&g_activity_lock);
+  return ok;
+}
+
 // ---- Rootless bootstrap one-time preparation (serialized off the critical watchHome path) ----
 
 static void repairDpkgStatusVirtualPackages(void) {
@@ -871,38 +902,37 @@ static void repairDpkgStatusVirtualPackages(void) {
   }
 }
 
-static void prepBootstrapOnce(void) {
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    @autoreleasepool {
-      if (!realDirectory(@"/private/var/jb")) return;
-
-      // Run Procursus's one-time prep_bootstrap.sh without interactive prompts so base package
-      // postinst scripts and pwd_mkdb run while keeping the guest root account locked.
-      const char* prepScript = "/var/jb/prep_bootstrap.sh";
-      struct stat st;
-      if (stat(prepScript, &st) == 0) {
-        char* argv[] = {(char*)"/var/jb/bin/sh", (char*)prepScript, NULL};
-        char* envp[] = {
-            (char*)"NO_PASSWORD_PROMPT=1",
-            (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
-            NULL,
-        };
-        pid_t pid = -1;
-        int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
-        if (rc == 0) {
-          int status = 0;
-          while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-          NSLog(@"prep_bootstrap.sh exited with status %d", status);
-        } else {
-          NSLog(@"prep_bootstrap.sh spawn failed: %s", strerror(rc));
-        }
-      }
-
-      repairDpkgStatusVirtualPackages();
-      ensureManagedHelpers();
+static BOOL prepBootstrapOnce(void) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static BOOL prepared;
+  pthread_mutex_lock(&lock);
+  if (prepared) { pthread_mutex_unlock(&lock); return YES; }
+  BOOL ok = realDirectory(@"/private/var/jb");
+  const char* prepScript = "/var/jb/prep_bootstrap.sh";
+  struct stat st;
+  if (ok && stat(prepScript, &st) == 0) {
+    char* argv[] = {(char*)"/var/jb/bin/sh", (char*)prepScript, NULL};
+    char* envp[] = {(char*)"NO_PASSWORD_PROMPT=1",
+        (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
+    int status = 0;
+    pid_t waited = -1;
+    if (rc == 0) {
+      do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
     }
-  });
+    ok = rc == 0 && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!ok) NSLog(@"pkgd: bootstrap preparation failed (spawn=%d status=%d), retrying later", rc, status);
+  } else if (ok && errno != ENOENT) {
+    ok = NO;
+  }
+  if (ok) {
+    repairDpkgStatusVirtualPackages();
+    ensureManagedHelpers();
+    prepared = YES;
+  }
+  pthread_mutex_unlock(&lock);
+  return ok;
 }
 
 // ---- Scoped, peer-authenticated package-management service (/private/var/idroid/pkgd.sock) ----
@@ -916,11 +946,12 @@ static const size_t kPkgMaxTotalBytes = 256u * 1024u;
 static BOOL pkgWriteAll(int fd, const void* buf, size_t len) {
   const uint8_t* p = (const uint8_t*)buf;
   while (len > 0) {
-    ssize_t n = write(fd, p, len);
+    ssize_t n = send(fd, p, len, 0);
     if (n < 0) {
       if (errno == EINTR) continue;
       return NO;
     }
+    if (n == 0) { errno = EPIPE; return NO; }
     p += (size_t)n;
     len -= (size_t)n;
   }
@@ -963,7 +994,8 @@ static BOOL pkgVerifySileoBundleDir(NSString* bundleDir) {
   if (!bundleDir) return NO;
   NSDictionary* info = installDictionary([bundleDir stringByAppendingPathComponent:@"Info.plist"]);
   NSString* bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
-  return [bid isKindOfClass:NSString.class] && [bid isEqualToString:@"org.coolstar.SileoStore"];
+  return [bid isKindOfClass:NSString.class] && [bid isEqualToString:@"org.coolstar.SileoStore"] &&
+         managedSileoBundle(bundleDir, kJBApps, kJBRegisteredApps);
 }
 
 static BOOL pkgIsDirectRebootHelperPath(const char* peerReal) {
@@ -1216,7 +1248,7 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     closePipePair(errPipe);
     closePipePair(st5Pipe);
     closePipePair(fin6Pipe);
-    pkgSendError(cfd, "idroid-pkgd: pipe failed\n");
+    pkgSendFrame(cfd, 'E', "idroid-pkgd: pipe failed\n", (uint32_t)strlen("idroid-pkgd: pipe failed\n"));
     return 1;
   }
 
@@ -1254,7 +1286,12 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
   envp[ei] = NULL;
 
   pid_t child = -1;
-  int rc = posix_spawn(&child, binPath, &fa, NULL, argv, envp);
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  // Close unrelated request pipes even if another thread is between pipe() and fcntl().
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+  int rc = posix_spawn(&child, binPath, &fa, &attr, argv, envp);
+  posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&fa);
   close(outPipe[1]);
   close(errPipe[1]);
@@ -1267,7 +1304,7 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     if (fin6Pipe[0] >= 0) close(fin6Pipe[0]);
     char msg[160];
     snprintf(msg, sizeof msg, "idroid-pkgd: spawn %s failed: %s\n", binPath, strerror(rc));
-    pkgSendError(cfd, msg);
+    pkgSendFrame(cfd, 'E', msg, (uint32_t)strlen(msg));
     return 1;
   }
 
@@ -1307,7 +1344,6 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
   int status = 0;
   while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
   int32_t code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
-  pkgSendExit(cfd, code);
   return code;
 }
 
@@ -1338,7 +1374,11 @@ static const char* pkgResolveCommandName(const char* raw) {
 }
 
 static void handlePkgClient(int cfd) {
-  prepBootstrapOnce();
+  if (!prepBootstrapOnce()) {
+    pkgSendError(cfd, "idroid-pkgd: bootstrap not prepared; retry later\n");
+    close(cfd);
+    return;
+  }
 
   BOOL rebootOnly = NO;
   if (!authenticatePkgPeer(cfd, &rebootOnly)) {
@@ -1462,8 +1502,9 @@ static void handlePkgClient(int cfd) {
   }
 
   if (strcmp(cmd, "uicache") == 0) {
-    @autoreleasepool { registerJBApps(); }
-    pkgSendExit(cfd, 0);
+    BOOL complete;
+    @autoreleasepool { complete = registerJBApps(); }
+    pkgSendExit(cfd, complete ? 0 : 1);
     goto done;
   }
 
@@ -1476,12 +1517,16 @@ static void handlePkgClient(int cfd) {
       snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
       char* orig0 = argv[0];
       argv[0] = binPath;
-      pkgRunAllowedBinary(cfd, binPath, argc, argv);
+      int code = pkgRunAllowedBinary(cfd, binPath, argc, argv);
       argv[0] = orig0;
+      BOOL complete;
       @autoreleasepool {
         ensureManagedHelpers();
-        registerJBApps();
+        complete = registerJBApps();
       }
+      int32_t syncStatus = complete ? 0 : 1;
+      pkgSendFrame(cfd, 'A', &syncStatus, sizeof syncStatus);
+      pkgSendExit(cfd, code);
       goto done;
     }
   }
@@ -1521,7 +1566,8 @@ static void handlePkgClient(int cfd) {
       if (nPos >= 2 && pkgIsWritablePath(argv[posIdx[nPos - 1]])) {
         allowed = YES;
         for (uint32_t k = 0; k + 1 < nPos; ++k) {
-          if (!pkgIsReadableSourcePath(argv[posIdx[k]])) { allowed = NO; break; }
+          if (!(strcmp(cmd, "mv") == 0 ? pkgIsWritablePath(argv[posIdx[k]]) :
+                pkgIsReadableSourcePath(argv[posIdx[k]]))) { allowed = NO; break; }
         }
       }
     } else if (strcmp(cmd, "ln") == 0) {
@@ -1560,8 +1606,9 @@ static void handlePkgClient(int cfd) {
     snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
     char* orig0 = argv[0];
     argv[0] = binPath;
-    pkgRunAllowedBinary(cfd, binPath, argc, argv);
+    int code = pkgRunAllowedBinary(cfd, binPath, argc, argv);
     argv[0] = orig0;
+    pkgSendExit(cfd, code);
     goto done;
   }
 
@@ -1575,8 +1622,8 @@ done:
 
 static void watchPkgService(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    prepBootstrapOnce();
     if (!realDirectory(@"/private/var/jb")) return;
+    while (!prepBootstrapOnce()) sleep(5);
     mkdir("/private/var/idroid", 0755);
     unlink(kPkgSock);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1605,8 +1652,15 @@ static void watchPkgService(void) {
         if (errno == EINTR) continue;
         break;
       }
+      int suppress = 1;
+      if (setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &suppress, sizeof suppress) != 0) {
+        close(cfd);
+        continue;
+      }
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool { handlePkgClient(cfd); }
+        if (!beginInstallActivity()) { close(cfd); return; }
+        @try { @autoreleasepool { handlePkgClient(cfd); } }
+        @finally { if (!endInstallActivity()) _exit(1); }
       });
     }
     close(sfd);
@@ -1625,8 +1679,7 @@ int main(int argc, char **argv) {
     watchControls();
     watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
-    if (packagesEnabled) watchPkgService();
-    else unlink(kPkgSock);  // a socket left by an earlier boot
+    if (!packagesEnabled) unlink(kPkgSock);  // a socket left by an earlier boot
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
@@ -1643,16 +1696,22 @@ int main(int argc, char **argv) {
       close(gate);
       gate = -1;  // Without the live marker Android leaves the session running.
     }
+    g_activity_gate = gate;
+    BOOL packageStarted = NO;
     BOOL uninstall = NO;
     while (true) {
-      if (gate >= 0 && !installLock(gate, 0, F_WRLCK)) return 1;
+      if (!beginInstallActivity()) return 1;
       if (uninstall) @autoreleasepool {
         if (!removeHelper(@"dev.idroid.install", @"Install.app"))
           alert(@"iDroid", @"Could not uninstall the assistant.");
         uninstall = NO;
       }
-      scan();
-      if (gate >= 0 && !installLock(gate, 0, F_UNLCK)) return 1;
+      BOOL recovered = scan();
+      if (!endInstallActivity()) return 1;
+      if (packagesEnabled && recovered && !packageStarted) {
+        watchPkgService();
+        packageStarted = YES;
+      }
       char buf[64];
       if (fd < 0) sleep(10);
       else {

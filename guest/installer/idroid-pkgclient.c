@@ -249,6 +249,13 @@ int main(int argc, char **argv) {
     uint8_t tag = frame[0];
     uint32_t len = 0;
     memcpy(&len, frame + 1, sizeof len);
+    if (tag == 'A') {
+      int32_t syncStatus = 1;
+      if (len != sizeof syncStatus || read_all(fd, &syncStatus, sizeof syncStatus) != 0) break;
+      if (syncStatus != 0)
+        fprintf(stderr, "idroid-pkgclient: package command finished; application registration pending; retry uicache, not the transaction\n");
+      continue;
+    }
     if (tag == 'X') {
       if (len == sizeof(int32_t)) {
         int32_t st = 1;

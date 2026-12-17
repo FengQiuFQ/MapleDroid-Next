@@ -183,6 +183,23 @@ static BOOL recoverJBBackup(NSString* dir, NSString* bundleID, RegisterBundle re
   return rmdir(dir.fileSystemRepresentation) == 0;
 }
 
+// Bundle metadata from an IPA is not an authority to run package commands.
+// Only the durable rootless owner and the exact deployed image/helper grant access.
+static inline BOOL managedSileoBundle(NSString* bundle, NSString* sources, NSString* tracking) {
+  NSString* source = [sources stringByAppendingPathComponent:@"Sileo.app"];
+  NSDictionary* owners = installDictionary(tracking);
+  id raw = owners[@"org.coolstar.SileoStore"];
+  if (![raw isKindOfClass:NSDictionary.class]) return NO;
+  NSDictionary* owner = raw;
+  if (![owner[@"source"] isEqual:source] || ![owner[@"app"] isEqual:@"Sileo.app"]) return NO;
+  BOOL direct = [bundle isEqual:source];
+  if (!direct && ![bundle isEqual:[owner[@"container"] stringByAppendingPathComponent:@"Sileo.app"]]) return NO;
+  NSData* image = jbDigest([NSData dataWithContentsOfFile:[bundle stringByAppendingPathComponent:@"Sileo"]]);
+  NSData* helper = jbDigest([NSData dataWithContentsOfFile:[bundle stringByAppendingPathComponent:@"giveMeRoot"]]);
+  return image && helper && [image isEqual:owner[direct ? @"sourceImage" : @"image"]] &&
+         [helper isEqual:owner[direct ? @"sourceHelper" : @"helper"]];
+}
+
 static inline BOOL saveJBOwners(NSString* path, NSDictionary* records) {
   NSString* parent = path.stringByDeletingLastPathComponent;
   if (parent.length)
@@ -194,15 +211,15 @@ static inline BOOL saveJBOwners(NSString* path, NSDictionary* records) {
   return [out writeToFile:path atomically:YES];
 }
 
-static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlistPath,
+static inline BOOL syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlistPath,
                                      NSString* pkgClientSrcPath, JBContainerLookup lookupContainer,
                                      JBSignBinary signFn, RegisterBundle rebuild,
-                                     JBIsInstalled isInstalled) {
+                                     JBIsInstalled isInstalled, NSSet* blocked) {
   NSFileManager* fm = NSFileManager.defaultManager;
   NSDictionary* rawPrev = installDictionary(trackingPlistPath);
   if (!rawPrev && !absent(trackingPlistPath)) {
     NSLog(@"JB apps: cannot read ownership records, skipping synchronization");
-    return;
+    return NO;
   }
   NSDictionary* prevTracked = rawPrev ?: @{};
   NSMutableDictionary* persisted = [prevTracked mutableCopy];
@@ -215,12 +232,13 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
     if (!absent(jbAppsDir)) {
       NSLog(@"JB apps: cannot enumerate %@ (%@); preserving tracked apps", jbAppsDir,
             scanErr.localizedDescription);
-      return;
+      return NO;
     }
     items = @[];
   }
-  if (!items.count && !prevTracked.count) return;
+  if (!items.count && !prevTracked.count) return YES;
 
+  __block BOOL complete = YES;
   NSMutableDictionary<NSString*, id>* tracked = [NSMutableDictionary dictionary];
   NSMutableSet<NSString*>* seenSourcePaths = [NSMutableSet set];
 
@@ -228,22 +246,25 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
     if (!appName(item)) continue;
     @autoreleasepool {
       NSString* srcApp = [jbAppsDir stringByAppendingPathComponent:item];
-      if (!realDirectory(srcApp)) continue;
+      if (!realDirectory(srcApp)) { complete = NO; continue; }
       [seenSourcePaths addObject:srcApp];
 
       NSDictionary* info = installDictionary([srcApp stringByAppendingPathComponent:@"Info.plist"]);
-      if (![info isKindOfClass:NSDictionary.class]) continue;
+      if (![info isKindOfClass:NSDictionary.class]) { complete = NO; continue; }
       NSString* bundleID = info[@"CFBundleIdentifier"];
       NSString* exe = info[@"CFBundleExecutable"];
       if (![bundleID isKindOfClass:NSString.class] || !bundleID.length ||
           ![exe isKindOfClass:NSString.class] || !exe.length ||
           ![exe isEqualToString:exe.lastPathComponent]) {
+        complete = NO;
         continue;
       }
 
       void (^preservePrevious)(void) = ^(void) {
+        complete = NO;
         if (prevTracked[bundleID]) tracked[bundleID] = prevTracked[bundleID];
       };
+      if ([blocked containsObject:bundleID]) { preservePrevious(); continue; }
 
       struct stat srcSt;
       if (stat([srcApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &srcSt) != 0 ||
@@ -280,15 +301,25 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
         preservePrevious();
         continue;
       }
-      NSDictionary* record = @{
+      NSMutableDictionary* record = [@{
         @"container" : bundle.path,
         @"source" : srcApp,
         @"app" : item,
         @"digest" : fingerprint,
-      };
+      } mutableCopy];
 
       NSString* dstApp = [bundle.path stringByAppendingPathComponent:item];
       struct stat dstSt;
+      if (isSileo) {
+        NSData* image = jbDigest([NSData dataWithContentsOfFile:[dstApp stringByAppendingPathComponent:exe]]);
+        NSData* helper = jbDigest([NSData dataWithContentsOfFile:[dstApp stringByAppendingPathComponent:@"giveMeRoot"]]);
+        NSData* sourceImage = jbDigest([NSData dataWithContentsOfFile:[srcApp stringByAppendingPathComponent:exe]]);
+        NSData* sourceHelper = jbDigest([NSData dataWithContentsOfFile:[srcApp stringByAppendingPathComponent:@"giveMeRoot"]]);
+        if (image && helper && sourceImage && sourceHelper) {
+          record[@"image"] = image; record[@"helper"] = helper;
+          record[@"sourceImage"] = sourceImage; record[@"sourceHelper"] = sourceHelper;
+        }
+      }
       BOOL upToDate =
           realDirectory(dstApp) &&
           lstat([dstApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &dstSt) == 0 &&
@@ -359,6 +390,22 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
         continue;
       }
 
+      if (isSileo) {
+        NSData* image = jbDigest([NSData dataWithContentsOfFile:[stagingApp stringByAppendingPathComponent:exe]]);
+        NSData* helper = jbDigest([NSData dataWithContentsOfFile:[stagingApp stringByAppendingPathComponent:@"giveMeRoot"]]);
+        NSData* sourceImage = jbDigest([NSData dataWithContentsOfFile:[srcApp stringByAppendingPathComponent:exe]]);
+        NSData* sourceHelper = jbDigest([NSData dataWithContentsOfFile:[srcApp stringByAppendingPathComponent:@"giveMeRoot"]]);
+        if (!image || !helper || !sourceImage || !sourceHelper) {
+          [fm removeItemAtPath:stagingDir error:nil];
+          preservePrevious();
+          continue;
+        }
+        record[@"image"] = image;
+        record[@"helper"] = helper;
+        record[@"sourceImage"] = sourceImage;
+        record[@"sourceHelper"] = sourceHelper;
+      }
+
       // Preserve existing .app bundle(s) in backupDir until rebuild confirms registration.
       NSArray<NSString*>* containerEntries = [fm contentsOfDirectoryAtPath:bundle.path error:nil];
       if (!containerEntries) {
@@ -398,6 +445,7 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
           [persisted removeObjectForKey:bundleID];
           [fm removeItemAtPath:stagingDir error:nil];
           NSLog(@"JB app %@: cannot record ownership, leaving container unchanged", bundleID);
+          complete = NO;
           continue;
         }
       }
@@ -438,6 +486,7 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
   // LaunchServices rebuild confirms unregistration.
   for (NSString* oldID in prevTracked) {
     if (tracked[oldID]) continue;
+    if ([blocked containsObject:oldID]) { complete = NO; tracked[oldID] = prevTracked[oldID]; continue; }
     NSString *oldContainer = nil, *oldSource = nil, *oldApp = nil;
     extractTrackedJBEntry(prevTracked[oldID], jbAppsDir, &oldContainer, &oldSource, &oldApp);
     if (!oldContainer.length) continue;
@@ -469,7 +518,7 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
     }
 
     if (!realDirectory(oldContainer)) {
-      if (!absent(oldContainer)) tracked[oldID] = prevTracked[oldID];
+      if (!absent(oldContainer)) { complete = NO; tracked[oldID] = prevTracked[oldID]; }
       continue;
     }
     NSString* rmBackup = [oldContainer stringByAppendingPathComponent:@".jb-remove-backup"];
@@ -521,8 +570,11 @@ static inline void syncJailbreakApps(NSString* jbAppsDir, NSString* trackingPlis
     NSLog(@"JB app %@ unregistered and removed from %@", oldID, oldContainer);
   }
 
-  if (![tracked isEqualToDictionary:persisted] && !saveJBOwners(trackingPlistPath, tracked))
+  if (![tracked isEqualToDictionary:persisted] && !saveJBOwners(trackingPlistPath, tracked)) {
     NSLog(@"JB apps: cannot save reconciled ownership records");
+    complete = NO;
+  }
+  return complete;
 }
 
 #endif  // IDROID_JB_SYNC_H

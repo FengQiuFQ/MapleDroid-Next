@@ -151,7 +151,7 @@ static void exerciseJBSync(void) {
       ^enum AdhocSignResult(NSString *path, NSMutableDictionary<NSString *, id> *cache) {
         if ([path.lastPathComponent isEqual:@"Sileo"]) stagedBeforeWrite = YES;
         return ADHOC_SIGN_SIGNED;
-      }, nil, nil);
+      }, nil, nil, nil);
   assert(stagedBeforeWrite && realDirectory(blockedTracking) && absent(sileoInstalled));
   __block NSData *duringRegistration = nil;
   __block BOOL sawAppExtensionOnStage = NO;
@@ -178,7 +178,7 @@ static void exerciseJBSync(void) {
         (void)expected;
         (void)info;
         return [registered containsObject:bid];
-      });
+      }, nil);
   assert(sawAppExtensionOnStage);
   assert(realDirectory(sileoInstalled));
   // Replay the on-disk state from inside the first registration callback.
@@ -191,7 +191,7 @@ static void exerciseJBSync(void) {
         return YES;
       }, ^BOOL(NSString *bid, NSString *path, NSDictionary *info) {
         return [registered containsObject:bid];
-      });
+      }, nil);
   assert([registered containsObject:@"org.coolstar.SileoStore"]);
   // A newer IPA must not receive a success receipt and then be replaced by
   // the next package scan. Retry the same input after uninstalling the package.
@@ -226,24 +226,24 @@ static void exerciseJBSync(void) {
     registrations++;
     return required && realDirectory(expected);
   };
-  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present);
+  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
   assert(registrations == 1 && [fm fileExistsAtPath:at(sileoInstalled, @"resource")]);
   NSFileHandle *signedFile = [NSFileHandle fileHandleForWritingAtPath:at(sileoInstalled, @"Sileo")];
   [signedFile seekToEndOfFile];
   [signedFile writeData:[@"-signature" dataUsingEncoding:NSUTF8StringEncoding]];
   [signedFile closeFile];
-  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present);
+  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
   assert(registrations == 1);
 
   // Restart after backup and again after a published replacement was registered.
   NSString *saved = at(sileoInstalled.stringByDeletingLastPathComponent, @".jb-backup");
   makeDir(saved);
   assert(moveAside(sileoInstalled, at(saved, @"Sileo.app")));
-  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present);
+  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
   assert(registrations == 2 && realDirectory(sileoInstalled) && absent(saved));
   makeDir(saved);
   assert([fm copyItemAtPath:sileoInstalled toPath:at(saved, @"Sileo.app") error:nil]);
-  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present);
+  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
   assert(absent(saved) && realDirectory(sileoInstalled));
   assert([@"sileo-bin-v1" writeToFile:at(sileoInstalled, @"Sileo") atomically:YES
                                encoding:NSUTF8StringEncoding error:nil]);
@@ -276,7 +276,7 @@ static void exerciseJBSync(void) {
       ^BOOL(NSString *bid, NSString *expected, NSDictionary *info) {
         (void)bid; (void)expected; (void)info;
         return YES;
-      });
+      }, nil);
   assert([[NSString stringWithContentsOfFile:at(sileoInstalled, @"Sileo")
                                     encoding:NSUTF8StringEncoding
                                        error:nil] isEqualToString:@"sileo-bin-v1"]);
@@ -295,7 +295,7 @@ static void exerciseJBSync(void) {
       ^BOOL(NSString *bid, NSString *expected, NSDictionary *info) {
         (void)bid; (void)expected; (void)info;
         return YES;
-      });
+      }, nil);
   assert([[NSString stringWithContentsOfFile:at(sileoInstalled, @"Sileo")
                                     encoding:NSUTF8StringEncoding
                                        error:nil] isEqualToString:@"sileo-bin-v1"]);
@@ -306,7 +306,7 @@ static void exerciseJBSync(void) {
       ^enum AdhocSignResult(NSString *path, NSMutableDictionary<NSString *, id> *cache) {
         (void)path; (void)cache;
         return ADHOC_SIGN_SIGNED;
-      }, nil, nil);
+      }, nil, nil, nil);
   assert(!failBackup);
   assert([[NSString stringWithContentsOfFile:at(sileoInstalled, @"Sileo")
                                     encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"sileo-bin-v1"]);
@@ -332,7 +332,7 @@ static void exerciseJBSync(void) {
       ^BOOL(NSString *bid, NSString *expected, NSDictionary *info) {
         (void)bid; (void)expected; (void)info;
         return YES;
-      });
+      }, nil);
   assert(restoredV1);
   assert([[NSString stringWithContentsOfFile:at(sileoInstalled, @"Sileo")
                                     encoding:NSUTF8StringEncoding
@@ -357,11 +357,11 @@ static void exerciseJBSync(void) {
       ^BOOL(NSString *bid, NSString *expected, NSDictionary *info) {
         (void)bid; (void)expected; (void)info;
         return YES;
-      });
+      }, nil);
   assert(realDirectory(sileoInstalled));
   if (geteuid() != 0) {
     chmod(jbApps.fileSystemRepresentation, 0000);
-    syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, nil, nil);
+    syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, nil, nil, nil);
     chmod(jbApps.fileSystemRepresentation, 0755);
     assert(realDirectory(sileoInstalled));
   }
@@ -376,13 +376,13 @@ static void exerciseJBSync(void) {
         [registered removeObject:bid];
         return YES;
       },
-      nil);
+      nil, nil);
   assert(absent(sileoInstalled));
   assert(![registered containsObject:@"org.coolstar.SileoStore"]);
   assert(!tryIPA(NO));
   NSString *published = at(sileoInstalled.stringByDeletingLastPathComponent, @"New.app");
   writeBundle(at(jbApps, @"Sileo.app"), ident, @"Sileo", @"1", @"old-package");
-  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present);
+  syncJailbreakApps(jbApps, tracking, pkgClient, lookup, nil, restore, present, nil);
   assert(absent(sileoInstalled) && !installDictionary(tracking)[ident]);
   assert([installDictionary(at(published, @"Info.plist"))[@"CFBundleVersion"] isEqual:@"42"]);
   assert([fm removeItemAtPath:root error:nil]);
