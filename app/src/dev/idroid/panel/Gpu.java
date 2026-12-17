@@ -683,35 +683,50 @@ final class Gpu {
         return allowed;
     }
 
-    /** Clear compiled pipeline/shader caches when the APK, GPU binaries, or OS fingerprint changes. */
+    /** On reinstall, compare GPU inputs before dropping the two compiled caches. */
     private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
         File bundleBin = new File(bundleDst, "reims-graphics");
         if (!bundleBin.exists()) bundleBin = new File(bundleDst, "Contents/MacOS/reims-graphics");
         File apk = new File(c.getApplicationInfo().sourceDir);
-        String fp = apk.length() + ":" + apk.lastModified()
+        String fp = "v2|" + apk.getPath() + "|" + apk.length() + ":" + apk.lastModified()
                 + "|" + host.length() + ":" + host.lastModified()
                 + "|" + bundleBin.length() + ":" + bundleBin.lastModified()
                 + "|" + Build.FINGERPRINT;
         File marker = new File(dir, ".cache-version");
         List<String> prev = Kernel.lines(marker);
-        if (!prev.isEmpty() && fp.equals(prev.get(0).trim())) return;
+        if (prev.size() == 2 && fp.equals(prev.get(0))) return;
+        String key = null;
         try {
-            resetCaches(dir, marker, fp);
+            key = GpuCacheKey.content(host, bundleBin, Build.FINGERPRINT);
+        } catch (IOException e) {
+            Log.w(TAG, "GPU cache identity unavailable", e);
+        }
+        try {
+            updateCaches(dir, marker, prev, fp, key);
         } catch (IOException e) {
             Log.w(TAG, "GPU cache invalidation incomplete; will retry", e);
         }
     }
 
-    static void resetCaches(File dir, File marker, String fp) throws IOException {
+    static void updateCaches(File dir, File marker, List<String> prev, String fp, String key) throws IOException {
+        if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
+            // A failed cleanup must never leave a reusable key for a later rollback.
+            Files.deleteIfExists(marker.toPath());
+            resetCaches(dir);
+            if (key == null) return;
+        }
+        try (FileOutputStream out = new FileOutputStream(marker)) {
+            out.write((fp + "\n" + key + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void resetCaches(File dir) throws IOException {
         File cacheDir = new File(dir, ".cache");
         if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
                 && !Files.isDirectory(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS))
             throw new IOException("invalid GPU cache directory " + cacheDir);
         deleteTree(new File(cacheDir, "reims-vgpu-rt"));
         deleteTree(new File(cacheDir, "mesa"));
-        try (FileOutputStream out = new FileOutputStream(marker)) {
-            out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
-        }
     }
 
     private static void deleteTree(File f) throws IOException {
