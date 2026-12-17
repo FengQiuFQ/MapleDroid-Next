@@ -76,6 +76,14 @@ static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8Str
 - (void)stopLoading {}
 @end
 
+static IMP originalConfiguration;
+static id fixtureConfiguration(id self, SEL selector) {
+    auto original = reinterpret_cast<id (*)(id, SEL)>(originalConfiguration);
+    NSURLSessionConfiguration *configuration = original(self, selector);
+    configuration.protocolClasses = @[FixtureProtocol.class];
+    return configuration;
+}
+
 static id nativeSession(id self, SEL selector, id data, id bag) {
     require(self != nil && selector == sel_registerName("signData:bag:") && data == expectedNativeData && bag == nativeReply, "native session arguments changed");
     nativeCalls++; return nativeReply;
@@ -150,6 +158,8 @@ int main(int argc, char **argv) {
         started = dispatch_semaphore_create(0); releaseReply = dispatch_semaphore_create(0);
         setenv("ONEIOS_SAPD_URL", "mescal-fixture://sapd/sign", 1);
         [NSURLProtocol registerClass:FixtureProtocol.class];
+        Method factory = class_getClassMethod(NSURLSessionConfiguration.class, @selector(ephemeralSessionConfiguration));
+        originalConfiguration = method_setImplementation(factory, (IMP)fixtureConfiguration);
         if ([scenario isEqual:@"partial-error"]) { partialError(); puts("PASS partial-error"); return 0; }
         if ([scenario isEqual:@"late-load"]) oneios_appleid_activate_store_signing(Nil, NULL);
         registerClasses();
