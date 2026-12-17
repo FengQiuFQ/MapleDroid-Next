@@ -33,7 +33,7 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
-    private static boolean shuttingDown;  // terminal for this app process; guarded by Kernel.class
+    private static volatile boolean shuttingDown;  // terminal, also read by the torch worker
     private static final String AVC_DECODER = "--avc-decoder";
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
@@ -43,6 +43,10 @@ final class Kernel {
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
     private Kernel() { }
+
+    static boolean isShuttingDown() {
+        return shuttingDown;
+    }
 
     /** The directory of the device the app is now (Device): files/ for the phone. */
     static File home(Context c) {
