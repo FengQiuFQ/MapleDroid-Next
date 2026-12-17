@@ -174,6 +174,7 @@ static void test_shutter_ownership(void) {
   CFTypeRef stream = CFSTR("pending-shutter");
   int control[2];
   assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, control));
+  const int command_fd = control[1];
   __block int previews = 0, photos = 0;
   FrameHandler replacement = ^(CVPixelBufferRef image, CMTime pts) {
     assert(!"an accepted shutter must not change recipient");
@@ -186,7 +187,7 @@ static void test_shutter_ownership(void) {
     if (++previews != 1) return;
     assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
     uint8_t command = 0;
-    assert(read(control[1], &command, 1) == 1 && command == 1);
+    assert(read(command_fd, &command, 1) == 1 && command == 1);
     // Disable before another pump refresh: no new shutter is accepted from cached eligibility.
     set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
     assert(set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == -12780);
