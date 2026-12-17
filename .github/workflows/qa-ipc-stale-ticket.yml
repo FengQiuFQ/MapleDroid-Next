@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: IPC stale ticket comparison
+on:
+  push:
+    branches: [qa/ipc-stale-notification-ticket-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact production delta and signed commit
+        env:
+          PORT_HEAD: b4408819a07fb78bbe4305ba2d437a58677cfa87
+          PORT_BASE: 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$PORT_HEAD"
+          test "$(git rev-parse "$PORT_HEAD^")" = "$PORT_BASE"
+          test "$(git diff --name-only "$PORT_HEAD" HEAD)" = .github/workflows/qa-ipc-stale-ticket.yml
+          git diff --check "$PORT_BASE" "$PORT_HEAD"
+          python3 scripts/check-pr-hygiene.py --base "$PORT_BASE" --head "$PORT_HEAD"
+      - name: Candidate fixture passes and unchanged implementation fails
+        env:
+          PORT_HEAD: b4408819a07fb78bbe4305ba2d437a58677cfa87
+          PORT_BASE: 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+        run: |
+          set -euo pipefail
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/candidate"
+          TMPDIR=/dev/shm timeout 20 "$RUNNER_TEMP/candidate" --stale-ticket-only > "$RUNNER_TEMP/candidate.log" 2>&1
+          cat "$RUNNER_TEMP/candidate.log"
+          grep -Fx 'ok a retired ring ticket cannot notify the replacement hook' "$RUNNER_TEMP/candidate.log"
+          git show "$PORT_BASE:kernel/ipc.cpp" > kernel/ipc.cpp
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/base"
+          set +e
+          TMPDIR=/dev/shm timeout 20 "$RUNNER_TEMP/base" --stale-ticket-only > "$RUNNER_TEMP/base.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/base.log"
+          test "$status" = 1
+          grep -Fx 'stale ticket callbacks: stale=1 marker=1' "$RUNNER_TEMP/base.log"
+          grep -Fx 'FAIL a retired ring ticket cannot notify the replacement hook' "$RUNNER_TEMP/base.log"
+          git restore --source="$PORT_HEAD" -- kernel/ipc.cpp
+          echo 'Same fixture: candidate passed; unmodified base delivered one stale replacement callback.'
