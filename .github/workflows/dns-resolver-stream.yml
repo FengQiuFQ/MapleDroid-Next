@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: DNS resolver stream I/O
+on:
+  pull_request:
+    paths:
+      - 'kernel/bsd_net.cpp'
+      - 'tests/host/socktest.cpp'
+      - '.github/workflows/dns-resolver-stream.yml'
+permissions:
+  contents: read
+jobs:
+  resolver-stream:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Reproduce the old transfer and verify the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread "${@:2}" \
+              -Wl,--wrap=unlink,--wrap=connect,--wrap=send,--wrap=recv,--wrap=__recv_chk \
+              tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp \
+              kernel/counter.cpp kernel/darwin.cpp -o "$1"
+          }
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
+          # Keep every other network fix from the candidate. The negative
+          # control restores only the old single-call request/status transfer.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          fixed = '    if (send_exact(query, n) && recv_exact(status, sizeof status) &&\n        !memcmp(status, "222", sizeof status)) {'
+          old = '    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&\n        !memcmp(status, "222", 4)) {'
+          assert s.count(fixed) == 1
+          p.write_text(s.replace(fixed, old))
+          PY
+          build "$RUNNER_TEMP/socktest-base"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-base" > "$RUNNER_TEMP/base.log" 2>&1
+          base_status=$?
+          set -e
+          if [[ "$base_status" == 0 ]]; then
+            echo 'The old transfer unexpectedly passes the short-I/O regressions'
+            exit 1
+          fi
+          for check in \
+            'dnsproxyd retries an interrupted request' \
+            'dnsproxyd completes a short request' \
+            'dnsproxyd retries an interrupted status' \
+            'dnsproxyd completes a short status' \
+            'dnsproxyd completes interrupted short I/O'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          # Internal EINTR retries must not hold a pending guest signal inside
+          # another socket wait. Remove only the new yield checks to reproduce.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          for result in ('written', 'received'):
+              guarded = f'if ({result} < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;'
+              unguarded = f'if ({result} < 0 && errno == EINTR) continue;'
+              assert s.count(guarded) == 1
+              s = s.replace(guarded, unguarded)
+          p.write_text(s)
+          PY
+          build "$RUNNER_TEMP/socktest-signal-base"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-signal-base" > "$RUNNER_TEMP/signal-base.log" 2>&1
+          signal_status=$?
+          set -e
+          test "$signal_status" = 1
+          for check in \
+            'dnsproxyd yields an interrupted request to a guest signal' \
+            'dnsproxyd yields an interrupted status to a guest signal'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/signal-base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          # A positive short transfer can also leave a guest signal pending.
+          # Keep the EINTR guards and remove only the partial-progress guards.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          guarded = '        if (size && guest_signal_has_pending(current_thread())) return false;\n'
+          assert s.count(guarded) == 2
+          p.write_text(s.replace(guarded, ''))
+          PY
+          build "$RUNNER_TEMP/socktest-short-signal-base"
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-short-signal-base" > "$RUNNER_TEMP/short-signal-base.log" 2>&1
+          short_signal_status=$?
+          set -e
+          test "$short_signal_status" = 1
+          for check in \
+            'dnsproxyd yields a short request to a guest signal' \
+            'dnsproxyd yields a short status to a guest signal'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/short-signal-base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
+          # After a positive short read, the fixture stalls for 30 ms against
+          # a test-only 20 ms budget. A per-recv timeout would start over and
+          # accept the remaining bytes; the absolute deadline must stop.
+          cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp"
+          build "$RUNNER_TEMP/socktest-deadline-candidate" -DIDROID_RESOLVER_TIMEOUT_MS=20
+          timeout 90 "$RUNNER_TEMP/socktest-deadline-candidate" | tee "$RUNNER_TEMP/deadline-candidate.log"
+          grep -Fx 'dnsproxyd keeps one deadline across a short status: ok' "$RUNNER_TEMP/deadline-candidate.log"
+          cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          start = s.index('      if (!deadline) {', s.index('auto recv_exact ='))
+          end = s.index('        ssize_t received = recv(', start)
+          s = s[:start] + '      while (size) {\n' + s[end:]
+          p.write_text(s)
+          PY
+          build "$RUNNER_TEMP/socktest-deadline-base" -DIDROID_RESOLVER_TIMEOUT_MS=20
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-deadline-base" > "$RUNNER_TEMP/deadline-base.log" 2>&1
+          deadline_status=$?
+          set -e
+          test "$deadline_status" = 1
+          grep -Fx 'dnsproxyd keeps one deadline across a short status: FAILED' "$RUNNER_TEMP/deadline-base.log"
+          cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
+          # Restore only the old answer reader, keeping the bounded status
+          # reader and every unrelated network change from this candidate.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/bsd_net.cpp')
+          s = p.read_text()
+          fixed = """template <class ReadExact>
+          static size_t read_dnsproxyd_answers(ReadExact&& read_exact, uint8_t* out, size_t cap) {
+          """
+          old = """static size_t read_dnsproxyd_answers(int fd, uint8_t* out, size_t cap) {
+            auto read_exact = [fd](void* dst, size_t size) {
+              auto* p = static_cast<uint8_t*>(dst);
+              while (size) {
+                ssize_t n = recv(fd, p, size, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return false;
+                p += n;
+                size -= n;
+              }
+              return true;
+            };
+          """
+          assert s.count(fixed) == 1
+          s = s.replace(fixed, old)
+          fixed_call = 'read_dnsproxyd_answers(recv_exact, gp<uint8_t>(a[2]), cap)'
+          assert s.count(fixed_call) == 1
+          p.write_text(s.replace(fixed_call, 'read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap)'))
+          PY
+          build "$RUNNER_TEMP/socktest-answer-base" -DIDROID_RESOLVER_TIMEOUT_MS=20
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-answer-base" > "$RUNNER_TEMP/answer-base.log" 2>&1
+          answer_status=$?
+          set -e
+          test "$answer_status" = 1
+          for check in \
+            'dnsproxyd yields an interrupted answer to a guest signal' \
+            'dnsproxyd yields a short answer to a guest signal' \
+            'dnsproxyd retains only complete answers before a guest signal' \
+            'dnsproxyd keeps one deadline across a short answer' \
+            'dnsproxyd keeps one deadline across answer fields'; do
+            grep -Fx "$check: FAILED" "$RUNNER_TEMP/answer-base.log"
+          done
+          cp "$RUNNER_TEMP/bsd-net-deadline-candidate.cpp" kernel/bsd_net.cpp
+          build "$RUNNER_TEMP/socktest-candidate"
+          nm -u "$RUNNER_TEMP/socktest-candidate" | grep -E 'recv|send|read' || true
+          timeout 90 "$RUNNER_TEMP/socktest-candidate" | tee "$RUNNER_TEMP/candidate.log"

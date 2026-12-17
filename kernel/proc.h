@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include <atomic>
+#include <string>
 
 #include "cred.h"
 #include "trap.h"
@@ -31,7 +32,9 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // Record the executable identity and retain a private descriptor for csops.
 // host_out has path::kMax bytes. The caller owns the returned mapping fd.
 // On failure return a negative Darwin errno and retain the path for diagnostics.
-int record_exec_image(const char* guest_path, char* host_out);
+// When requested, select the automatic libraries once and publish that
+// decision with the image; the caller uses the same list for its stack.
+int record_exec_image(const char* guest_path, char* host_out, std::string* inject_libs = nullptr);
 
 // The location reader entitlement is cached only for this image.
 bool location_reader();
@@ -67,6 +70,7 @@ struct ExecImage {
   int64_t mtime_ns;
   int32_t host_pid;
   int32_t fd;
+  bool auto_dyld_inject;  // selected for this image, not the current files at its path
 };
 // The guest path and the image of a process's executable (false: no such process).
 bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);

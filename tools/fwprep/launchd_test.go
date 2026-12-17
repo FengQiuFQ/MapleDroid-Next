@@ -347,8 +347,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
-	if jobs[jobKey(fairplay)] != nil {
-		t.Error("fairplayd.A2 still holds its Mach services")
+	if jobs[jobKey(fairplay)] == nil {
+		t.Error("phone Apple Services job missing")
 	}
 	if jobs[jobKey(lskdd)] != nil {
 		t.Error("lskdd still holds its Mach services")
@@ -373,8 +373,8 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Errorf("%s still in disabled.plist", label)
 		}
 	}
-	if disabled[fairplay] != true {
-		t.Error("fairplayd.A2 not in disabled.plist")
+	if disabled[fairplay] == true {
+		t.Error("phone Apple Services job disabled again")
 	}
 	if disabled[lskdd] != true {
 		t.Error("lskdd not in disabled.plist")

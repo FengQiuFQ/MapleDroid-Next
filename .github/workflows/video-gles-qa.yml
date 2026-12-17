@@ -2,7 +2,7 @@
 name: Video GLES discovery QA
 on:
   pull_request:
-    paths: ['kernel/iokit.cpp', 'tests/host/iokittest.cpp', '.github/workflows/video-gles-qa.yml']
+    paths: ['kernel/iokit.cpp', 'kernel/fairplay.cpp', 'kernel/fairplay.h', 'tests/host/iokittest.cpp', '.github/workflows/video-gles-qa.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,12 +22,54 @@ jobs:
           out=build/video-gles-qa
           mkdir -p "$out"
           flags=(-std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel)
-          for unit in iokit path darwin shm counter log; do
+          for unit in iokit fairplay path darwin shm counter log; do
             c++ "${flags[@]}" -c "kernel/$unit.cpp" -o "$out/$unit.o"
           done
           c++ "${flags[@]}" tests/host/iokittest.cpp "$out/"*.o -Wl,--gc-sections -o "$out/current"
           "$out/current" 2>&1 | tee "$out/current.log"
           git rev-parse HEAD > "$out/SOURCE_SHA"
+      - name: Relay fixture also works with a long TMPDIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/video-gles-qa
+          long_tmp="$PWD/$out/$(printf 'x%.0s' {1..70})"
+          mkdir -p "$long_tmp"
+          TMPDIR="$long_tmp" "$out/current" 2>&1 | tee "$out/long-tmp.log"
+      - name: FairPlay regressions reject missing bounds, premature body reads and wrong platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/video-gles-qa
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('kernel/fairplay.cpp').read_text()
+          limit = ' || rlen > kRelayMaxReply'
+          assert source.count(limit) == 1
+          Path('build/video-gles-qa/no-limit.cpp').write_text(source.replace(limit, ''))
+          check = '  if (rhdr[0] != kIOReturnSuccess || rlen > out_cap || rlen > kRelayMaxReply) {'
+          assert source.count(check) == 1
+          early = check + '\n    uint8_t ignored; (void)recv(fd, &ignored, 1, MSG_DONTWAIT);'
+          Path('build/video-gles-qa/body-read.cpp').write_text(source.replace(check, early))
+          platform = 'loader::is_macos() ? "MacBookAir10,1" : identity::get().machine'
+          assert source.count(platform) == 1
+          Path('build/video-gles-qa/wrong-platform.cpp').write_text(
+              source.replace(platform, 'identity::get().machine'))
+          PY
+          flags=(-std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel)
+          for variant in no-limit body-read wrong-platform; do
+            c++ "${flags[@]}" -c "$out/$variant.cpp" -o "$out/$variant.o"
+            c++ "${flags[@]}" tests/host/iokittest.cpp \
+              "$out/$variant.o" "$out/"{iokit,path,darwin,shm,counter,log}.o \
+              -Wl,--gc-sections -o "$out/$variant"
+            if "$out/$variant" > "$out/$variant.log" 2>&1; then
+              cat "$out/$variant.log"; echo "$variant unexpectedly passed"; exit 1
+            fi
+            cat "$out/$variant.log"
+          done
+          grep -F 'FAIL relay rejects payload beyond transport limit' "$out/no-limit.log"
+          grep -F 'FAIL relay reads only the permitted header/body' "$out/body-read.log"
+          grep -F 'product matches hw.product' "$out/wrong-platform.log" | grep -F FAIL
       - name: Missing discovery properties must fail the same actual IOKit test
         shell: bash
         run: |
@@ -47,7 +89,7 @@ jobs:
           c++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel \
             -c "$out/before.cpp" -o "$out/before.o"
           c++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel \
-            tests/host/iokittest.cpp "$out/"{before,path,darwin,shm,counter,log}.o \
+            tests/host/iokittest.cpp "$out/"{before,fairplay,path,darwin,shm,counter,log}.o \
             -Wl,--gc-sections -o "$out/before"
           if "$out/before" > "$out/before.log" 2>&1; then
             cat "$out/before.log"; echo 'missing renderer properties unexpectedly passed'; exit 1

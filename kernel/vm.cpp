@@ -339,6 +339,15 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   } else {
     r = search(h, pref_hi);
   }
+  // For default-range requests (hint == kAllocHint), search [kGuestLo, kAllocHint) before
+  // spilling above kDefaultRangeEnd: [kGuestLo, kAllocHint) lies inside [kGuestLo, kDefaultRangeEnd)
+  // and keeps map_anon() from failing with KERN_NO_SPACE (or do_mmap() from invading
+  // vm.malloc_ranges / memobj remote slots at 0x400000000..0x500000000) once [kAllocHint,
+  // kDefaultRangeEnd) fragments in large apps.
+  if (r == UINT64_MAX && hint == kAllocHint && h) {
+    uint64_t lo_hi = h + n < pref_hi ? h + n : pref_hi;
+    r = search(0, lo_hi);
+  }
   if (r == UINT64_MAX && pref_hi < top) r = search(pref_hi, top);
   if (r == UINT64_MAX && h) r = search(0, h + n < top ? h + n : top);
   if (r == UINT64_MAX) return 0;
@@ -448,7 +457,10 @@ int protect(uint64_t a, uint64_t size, int prot) {
   const bool ro_hit = overlaps_ro_cache(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
   memobj::Region cur_reg{};
-  const bool have_private_reg = ((ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC)) || (prot & PROT_EXEC)) &&
+  // Only the bounded compatibility fallbacks below consume the old region.
+  const bool have_private_reg = (((prot & PROT_EXEC) && len <= (16ull << 20)) ||
+                                (ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) &&
+                                 len <= (4ull << 20))) &&
                                 memobj::region(addr, &cur_reg) && cur_reg.lo <= addr &&
                                 addr + len <= cur_reg.hi && !cur_reg.shared;
   const bool was_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) &&

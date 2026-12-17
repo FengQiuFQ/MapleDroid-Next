@@ -42,6 +42,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "fairplay.h"
 #include "sensors.h"
 #include "shm.h"
 #include "signals.h"
@@ -439,14 +440,15 @@ bool location_reader() {
   }
 }
 
-int record_exec_image(const char* gpath, char* host_out) {
+int record_exec_image(const char* gpath, char* host_out, std::string* inject_libs) {
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
-  int error = path::resolve(gpath, true, host_out, g_exe_path);
+  char resolved[path::kMax];
+  int error = path::resolve(gpath, true, host_out, resolved);
   // Match XNU's vn_getpath(p_textvp) so PROC_PIDPATHINFO and dyld executable_path agree
   // (e.g. both report /private/var/... instead of /var/...).
-  if (error) snprintf(g_exe_path, sizeof g_exe_path, "%s", gpath);
+  if (error) snprintf(resolved, sizeof resolved, "%s", gpath);
   int fd = -1;
   if (!error) {
     const int flags = path::has_nofollow_prefix(gpath) ? O_NOFOLLOW : 0;
@@ -461,11 +463,16 @@ int record_exec_image(const char* gpath, char* host_out) {
     img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   }
-  if (g_image_fd >= 0) close(g_image_fd);
-  g_image_fd = img.fd;
+  if (inject_libs) {
+    inject_libs->clear();
+    if (!error) img.auto_dyld_inject = fairplay::find_dyld_inject(resolved, inject_libs);
+  }
   {
     shm::Hold h(g->lock);
-    snprintf(self().path, sizeof self().path, "%s", g_exe_path);
+    if (g_image_fd >= 0) close(g_image_fd);
+    g_image_fd = img.fd;
+    snprintf(g_exe_path, sizeof g_exe_path, "%s", resolved);
+    snprintf(self().path, sizeof self().path, "%s", resolved);
     set_comm(self(), g_exe_path);
     self().image = img;
     ++g_image_generation;
@@ -473,6 +480,25 @@ int record_exec_image(const char* gpath, char* host_out) {
   }
   return error ? -error : fd;
 }
+
+static bool trace_boot_proc(const char* path) {
+  if (!path || !*path) return false;
+  const char* s = strrchr(path, '/');
+  const char* b = s ? s + 1 : path;
+  static const char* const kNames[] = {
+      "SpringBoard", "backboardd", "runningboardd", "securityd",
+      "keybagd", "lsd", "containermanagerd", "trustd",
+      "iconservicesagent", "idroid-installd", "chronod", "mobileactivationd",
+      "fairplayd.H2", "sapd-ios", "fairplayd.A2", "adid", "akd", "appleaccountd",
+      "amsaccountsd", "amsengagementd", "appstored", "itunesstored",
+      "devicecheckd", "apsd", "cloudd", "AppStore", "Weather", "WeatherWidget"
+  };
+  for (const char* n : kNames) {
+    if (strcmp(b, n) == 0) return true;
+  }
+  return false;
+}
+
 
 const char* spawn_home(const char* explicit_path, const char* const* envp) {
   if (explicit_path[0]) return explicit_path;
@@ -492,7 +518,8 @@ const char* spawn_home(const char* explicit_path, const char* const* envp) {
 void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
                 char** append, const char* spawn_container) {
   char host[path::kMax];
-  const int fd = record_exec_image(path_in, host);
+  std::string inject_libs;
+  const int fd = record_exec_image(path_in, host, &inject_libs);
   const char* resolved = g_exe_path;
   if (append) {
     const char* added[kExtraEnv];
@@ -513,6 +540,11 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     log_program(base ? base + 1 : resolved);
   }
 
+  if (trace_boot_proc(resolved)) {
+    const char* b = strrchr(resolved, '/');
+    if (!b || strcmp(b + 1, "xpcproxy") != 0)
+      logf("ikernel: start pid %d %s", self().pid, b ? b + 1 : resolved);
+  }
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
@@ -541,6 +573,7 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
+  begin_call_writeback(th);  // retire the old image's frame before publishing the new port
   th->host_tid = static_cast<int32_t>(gettid());
   if (th->thread_port && ipc::kobject_of(th->thread_port) == mig::Kobj::kThread) {
     ipc::kobject_destroy(th->thread_port);
@@ -550,7 +583,6 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
-  th->call_state = 0;
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
@@ -561,8 +593,39 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     // Filter the full snapshot, including entries inherited across another exec.
     std::vector<const char*> filtered;
     const char* const* active = envp;
+    std::vector<std::string> injected_strings;
+    std::vector<const char*> injected_env;
+    if (!inject_libs.empty()) {
+      const char* b = strrchr(resolved, '/');
+      logf("ikernel: dyld-inject pid=%d (%s) -> %s", self().pid, b ? b + 1 : resolved, inject_libs.c_str());
+      size_t nenv = 0;
+      while (envp && envp[nenv]) ++nenv;
+      injected_strings.reserve(nenv + 1);
+      injected_env.reserve(nenv + 5);
+      bool merged = false;
+      for (size_t i = 0; i < nenv; ++i) {
+        if (!strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22)) {
+          injected_strings.push_back("DYLD_INSERT_LIBRARIES=" + inject_libs + ":" + (envp[i] + 22));
+          injected_env.push_back(injected_strings.back().c_str());
+          merged = true;
+        } else {
+          injected_env.push_back(envp[i]);
+        }
+      }
+      if (!merged) {
+        injected_strings.push_back("DYLD_INSERT_LIBRARIES=" + inject_libs);
+        injected_env.push_back(injected_strings.back().c_str());
+      }
+      if (inject_libs.find("libhakios-store.dylib") != std::string::npos) {
+        injected_env.push_back("HAKIOS_GRANT_ACCOUNT_ACCESS=1");
+        injected_env.push_back("HAKIOS_BYPASS_ACCOUNT_FILTER=1");
+        injected_env.push_back("HAKIOS_FEED_LOCAL_ACCOUNT=1");
+      }
+      injected_env.push_back(nullptr);
+      active = injected_env.data();
+    }
     if (g_bili_profile)
-      active = panel::bili_profile(g_bili_profile, path::root(), resolved, envp, identity::phone(),
+      active = panel::bili_profile(g_bili_profile, path::root(), resolved, active, identity::phone(),
                                    g_image_fd, exe, filtered);
     sp = loader::build_stack(exe, resolved, argc, argv, active, &lo, &hi, th->thread_port);
   }
@@ -606,8 +669,9 @@ void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (g) {
-    if (self().pid == 1 || log_on(Log::kLoad))
-      logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+    const char* exit_base = strrchr(self().path, '/');
+    if (self().pid == 1 || log_on(Log::kLoad) || trace_boot_proc(self().path))
+      logf("ikernel: pid %d (%s) exits, status %#x", self().pid, exit_base ? exit_base + 1 : self().path, status);
     {
       shm::Hold h(g->lock);
       self().status = status;

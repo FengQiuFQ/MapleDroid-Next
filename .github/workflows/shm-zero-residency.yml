@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Shared-memory zero residency
+on:
+  pull_request:
+    paths:
+      - 'kernel/shm.cpp'
+      - 'tests/host/shmtest.cpp'
+      - 'tests/host/shmzerotest.cpp'
+      - '.github/workflows/shm-zero-residency.yml'
+permissions:
+  contents: read
+jobs:
+  folios:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Compare unchanged sources and the release ordering
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -r
+          getconf PAGESIZE
+          for file in /sys/kernel/mm/transparent_hugepage/shmem_enabled \
+                      /sys/kernel/mm/transparent_hugepage/hugepages-*/shmem_enabled; do
+            [ ! -r "$file" ] || { printf '%s: ' "$file"; cat "$file"; }
+          done
+          for rev in f28e72f4fc3453fa75a9e0e647d31d9c6de1dbe8 \
+                     5705586a6c97e344aaf8437ced60b6cb70005eaf \
+                     2039d6287ca8b152c604ec5c21e151f1cbfd9910; do
+            git fetch --no-tags --depth=1 origin "$rev"
+            git show "$rev:kernel/shm.cpp" > "$RUNNER_TEMP/shm-$rev.cpp"
+            sha256sum "$RUNNER_TEMP/shm-$rev.cpp"
+          done
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=madvise -Ikernel)
+          for name in base head candidate; do
+            case "$name" in
+              base) src="$RUNNER_TEMP/shm-5705586a6c97e344aaf8437ced60b6cb70005eaf.cpp"; require=0 ;;
+              head) src="$RUNNER_TEMP/shm-2039d6287ca8b152c604ec5c21e151f1cbfd9910.cpp"; require=0 ;;
+              candidate) src="$GITHUB_WORKSPACE/kernel/shm.cpp"; require=1 ;;
+            esac
+            c++ "${flags[@]}" -DSHM_ZERO_SOURCE=\""$src"\" -DREQUIRE_RELEASE="$require" \
+              tests/host/shmzerotest.cpp -o "$RUNNER_TEMP/shmzero-$name"
+            timeout 90 "$RUNNER_TEMP/shmzero-$name" | tee "$RUNNER_TEMP/shmzero-$name.log"
+          done
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+            tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/shmtest"
+          timeout 60 "$RUNNER_TEMP/shmtest"
+      - name: Scoped shmem THP allocation control on this disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=/sys/kernel/mm/transparent_hugepage/shmem_enabled
+          small=/sys/kernel/mm/transparent_hugepage/hugepages-64kB/shmem_enabled
+          saved_root=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$root")
+          saved_small=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$small")
+          restore() {
+            printf '%s\n' "$saved_small" | sudo tee "$small" >/dev/null
+            printf '%s\n' "$saved_root" | sudo tee "$root" >/dev/null
+          }
+          trap restore EXIT
+          printf 'advise\n' | sudo tee "$root"
+          printf 'advise\n' | sudo tee "$small"
+          for name in base head candidate; do
+            timeout 90 "$RUNNER_TEMP/shmzero-$name" | tee "$RUNNER_TEMP/shmzero-thp-$name.log"
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: shm-zero-residency
+          path: ${{ runner.temp }}/shmzero-*.log
+          retention-days: 7

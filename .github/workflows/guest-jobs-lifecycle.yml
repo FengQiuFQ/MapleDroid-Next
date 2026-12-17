@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Guest jobs lifecycle
+
+on:
+  pull_request:
+    paths:
+      - app/src/dev/idroid/panel/GuestFiles.java
+      - app/src/dev/idroid/panel/BootWait.java
+      - app/src/dev/idroid/panel/AppleServicesEnabler.java
+      - tools/fwprep/**
+      - tests/host/GuestJobsLifecycleTest.java
+      - tests/host/test_guest_jobs_lifecycle.py
+      - .github/workflows/guest-jobs-lifecycle.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guest-jobs-lifecycle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Record source provenance
+        run: |
+          mkdir -p build/guest-jobs-lifecycle
+          git rev-parse HEAD | tee build/guest-jobs-lifecycle/CANDIDATE_SHA
+          sha256sum app/src/dev/idroid/panel/{GuestFiles,BootWait,AppleServicesEnabler}.java \
+            > build/guest-jobs-lifecycle/SOURCE_SHA256SUMS
+      - name: Reproduce interrupted install on the pinned old source
+        run: |
+          BASE=50757dbc598e2598efa28e590e80f66346774eaa
+          git cat-file -e "$BASE" || git fetch --no-tags origin "$BASE"
+          git show "$BASE:app/src/dev/idroid/panel/GuestFiles.java" > build/guest-jobs-lifecycle/baseline.java
+          python3 -B tests/host/test_guest_jobs_lifecycle.py \
+            --source build/guest-jobs-lifecycle/baseline.java --case interrupted-install \
+            --negative-control --output build/guest-jobs-lifecycle/control
+      - name: Check bounded child exit before real Java cache recovery
+        run: |
+          python3 -B tests/host/test_guest_jobs_lifecycle.py --output build/guest-jobs-lifecycle/candidate
+      - name: Reproduce missing and failed helper cleanup on the pinned source
+        run: |
+          BASE=4bc439184d5e7dcf69bb8fb82fbaff42b70a1c22
+          git cat-file -e "$BASE" || git fetch --no-tags origin "$BASE"
+          git show "$BASE:app/src/dev/idroid/panel/GuestFiles.java" > build/guest-jobs-lifecycle/before-no-child.java
+          python3 -B tests/host/test_guest_jobs_lifecycle.py --suite no-child --negative-control \
+            --source build/guest-jobs-lifecycle/before-no-child.java --output build/guest-jobs-lifecycle/no-child-control
+      - name: Actual Java ProcessBuilder missing helper and failed exec stay cleanup-only
+        run: |
+          python3 -B tests/host/test_guest_jobs_lifecycle.py --suite no-child --output build/guest-jobs-lifecycle/no-child
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Build production fwprep for the Java install contract
+        working-directory: tools/fwprep
+        run: |
+          ./with-apfs.sh build -o "$GITHUB_WORKSPACE/build/guest-jobs-lifecycle/fwprep" .
+          sha256sum launchd.go data.go "$GITHUB_WORKSPACE/build/guest-jobs-lifecycle/fwprep" \
+            > "$GITHUB_WORKSPACE/build/guest-jobs-lifecycle/FWPREP_SHA256SUMS"
+      - name: Reproduce migration-order failure before the success gate
+        run: |
+          BASE=1bca7d9415ab7d622315813edbf1dd3266d05f30
+          git cat-file -e "$BASE" || git fetch --no-tags origin "$BASE"
+          git show "$BASE:app/src/dev/idroid/panel/GuestFiles.java" > build/guest-jobs-lifecycle/before-migration-gate.java
+          python3 -B tests/host/test_guest_jobs_lifecycle.py --suite migration \
+            --fwprep build/guest-jobs-lifecycle/fwprep --case legacy-then-repair --negative-control \
+            --source build/guest-jobs-lifecycle/before-migration-gate.java \
+            --output build/guest-jobs-lifecycle/migration-control
+      - name: Retry the actual fwprep migration before Java restores the cache
+        run: |
+          python3 -B tests/host/test_guest_jobs_lifecycle.py --suite migration \
+            --fwprep build/guest-jobs-lifecycle/fwprep --output build/guest-jobs-lifecycle/migration
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: guest-jobs-lifecycle
+          path: |
+            build/guest-jobs-lifecycle/CANDIDATE_SHA
+            build/guest-jobs-lifecycle/SOURCE_SHA256SUMS
+            build/guest-jobs-lifecycle/FWPREP_SHA256SUMS
+            build/guest-jobs-lifecycle/**/*.json
+            build/guest-jobs-lifecycle/**/*.log
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Link resources and compile all Android sources
+        run: |
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          if [ ! -f "$JAR" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" >/dev/null
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          OUT="$RUNNER_TEMP/panel"
+          mkdir -p "$OUT/gen" "$OUT/classes"
+          "$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
+          "$BT/aapt2" link --debug-mode -o "$OUT/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml \
+            --java "$OUT/gen" --version-code 350 --version-name Next "$OUT/res.zip"
+          find app/src "$OUT/gen" -name '*.java' > "$OUT/sources"
+          javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" "@$OUT/sources"

@@ -48,6 +48,19 @@ static bool all_zero(const uint8_t* p, size_t n) {
   return true;
 }
 
+// Residency is checked after zero/free returns. A later shmem collapse can
+// repopulate a correctly punched hole without any access by this process.
+// Exclude that independent operation on these test pages, not on the arena
+// in production. Kernels without THP may reject the advice; still run every
+// residency assertion there rather than skipping the check.
+static void exclude_collapse(void* p, size_t n) {
+  const size_t page = sysconf(_SC_PAGESIZE), mask = page - 1;
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(p) & ~mask;
+  const uintptr_t hi = (reinterpret_cast<uintptr_t>(p) + n + mask) & ~mask;
+  const int rc = madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_NOHUGEPAGE);
+  check(rc == 0 || errno == EINVAL, "set the residency fixture's local collapse policy");
+}
+
 static size_t count_resident_pages(void* addr, size_t len, size_t page) {
   std::vector<unsigned char> vec(len / page, 0);
   if (mincore(addr, len, vec.data()) != 0) {
@@ -102,6 +115,7 @@ int main() {
   const size_t page = sysconf(_SC_PAGESIZE);
   uint8_t* b1 = static_cast<uint8_t*>(shm::alloc(kBig));
   check(b1 != nullptr, "large fresh alloc succeeds");
+  exclude_collapse(b1, kBig);
   memset(b1, 0xA5, page);
   b1[kBig / 2] = 0xA5;
   b1[kBig - 1] = 0xA5;
@@ -134,6 +148,7 @@ int main() {
 
   // A page-aligned start and a partial last page must keep the following bytes.
   auto* bytes = static_cast<uint8_t*>(shm::alloc(4 * page));
+  exclude_collapse(bytes, 4 * page);
   const uintptr_t mask = page - 1;
   auto* start = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(bytes) + page) & ~mask);
   const size_t len = page + page / 2;

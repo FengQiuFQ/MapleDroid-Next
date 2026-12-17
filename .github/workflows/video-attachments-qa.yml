@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Video attachment routing QA
+on:
+  pull_request:
+    paths:
+      - 'gpu/patches/reims-vgpu/**'
+      - 'gpu/sources.lock'
+      - 'scripts/gpu-sources.sh'
+      - 'gpu/env.sh'
+      - '.github/workflows/video-attachments-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: video-attachments-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  attachments:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Use the production bundle SDK
+        run: xcrun --sdk macosx --show-sdk-version
+      - name: Prepare the exact source series
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/video-attachments-qa
+          mkdir -p "$out"
+          git rev-parse HEAD > "$out/SOURCE_SHA"
+          if ! scripts/gpu-sources.sh reims-vgpu; then
+            # Keep the failure, but preserve git's canonical re-export so a
+            # formatting mismatch can be repaired without a local GPU clone.
+            scripts/gpu-sources.sh save reims-vgpu
+            git add -N -- gpu/patches/reims-vgpu
+            git diff -- gpu/patches/reims-vgpu > "$out/series-roundtrip.diff"
+            exit 1
+          fi
+      - name: Select the actual bundle routing and transfer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/video-attachments-qa
+          git rev-parse HEAD > build/video-attachments-qa/SOURCE_SHA
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/tests/shell_tests.mm')
+          source = p.read_text()
+          main = source.rindex('int main(')
+          # Keep the actual tests and all production wrappers, selecting only
+          # this path rather than repeating unrelated death/queue tests.
+          selected = (
+              'test_surface_textures_as_an_apple_gpu',
+              'test_iosurface_shared_block',
+              'test_texture_cpu_copies',
+              'test_gl_renderer_spi',
+              'test_render_pipeline_routing',
+              'test_mesh_pipeline_routing',
+              'test_separate_depth_stencil_transfers',
+              'test_separate_depth_stencil_failures',
+          )
+          calls = ''.join('    ' + name + '();\n' for name in selected)
+          assert all('void ' + name + '(' in source[:main] for name in selected)
+          # Retain the original references so omitted anonymous-namespace
+          # tests still compile under the bundle's -Werror/-Wunused-function.
+          source = source[:main] + source[main:].replace(
+              'int main(', '[[maybe_unused]] int rgfxAllShellTestsMain(', 1)
+          # Selected cases also spawn expected-failure children. Keep the
+          # original argument dispatcher and initialise their executable path.
+          p.write_text(source + '\nint main(int argc, char **argv) {\n'
+              '  if (argc == 2 && std::strcmp(argv[1], "--attachment-failures") == 0) {\n'
+              '    @autoreleasepool { test_separate_depth_stencil_failures(); }\n'
+              '    return 0;\n  }\n'
+              '  if (argc > 1) return rgfxAllShellTestsMain(argc, argv);\n'
+              '  g_self = argv[0];\n  @autoreleasepool {\n' + calls +
+              '  }\n  std::printf("video attachment routing: OK (%d checks)\\n", g_checks.load());\n'
+              '  return 0;\n}\n')
+          PY
+      - name: Build and execute the real wrappers without a GPU device requirement
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          "$out/shell_tests" 2>&1 | tee build/video-attachments-qa/current.log
+      - name: Returning an incomplete pass must fail encoder creation regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          cp "$bundle/src/RgfxSeparateDepthStencil.mm" "$RUNNER_TEMP/attachment-transfer.good.mm"
+          trap 'cp "$RUNNER_TEMP/attachment-transfer.good.mm" "$bundle/src/RgfxSeparateDepthStencil.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxSeparateDepthStencil.mm')
+          source = p.read_text()
+          start = source.index('\tid<MTLTexture> combined = acquireCombinedTexture(', source.index('MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare('))
+          end = source.index('\n\tRgfxSeparateDepthStencil *record =', start)
+          required = source[start:end]
+          assert required.count('return nil;') == 3
+          p.write_text(source[:start] + required.replace('return nil;', 'return pass;') + source[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --attachment-failures > build/video-attachments-qa/incomplete-pass.log 2>&1; then
+            cat build/video-attachments-qa/incomplete-pass.log
+            echo 'incomplete separate pass unexpectedly created an encoder'; exit 1
+          fi
+          cat build/video-attachments-qa/incomplete-pass.log
+          grep -F 'enc == nil' build/video-attachments-qa/incomplete-pass.log
+      - name: Missing stencil resolve output must fail the client texture regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          cp "$bundle/src/RgfxSeparateDepthStencil.mm" "$RUNNER_TEMP/attachment-transfer.good.mm"
+          trap 'cp "$RUNNER_TEMP/attachment-transfer.good.mm" "$bundle/src/RgfxSeparateDepthStencil.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxSeparateDepthStencil.mm')
+          source = p.read_text()
+          start = source.index('\t\t[blitOut copyFromBuffer:sBuf')
+          end = source.index('\t\t[blitOut endEncoding];', start)
+          # Keep a well-formed encoder and all input reads/dispatches; omit only its output.
+          p.write_text(source[:start] + '\t\t(void)rw;\n\t\t(void)rh;\n' + source[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" > build/video-attachments-qa/missing-stencil-output.log 2>&1; then
+            cat build/video-attachments-qa/missing-stencil-output.log
+            echo 'missing client stencil output unexpectedly passed'; exit 1
+          fi
+          cat build/video-attachments-qa/missing-stencil-output.log
+          grep -F 'sawStencilResolveOutput' build/video-attachments-qa/missing-stencil-output.log
+      - name: Discarded Store failures must fail actual encoder completion regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          cp "$bundle/src/RgfxCommandObjects.mm" "$RUNNER_TEMP/attachment-completion.good.mm"
+          trap 'cp "$RUNNER_TEMP/attachment-completion.good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          for caller in ordinary parallel; do
+            CALLER="$caller" python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          source = Path(os.environ['RUNNER_TEMP'], 'attachment-completion.good.mm').read_text()
+          indent = '\t\t' if os.environ['CALLER'] == 'ordinary' else '\t\t\t'
+          checked = (indent + 'if (!rgfxSeparateDepthStencilStore((RgfxCmdBuffer *)_commandBufferHold,\n'
+                     + indent + '                                   _rgfxSeparateDepthStencil))\n'
+                     + indent + '\t[(RgfxCmdBuffer *)_commandBufferHold rgfxNoteAttachmentTransferFailure];')
+          unchecked = (indent + 'rgfxSeparateDepthStencilStore((RgfxCmdBuffer *)_commandBufferHold,\n'
+                       + indent + '                              _rgfxSeparateDepthStencil);')
+          assert source.count(checked) == 1
+          p.write_text(source.replace(checked, unchecked))
+          PY
+            make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+            ulimit -c 0
+            if "$out/shell_tests" --attachment-failures > "build/video-attachments-qa/discarded-$caller.log" 2>&1; then
+              cat "build/video-attachments-qa/discarded-$caller.log"
+              echo 'discarded Store failure unexpectedly completed successfully'; exit 1
+            fi
+            cat "build/video-attachments-qa/discarded-$caller.log"
+            grep -F 'cb.status == MTLCommandBufferStatusError' "build/video-attachments-qa/discarded-$caller.log"
+          done
+          cp "$RUNNER_TEMP/attachment-completion.good.mm" "$bundle/src/RgfxCommandObjects.mm"
+      - name: Wrong stencil resolve source must fail the client buffer identity regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          cp "$bundle/src/RgfxSeparateDepthStencil.mm" "$RUNNER_TEMP/attachment-transfer.good.mm"
+          trap 'cp "$RUNNER_TEMP/attachment-transfer.good.mm" "$bundle/src/RgfxSeparateDepthStencil.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxSeparateDepthStencil.mm')
+          source = p.read_text()
+          assert source.count('[blitOut copyFromBuffer:sBuf') == 1
+          p.write_text(source.replace('[blitOut copyFromBuffer:sBuf', '[blitOut copyFromBuffer:msBuf'))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" > build/video-attachments-qa/wrong-stencil-buffer.log 2>&1; then
+            cat build/video-attachments-qa/wrong-stencil-buffer.log
+            echo 'wrong stencil resolve source unexpectedly passed'; exit 1
+          fi
+          cat build/video-attachments-qa/wrong-stencil-buffer.log
+          grep -F 'b.source_buffer_obj_id == stencilResolveOutputBuffer' build/video-attachments-qa/wrong-stencil-buffer.log
+      - name: Original separate pipeline formats must fail the same routing assertion
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-attachments"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxRenderPipelineState.mm')
+          source = p.read_text()
+          before = ('rgfxUnifyDepthStencilFormats(descriptor.depthAttachmentPixelFormat,\n'
+                    '\t                             descriptor.stencilAttachmentPixelFormat, &p.depth_pixel_format,\n'
+                    '\t                             &p.stencil_pixel_format);')
+          after = ('p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);\n'
+                   '\tp.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);')
+          assert source.count(before) == 2
+          p.write_text(source.replace(before, after))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" > build/video-attachments-qa/before.log 2>&1; then
+            cat build/video-attachments-qa/before.log
+            echo 'unmapped separate formats unexpectedly passed'; exit 1
+          fi
+          cat build/video-attachments-qa/before.log
+          grep -F 'sepHead.depth_pixel_format ==' build/video-attachments-qa/before.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: video-attachment-routing-qa
+          path: |
+            build/video-attachments-qa/SOURCE_SHA
+            build/video-attachments-qa/*.log
+            build/video-attachments-qa/*.diff
+          if-no-files-found: error
