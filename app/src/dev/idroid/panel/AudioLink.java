@@ -49,7 +49,7 @@ final class AudioLink {
     static final int HANDOFF_MS = 250;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
-    /** Android's notification ducking level for this stream. */
+    /** Notification attenuation for this track, without changing Android's stream volume. */
     static final float DUCK_VOLUME = 0.2f;
     static final String AUDIO_EFFECTS = "audio-effects";
 

@@ -535,9 +535,19 @@ class Test {
             old.write(4,2);
             check(AudioTrack.current.volume==1 && AudioTrack.current.lastSample==4);
             s.onTaskRemoved(new Intent(MainActivity.class));stopped(old);Kernel.boot++;
+            HostSocket hidden=music(10);a.hide();confirm(hidden);
+            AudioFocusRequest interrupted=s.audio.held;
+            interrupted.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+            HostSocket panel=music(1);
+            check(hidden.closed && s.audio.held==null && AudioTrack.current.frames==0);
+            interrupted.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+            panel.write(3,1);check(AudioTrack.current.frames==0);
+            panel.write(-2,1);panel.write(4,1); // Only a new, explicit input burst rearms playback.
+            check(AudioTrack.current.lastSample==4 && AudioTrack.current.volume==1);
+            s.power.interactive=true;a.hide();stopped(panel);s.power.interactive=false;Kernel.boot++;
         }
         check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
-        System.out.println("Notification audio passed: foreground, transient/duck/gain, locked/waking, both mixer modes, no replay after exit");
+        System.out.println("Notification audio passed: foreground, transient/duck/gain, locked/waking, media FGS, both mixer modes, pause/EOF/permanent/call/power/generation/exit, stale gains and unlock during loss");
     }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
