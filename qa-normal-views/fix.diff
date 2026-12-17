@@ -1,0 +1,70 @@
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 17ff328..4f284ef 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -667,14 +667,28 @@ struct View {
+ struct Views {
+     core: Arc<Core>,
+     sampled: Option<vk::ImageView>,
+-    storage: Option<vk::ImageView>,
++    storage: Option<StorageView>,
+     /// The view of its texture's second plane, its element of set 2, where it has one.
+     plane: Option<vk::ImageView>,
+ }
+ 
++impl Views {
++    fn storage_view(&self) -> Option<vk::ImageView> {
++        match self.storage {
++            Some(StorageView::Sampled) => self.sampled,
++            Some(StorageView::Own(view)) => Some(view),
++            None => None,
++        }
++    }
++}
++
+ impl Drop for Views {
+     fn drop(&mut self) {
+-        let views = [self.sampled, self.storage, self.plane];
++        let storage = match self.storage {
++            Some(StorageView::Own(view)) => Some(view),
++            _ => None,
++        };
++        let views = [self.sampled, storage, self.plane];
+         (self.core.pool).release(&self.core, Free::Views(views));
+     }
+ }
+@@ -7399,8 +7413,23 @@ impl Texture {
+         };
+         let mut plane_element = None;
+         let mut made = || {
+-            views.sampled = sampled.map(make).transpose()?;
+-            views.storage = storage.map(make).transpose()?;
++            // With no restricted usage, the same type, colour range and identity swizzle
++            // describe one view for both elements, as for a texture's own image.
++            let shared = views_usage.is_none()
++                && storage.is_some()
++                && storage_view_type(shape.view_type) == shape.view_type
++                && sampled.is_some_and(|(c, aspect, _)| {
++                    use vk::ComponentSwizzle as C;
++                    aspect == vk::ImageAspectFlags::COLOR
++                        && [c.r, c.g, c.b, c.a] == [C::R, C::G, C::B, C::A]
++                });
++            if shared {
++                views.sampled = storage.map(make).transpose()?;
++                views.storage = Some(StorageView::Sampled);
++            } else {
++                views.sampled = sampled.map(make).transpose()?;
++                views.storage = storage.map(make).transpose()?.map(StorageView::Own);
++            }
+             plane_element = plane.map(plane_view).transpose()?;
+             views.plane = plane_element.map(|(view, _)| view);
+             Ok::<_, Error>(())
+@@ -7408,7 +7437,7 @@ impl Texture {
+         let made = made();
+         // The textures gauge counts the view from here; the reaper's free of its views lowers it.
+         core.counters.rise(Gauge::Textures);
+-        let (sampled, storage) = (views.sampled, views.storage);
++        let (sampled, storage) = (views.sampled, views.storage_view());
+         // A failed view's image views go to the reaper as `views` drops, and so do they where the
+         // view is refused its index.
+         made?;

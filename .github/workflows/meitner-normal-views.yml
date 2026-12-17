@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner normal texture view elements
+on:
+  push:
+    branches: ['qa/meitner-normal-view-elements']
+permissions:
+  contents: read
+jobs:
+  views:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      RUSTFLAGS: --cfg m2v_cpu_icd
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      METAL2VULKAN_TEST_UNVALIDATED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Replay the unchanged 84-item GPU baseline
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de HEAD
+          test "$(git rev-parse HEAD:gpu/patches/metal2vulkan/series)" = 6f07a2174b0e5f842def388f15e987f4361b1dcf
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = ced8f506b2d1fb52c6b33a946c1ff78c9b0e277e
+          git apply "$GITHUB_WORKSPACE/qa-normal-views/tests.diff"
+          rustup toolchain install
+          cargo fmt --all
+      - name: Install the CPU Vulkan driver and authored-fixture assembler
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools llvm
+          driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$driver" vulkaninfo --summary
+          llvm-as --version
+      - name: Old source reproduces duplicate driver view calls
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/view-proof"
+          set +e
+          timeout 300 cargo test -p metal2vulkan-runtime --lib texture_view_elements -- --test-threads=1 --nocapture > "$RUNNER_TEMP/view-proof/before.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/view-proof/before.txt"
+          test "$code" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 2 failed' "$RUNNER_TEMP/view-proof/before.txt"
+          grep -F 'creates=2' "$RUNNER_TEMP/view-proof/before.txt"
+      - name: Share identical views and prove count, read-write and lifetime
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          git apply "$GITHUB_WORKSPACE/qa-normal-views/fix.diff"
+          cargo fmt --all
+          timeout 300 cargo test -p metal2vulkan-runtime --lib texture_view_elements -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/view-proof/after.txt"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/view-proof/after.txt"
+          grep -F '16 RGBA32Float texels read and written, parent dropped' "$RUNNER_TEMP/view-proof/after.txt"
+          ! grep -F 'SKIPPED:' "$RUNNER_TEMP/view-proof/after.txt"
+          git diff --check
+          git diff --binary > "$RUNNER_TEMP/view-proof/runtime.diff"
+          for f in texture.rs tests/labels.rs tests/make_parts.rs tests/read_write_tier.rs; do
+            mkdir -p "$RUNNER_TEMP/view-proof/source/$(dirname "$f")"
+            cp "crates/metal2vulkan-runtime/src/$f" "$RUNNER_TEMP/view-proof/source/$f"
+          done
+      - name: Adjacent view, storage, make and zero-initialization regressions
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          for scope in 'tests::make_parts::' 'tests::view::' 'tests::read_write_tier::' 'tests::storage_levels::' 'tests::labels::'; do
+            timeout 240 cargo test -p metal2vulkan-runtime --lib "$scope" -- --test-threads=1 --nocapture | tee -a "$RUNNER_TEMP/view-proof/adjacent.txt"
+          done
+          timeout 180 cargo test -p metal2vulkan-runtime --lib every_device_reads_zero_from_a_new_texture_where_another_was_written -- --test-threads=1 --nocapture | tee "$RUNNER_TEMP/view-proof/zeros.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/view-proof/zeros.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          for i in {1..10}; do
+            timeout 60 "$exe" texture_view_elements --test-threads=1 --nocapture > "$RUNNER_TEMP/view-proof/round-$i.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/view-proof/round-$i.txt"
+          done
+      - name: Export only source and numerical proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: normal-view-proof
+          path: ${{ runner.temp }}/view-proof
+          if-no-files-found: ignore
+          retention-days: 7
