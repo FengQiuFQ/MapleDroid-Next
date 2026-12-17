@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell current spawn network snapshot
+on:
+  push:
+    branches: [qa/russell-spawn-network-fixed-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate current metadata coverage and sparse cleanup
+        run: |
+          set -euo pipefail
+          head=9e8d0a3b0ad3b027c69d94fb8063af62b2dea471
+          base=10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-spawn-network-fixed.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest-$1"
+          }
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/bsd_net.cpp');s=p.read_text()
+          a=s.index('  // Current upstream also retains socket receive/ICMP metadata by fd.',s.index('void SpawnNetFds::snapshot()'))
+          z=s.index('  if (!g_has_necp)',a)
+          p.write_text(s[:a]+s[z:])
+          PY
+          build missing_metadata
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest-missing_metadata" > "$RUNNER_TEMP/negative.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -Fx 'spawn snapshot keeps control, closed metadata and surviving NECP aliases: FAILED' "$RUNNER_TEMP/negative.log"
+          git show "$head:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build fixed
+          timeout 90 "$RUNNER_TEMP/socktest-fixed" > "$RUNNER_TEMP/fixed.log" 2>&1
+          grep -E '^spawn |^socktest: all ok' "$RUNNER_TEMP/fixed.log"
+          grep -Fx 'socktest: all ok' "$RUNNER_TEMP/fixed.log"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -c kernel/proc.cpp -o "$RUNNER_TEMP/proc.o"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: spawn-network-snapshot-verdicts
+          path: |
+            ${{ runner.temp }}/negative.log
+            ${{ runner.temp }}/fixed.log
+          if-no-files-found: ignore
