@@ -1775,13 +1775,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-            const size_t bytes = strlen(de->d_name) + 1;
-            if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
-              pos = de->d_off;  // Never use a truncated name to look up another entry.
-              continue;
-            }
-            memcpy(ch + hbase, de->d_name, bytes);
-            memcpy(cg + gbase, de->d_name, bytes);
+          const size_t bytes = strlen(de->d_name) + 1;
+          if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
+            pos = de->d_off;  // Never use a truncated name to look up another entry.
+            continue;
+          }
+          memcpy(ch + hbase, de->d_name, bytes);
+          memcpy(cg + gbase, de->d_name, bytes);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
