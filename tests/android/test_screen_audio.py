@@ -472,6 +472,15 @@ class Test {
             Build.VERSION.SDK_INT=api;s.startTest();
             for(int loss:new int[]{AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK}){
+                if(api<31){
+                    HostSocket legacy=music(10);a.hide();confirm(legacy);
+                    AudioFocusRequest focus=s.audio.held;
+                    focus.listener.accept(loss);stopped(legacy);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(s.audio.modeListener==null && Handler.delayed.isEmpty());
+                    Kernel.boot++;
+                    continue;
+                }
                 for(int mode:new int[]{AudioManager.MODE_IN_CALL,AudioManager.MODE_IN_COMMUNICATION}){
                     HostSocket socket=music(10);a.hide();confirm(socket);
                     AudioFocusRequest focus=s.audio.held;
@@ -482,7 +491,7 @@ class Test {
                         s.audio.mode=AudioManager.MODE_NORMAL; // Queued events retain the call mode.
                         focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN); // GAIN may overtake mode delivery.
                     }
-                    Runnable change=(api>=31?Handler.queue:Handler.delayed).poll(100,TimeUnit.MILLISECONDS);
+                    Runnable change=Handler.queue.poll(100,TimeUnit.MILLISECONDS);
                     if(change!=null)change.run();
                     if(!socket.closed)throw new AssertionError(
                             "communication during notification did not retire locked output: API "+api+", mode "+mode);
@@ -501,20 +510,15 @@ class Test {
                 HostSocket normal=music(10);a.hide();confirm(normal);
                 AudioFocusRequest focus=s.audio.held;
                 focus.listener.accept(loss);
-                if(api<31){
-                    Runnable poll=Handler.delayed.poll();check(poll!=null);poll.run();
-                    check(!normal.closed && !Handler.delayed.isEmpty());
-                }
                 focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
                 normal.write(4,2);check(AudioTrack.current.volume==1 && Handler.delayed.isEmpty());
                 s.onTaskRemoved(new Intent(MainActivity.class));stopped(normal);
                 check(s.audio.modeListener==null);Kernel.boot++;
             }
             if(api>=31){
-                HostSocket returned=music(10);a.hide();confirm(returned);
+                HostSocket returned=music(10);AudioLink original=a.sound;a.hide();confirm(returned);
                 AudioFocusRequest focus=s.audio.held;
                 focus.listener.accept(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
-                AudioLink original=a.sound;
                 s.audio.changeMode(AudioManager.MODE_IN_CALL);
                 s.audio.mode=AudioManager.MODE_NORMAL;
                 focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
@@ -530,7 +534,7 @@ class Test {
             }
             check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
         }
-        System.out.println("Notification mode passed: API 26/30/31/37, transient/duck then call without repeated focus, normal gain, stale observers and cleanup");
+        System.out.println("Notification mode passed: API 31/37 call events, queued reclaim, normal gain, stale observers and cleanup; API 26/30 retain terminal focus policy");
     }
     static void notification()throws Exception{
         s.startTest();

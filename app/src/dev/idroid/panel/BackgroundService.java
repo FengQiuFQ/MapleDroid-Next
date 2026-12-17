@@ -129,7 +129,6 @@ public final class BackgroundService extends Service {
         AudioFocusRequest focus;
         boolean registered, transientLoss;
         Runnable removeModeListener;
-        final Runnable modeCheck = this::checkMode;
 
         Playback(AudioLink link) { this.link = link; }
 
@@ -159,12 +158,6 @@ public final class BackgroundService extends Service {
             // active, without Android delivering another focus callback.
             if (focus != null && mode != AudioManager.MODE_NORMAL)
                 interrupt();
-        }
-
-        void checkMode() {
-            if (playback != this || !transientLoss) return;
-            modeChanged(audio.getMode());
-            if (playback == this && transientLoss) main.postDelayed(modeCheck, 100);
         }
 
         void begin() {
@@ -207,11 +200,10 @@ public final class BackgroundService extends Service {
                 stop();
             } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
                     || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
+                // Before API 31 there is no independent mode listener. Keep the
+                // original terminal policy rather than miss a call between polls.
+                if (Build.VERSION.SDK_INT < 31 || audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
                 else {
-                    // Older Android versions have no mode listener. Poll only
-                    // for the retained transient session, not on every PCM write.
-                    if (!transientLoss && Build.VERSION.SDK_INT < 31) main.postDelayed(modeCheck, 100);
                     transientLoss = true;
                     link.setFocusVolume(change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
                             ? AudioLink.DUCK_VOLUME : 0f);
@@ -221,7 +213,6 @@ public final class BackgroundService extends Service {
                 // state is not an unlock and must not filter this gain.
                 if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
                 else {
-                    main.removeCallbacks(modeCheck);
                     if (link.restoreFocusVolume()) transientLoss = false;
                     else interrupt();
                 }
@@ -270,7 +261,6 @@ public final class BackgroundService extends Service {
 
         void detach() {
             playback = null;
-            main.removeCallbacks(modeCheck);
             if (removeModeListener != null) {
                 removeModeListener.run();
                 removeModeListener = null;
