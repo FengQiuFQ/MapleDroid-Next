@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:22:57 +0000
+Subject: [PATCH] bundle: carry the camera pixel-transfer alpha-test reference
+ on its existing wire
+
+The native camera preview reaches setAlphaTestReferenceValue: after the supported viewport selector and aborts before a frame is submitted. Forward the real float argument to renderSetAlphaTestReferenceValue, without enabling alpha testing or replacing the value with zero. Preserve the existing op, host ABI and pipeline comparison. Add real Objective-C ABI and byte-exact ordered draw regressions for ordinary and parallel encoders.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  | 14 +++++
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ guest/bundle/tests/shell_tests.mm       | 73 +++++++++++++++++++++++++
+ 3 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 1a783d34bd3ad32e337465c311ab6d9c940aeb7a..c1f21443b02622732c57eff9cae9b021fa1c5c26 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4593,6 +4593,20 @@ RGFX_LOG_UNRECOGNIZED
+ 	}
+ }
+ 
++// CAMetal's pixel-transfer setup uses this SPI after enabling the viewport transform. The
++// existing dynamic reference does not enable alpha testing or change its pipeline comparison.
++- (void)setAlphaTestReferenceValue:(float)referenceValue
++{
++	static char site;
++	if (rgfxLogFirst(&site)) {
++		uint32_t bits;
++		std::memcpy(&bits, &referenceValue, sizeof(bits));
++		rgfxLogLine([NSString stringWithFormat:@"RGFX: alpha test reference=%g bits=%#x: recording dynamic state",
++		                                       (double)referenceValue, bits]);
++	}
++	_enc->renderSetAlphaTestReferenceValue(referenceValue);
++}
++
+ - (void)setViewport:(MTLViewport)viewport
+ {
+ 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index ea1d197131cf75b32bba1502f84f9aefa278f709..2b7f274d035fbf51af45c6e200d3c4b7e40f6127 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1777,7 +1777,7 @@ endEncodingAndRetrieveProgramAddressTable implemented
+ insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
+ isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRenderCommandEncoder, answers (unmeasured: macOS 27.0.1's Metal on the M3 Max)
+ resetTileCondition absent %spi-neither
+-setAlphaTestReferenceValue: absent %spi-neither
++setAlphaTestReferenceValue: implemented
+ setClipPlane:p2:p3:p4:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: absent %spi-neither
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index f57d9f3365ca2b39175421975565f11c7e0eca36..8669a2d2b32547e95d38cef12836000df32bb66d 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -13535,6 +13535,73 @@ void test_viewport_transform_selector()
+ 	}
+ }
+ 
++// cameracaptured's pixel-transfer setup sets a dynamic alpha reference before drawing. Drive
++// the actual float Objective-C ABI, not a respondsToSelector guard or a fixed zero default.
++// Both the ordinary encoder and a parallel child must preserve every f32 bit and draw order.
++void test_alpha_test_reference_selector()
++{
++	SEL alpha = NSSelectorFromString(@"setAlphaTestReferenceValue:");
++	auto setAlpha = (void (*)(id, SEL, float))objc_msgSend;
++	const uint32_t values[] = {0x00000000, 0x80000000, 0x3e800000,
++	                           0x3f800000, 0x3f000000, 0x7fc12345};
++	for (bool parallel : {false, true}) {
++		QueueFixture f;
++		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++		pass.renderTargetWidth = pass.renderTargetHeight = 4;
++		id<MTLParallelRenderCommandEncoder> parent =
++		    parallel ? [cb parallelRenderCommandEncoderWithDescriptor:pass] : nil;
++		id<MTLRenderCommandEncoder> enc = parallel ? [parent renderCommandEncoder]
++		                                           : [cb renderCommandEncoderWithDescriptor:pass];
++		CHECK(enc != nil);
++		for (uint32_t bits : values) {
++			float reference;
++			std::memcpy(&reference, &bits, sizeof(reference));
++			// No selector guard: its removal must throw the same exception as camera.
++			setAlpha(enc, alpha, reference);
++			[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++		}
++		CHECK(!RgfxUnsupportedWasLogged([enc class], alpha));
++		[enc endEncoding];
++		if (parent != nil)
++			[parent endEncoding];
++		[cb commit];
++		RgfxMsgHeader h = {};
++		std::vector<uint8_t> bytes;
++		CHECK(f.submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
++		RgfxCommandBuffer header = {};
++		std::memcpy(&header, bytes.data(), sizeof(header));
++		OpWalk walk(bytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, header.op_bytes);
++		size_t references = 0, draws = 0;
++		while (!walk.done()) {
++			uint16_t tag = 0;
++			uint32_t len = 0;
++			const uint8_t *body = nullptr;
++			size_t bodyLen = 0;
++			CHECK(walk.next(&tag, &len, &body, &bodyLen));
++			if (tag == RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE) {
++				CHECK(references < sizeof(values) / sizeof(values[0]));
++				CHECK(references == draws);
++				RgfxOpSetAlphaTestReferenceValue op = {};
++				CHECK(bodyLen == sizeof(op));
++				std::memcpy(&op, body, sizeof(op));
++				CHECK(op.reference_value_bits == values[references]);
++				CHECK(op.reserved_04 == 0);
++				references++;
++			} else if (tag == RGFX_OP_RENDER_DRAW_PRIMITIVES) {
++				CHECK(references == draws + 1);
++				draws++;
++			}
++		}
++		CHECK(references == sizeof(values) / sizeof(values[0]) && draws == references);
++		CHECK(header.cb_obj_id == ((RgfxResource *)cb).rgfxObjId);
++		RgfxCbComplete done = cbComplete(h.seqno, header.cb_obj_id);
++		CHECK(f.completion.postFromHost(&done, sizeof(done)));
++		[cb waitUntilCompleted];
++		CHECK(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++	}
++}
++
+ // A command buffer's event ops go in its stream between its encoders, in order, each naming
+ // its event and value, an event and a shared event alike; one naming an event no device of
+ // ours made is not carried.
+@@ -26323,6 +26390,11 @@ void test_separate_depth_stencil_failures()
+ int main(int argc, char **argv)
+ {
+ 	g_self = argv[0];
++	if (argc == 2 && std::strcmp(argv[1], "--alpha-test-reference") == 0) {
++		@autoreleasepool { test_alpha_test_reference_selector(); }
++		std::printf("alpha test reference: OK (%d checks)\n", g_checks.load());
++		return 0;
++	}
+ 	if (argc == 2 && std::strcmp(argv[1], "--viewport-transform") == 0) {
+ 		@autoreleasepool { test_viewport_transform_selector(); }
+ 		std::printf("viewport transform: OK (%d checks)\n", g_checks.load());
+@@ -26471,6 +26543,7 @@ int main(int argc, char **argv)
+ 		test_library_type_and_install_name();
+ 		test_command_graph();
+ 		test_viewport_transform_selector();
++		test_alpha_test_reference_selector();
+ 		test_parallel_render_encoder();
+ 		test_parallel_sub_encoders_run_in_creation_order();
+ 		test_queue_guards();

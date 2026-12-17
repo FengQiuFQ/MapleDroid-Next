@@ -52,6 +52,7 @@ jobs:
           make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests" "$out/serializer_tests"
           "$out/serializer_tests" 2>&1 | tee build/camera-viewport-qa/serializer.log
           "$out/shell_tests" --viewport-transform 2>&1 | tee build/camera-viewport-qa/current.log
+          "$out/shell_tests" --alpha-test-reference 2>&1 | tee build/camera-viewport-qa/alpha.log
           cp "$bundle/src/RgfxCommandObjects.mm" "$RUNNER_TEMP/camera-viewport.good.mm"
       - name: Removing the selector must reproduce the actual camera exception
         shell: bash
@@ -75,6 +76,43 @@ jobs:
           fi
           grep -F 'setViewportTransformEnabled:' build/camera-viewport-qa/missing-selector.log
           grep -F 'unrecognized selector' build/camera-viewport-qa/missing-selector.log
+      - name: The camera alpha selector must exist and forward its actual float
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-viewport"
+          trap 'cp "$RUNNER_TEMP/camera-viewport.good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = Path(os.environ['RUNNER_TEMP'], 'camera-viewport.good.mm').read_text()
+          start = s.index('- (void)setAlphaTestReferenceValue:(float)referenceValue\n{')
+          end = s.index('- (void)setViewport:(MTLViewport)viewport', start)
+          p.write_text(s[:start] + s[end:])
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --alpha-test-reference > build/camera-viewport-qa/missing-alpha.log 2>&1; then
+            echo 'missing alpha selector unexpectedly passed'; exit 1
+          fi
+          grep -F 'setAlphaTestReferenceValue:' build/camera-viewport-qa/missing-alpha.log
+          grep -F 'unrecognized selector' build/camera-viewport-qa/missing-alpha.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s = Path(os.environ['RUNNER_TEMP'], 'camera-viewport.good.mm').read_text()
+          call = '_enc->renderSetAlphaTestReferenceValue(referenceValue);'
+          assert s.count(call) == 1
+          p.write_text(s.replace(call, '_enc->renderSetAlphaTestReferenceValue(0.0f);'))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          if "$out/shell_tests" --alpha-test-reference > build/camera-viewport-qa/constant-alpha.log 2>&1; then
+            echo 'replacing alpha with zero unexpectedly passed'; exit 1
+          fi
+          grep -F 'op.reference_value_bits == values[references]' build/camera-viewport-qa/constant-alpha.log
       - name: Logging NO and retaining the default transform must fail before any host submission
         shell: bash
         run: |
