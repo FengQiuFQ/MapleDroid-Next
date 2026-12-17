@@ -14,6 +14,16 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+class Process {
+    static final int THREAD_PRIORITY_URGENT_AUDIO=-19, THREAD_PRIORITY_AUDIO=-16, THREAD_PRIORITY_URGENT_DISPLAY=-8;
+    static int reject;
+    static final java.util.List<Integer> calls=new java.util.ArrayList<>();
+    static void setThreadPriority(int priority){
+        calls.add(priority);
+        if(reject>0 && calls.size()==1)throw new SecurityException();
+        if(reject==2)throw new IllegalArgumentException();
+    }
+}
 class Context {
     static final int RECEIVER_NOT_EXPORTED = 4;
     static final int MODE_PRIVATE = 0;
@@ -212,6 +222,8 @@ class SystemClock {
     static long elapsedRealtime(){return now;} static long uptimeMillis(){return now;}
 }
 class HostSocket extends InputStream {
+    final ByteArrayOutputStream sent=new ByteArrayOutputStream();
+    OutputStream getOutputStream(){return sent;}
     static int connections;
     static HostSocket current;
     final BlockingQueue<Integer> chunks = new LinkedBlockingQueue<>();
@@ -256,6 +268,13 @@ class HostSocket extends InputStream {
     }
     void fragment(int value,int bytes)throws Exception{nextLength=bytes;write(value,1);}
     public void close()throws IOException{closed=true;chunks.offer(-1);}
+}
+class Writer {
+    final Object queueLock=new Object();
+    final PanelOutbox outbox=new PanelOutbox();
+    final HostSocket socket=new HostSocket();
+    boolean running=false; // drain queued input, then exit
+    PANEL_WRITE_LOOP
 }
 class MainActivity extends Context {
     boolean mac,watch,finish,changing;
@@ -384,6 +403,27 @@ class Test {
         a.effects=null;
         System.out.println("Audio effects passed: phone opt-in, 60/25 ms, handoff, reconnect, non-phone default");
     }
+    static void screenExit()throws Exception{
+        // A removed task must not acquire focus or restart its socket even if
+        // its first audible screen-off packet has already posted the request.
+        for(boolean effects:new boolean[]{false,true}){
+            a.effects=effects;
+            HostSocket socket=music(10);
+            AudioTrack track=AudioTrack.current;
+            int frames=track.frames, requests=s.audio.requests, connects=HostSocket.connections;
+            int boot=Kernel.boot;
+            a.hide();socket.chunks.add(2);
+            Runnable focus=event();
+            s.onTaskRemoved(new Intent(MainActivity.class));
+            focus.run();
+            stopped(socket);
+            check(track.released.await(2,TimeUnit.SECONDS));
+            check(s.audio.requests==requests && track.frames==frames && HostSocket.connections==connects);
+            check(Kernel.boot==boot && Installer.tasks.isEmpty());
+        }
+        a.effects=null;
+        System.out.println("Screen exit passed: no late focus, PCM, socket or guest restart in either mixer mode");
+    }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
         // Idle terminates the chain in either publishing order. A normal
@@ -399,10 +439,27 @@ class Test {
             before.checked.countDown();
             check(inherited.forBoot(Kernel.boot)==(i==2?before:null));
         }
-        HostSocket off=music(120); a.hide();stopped(off); // no running service
+        for(int denial=0;denial<=2;denial++){
+            Process.reject=denial;
+            Process.calls.clear();
+            HostSocket off=music(120); // no running service
+            check(Process.calls.equals(denial==0?java.util.Arrays.asList(-19):java.util.Arrays.asList(-19,-16)));
+            check(AudioTrack.current.frames>0);
+            a.hide();stopped(off);
+            Writer writer=new Writer();
+            byte[] touch={1,2,3,4};
+            writer.outbox.enqueueInput(false,0,touch);
+            Process.calls.clear();
+            writer.writeLoop();
+            check(Process.calls.equals(java.util.Arrays.asList(-8)));
+            check(java.util.Arrays.equals(touch,writer.socket.sent.toByteArray()));
+        }
+        Process.reject=0;
+        System.out.println("Relay priority passed: urgent, fallback and denial preserve PCM and input");
         s.startTest();
         swipe();
         effects();
+        screenExit();
         for(int i=0;i<7;i++){
             s.power.interactive=i==0; s.power.saver=i==1; s.power.idle=i==2;
             a.finish=i==3; a.changing=i==4; a.mac=i==5; a.watch=i==6;
@@ -691,6 +748,9 @@ def main():
     end = activity.index("if (sound != null)")
     stop = activity[end:activity.index("}", activity.index("sound = null;", end)) + 1]
     audio = (PANEL / "AudioLink.java").read_text(encoding="utf-8")
+    panel = (PANEL / "PanelLink.java").read_text(encoding="utf-8")
+    begin = panel.index("    private void writeLoop()")
+    writer = panel[begin:panel.index("\n    }", begin) + 6].replace("private void", "void")
     audio = audio[audio.index("final class AudioLink"):].replace("android.os.", "").replace("android.content.", "")
     service = (PANEL / "BackgroundService.java").read_text(encoding="utf-8")
     # Omit only Android's notification and service startup plumbing.
@@ -705,11 +765,13 @@ def main():
         begin = installer.index("    static void afterPending(")
         after_pending = installer[begin:installer.index("\n    }", begin) + 6]
         jobs = Path(tmp) / "InstallJobs.java"
+        outbox = Path(tmp) / "PanelOutbox.java"
+        outbox.write_text((PANEL / "PanelOutbox.java").read_text().replace("package dev.idroid.panel;", ""))
         jobs.write_text((PANEL / "InstallJobs.java").read_text(encoding="utf-8")
                         .replace("package dev.idroid.panel;", ""), encoding="utf-8")
         src.write_text(HARNESS.replace("AFTER_PENDING", after_pending).replace("START_SOUND", start).replace("STOP_SOUND", stop)
-                       + audio + service, encoding="utf-8")
-        subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src), str(jobs)], check=True)
+                       .replace("PANEL_WRITE_LOOP", writer) + audio + service, encoding="utf-8")
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src), str(jobs), str(outbox)], check=True)
         # A separate process owns the daemon's POSIX locks (kernel/bsd_lock.cpp).
         import fcntl
         def run(*args):
