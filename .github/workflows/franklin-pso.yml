@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: cd03d31cff488ac34eaa7768b93f435ede6ac235
+          ref: 43d5e1f57dff221d175aa514f8a4a536036f33ad
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -25,7 +25,7 @@ jobs:
       - name: Apply the signed topic to the pinned Next checkout
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "cd03d31cff488ac34eaa7768b93f435ede6ac235"
+          test "$(git rev-parse HEAD)" = "43d5e1f57dff221d175aa514f8a4a536036f33ad"
           test "$(git -C candidate rev-parse HEAD)" = "f27ecbf347e78f8996e4671d75552186114db3ae"
           git -C candidate diff --binary bea520ab843ca85a6c92871d0815dff020253c25 HEAD > "$RUNNER_TEMP/mode.patch"
           export GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/candidate/.git/objects"
@@ -34,8 +34,10 @@ jobs:
           git diff --cached --stat
           git write-tree
           git rev-parse :app/src/dev/idroid/panel/MainActivity.java
+          git rev-parse :app/src/dev/idroid/panel/Kernel.java
+          python3 -B tests/android/test_haptic_startup.py
           python3 -B tests/android/test_screen_audio.py
-          echo 'Next cd03d31cff488ac34eaa7768b93f435ede6ac235 + topic f27ecbf347e78f8996e4671d75552186114db3ae'
+          echo 'Next 43d5e1f57dff221d175aa514f8a4a536036f33ad + topic f27ecbf347e78f8996e4671d75552186114db3ae'
       - name: Link Android resources and run the panel tests
         run: |
           set -euo pipefail
