@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Lazy process watcher comparison
+on:
+  push:
+    branches: [qa/lazy-process-watcher3-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Current-base lifetime and watcher regression
+        env:
+          PORT_HEAD: 9500f13bb1bd1054b4a6759f7e837b4e0551d8d7
+          PORT_BASE: 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD^)" = "$PORT_HEAD"
+          git merge-base --is-ancestor "$PORT_BASE" "$PORT_HEAD"
+          test "$(git diff --name-only "$PORT_HEAD" HEAD)" = .github/workflows/qa-lazy-process-watcher.yml
+          git diff --check "$PORT_BASE" "$PORT_HEAD"
+          python3 scripts/check-pr-hygiene.py --base "$PORT_BASE" --head "$PORT_HEAD"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/idle"
+          timeout 25 "$RUNNER_TEMP/idle" --lazy-only
