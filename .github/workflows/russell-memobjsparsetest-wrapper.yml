@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell strict host wrapper inventory
+on:
+  push:
+    branches: [qa/russell-memobjsparsetest-wrapper-1217]
+permissions:
+  contents: read
+jobs:
+  wrapper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run real wrapper regression with the new native test inventory
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 84130719bdb88f13b223946b9dca23d5c5efe7cb
+          test "$(git diff --name-only 84130719bdb88f13b223946b9dca23d5c5efe7cb HEAD)" = .github/workflows/russell-memobjsparsetest-wrapper.yml
+          git diff --exit-code 70f60f3d84171e5231f5eda25ae9ff4c7d7e37e2 84130719bdb88f13b223946b9dca23d5c5efe7cb -- kernel
+          python3 scripts/check-pr-hygiene.py --base 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2 --head 84130719bdb88f13b223946b9dca23d5c5efe7cb
+          git diff --check 70f60f3d84171e5231f5eda25ae9ff4c7d7e37e2 84130719bdb88f13b223946b9dca23d5c5efe7cb
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
