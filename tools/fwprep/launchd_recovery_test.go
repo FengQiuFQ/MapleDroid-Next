@@ -75,6 +75,7 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool, version string) {
 	if err := os.WriteFile(main, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	legacyMaintenance := version == "p1-2-v23\n"
 	if err := os.Chmod(xpc, 0o555); err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +100,17 @@ func checkReadOnlyXPC(t *testing.T, haveBackup bool, version string) {
 		}
 	}
 	run()
-	if got, err := os.ReadFile(main); err != nil || !bytes.Equal(got, b) {
-		t.Errorf("changed shared cache with read-only XPC: %v", err)
+	if got, err := os.ReadFile(main); err != nil ||
+		(!legacyMaintenance && !bytes.Equal(got, b)) ||
+		(legacyMaintenance && (len(got) < 0x1044 || le.Uint32(got[0x1040:]) != 0x22222222)) {
+		t.Errorf("unexpected shared-cache maintenance with read-only XPC: %v", err)
 	}
-	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
-		t.Fatal("updated shared cache despite read-only XPC")
+	if got, err := os.ReadFile(stamp); legacyMaintenance {
+		if err != nil || string(got) != phoneCachePatchVersion {
+			t.Fatalf("v23 cache maintenance stamp = %q, %v", got, err)
+		}
+	} else if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatal("updated shared cache despite failed current migration")
 	}
 	if err := os.Chmod(xpc, 0o755); err != nil {
 		t.Fatal(err)

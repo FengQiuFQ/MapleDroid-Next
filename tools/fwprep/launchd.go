@@ -942,9 +942,6 @@ func jobCmd(args []string) (result error) {
 				// maintenance does not need a successful launchd write.
 				legacyTableReady = !ownJobs(*root, jobs)
 				recoverable = recoverable || legacyTableReady
-				if _, err := os.Stat(live + ".orig"); err == nil && !legacyTableReady {
-					source.stagingDir = xpc
-				}
 			}
 		}
 	}
@@ -958,19 +955,17 @@ func jobCmd(args []string) (result error) {
 	if jobErr != nil && !recoverable {
 		return jobErr
 	}
-	// Only verified registrations and writable staging permit in-place
-	// cache work after a source error. Otherwise check the overlay only.
+	// A verified v23 table needs no staging. Other source errors keep the
+	// existing staging requirement before allowing in-place cache work.
 	inPlace := jobErr == nil || legacyTableReady
-	if source.stagingDir != "" {
+	if !legacyTableReady && source.stagingDir != "" {
 		// An already correct installer makes ensureOwnJobs a no-op. Check
 		// staging for both missing and invalid originals without replacing either.
 		tmp, err := os.CreateTemp(source.stagingDir, "launchd.plist.orig.tmp-*")
 		if err == nil {
 			err = errors.Join(tmp.Close(), os.Remove(tmp.Name()))
 		}
-		if !legacyTableReady {
-			inPlace = err == nil
-		}
+		inPlace = err == nil
 		if err != nil {
 			jobErr = errors.Join(jobErr, err)
 		}
