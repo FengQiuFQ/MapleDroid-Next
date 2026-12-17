@@ -28,12 +28,20 @@ adds only the existing `gpu-host:` prefix; flow declarations still join by
 queue/sequence, not line arrival time. Concurrent threads' text may interleave;
 sequence numbers and captured timestamps, not physical line adjacency, link it.
 
+The completion scan uses a fixed 64 KiB text buffer, not a growing heap batch.
+Only whole lines fit; oversized or excess lines are omitted with an explicit
+`diagnostic log batch omitted N lines` marker after the notifications. Later
+clients still advance even when an earlier queue exhausts the diagnostic budget.
+Treat a marked capture as incomplete evidence, never as a missing GPU operation
+or a latency improvement. Command buffers and replies are not omitted.
+
 GPU Host source QA runs the production completion/call methods and service
 tail with fixture clocks, rings and a deliberately blocked log sink. It checks
 quiet completions, owned strings, trace ordering, notification-before-I/O,
-long formatting, and unchanged waiter-before-publication. Three negative
-controls re-enable quiet delivery accounting or move each sink back under
-the lock. The real Android ARM64 Host object and existing control-message,
+long formatting, exact/oversized batch limits, later-client notification after
+overflow, and unchanged waiter-before-publication. Four negative controls
+re-enable quiet delivery accounting, move each sink back under the lock, or
+suppress the overflow marker. The real Android ARM64 Host object and existing control-message,
 backpressure, queue lifetime and surface tests run in the same workflow.
 These CPU regressions are not an FPS measurement or an actual GPU run.
 

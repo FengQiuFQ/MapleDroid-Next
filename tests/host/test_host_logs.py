@@ -88,7 +88,7 @@ std::condition_variable sink_changed;
 bool block_sink = false, entered_sink = false;
 std::vector<std::string> printed;
 void say(const char* fmt, ...) {
-  char line[8192]; va_list ap; va_start(ap, fmt);
+  char line[70u << 10]; va_list ap; va_start(ap, fmt);
   const int n = vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
   assert(n >= 0 && static_cast<size_t>(n) < sizeof line);
   std::unique_lock<std::mutex> hold(sink_lock);
@@ -121,6 +121,7 @@ class Host {
   std::map<std::pair<uint64_t, uint64_t>, std::string> posted_text_;
   std::map<int, int> refused_pipelines_;
   bool close_on_dispatch = false;
+  bool saturate_logs = false;
   unsigned posted = 0;
   struct {
     unsigned notifications = 0;
@@ -129,9 +130,11 @@ class Host {
     }
   } queue_waiters_;
   void take_display_ring() {}
-  void note_posted(Client&, Queue&, std::vector<std::string>* lines) {
+  void note_posted(Client&, Queue&, DeferredLogs* lines) {
     ++posted;
-    if (g_surface_flow) lines->push_back("flow original fixture");
+    if (saturate_logs)
+      for (unsigned i = 0; i < 128; ++i) lines->append("%01023u", i);
+    if (g_surface_flow) lines->append("flow original fixture");
   }
   int dispatch(Client& c, int, const PeerWatcher::Watch*, const gpulink::Request&,
                const uint8_t*, gpulink::Reply&, std::vector<uint8_t>&, bool) {
@@ -153,6 +156,26 @@ int main() {
   const std::string long_text(4096, 'x');
   assert(format_log("%s!", long_text.c_str()) == long_text + "!");
   {
+    DeferredLogs lines;
+    const std::string exact(DeferredLogs::kCapacity - 1, 'e');
+    lines.append("%s", exact.c_str());  // Complete line, including its NUL, fills the batch.
+    lines.append("overflow");
+    lines.emit();
+    assert(printed.size() == 2 && printed[0] == exact);
+    assert(printed[1] == "diagnostic log batch omitted 1 lines");
+    printed.clear();
+  }
+  {
+    DeferredLogs lines;
+    const std::string oversized(DeferredLogs::kCapacity, 'x');
+    lines.append("%s", oversized.c_str());
+    lines.append("still complete");  // Do not retain a truncated prefix or poison later lines.
+    lines.emit();
+    assert(printed.size() == 2 && printed[0] == "still complete");
+    assert(printed[1] == "diagnostic log batch omitted 1 lines");
+    printed.clear();
+  }
+  {
     Host host; Client client; host.queue_owners_ = {&client}; put_completion(host);
     clock_reads = 0;
     host.service_pass();
@@ -162,23 +185,25 @@ int main() {
     assert(client.lat_count == 0 && client.gpu_buffers == 0);
     host.service_pass();
     assert(host.queue_waiters_.notifications == 1 && client.wakes == 1);
-    std::vector<std::string> logs;
+    DeferredLogs logs;
     assert(!host.note_completed(client, client.queues[0], host.region_, 600, &logs));
-    assert(logs.empty() && clock_reads == 0);
+    logs.emit();
+    assert(printed.empty() && clock_reads == 0);
   }
   {
     Host host; Client client; auto& queue = client.queues[0]; put_completion(host);
     g_verbose = g_trace = true;
     client.lat_first_ns = client.gpu_first_ns = 1;
     host.posted_text_[{7, 42}] = " R1170x2532/CS";
-    std::vector<std::string> lines;
+    DeferredLogs lines;
     assert(host.note_completed(client, queue, host.region_, sizeof(RgfxCbComplete), &lines));
-    assert(lines.size() == 4);
-    assert(lines[0].find("rec original: seq 42 complete at 123.25") == 0);
-    assert(lines[1].find("delivery (") == 0 && lines[2].find("the GPU: original:") == 0);
-    assert(lines[3].find("cb original: seq 42") == 0 && lines[3].find("R1170x2532/CS") != std::string::npos);
     assert(host.posted_text_.empty());
     assert(printed.empty());
+    lines.emit();
+    assert(printed.size() == 4);
+    assert(printed[0].find("rec original: seq 42 complete at 123.25") == 0);
+    assert(printed[1].find("delivery (") == 0 && printed[2].find("the GPU: original:") == 0);
+    assert(printed[3].find("cb original: seq 42") == 0 && printed[3].find("R1170x2532/CS") != std::string::npos);
   }
   for (bool flow : {false, true}) {
     Host host; Client client; host.queue_owners_ = {&client}; put_completion(host);
@@ -202,6 +227,23 @@ int main() {
     } else {
       assert(printed.front().find("rec original: seq 42") == 0);
     }
+  }
+  {
+    Host host; Client first, later;
+    host.queue_owners_ = {&first, &later}; put_completion(host);
+    host.saturate_logs = true;
+    g_surface_flow = true; g_verbose = g_trace = false;
+    reset_sink();
+    std::thread service([&] { host.service_pass(); });
+    await_sink();
+    assert(host.lock_.try_lock());
+    assert(first.wakes == 1 && later.wakes == 1);
+    assert(first.queues[0].completed == 42 && later.queues[0].completed == 42);
+    assert(host.queue_waiters_.notifications == 2);
+    host.lock_.unlock();
+    release_sink(); service.join();
+    assert(printed.size() == 65);  // 64 complete 1 KiB lines, then the explicit gap marker.
+    assert(printed.back() == "diagnostic log batch omitted 194 lines");
   }
   g_surface_flow = false;
   g_verbose = true;
@@ -237,7 +279,8 @@ def harness(source):
     methods = "\n".join(function(source, signature) for signature in (
         "int32_t call(", "std::string note_call(", "bool note_completed(",
         "void note_delivery(", "void note_gpu_time("))
-    return (PREAMBLE + function(source, "std::string format_log(") + HOST + methods
+    batch = function(source, "class DeferredLogs {") + ";\n"
+    return (PREAMBLE + function(source, "std::string format_log(") + batch + HOST + methods
             + "\nvoid service_pass() {\n" + tail + "\n}\n};\n" + TESTS)
 
 
@@ -257,6 +300,10 @@ class HostLogs(unittest.TestCase):
         deferred = function(SOURCE, 'int32_t post_deferred(')
         self.assertLess(deferred.index('deferred_answers_.reserve'), deferred.index('publish_ring0();'))
         self.assertLess(deferred.index('__atomic_store_n'), deferred.index('publish_ring0();'))
+        batch = function(SOURCE, 'class DeferredLogs {')
+        self.assertIn('char text_[kCapacity]', batch)
+        self.assertNotIn('std::vector', batch)
+        self.assertNotIn('std::string', batch)
 
     def run_harness(self, source, name, negative=False):
         OUT.mkdir(parents=True, exist_ok=True)
@@ -281,9 +328,9 @@ class HostLogs(unittest.TestCase):
         self.run_harness(SOURCE.replace(old, 'if (words[1] >= sizeof done)'), 'ungated', True)
 
     def test_locked_completion_sink_is_rejected(self):
-        old = '      }\n      for (const std::string& line : deferred_logs) say("%s", line.c_str());'
+        old = '      }\n      deferred_logs.emit();'
         self.assertEqual(SOURCE.count(old), 1)
-        new = '      for (const std::string& line : deferred_logs) say("%s", line.c_str());\n      }'
+        new = '      deferred_logs.emit();\n      }'
         self.run_harness(SOURCE.replace(old, new), 'locked-completion', True)
 
     def test_locked_call_sink_is_rejected(self):
@@ -291,6 +338,11 @@ class HostLogs(unittest.TestCase):
         self.assertEqual(SOURCE.count(old), 1)
         new = '    if (!call_log.empty()) say("%s", call_log.c_str());\n    }'
         self.run_harness(SOURCE.replace(old, new), 'locked-call', True)
+
+    def test_unreported_overflow_is_rejected(self):
+        old = 'if (omitted_) say('
+        self.assertEqual(SOURCE.count(old), 1)
+        self.run_harness(SOURCE.replace(old, 'if (false && omitted_) say('), 'silent-overflow', True)
 
 
 if __name__ == '__main__':

@@ -293,6 +293,37 @@ void say(const char* fmt, ...) {
     if (g_verbose) say(__VA_ARGS__); \
   } while (0)
 
+// A diagnostic scan must not grow a heap batch across all queue owners. Keep
+// complete, owned lines in fixed space; report any omissions after notifications.
+class DeferredLogs {
+ public:
+  static constexpr size_t kCapacity = 64u << 10;
+
+  void append(const char* fmt, ...) {
+    const size_t space = sizeof text_ - used_;
+    if (!space) { ++omitted_; return; }
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(text_ + used_, space, fmt, ap);
+    va_end(ap);
+    if (n < 0 || static_cast<size_t>(n) >= space) { ++omitted_; return; }
+    used_ += static_cast<size_t>(n) + 1;
+  }
+
+  void emit() const {
+    for (size_t at = 0; at < used_;) {
+      say("%s", text_ + at);
+      at += strlen(text_ + at) + 1;
+    }
+    if (omitted_) say("diagnostic log batch omitted %llu lines", (unsigned long long)omitted_);
+  }
+
+ private:
+  char text_[kCapacity];
+  size_t used_ = 0;
+  uint64_t omitted_ = 0;
+};
+
 uint64_t load64(volatile uint8_t* p) {
   return __atomic_load_n(reinterpret_cast<volatile uint64_t*>(p), __ATOMIC_SEQ_CST);
 }
@@ -1063,7 +1094,7 @@ class Host {
       take_display_ring();
       // Own the text before releasing client/trace state. Slow stderr must not
       // retain lock_ or delay the notifications below.
-      std::vector<std::string> deferred_logs;
+      DeferredLogs deferred_logs;
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (Client* c : queue_owners_) {
@@ -1084,7 +1115,7 @@ class Host {
           if (client_woke) c->wakes_changed.notify_all();
         }
       }
-      for (const std::string& line : deferred_logs) say("%s", line.c_str());
+      deferred_logs.emit();
     }
   }
 
@@ -2533,7 +2564,7 @@ class Host {
   }
 
   bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
-                      std::vector<std::string>* deferred_logs) {
+                      DeferredLogs* deferred_logs) {
     const uint64_t data = q.create.complete_data_size;
     if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
     bool moved = false;
@@ -2544,9 +2575,9 @@ class Host {
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
-        deferred_logs->push_back(format_log("rec %s: seq %llu %s at %.2f", c.name.c_str(), (unsigned long long)h.seqno,
+        deferred_logs->append("rec %s: seq %llu %s at %.2f", c.name.c_str(), (unsigned long long)h.seqno,
             words[0] == RGFX_EVT_CB_COMPLETE ? "complete" : words[0] == RGFX_EVT_CB_SUBMITTED ? "submitted" :
-            words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms()));
+            words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms());
       }
       if (words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
@@ -2564,9 +2595,9 @@ class Host {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
             auto it = posted_text_.find({q.create.obj_id, h.seqno});
-            deferred_logs->push_back(format_log("cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
+            deferred_logs->append("cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
                 (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
+                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?");
             if (it != posted_text_.end()) posted_text_.erase(it);
             if (posted_text_.size() > 4096) posted_text_.clear();
           }
@@ -2580,7 +2611,7 @@ class Host {
   // -v: what a client posted on a queue since the last look (lock_ held, the service thread):
   // its command buffers' encoders and draws, counted for the second's line of the log. The
   // ring's producer is where a record ends, so a look begins where the last one ended.
-  void note_posted(Client& c, Queue& q, std::vector<std::string>* deferred_logs) {
+  void note_posted(Client& c, Queue& q, DeferredLogs* deferred_logs) {
     // Keep the decision outside the op loop. The normal -v scan needs neither
     // the trace's snapshot nor its per-op formatting and texture lookups.
     if (g_trace || g_surface_flow) scan_posted<true>(c, q, deferred_logs);
@@ -2588,7 +2619,7 @@ class Host {
   }
 
   template <bool trace>
-  void scan_posted(Client& c, Queue& q, std::vector<std::string>* deferred_logs) {
+  void scan_posted(Client& c, Queue& q, DeferredLogs* deferred_logs) {
     const bool trace_draws = trace && g_trace_draws;
     volatile uint8_t* ring = region_ + q.create.submit_offset;
     const uint64_t data = q.create.submit_data_size;
@@ -2623,8 +2654,8 @@ class Host {
       if (bytes) {
         const uint64_t flow_epoch = g_surface_flow ? surface_flow_.epoch() : 0;
         if (g_surface_flow && length > SurfaceFlow<FlowWire>::kMaxBytes) {
-          deferred_logs->push_back(format_log("flow %llu %llu %zu ?", (unsigned long long)q.create.obj_id,
-              (unsigned long long)seqno, length));
+          deferred_logs->append("flow %llu %llu %zu ?", (unsigned long long)q.create.obj_id,
+              (unsigned long long)seqno, length);
           at += words[1];
           continue;
         }
@@ -2643,8 +2674,8 @@ class Host {
           }
           if (g_surface_flow) {
             const auto line = surface_flow_.scan(bytes, length, q.create.obj_id, seqno, flow_epoch);
-            deferred_logs->push_back(format_log("flow %llu %llu %zu %s", (unsigned long long)q.create.obj_id,
-                (unsigned long long)seqno, length, line.c_str()));
+            deferred_logs->append("flow %llu %llu %zu %s", (unsigned long long)q.create.obj_id,
+                (unsigned long long)seqno, length, line.c_str());
             at += words[1];
             continue;
           }
@@ -2808,8 +2839,8 @@ class Host {
                 else snprintf(one, sizeof one, " %.6g", f);
                 all += one;
               }
-              deferred_logs->push_back(format_log("uniforms of %s at index %llu:%s", kernel.c_str(),
-                  (unsigned long long)(d[0] + k), all.c_str()));
+              deferred_logs->append("uniforms of %s at index %llu:%s", kernel.c_str(),
+                  (unsigned long long)(d[0] + k), all.c_str());
             }
           } else if (trace && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
                      h.len >= sizeof h + 48) {
@@ -2853,7 +2884,7 @@ class Host {
   // from it counts those waits too. The host cannot tell such a buffer apart: it does not offer
   // RGFX_FEATURE_CB_PARTS, so no RGFX_CMD_COMMAND_BUFFER_PART reaches it.
   void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns,
-                     std::vector<std::string>* deferred_logs) {
+                     DeferredLogs* deferred_logs) {
     if (!end_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
     if (now < end_ns) return;
@@ -2878,13 +2909,13 @@ class Host {
       if (!got95 && seen >= want95) { p95 = static_cast<uint64_t>(i); got95 = true; }
       if (!got99 && seen >= want99) { p99 = static_cast<uint64_t>(i); got99 = true; }
     }
-    deferred_logs->push_back(format_log("delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
+    deferred_logs->append("delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
         "completions over a %.1f s window, the GPU ran %.1f ms of them, each seen this long after the "
         "GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
         c.name.c_str(), (unsigned long long)c.lat_count, (now - c.lat_first_ns) / 1e9,
         c.lat_run_ns / 1e6, (unsigned long long)p50, (unsigned long long)p95,
         (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
-        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1))));
+        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1)));
     c.lat_first_ns = now;
     memset(c.lat_ms, 0, sizeof c.lat_ms);
     c.lat_count = c.lat_sum_ms = c.lat_max_ms = c.lat_run_ns = 0;
@@ -2900,7 +2931,7 @@ class Host {
   // first sample, so the line fires at once on a handful of buffers and reports that buffer's age
   // as the span it covers - "4 command buffers in 8079.96 s" for about a second of observing them.
   void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns,
-                     std::vector<std::string>* deferred_logs) {
+                     DeferredLogs* deferred_logs) {
     if (!start_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
     ++c.gpu_buffers;
@@ -2908,12 +2939,12 @@ class Host {
     if (end_ns - start_ns > c.gpu_longest_ns) c.gpu_longest_ns = end_ns - start_ns;
     if (!c.gpu_first_ns) c.gpu_first_ns = now;
     if (now - c.gpu_first_ns < 1000000000ull) return;
-    deferred_logs->push_back(format_log("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
+    deferred_logs->append("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
             "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
             c.name.c_str(), (unsigned long long)c.gpu_buffers, (now - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
             c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
             (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
-            (unsigned long long)c.computes, (unsigned long long)c.dispatches));
+            (unsigned long long)c.computes, (unsigned long long)c.dispatches);
     c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = 0;
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
