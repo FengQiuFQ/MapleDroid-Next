@@ -1,35 +1,56 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU unconfirmed swap ownership
+name: DeliveryGPU bounded scratch and equal-size reporter follow-ups
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  swap-ownership:
+  reviewed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: reply-bound
+            head: 4e191a280d93ef4e6e3733169be11be74be81988
+          - kind: reporter-equality
+            head: 579b120612f74c3a305966769548343489ee76a8
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 9bded2dff3af939f665b45071abe294ac173a23b
+          ref: ${{ matrix.head }}
           fetch-depth: 1
-      - name: Actual reply consumer and hide lifetime regressions
+      - name: Reviewed positive and negative cases only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 9bded2dff3af939f665b45071abe294ac173a23b
+          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
           ulimit -c 0
-          python3 -B tests/host/test_gpu_unconfirmed_swap.py
-      - name: Android ARM64 affected objects only
+          mkdir -p build/gpu-host-qa
+          if [ '${{ matrix.kind }}' = reply-bound ]; then
+            CXX=g++-13 python3 -B tests/host/test_gpu_control_reply_storage.py
+            CXX=g++-13 CONTROL_REPLY_SANITIZERS=1 python3 -B tests/host/test_gpu_control_reply_storage.py
+          else
+            c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/framehint
+            build/gpu-host-qa/framehint
+            python3 - <<'PY'
+            from pathlib import Path
+            p=Path('gpu/host/frame_hint.hpp');s=p.read_text();a='if (tids_.size() <= classified.size())';assert s.count(a)==1;p.write_text(s.replace(a,'if (tids_.size() < classified.size())',1))
+            PY
+            c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/strict-before
+            if build/gpu-host-qa/strict-before > build/gpu-host-qa/strict-before.log 2>&1; then
+              echo 'negative control unexpectedly passed' >&2; exit 1
+            fi
+            grep -F 'FAIL renaming a selected worker allows an equal-sized reporter handoff' build/gpu-host-qa/strict-before.log
+            git checkout -- gpu/host/frame_hint.hpp
+          fi
+      - name: Android ARM64 affected Host object
         run: |
           set -euo pipefail
+          scripts/gpu-sources.sh reims-vgpu
           NDK="$ANDROID_HOME/ndk/29.0.14206865"
           [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
           export ANDROID_NDK="$NDK"
-          cmake -S . -B build/android -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33
-          ninja -C build/android CMakeFiles/ikernel.dir/kernel/gpu.cpp.o CMakeFiles/ikernel.dir/kernel/iokit.cpp.o
-          scripts/gpu-sources.sh reims-vgpu
           . gpu/env.sh
-          mkdir -p build/gpu-host-qa
           "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/host.o
-          "$CXX_aarch64_linux_android" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -I kernel -c tests/host/iokittest.cpp -o build/gpu-host-qa/iokittest.o
-          sha256sum build/gpu-host-qa/*.o build/android/CMakeFiles/ikernel.dir/kernel/{gpu,iokit}.cpp.o
+          sha256sum build/gpu-host-qa/host.o
