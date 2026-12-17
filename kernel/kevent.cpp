@@ -2340,7 +2340,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   int kq;
   int out = 0;
-  bool watch_failed = false;
+  int change_error = 0;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2368,17 +2368,17 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
-      } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
-        // apply detached the watch. With no event slot, report the failure
-        // after releasing this call's active reference.
-        watch_failed = true;
+      } else if (err && (nevents == 0 || (err == d::EAGAIN_ && ch.filter == EVFILT_PROC))) {
+        // With no output list, report registration errors after releasing
+        // the active reference. Preserve failed process watches on a full list.
+        change_error = err;
         break;
       } else if (err) {
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
-    done_now = watch_failed || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
+    done_now = change_error || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
       --g_kqs[kq].active_refs;
       try_reclaim_closed_kq(kq);
@@ -2386,7 +2386,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   if (done_now) {
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
-    if (watch_failed) return trap::Sys::fail(d::EAGAIN_);
+    if (change_error) return trap::Sys::fail(change_error);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
 
