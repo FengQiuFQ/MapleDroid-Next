@@ -138,6 +138,14 @@ bind an Android subscription. No CommCenter publisher, Apple entitlement
 change or native UI result is claimed. Run test_network_link.py, sensorstest
 and TestCellularJob. Actual XPC admission and CT delivery still need a guest.
 
+The draft also supplies an [opt-in raw native CT receiver](native-cellular-ingress.md),
+not another observer. `kGetDataStatus` can read the existing lease's known RAT;
+withdrawal, expiry and unavailable source omit it. Unsupported writes fail and
+unknown SIM, identity, signal and attachment fields stay absent. Its default-off
+job preserves any existing owner and Wi-Fi. Anonymous real-XPC tests exercise
+the production receiver, but a real native subscription context, native change
+delivery and all three system surfaces remain unverified.
+
 The [publication contract](../../guest/cellular/publication.h) runs in
 [sensorstest](../../tests/host/sensorstest.cpp), not in a deployed daemon.
 It defines Next-side ordering, not an Apple protocol. A live observation

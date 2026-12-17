@@ -68,10 +68,12 @@ GitHub Actions only; no local full build or phone access:
 - `TestCellularStatusOptIn`: default unchanged, opt-in and opt-out, idempotence,
   missing program, non-phone identity, existing service owner preservation,
   Wi-Fi preservation and own-jobs-only cache negative control.
-- `tests/guest/ctstatus.c`: same production reply handler through real anonymous
-  libxpc; registered LTE/NR, explicit no service, unknown RAT, withdraw,
+- `tests/guest/ctstatus.c`: includes the actual production connection receiver
+  and source callback, through real anonymous libxpc; registered LTE/NR,
+  explicit no service, unknown RAT, withdraw,
   deadline, transport loss, stale pre-reconnect message, recovery and failed
-  mutations. Fixtures are test-only, not a runtime input path. It runs on macOS
+  mutations. No copied test-server implementation or fake XPC API is used.
+  Fixtures are test-only, not a runtime input path. It runs on macOS
   and as an arm64e guest under ikernel. This is transport/handler validation,
   not a real system UI test.
 - APK's existing Xcode job compiles and signs the production multi-source
