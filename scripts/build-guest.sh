@@ -14,7 +14,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
     ctgetter) extra="-framework CoreTelephony" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
-    postersnapshot) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
+    postersnapshot|displaycaps) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
     metaldev|metalpvrtc) extra="-framework Metal" ;;
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;

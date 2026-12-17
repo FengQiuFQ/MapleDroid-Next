@@ -206,6 +206,91 @@ public final class AppleServicesEnablerTest {
         restored();
     }
 
+    private Path sapdCache() {
+        return root.resolve("private/var/tmp/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2");
+    }
+
+    private final class CacheDenied extends SecurityManager {
+        boolean denied;
+        @Override public void checkPermission(java.security.Permission permission) {}
+        @Override public void checkWrite(String path) {
+            String cachePath = sapdCache().toString();
+            if (path.equals(cachePath) || path.startsWith(cachePath + File.separator)) {
+                denied = true;
+                throw new SecurityException("synthetic asset cache write denied");
+            }
+        }
+    }
+
+    private void sapdCacheBlocked(String test) throws IOException {
+        Path directory = sapdCache();
+        byte[] originalBytes = Files.readAllBytes(original);
+        byte[] choices = Files.readAllBytes(disabled);
+        if (test.equals("sapd_cache_stale") || test.equals("sapd_cache_bad_original")) {
+            enable();
+            check(jobs().containsKey(SAPD), "initial sapd job not registered");
+            if (Files.exists(directory)) Files.delete(directory);
+            if (test.equals("sapd_cache_bad_original")) Files.write(original, new byte[]{0});
+        }
+        byte[] source = Files.readAllBytes(original);
+        Path obstacle = test.equals("sapd_cache_parent_file") ? directory.getParent() : directory;
+        Files.createDirectories(obstacle.getParent());
+        byte[] input = "synthetic runtime input, never loaded".getBytes(StandardCharsets.US_ASCII);
+        Path target = root.resolve("separate-cache");
+        if (test.equals("sapd_cache_symlink")) {
+            Files.createDirectory(target);
+            Files.write(target.resolve("unchanged"), input);
+            Files.createSymbolicLink(obstacle, target);
+        } else if (test.equals("sapd_cache_denied")) {
+            Files.createDirectory(directory);
+        } else {
+            Files.write(obstacle, input);
+        }
+        CacheDenied denied = new CacheDenied();
+        SecurityManager previous = System.getSecurityManager();
+        try {
+            if (test.equals("sapd_cache_denied")) System.setSecurityManager(denied);
+            enable();
+        } finally {
+            System.setSecurityManager(previous);
+        }
+        check(!jobs().containsKey(SAPD), "unusable asset cache still registered a persistent sapd job");
+        if (test.equals("sapd_cache_denied")) check(denied.denied, "cache write denial was not exercised");
+        else if (test.equals("sapd_cache_symlink")) {
+            check(Arrays.equals(input, Files.readAllBytes(target.resolve("unchanged"))), "symlink target input changed");
+            try (java.util.stream.Stream<Path> paths = Files.list(target)) {
+                check(paths.count() == 1, "cache preparation wrote through the symlink");
+            }
+        } else check(Arrays.equals(input, Files.readAllBytes(obstacle)), "blocking user input changed");
+        check(Arrays.equals(source, Files.readAllBytes(original)), "source changed on cache failure");
+        check(Arrays.equals(choices, Files.readAllBytes(disabled)), "cache failure changed user choices");
+        restored();
+        if (!test.equals("sapd_cache_denied")) Files.delete(obstacle);
+        if (test.equals("sapd_cache_bad_original")) Files.write(original, originalBytes);
+        enable();
+        check(jobs().containsKey(SAPD), "repaired cache did not re-register sapd");
+        check(Files.isDirectory(directory), "asset cache was not prepared");
+        try (java.util.stream.Stream<Path> paths = Files.list(directory)) {
+            check(paths.count() == 0, "asset cache probe was not removed");
+        }
+        restored();
+    }
+
+    private void sapdCacheInputs() throws IOException {
+        Path directory = sapdCache();
+        Files.createDirectories(directory);
+        byte[] input = "synthetic partial runtime input, not an Apple asset".getBytes(StandardCharsets.US_ASCII);
+        Path file = directory.resolve("CommerceKit");
+        Files.write(file, input);
+        enable();
+        check(jobs().containsKey(SAPD), "partial inputs incorrectly prevented request-triggered preparation");
+        check(Arrays.equals(input, Files.readAllBytes(file)), "startup changed runtime input");
+        try (java.util.stream.Stream<Path> paths = Files.list(directory)) {
+            check(paths.count() == 1, "startup created runtime assets or retained a probe");
+        }
+        restored();
+    }
+
     private void run(String test) throws IOException {
         switch (test) {
             case "codec": codec(); break;
@@ -281,6 +366,13 @@ public final class AppleServicesEnablerTest {
             case "sapd_home_file":
             case "sapd_home_symlink":
             case "sapd_home_parent_file": sapdHome(test); break;
+            case "sapd_cache_file":
+            case "sapd_cache_parent_file":
+            case "sapd_cache_symlink":
+            case "sapd_cache_denied":
+            case "sapd_cache_stale":
+            case "sapd_cache_bad_original": sapdCacheBlocked(test); break;
+            case "sapd_cache_inputs": sapdCacheInputs(); break;
             case "explicit_binary":
             case "explicit_xml": explicitDisabled(); break;
             case "unowned_override":
