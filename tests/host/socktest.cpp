@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -149,6 +150,7 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
+Sys resolve4(const uint64_t* a);
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
 uint32_t net_ipv4_source() {
@@ -874,9 +876,69 @@ static void ipv4_metadata() {
   close(fd);
 }
 
+// Exercise the real sysctl handler against a local byte stream only.
+static int resolver_fd = -1;
+extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t len) {
+  if (resolver_fd < 0) return __real_connect(fd, addr, len);
+  if (len != sizeof(sockaddr_un) || addr->sa_family != AF_UNIX ||
+      strcmp(reinterpret_cast<const sockaddr_un*>(addr)->sun_path, "/dev/socket/dnsproxyd")) abort();
+  return dup2(resolver_fd, fd) < 0 ? -1 : 0;
+}
+
+static void dns_answers() {
+  const std::string ok("222", 4), end(4, '\0');
+  auto record = [](uint32_t ip, const std::string& canon, bool v6 = false) {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(ip);
+    sockaddr_in6 addr6{};
+    addr6.sin6_family = AF_INET6;
+    uint32_t header[] = {htonl(1), 0, htonl(v6 ? AF_INET6 : AF_INET), htonl(SOCK_STREAM),
+                         htonl(IPPROTO_TCP), htonl(v6 ? sizeof addr6 : sizeof addr)};
+    std::string row(reinterpret_cast<char*>(header), sizeof header);
+    if (v6) row.append(reinterpret_cast<char*>(&addr6), sizeof addr6);
+    else row.append(reinterpret_cast<char*>(&addr), sizeof addr);
+    uint32_t n = htonl(canon.size());
+    return row.append(reinterpret_cast<char*>(&n), sizeof n) + canon;
+  };
+  auto query = [](const std::string& wire, size_t cap, std::initializer_list<uint32_t> expected) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) ||
+        write(pair[1], wire.data(), wire.size()) != static_cast<ssize_t>(wire.size()) ||
+        shutdown(pair[1], SHUT_WR)) abort();
+    resolver_fd = pair[0];
+    constexpr char name[] = "example.invalid";
+    memcpy(P<char>(kAddr), name, sizeof name);
+    *P<size_t>(kLen) = cap;
+    memset(P<char>(kData), 0xa5, 16);
+    uint64_t args[] = {0, 0, G(kData), G(kLen), G(kAddr), sizeof name - 1};
+    auto result = trap::resolve4(args);
+    resolver_fd = -1;
+    close(pair[0]);
+    close(pair[1]);
+    if (result.err || *P<size_t>(kLen) != expected.size() * 4) return false;
+    size_t pos = kData;
+    for (uint32_t ip : expected) {
+      if (*P<uint32_t>(pos) != htonl(ip)) return false;
+      pos += 4;
+    }
+    return *P<uint8_t>(pos) == 0xa5;
+  };
+  const uint32_t a = 0xc0000201, b = 0xc0000202;
+  const auto alias = record(a, std::string("cdn.invalid", 12)), plain = record(b, "");
+  check("dnsproxyd plain IPv4", query(ok + plain + end, 8, {b}));
+  check("dnsproxyd canonical name then IPv4", query(ok + alias + plain + end, 8, {a, b}));
+  check("dnsproxyd skips IPv6 and its name", query(ok + record(0, "test", true) + plain + end, 8, {b}));
+  check("dnsproxyd respects short capacity", query(ok + alias + plain + end, 7, {a}));
+  check("dnsproxyd drops a truncated name", query(ok + alias.substr(0, alias.size() - 1), 8, {}));
+  check("dnsproxyd preserves a negative answer", query(std::string("401", 4), 8, {}));
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  dns_answers();
   check("SCM_RIGHTS route SO_TYPE prefixes", received_route_type());
   for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
     int pair[2];
