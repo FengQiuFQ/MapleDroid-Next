@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell sparse fixture temporary path bounds
+on:
+  push:
+    branches: [qa/russell-sparse-temp-paths-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preserve a sentinel outside the unique fixture directory
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          head=5a8d01d9c08b4dd77a127b98551be44fbdf93edd
+          old=2947c4969d19262270428a1cbe6bb1eadd593d4c
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-sparse-temp-paths.yml
+          git diff --exit-code "$old" "$head" -- kernel
+          git diff --check "$old" "$head"
+          python3 scripts/check-pr-hygiene.py --base 10075dd9d0260b9cb114ad88dde5fe994d5ba7f2 --head "$head"
+          build() { c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o "$1"; }
+          git show "$old:tests/host/memobjsparsetest.cpp" > tests/host/memobjsparsetest.cpp
+          build "$RUNNER_TEMP/sparse-old"
+          git show "$head:tests/host/memobjsparsetest.cpp" > tests/host/memobjsparsetest.cpp
+          build "$RUNNER_TEMP/sparse-current"
+          timeout 90 "$RUNNER_TEMP/sparse-current" > "$RUNNER_TEMP/normal.log" 2>&1
+          grep -F 'memobjsparsetest: 63 passed, 0 failed' "$RUNNER_TEMP/normal.log"
+          python3 - <<'PY'
+          from pathlib import Path
+          import json,os,subprocess,tempfile
+          base=Path(tempfile.mkdtemp(prefix='sparse-path-control-',dir=os.environ['RUNNER_TEMP']))
+          padding=255-len(str(base))-1
+          assert 0<padding<=255
+          home=base/('x'*padding);home.mkdir()
+          assert len(str(home))==255
+          sentinel=home/'unrelated-sentinel';token=b'keep unrelated bytes'
+          records=[]
+          for name in ['sparse-old','sparse-current']:
+              sentinel.write_bytes(token)
+              r=subprocess.run([str(Path(os.environ['RUNNER_TEMP'])/name)],env={**os.environ,'TMPDIR':str(home)},capture_output=True,text=True,timeout=90)
+              kept=sentinel.exists() and sentinel.read_bytes()==token
+              records.append({'binary':name,'status':r.returncode,'sentinel_preserved':kept})
+              if name=='sparse-old':assert r.returncode==0 and not kept,records
+              else:assert r.returncode!=0 and kept and 'sparse shared-memory path too long' in r.stderr,records
+          r=subprocess.run([str(Path(os.environ['RUNNER_TEMP'])/'sparse-current')],env={**os.environ,'TMPDIR':'x'*5000},capture_output=True,text=True,timeout=90)
+          assert r.returncode!=0 and 'sparse temporary root path too long' in r.stderr
+          assert sentinel.read_bytes()==token
+          records.append({'case':'root-format-overflow','status':r.returncode,'sentinel_preserved':True})
+          print(json.dumps(records))
+          (Path(os.environ['RUNNER_TEMP'])/'temp-paths.json').write_text(json.dumps(records,indent=2))
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sparse-temp-path-verdicts
+          path: |
+            ${{ runner.temp }}/normal.log
+            ${{ runner.temp }}/temp-paths.json
