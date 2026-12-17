@@ -2,9 +2,9 @@
 package main
 
 import (
-    "os"
-    "path/filepath"
-    "testing"
+	"os"
+	"path/filepath"
+	"testing"
 )
 
 func TestLegacyStoreMigrationRetry(t *testing.T) {

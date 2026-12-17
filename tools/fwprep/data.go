@@ -3,12 +3,12 @@
 package main
 
 import (
-	"io/fs"
 	"bytes"
 	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,7 +114,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		return err
 	}
 	if err := stageSystemApps(root); err != nil {
-		if !errors.Is(err, errLaunchIndex) { return err }
+		if !errors.Is(err, errLaunchIndex) {
+			return err
+		}
 		fmt.Fprintln(os.Stderr, "fwprep: LaunchServices index unavailable, deferring legacy app migration")
 	}
 	if err := markMigrated(root, v); err != nil {
