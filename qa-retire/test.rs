@@ -17,7 +17,7 @@ mod retirement_recheck {
     }
 
     fn exercise(quiet: bool, changed: bool) {
-        let instance = crate::tests::validation::instance(&[]);
+        let instance = crate::Instance::new(&[]).expect("an unvalidated test instance");
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
