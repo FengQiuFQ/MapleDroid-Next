@@ -520,15 +520,17 @@ final class Gpu {
             Log.w(TAG, "no package info", e);
             return "";
         }
-        return attemptStamp(install, Build.FINGERPRINT, Device.current(c), DriverMode.current(c),
+        String hardware = Build.HARDWARE + "|" + Build.DEVICE
+                + "|" + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : "");
+        return attemptStamp(install, Build.FINGERPRINT, hardware, Device.current(c), DriverMode.current(c),
                 TurnipMode.current(c), new File(home, "gpu-apps-only").exists());
     }
 
-    static String attemptStamp(String install, String system, Device device, DriverMode driver,
+    static String attemptStamp(String install, String system, String hardware, Device device, DriverMode driver,
             TurnipMode turnip, boolean appsOnly) {
         if (install == null || install.isEmpty() || system == null || system.isEmpty()
-                || Build.UNKNOWN.equals(system)) return "";
-        return "v2|" + install + "|" + system + "|" + device.name() + "|" + driver.name()
+                || Build.UNKNOWN.equals(system) || hardware == null || hardware.isEmpty()) return "";
+        return "v2|" + install + "|" + system + "|" + hardware + "|" + device.name() + "|" + driver.name()
                 + "|" + turnip.name() + "|" + appsOnly;
     }
 

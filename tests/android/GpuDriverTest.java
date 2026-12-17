@@ -105,20 +105,22 @@ public class GpuDriverTest {
     }
 
     private static void checkAttemptIdentity() {
-        String current = Gpu.attemptStamp("install", "system", Device.PHONE,
+        String current = Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
                 Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false);
         List<String> changed = Arrays.asList(
-                Gpu.attemptStamp("replacement", "system", Device.PHONE,
+                Gpu.attemptStamp("install", "system", "soc-b|board-a", Device.PHONE,
                         Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
-                Gpu.attemptStamp("install", "OTA", Device.PHONE,
+                Gpu.attemptStamp("replacement", "system", "soc-a|board-a", Device.PHONE,
                         Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
-                Gpu.attemptStamp("install", "system", Device.PAD,
+                Gpu.attemptStamp("install", "OTA", "soc-a|board-a", Device.PHONE,
                         Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
-                Gpu.attemptStamp("install", "system", Device.PHONE,
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PAD,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
                         Gpu.DriverMode.SYSTEM, Gpu.TurnipMode.SAFE, false),
-                Gpu.attemptStamp("install", "system", Device.PHONE,
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
                         Gpu.DriverMode.AUTO, Gpu.TurnipMode.UBWC, false),
-                Gpu.attemptStamp("install", "system", Device.PHONE,
+                Gpu.attemptStamp("install", "system", "soc-a|board-a", Device.PHONE,
                         Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, true));
         for (String stamp : changed) {
             List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
@@ -126,9 +128,9 @@ public class GpuDriverTest {
             Gpu.promoteRemembered(order, Arrays.asList("system", current, "adapt"), stamp);
             checkAttempt(order.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         }
-        if (!Gpu.attemptStamp(null, "system", Device.PHONE,
+        if (!Gpu.attemptStamp(null, "system", "soc-a|board-a", Device.PHONE,
                 Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty()
-                || !Gpu.attemptStamp("install", "unknown", Device.PHONE,
+                || !Gpu.attemptStamp("install", "unknown", "soc-a|board-a", Device.PHONE,
                         Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty())
             throw new AssertionError("unknown identity accepted");
         for (List<String> record : Arrays.asList(
