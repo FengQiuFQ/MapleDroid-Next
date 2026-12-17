@@ -2,7 +2,7 @@
 name: Video GLES discovery QA
 on:
   pull_request:
-    paths: ['kernel/iokit.cpp', 'tests/host/iokittest.cpp', '.github/workflows/video-gles-qa.yml']
+    paths: ['kernel/iokit.cpp', 'kernel/fairplay.cpp', 'kernel/fairplay.h', 'tests/host/iokittest.cpp', '.github/workflows/video-gles-qa.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
           out=build/video-gles-qa
           mkdir -p "$out"
           flags=(-std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel)
-          for unit in iokit path darwin shm counter log; do
+          for unit in iokit fairplay path darwin shm counter log; do
             c++ "${flags[@]}" -c "kernel/$unit.cpp" -o "$out/$unit.o"
           done
           c++ "${flags[@]}" tests/host/iokittest.cpp "$out/"*.o -Wl,--gc-sections -o "$out/current"
@@ -47,7 +47,7 @@ jobs:
           c++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel \
             -c "$out/before.cpp" -o "$out/before.o"
           c++ -std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel \
-            tests/host/iokittest.cpp "$out/"{before,path,darwin,shm,counter,log}.o \
+            tests/host/iokittest.cpp "$out/"{before,fairplay,path,darwin,shm,counter,log}.o \
             -Wl,--gc-sections -o "$out/before"
           if "$out/before" > "$out/before.log" 2>&1; then
             cat "$out/before.log"; echo 'missing renderer properties unexpectedly passed'; exit 1
