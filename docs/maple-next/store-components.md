@@ -63,7 +63,11 @@ cache is keyed by the pinned build recipe and every applied source patch.
 
 `scripts/build-apk.sh` packages `sapd-ios` and `liboneios-appleid.dylib` under
 `assets/store-runtime/usr/libexec/`, together with a separate source/notice
-directory. Before reconciling launchd jobs, `GuestFiles` installs those two
+directory, including the BSD-2-Clause-Patent terms and original attribution.
+Packaging requires the kit at `build/store-source-kit`; an SDK-only developer
+build without it prints a warning and omits these components. The APK workflow
+requires the kit-producing job to succeed before it packages the application.
+Before reconciling launchd jobs, `GuestFiles` installs those two
 files into an iPhone or iPad guest's `/usr/libexec`. macOS and watchOS guests
 retain their existing path. The existing Apple Services installer registers
 the service only when its executable and writable home are ready. The HTTP

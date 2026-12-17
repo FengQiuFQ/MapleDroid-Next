@@ -185,7 +185,8 @@ if [ -d "$STORE_KIT" ]; then
     test -s "$STORE_KIT/$component"
     cp "$STORE_KIT/$component" "$O/assets/store-runtime/usr/libexec/"
   done
-  for notice in manifest.json LICENSE.OneiOS COPYING.Unicorn corresponding-source.tar.gz; do
+  for notice in manifest.json LICENSE.OneiOS COPYING.Unicorn LICENSE.BSD-2-Clause-Patent \
+                NOTICE.AppleID corresponding-source.tar.gz; do
     test -s "$STORE_KIT/$notice"
     cp "$STORE_KIT/$notice" "$O/assets/store-runtime/source/"
   done

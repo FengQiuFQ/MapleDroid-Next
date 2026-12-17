@@ -15,6 +15,7 @@ import tempfile
 ONEIOS = "8e4f942efdbedd21ca0b25b6224dae0656f706f8"
 UNICORN_SHA256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4"
 HTTP_PATCH = Path(__file__).resolve().parent / "store-components/sapd-reject-incomplete-body.patch"
+COMPONENT_NOTICES = ("LICENSE.BSD-2-Clause-Patent", "NOTICE.AppleID")
 
 
 def run(*args, **kwargs):
@@ -76,8 +77,16 @@ def build_appleid(source, output):
         "-install_name", "/usr/libexec/liboneios-appleid.dylib", "-o", binary)
     # Keep the constructor: it registers for the real framework image loads.
     commands = run("xcrun", "otool", "-l", binary)
-    if "__mod_init_func" not in commands:
-        raise ValueError("Apple ID consumer has no load constructor")
+    initializer = None
+    for section in commands.split("Section"):
+        name = re.search(r"sectname\s+(__mod_init_func|__init_offsets)\b", section)
+        size = re.search(r"\bsize\s+(0x[0-9a-fA-F]+)", section)
+        if name and size and int(size.group(1), 16) > 0:
+            initializer = name.group(1)
+            break
+    if not initializer:
+        sections = re.findall(r"sectname\s+(\S+)", commands)
+        raise ValueError("Apple ID consumer has no load constructor: " + ", ".join(sections))
     exports = run("xcrun", "nm", "-gU", binary)
     for name in ("oneios_appleid_roles_for_process", "oneios_appleid_activate_store_signing"):
         if name not in exports:
@@ -86,7 +95,8 @@ def build_appleid(source, output):
         "org.mapledroid.appleid-compat", binary)
     return dict(signed_record(binary, "arm64e"), transport="sap-http-8099",
                 next_unix_relay_compatible=False, account_login_verified=False,
-                catalogue_verified=False, source="tools/sapd/compat/OneiOSAppleID.mm")
+                catalogue_verified=False, initializer_section=initializer,
+                source="tools/sapd/compat/OneiOSAppleID.mm")
 
 
 def build(source, archive, output):
@@ -151,6 +161,9 @@ def build(source, archive, output):
         shutil.copy2(Path(__file__), corresponding / "build-store-components.py")
         (corresponding / "store-components").mkdir()
         shutil.copy2(http_patch, corresponding / "store-components" / http_patch.name)
+        for name in COMPONENT_NOTICES:
+            shutil.copy2(HTTP_PATCH.parent / name, corresponding / "store-components" / name)
+            shutil.copy2(HTTP_PATCH.parent / name, kit / name)
         vendor_config = run("cargo", "vendor", "--locked", "--manifest-path", manifest,
                             corresponding / "vendor")
         (corresponding / "vendor-config.toml").write_text(
