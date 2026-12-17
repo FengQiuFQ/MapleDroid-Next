@@ -35,7 +35,6 @@ void idroid_follow_lines(void) { abort(); }
 - (void)registerForNotifications:(NSArray *)events completion:(void (^)(NSError *))reply;
 - (void)getSubscriptionInfo:(void (^)(id, NSError *))reply;
 - (void)getStewieSupport:(void (^)(id, NSError *))reply;
-- (void)getSIMStatus:(id)context completion:(void (^)(id, NSError *))reply;
 @end
 
 static unsigned checks;
@@ -252,7 +251,11 @@ static BOOL exercise(void) {
         [subscriptionInfo isKindOfClass:NSClassFromString(@"CTXPCServiceSubscriptionInfo")]);
   NSArray *subscriptions = [subscriptionInfo valueForKey:@"subscriptions"];
   CHECK(subscriptions.count == 1 && [subscriptions.firstObject isEqual:oldContext]);
-  CHECK(![subscriptionInfo valueForKey:@"subscriptionsValid"]);
+  NSArray *valid = [subscriptionInfo valueForKey:@"subscriptionsValid"];
+  NSArray *inUse = [subscriptionInfo valueForKey:@"subscriptionsInUse"];
+  printf("ctpublish subscription_classifications valid=%lu in_use=%lu\n",
+         (unsigned long)valid.count, (unsigned long)inUse.count);
+  CHECK(!valid.count && !inUse.count);
   CHECK(!read_value(proxy, 6, nil, &code) && code == ENOTSUP);
   puts("ctpublish device_abort_selectors=accepted");
 
@@ -306,34 +309,6 @@ static BOOL exercise(void) {
   CHECK(!currentDescriptor && currentCode == ENODEV);
   CHECK(!infoRead);
   puts("ctpublish unscoped_consumer=client_no_device ui_acceptance=unverified");
-
-  CTNativeTestConnection *unsupported = [(id)[NSClassFromString(@"NSXPCConnection") alloc]
-      initWithListenerEndpoint:endpoint];
-  unsupported.remoteObjectInterface = [(id)NSClassFromString(@"NSXPCInterface")
-      interfaceWithProtocol:protocol];
-  [unsupported resume];
-  struct objc_method_description unknown = ct_method(protocol, @selector(getSIMStatus:completion:));
-  NSMethodSignature *unknownABI = unknown.types ?
-      [NSMethodSignature signatureWithObjCTypes:unknown.types] : nil;
-  CHECK(unknownABI && unknownABI.numberOfArguments == 4 &&
-        !strcmp(unknownABI.methodReturnType, "v") &&
-        !strcmp([unknownABI getArgumentTypeAtIndex:2], "@") &&
-        !strcmp([unknownABI getArgumentTypeAtIndex:3], "@?"));
-  dispatch_semaphore_t rejected = dispatch_semaphore_create(0);
-  __block BOOL transportError = NO, successReply = NO;
-  id badProxy = [unsupported remoteObjectProxyWithErrorHandler:^(NSError *error) {
-    transportError = error != nil;
-    dispatch_semaphore_signal(rejected);
-  }];
-  [badProxy getSIMStatus:oldContext completion:^(id value, NSError *error) {
-    (void)value; (void)error;
-    successReply = YES;
-    dispatch_semaphore_signal(rejected);
-  }];
-  CHECK(wait_for(rejected) && transportError && !successReply);
-  CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
-  [unsupported invalidate];
-  puts("ctpublish unsupported_native_selector=connection_error owner_alive=1");
 
   struct IDroidSubscription heartbeat = first;
   heartbeat.sampled = idroid_line_now();

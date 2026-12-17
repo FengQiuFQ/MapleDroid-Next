@@ -635,12 +635,16 @@ jobs:
             case "$mode" in
               subscription) selector='getSubscriptionInfo:' ;;
               stewie) selector='getStewieSupport:' ;;
-              unsupported) selector='getSIMStatus:completion:' ;;
+              unsupported) selector= ;;
             esac
             rc=0
             IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/ctreject-before "$mode" \
               > "$RUNNER_TEMP/ctreject-before-$mode.log" 2>&1 || rc=$?
             test "$rc" -ne 0
+            if [ "$mode" = unsupported ]; then
+              selector=$(sed -n 's/^ctreject unsupported_selector_requested=//p' "$RUNNER_TEMP/ctreject-before-$mode.log")
+              test -n "$selector"
+            fi
             grep -Fx "ctreject unrecognized_selector=$selector" "$RUNNER_TEMP/ctreject-before-$mode.log"
             if grep -Fxq done "$RUNNER_TEMP/ctreject-before-$mode.log"; then exit 1; fi
             echo "ctreject previous_receiver=$mode unrecognized_selector=confirmed exit=$rc"

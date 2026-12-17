@@ -98,6 +98,13 @@ static NSError *ct_error(int code) {
       [NSClassFromString(@"CTServiceDescriptorContainer") instancesRespondToSelector:@selector(initWithDescriptors:)];
 }
 
+- (BOOL)respondsToSelector:(SEL)selector {
+  // NSXPC may check the exported object's dispatch support before invoking
+  // Objective-C forwarding. Protocol-only support ends in a transport error.
+  return [super respondsToSelector:selector] ||
+      ct_method(NSProtocolFromString(@"CTXPCServiceInterface"), selector).types != NULL;
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
   NSMethodSignature *signature = [super methodSignatureForSelector:selector];
   if (signature) return signature;
