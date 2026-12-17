@@ -88,15 +88,18 @@ int main(void) {
     need(prepBootstrapOnce() && repaired==1 && helpers==1,"successful preparation is cached");
 
     int sockets[2]; need(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0,"disconnect socketpair");
+    close(sockets[1]); // genuine peer disconnect, before either process can send
     // No Foundation work runs in this child; use SIG_DFL to catch the old fatal write.
     pid_t child=fork(); need(child>=0,"create disconnect writer");
     if (!child) {
-      signal(SIGPIPE,SIG_DFL); close(sockets[1]); prepare_socket(sockets[0]);
-      shutdown(sockets[0],SHUT_RDWR);
+      signal(SIGPIPE,SIG_DFL); prepare_socket(sockets[0]);
       _exit(pkgWriteAll(sockets[0],"reply",5) ? 2 : 0);
     }
-    close(sockets[0]); close(sockets[1]); int result=0;
-    need(waitpid(child,&result,0)==child && WIFEXITED(result) && WEXITSTATUS(result)==0,
+    close(sockets[0]); int result=0;
+    pid_t reaped=waitpid(child,&result,0);
+    printf("disconnect writer: pid=%d status=%d signal=%d exit=%d\n",(int)reaped,result,
+           WIFSIGNALED(result) ? WTERMSIG(result) : 0,WIFEXITED(result) ? WEXITSTATUS(result) : -1);
+    need(reaped==child && WIFEXITED(result) && WEXITSTATUS(result)==0,
          "disconnected client must not terminate installer");
 
     put(loc("jb/usr/bin/apt-get"),[NSString stringWithFormat:@"#!/bin/sh\nprintf done >> '%@'\nprintf package-output\nexit 0\n",loc("transactions")]);

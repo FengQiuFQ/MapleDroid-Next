@@ -449,8 +449,27 @@ int copy_jb_link(const char* src, const char* dst) {
   }
   close(in);
   if (!copy_err) {
-    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);
-    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);
+    // The setters return guest errno, whereas this helper returns Linux errno.
+    // EROFS can be returned before a syscall; all other setter failures set errno.
+    errno = 0;
+    if (int e = darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true))
+      copy_err = e == darwin::EROFS_ ? EROFS : errno ? errno : EIO;
+  }
+  if (!copy_err) {
+    errno = 0;
+    if (int e = darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false))
+      copy_err = e == darwin::EROFS_ ? EROFS : errno ? errno : EIO;
+  }
+  if (!copy_err) {
+    // Generic metadata setters tolerate unsupported xattrs. A package backup
+    // may publish only when that tolerance still preserves the source metadata.
+    struct stat copied;
+    if (fstat(out, &copied)) copy_err = errno;
+    else {
+      darwin::apply_guest_mode(copied, tmp.c_str(), out, false);
+      if (copied.st_uid != st.st_uid || copied.st_gid != st.st_gid ||
+          (copied.st_mode & 07777) != (st.st_mode & 07777)) copy_err = EIO;
+    }
   }
   if (close(out) != 0 && !copy_err) copy_err = errno;
   if (copy_err) {

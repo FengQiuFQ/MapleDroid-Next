@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'kernel/proc.cpp'
+      - 'kernel/path.cpp'
+      - 'tests/host/rootlessmetadatatest.cpp'
       - 'kernel/proc.h'
       - 'kernel/codesign.cpp'
       - 'tests/host/execinjecttest.cpp'
@@ -184,3 +186,42 @@ jobs:
           path: |
             ${{ runner.temp }}/rootless-service/*.log
             ${{ runner.temp }}/rootless-installtxn.log
+
+  metadata:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real copy metadata and errno publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          compile() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread -Wl,--gc-sections \
+              -Wl,--wrap=fsetxattr -Wl,--wrap=fchmod tests/host/rootlessmetadatatest.cpp kernel/fairplay.cpp \
+              kernel/path.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/rootless-metadata"
+          }
+          compile
+          "$RUNNER_TEMP/rootless-metadata" | tee "$RUNNER_TEMP/rootless-metadata.log"
+          cp kernel/path.cpp "$RUNNER_TEMP/rootless-path.cpp"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/path.cpp')
+          s = p.read_text()
+          start = s.index('  if (!copy_err) {\n    // The setters return guest errno')
+          end = s.index('  if (close(out)', start)
+          old = '  if (!copy_err) {\n    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);\n    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);\n  }\n'
+          p.write_text(s[:start] + old + s[end:])
+          PY
+          compile
+          if "$RUNNER_TEMP/rootless-metadata" > "$RUNNER_TEMP/rootless-metadata-before.log" 2>&1; then
+            echo 'Metadata publication negative control unexpectedly passed'; exit 1
+          fi
+          cat "$RUNNER_TEMP/rootless-metadata-before.log"
+          grep -q 'FAIL failed metadata restoration must not publish a backup' "$RUNNER_TEMP/rootless-metadata-before.log"
+          cp "$RUNNER_TEMP/rootless-path.cpp" kernel/path.cpp
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-metadata-evidence
+          path: ${{ runner.temp }}/rootless-metadata*.log
