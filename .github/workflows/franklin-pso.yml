@@ -206,5 +206,6 @@ jobs:
           }
           """.replace("DIALOG",dialog).replace("SAFE",safe).replace("START",start).replace("PREFS",prefs)
           Path("/tmp/Recovery.java").write_text(s)
-          subprocess.run(["java","-ea","/tmp/Recovery.java"],check=True)
+          subprocess.run(["javac","--release","8","-Xlint:-options","/tmp/Recovery.java"],check=True)
+          subprocess.run(["java","-ea","-cp","/tmp","Recovery"],check=True)
           PY
