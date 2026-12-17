@@ -164,9 +164,11 @@ class PresentWaiters(unittest.TestCase):
 
     def test_successful_complete_is_not_a_copy_notice(self):
         needle = '    if (status == RGFX_STATUS_OK) {'
-        self.assertEqual(SOURCE.count(needle), 1)
+        original = function(SOURCE, '  bool present_answered(')
+        self.assertEqual(original.count(needle), 1)
         wrong = needle + '\n      if (auto p = copies_.find(seqno); p != copies_.end()) { p->second.state = CopyState::kDrawn; p->second.changed.notify_one(); }'
-        self.run_fixture(SOURCE.replace(needle, wrong, 1), negative=True,
+        mutated = SOURCE.replace(original, original.replace(needle, wrong, 1), 1)
+        self.run_fixture(mutated, negative=True,
                          assertion='successful COMPLETE must leave a registered copy waiter pending')
 
     def test_broadcast_regression_is_detected(self):
