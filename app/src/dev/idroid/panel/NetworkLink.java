@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.os.Build;
+import android.system.Os;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -60,6 +61,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.add(network);
                 refreshAll();
+            }
+        }
+
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            synchronized (NetworkLink.class) {
+                if (current == NetworkLink.this && vpnNetworks.contains(network)) refreshAll();
             }
         }
 
@@ -150,6 +157,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
+    @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+        synchronized (NetworkLink.class) {
+            if (current == this && network.equals(defaultNetwork)) refreshAll();
+        }
+    }
+
     @Override public void onLost(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
@@ -182,8 +195,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return false;
     }
 
-    private List<LinkProperties> collectOrderedLinkProperties() {
-        List<LinkProperties> out = new ArrayList<>();
+    private List<LinkSnapshot> collectOrderedLinkProperties() {
+        List<LinkSnapshot> out = new ArrayList<>();
         LinkedHashSet<Network> seen = new LinkedHashSet<>();
         // Active full-tunnel IPv4 VPNs take precedence over the underlying physical default
         // network so TUN addresses and VPN-scoped DNS resolvers lead without leaking to IMS/MMS.
@@ -195,7 +208,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 LinkProperties lp = cm.getLinkProperties(vpn);
                 if (hasFullV4Default(lp)) {
                     seen.add(vpn);
-                    out.add(lp);
+                    out.add(snapshot(vpn, lp));
                 }
             } catch (RuntimeException ignored) {
             }
@@ -209,12 +222,56 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 LinkProperties lp = cm.getLinkProperties(def);
                 if (lp != null) {
                     seen.add(def);
-                    out.add(lp);
+                    out.add(snapshot(def, lp));
                 }
             } catch (RuntimeException ignored) {
             }
         }
         return out;
+    }
+
+    private static final class LinkSnapshot {
+        final LinkProperties properties;
+        final int flags;
+        LinkSnapshot(LinkProperties properties, int flags) {
+            this.properties = properties;
+            this.flags = flags;
+        }
+    }
+
+    private LinkSnapshot snapshot(Network network, LinkProperties properties) {
+        int value = indexBits(properties.getInterfaceName());
+        try { value |= flags(cm.getNetworkCapabilities(network)); }
+        catch (RuntimeException ignored) { }
+        return new LinkSnapshot(properties, value);
+    }
+
+    // network-v4 uses the transport bits and host index from tiann/iDroid #1685.
+    // Cost is independent of transport, including on VPNs and metered Wi-Fi.
+    private static int flags(NetworkCapabilities caps) {
+        if (caps == null) return 0;
+        int value = 4 | 32;  // transport known, cost known
+        boolean unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                || (Build.VERSION.SDK_INT >= 30 &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
+        if (!unmetered) value |= 64;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) value |= 8;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) value |= 16;
+        }
+        return value;
+    }
+
+    private static int indexBits(String name) {
+        if (name == null) return 0;
+        try {
+            int index = Os.if_nametoindex(name);
+            return index > 0 && index <= 0xffffff ? index << 8 : 0;
+        } catch (SecurityException hidden) {
+            return 0;  // The route remains usable when Android hides the interface.
+        }
     }
 
     // Select the default gateway for a LinkProperties that already satisfies hasFullV4Default().
@@ -244,14 +301,17 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return halfGateway != null ? halfGateway : new byte[4];
     }
 
-    // One 16-byte record per IPv4 address (address, mask, gateway, has_default in network byte order).
+    // 16-byte IPv4 records: address, mask, gateway, flags (bit 0: default), all network order.
     private void refreshAll() {
-        List<LinkProperties> allProps = collectOrderedLinkProperties();
+        List<LinkSnapshot> snapshots = collectOrderedLinkProperties();
+        List<LinkProperties> allProps = new ArrayList<>();
+        for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         try {
             LinkedHashSet<Integer> writtenAddrs = new LinkedHashSet<>();
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
-                for (LinkProperties properties : allProps) {
+                for (LinkSnapshot snapshot : snapshots) {
+                    LinkProperties properties = snapshot.properties;
                     boolean hasDefault = hasFullV4Default(properties);
                     byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
                     for (LinkAddress a : properties.getLinkAddresses()) {
@@ -265,7 +325,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         out.write(addrBytes);
                         out.writeInt(mask);
                         out.write(gateway);
-                        out.writeInt(hasDefault ? 1 : 0);
+                        out.writeInt(snapshot.flags | (hasDefault ? 1 : 0));
                     }
                 }
             }
