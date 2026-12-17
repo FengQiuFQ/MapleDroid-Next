@@ -1499,7 +1499,7 @@ void try_reclaim_closed_kq(int kq) {
 }
 
 int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
-            int manager = -1, bool* drained = nullptr) {
+            int manager = -1, bool* drained = nullptr, bool defer_workloop = false) {
   const uint64_t revision = g_workq_revision;
   int cands[128];
   int nc = 0;
@@ -1520,6 +1520,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       int i = cur - 1;
       Knote& k = g_knotes[i];
       if (!k.enabled || !k.active || k.busy) continue;
+      if (defer_workloop && k.kev.filter == EVFILT_WORKLOOP) continue;
       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
       cands[nc++] = i;
     }
@@ -1528,6 +1529,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       int i = cands[ci];
       Knote& k = g_knotes[i];
       if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
+      if (defer_workloop && k.kev.filter == EVFILT_WORKLOOP) continue;
       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
       // Busy while produced: produce may drop g_lock (to receive a message), and the knote
       // must not be delivered twice or deleted under it.
@@ -1929,19 +1931,11 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   q.servicer = thread;
   // Owned by another thread: its thread request waits for the owner (XNU binds no
   // servicer then); other events still go to this thread.
-  int held[64], nheld = 0;
-  if (q.owner && q.owner != thread) {
-    for (uint16_t cur = q.knote_head; cur && nheld < 64; cur = g_knotes[cur - 1].kq_next) {
-      int j = cur - 1;
-      Knote& k = g_knotes[j];
-      if (k.enabled && k.kev.filter == EVFILT_WORKLOOP) {
-        k.enabled = false;
-        held[nheld++] = j;
-      }
-    }
-  }
-  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
-  for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
+  // Filter these requests during collection instead of disabling slots and
+  // restoring by index after a Mach lookup may have let that slot be reused.
+  const bool defer_workloop = q.owner && q.owner != thread;
+  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true,
+                         -1, nullptr, defer_workloop);
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
   if (q.servicing) arm_wl_watchdog();
