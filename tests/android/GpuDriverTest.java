@@ -107,6 +107,8 @@ public class GpuDriverTest {
         if (!Gpu.formatRecord(new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
                 "current", true).equals("system\ncurrent\n"))
             throw new AssertionError("system driver mode cached without implementation identity");
+        if (!Gpu.formatRecord(smallAttempt, "current", false).equals("panvk\ncurrent\n"))
+            throw new AssertionError("failed startup must clear the reduced mode");
 
     }
 

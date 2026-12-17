@@ -229,7 +229,7 @@ final class Gpu {
                     return new Host(p, o);
                 }
                 capabilityOnly &= capabilityRefused(p, log, from);
-                remember(home, a, currentStamp, false);
+                new File(home, DRIVER).delete();
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
@@ -300,7 +300,7 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 if (!up) {
                     capabilityOnly &= capabilityRefused(p, log, from);
-                    remember(home, a, currentStamp, false);
+                    new File(home, DRIVER).delete();
                 }
                 boolean ended = end(p);
                 if (up) {
@@ -351,6 +351,7 @@ final class Gpu {
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
         List<Attempt> order = attempts(device, drivers(c, home, currentStamp), shim, appsOnly, cpuAllowed(c, home));
         if (home != null && DriverMode.current(c) == DriverMode.AUTO
+                && !new File(home, "gpu-probe.args").exists()
                 && !says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)"))
             promoteRemembered(order, Kernel.lines(new File(home, DRIVER)), currentStamp);
         return order;
@@ -510,7 +511,8 @@ final class Gpu {
     private static String stamp(Context c) {
         File home = Kernel.home(c);
         // Development flags can replace the device, driver, floor or environment.
-        if (new File(home, "gpu-host.args").exists()) return "";
+        if (new File(home, "gpu-host.args").exists()
+                || new File(home, "gpu-probe.args").exists()) return "";
         File apk = new File(c.getApplicationInfo().sourceDir);
         String install = GuestFiles.apkId(apk);
         if (install == null) return "";
