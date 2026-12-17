@@ -138,7 +138,7 @@ index a879a65..d3487cb 100644
          // SAFETY: the call wrote the memory.
          let memory = unsafe { *memory };
 diff --git a/crates/metal2vulkan-runtime/src/tests/spill.rs b/crates/metal2vulkan-runtime/src/tests/spill.rs
-index 266c27c..7077dad 100644
+index 266c27c..db74d71 100644
 --- a/crates/metal2vulkan-runtime/src/tests/spill.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/spill.rs
 @@ -118,4 +118,159 @@ mod on_device {
@@ -171,9 +171,9 @@ index 266c27c..7077dad 100644
 +                        idle(name, &device, MemoryClass::Private, bytes + unit);
 +                    }
 +                    let before = device.counters().metrics();
-+                    allocation_probe(device.raw().device, first, u32::MAX, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                    allocation_probe(device.raw().device.handle(), first, u32::MAX, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
 +                    let result = core.places.place(core, bytes, 65_536);
-+                    let calls = allocation_probe_done(device.raw().device);
++                    let calls = allocation_probe_done(device.raw().device.handle());
 +                    assert!(result.err().is_some_and(|error| error.is_out_of_device_memory()));
 +                    let first_calls = calls.iter().filter(|&&(index, _, _)| index == first).count();
 +                    let spare_calls = calls.len() - first_calls;
@@ -213,35 +213,35 @@ index 266c27c..7077dad 100644
 +                for retry in [false, true] {
 +                    assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
 +                    if retry { idle(name, &device, MemoryClass::Private, bytes + unit); }
-+                    allocation_probe(device.raw().device, first, u32::from(retry), vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                    allocation_probe(device.raw().device.handle(), first, u32::from(retry), vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
 +                    let (place, _) = core.places.place(core, bytes, 65_536).unwrap();
-+                    let calls = allocation_probe_done(device.raw().device);
++                    let calls = allocation_probe_done(device.raw().device.handle());
 +                    assert_eq!(calls.len(), if retry { 2 } else { 1 });
 +                    assert!(calls.iter().all(|&(index, _, _)| index == first));
 +                    core.places.release(core, place);
 +                    println!("texture block recovery: {name}: bytes={bytes} retry={retry} first_calls={}", calls.len());
 +                }
 +                assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
-+                allocation_probe(device.raw().device, first, 1, vk::Result::ERROR_DEVICE_LOST);
++                allocation_probe(device.raw().device.handle(), first, 1, vk::Result::ERROR_DEVICE_LOST);
 +                assert!(matches!(core.places.place(core, bytes, 65_536), Err(Error::Vulkan { result: vk::Result::ERROR_DEVICE_LOST, .. })));
-+                assert_eq!(allocation_probe_done(device.raw().device).len(), 1);
++                assert_eq!(allocation_probe_done(device.raw().device.handle()).len(), 1);
 +                // Ordinary buffer allocations still accept the spare and account its host charge.
-+                allocation_probe(device.raw().device, first, 1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                allocation_probe(device.raw().device.handle(), first, 1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
 +                let ordinary = core.take_memory(MemoryClass::Private, bytes, Site::take(MemoryClass::Private)).unwrap();
 +                assert!(ordinary.spilled());
-+                assert_eq!(allocation_probe_done(device.raw().device).len(), 2);
++                assert_eq!(allocation_probe_done(device.raw().device.handle()).len(), 2);
 +                core.pool.give_back(ordinary);
 +                assert!(core.pool.free_idle_now(Instant::now() + PATIENCE));
 +                // A dedicated image's allocation site must retain its walk and host charge, too.
 +                let before = device.counters().gauges();
-+                allocation_probe(device.raw().device, first, 1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-+                let spare = allocation_probe_type(device.raw().device);
++                allocation_probe(device.raw().device.handle(), first, 1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                let spare = allocation_probe_type(device.raw().device.handle());
 +                let info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(first);
 +                // SAFETY: the spare aliases first at the test's driver boundary; these are raw,
 +                // unbound allocations, freed below before any use.
 +                let (memory, spilled) = unsafe { memory::allocate_spilling(core, MemoryClass::Private, (1 << first) | (1 << spare), &info, bytes, Some(Site::Texture), None) }.unwrap();
 +                assert!(spilled);
-+                assert_eq!(allocation_probe_done(device.raw().device).len(), 2);
++                assert_eq!(allocation_probe_done(device.raw().device.handle()).len(), 2);
 +                assert_eq!(device.counters().gauges().host_bytes, before.host_bytes + bytes);
 +                // SAFETY: no resource was bound to this raw memory.
 +                unsafe { memory::free(&core.device, memory) };
@@ -250,9 +250,9 @@ index 266c27c..7077dad 100644
 +                assert_eq!(device.counters().gauges().host_bytes, before.host_bytes);
 +                // The live allocation cap remains an error, with no extra driver allocation.
 +                core.allocation_cap.store(u32::try_from(device.counters().gauges().blocks).unwrap(), Relaxed);
-+                allocation_probe(device.raw().device, first, 0, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
++                allocation_probe(device.raw().device.handle(), first, 0, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
 +                assert!(matches!(core.places.place(core, bytes, 65_536), Err(Error::Limit(Limit::MemoryAllocations { .. }))));
-+                assert!(allocation_probe_done(device.raw().device).is_empty());
++                assert!(allocation_probe_done(device.raw().device.handle()).is_empty());
 +                core.allocation_cap.store(0, Relaxed);
 +                println!("texture block controls: {name}: bytes={bytes} ordinary_spill=1 dedicated_spill=1 device_lost=preserved cap=preserved");
 +            }
