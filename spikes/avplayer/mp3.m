@@ -5,8 +5,9 @@
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
-static BOOL decode(NSURL* url) {
+static BOOL decode(NSURL* url, unsigned seconds) {
   NSError* error = nil;
   AVAudioFile* file = [[AVAudioFile alloc] initForReading:url error:&error];
   if (!file) {
@@ -20,7 +21,7 @@ static BOOL decode(NSURL* url) {
   unsigned frames = 0, rising[2] = {};
   float last[2] = {};
   AVAudioFramePosition length = file.length;
-  if (length <= 0 || length > 5 * 44100) return NO;
+  if (length <= 0 || length > (seconds + 1) * 44100) return NO;
   while (frames < length) {
     if (![file readIntoBuffer:buffer frameCount:MIN(length - frames, buffer.frameCapacity) error:&error]) {
       fprintf(stderr, "read at %u of %lld: %s\n", frames, length, error.description.UTF8String);
@@ -40,10 +41,11 @@ static BOOL decode(NSURL* url) {
     frames += buffer.frameLength;
   }
   printf("MP3 frames=%u cycles=%u,%u\n", frames, rising[0], rising[1]);
-  return fabs(frames / 44100.0 - 4) < 0.1 && fabs(rising[0] - 1760.0) < 10 && fabs(rising[1] - 1760.0) < 10;
+  double cycles = seconds * 440.0;
+  return fabs(frames / 44100.0 - seconds) < 0.1 && fabs(rising[0] - cycles) < 10 && fabs(rising[1] - cycles) < 10;
 }
 
-static BOOL play(NSURL* url) {
+static BOOL play(NSURL* url, unsigned seconds) {
   AVPlayer* player = [AVPlayer playerWithURL:url];
   if (!player) return NO;
   __block BOOL ended = NO;
@@ -53,7 +55,8 @@ static BOOL play(NSURL* url) {
                                    ended = YES;
                                  }];
   [player play];
-  double limit = NSProcessInfo.processInfo.systemUptime + 30;
+  double start = NSProcessInfo.processInfo.systemUptime, next = start;
+  double limit = start + seconds + 26;
   BOOL advanced = NO, ok = NO;
   while (NSProcessInfo.processInfo.systemUptime < limit) {
     @autoreleasepool {
@@ -65,8 +68,14 @@ static BOOL play(NSURL* url) {
       }
       if (item.status != AVPlayerItemStatusReadyToPlay) continue;
       double pos = CMTimeGetSeconds(player.currentTime), duration = CMTimeGetSeconds(item.duration);
-      if (pos > 0.1 && pos < 3.5 && player.rate > 0) advanced = YES;
-      if (ended && advanced && fabs(duration - 4) < 0.1 && fabs(pos - duration) < 0.05 && player.rate == 0) {
+      double now = NSProcessInfo.processInfo.systemUptime;
+      if (seconds == 60 && now >= next) {
+        printf("MP3 uptime=%.3f pos=%.3f rate=%.3f\n", now, pos, player.rate);
+        fflush(stdout);
+        next = now + 1;
+      }
+      if (pos > 0.1 && pos < seconds - 0.5 && player.rate > 0) advanced = YES;
+      if (ended && advanced && fabs(duration - seconds) < 0.1 && fabs(pos - duration) < 0.05 && player.rate == 0) {
         printf("AVPlayer stopped at %.3f of %.3f s\n", pos, duration);
         ok = YES;
         break;
@@ -78,10 +87,13 @@ static BOOL play(NSURL* url) {
   return ok;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
   @autoreleasepool {
+    BOOL progress = argc == 2 && !strcmp(argv[1], "--screen-off");
+    if (argc != 1 && !progress) return 2;
+    unsigned seconds = progress ? 60 : 4;
     NSURL* url = [NSURL fileURLWithPath:@"/usr/local/tone.mp3"];
-    BOOL ok = decode(url) && play(url);
+    BOOL ok = decode(url, seconds) && play(url, seconds);
     puts(ok ? "ok MP3" : "FAIL MP3");
     return ok ? 0 : 1;
   }

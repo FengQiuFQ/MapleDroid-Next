@@ -229,3 +229,23 @@ frames and 1760 cycles per channel. Separately, AVPlayer must advance and
 report the end of the same file near four seconds. A silent MP3 of the same
 duration should fail the cycle check. This does not check the physical speaker,
 the Files preview UI or streaming sites.
+
+### Screen-off progress
+
+For a scheduled screen-off run, generate the same synthetic input with
+`duration=60` and add `--screen-off` as the second entry of ProgramArguments.
+Keep the four-second run as a control. The minute-long run checks both
+channels for about 26400 cycles each and prints guest uptime, player position
+and rate about once a second. It reads only the supplied test file.
+
+Use a foreground run first. On the next run switch the screen off near 10 s
+of playback, wake near 40 s and unlock after another 3 s. Bracket each
+action with observed progress lines. Compare position and uptime deltas
+within the screen-off interval. Report flat positions, zero rates and gaps
+in observation separately. A gap leaves continuity unknown. Compare the
+guest timeline with Android track progress and focus events using paired
+observations, since the two uptime clocks may differ.
+
+`ok MP3` confirms decode, clock advancement and completion. Check uninterrupted
+output separately by listening during the scheduled run. Keep only test
+timings and counts. Do not record audio or copy media from the device.
