@@ -37,6 +37,7 @@
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "proc.h"
 #include "threads.h"
 #include "trap.h"
@@ -110,7 +111,6 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kSuspendSignal);
   pthread_sigmask(how, &set, nullptr);
 }
-extern char g_exe_path[1024];
 
 namespace {
 

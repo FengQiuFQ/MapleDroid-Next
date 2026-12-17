@@ -47,8 +47,6 @@
 #include "vm.h"
 #include "wifi.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
-
 namespace idroid::iokit {
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().

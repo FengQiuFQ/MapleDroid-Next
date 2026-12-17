@@ -24,7 +24,7 @@
 
 namespace idroid {
 uint32_t g_log_mask = 0;
-char g_exe_path[1024];
+char g_exe_path[path::kMax];
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);

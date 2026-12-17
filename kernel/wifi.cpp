@@ -34,8 +34,6 @@
 #include "signals.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
-
 namespace idroid::wifi {
 
 bool is_wifid() {
