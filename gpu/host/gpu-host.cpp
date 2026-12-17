@@ -3523,6 +3523,15 @@ class Host {
   int32_t display_signal(uint64_t name, uint64_t value) {
     const uint64_t obj = display_event(name);
     if (!obj) return kIOReturnNotReady;
+    // The port can be unnamed after the lookup releases display_lock_. Keep its
+    // imported object alive until the set is posted, in the same order as destroy.
+    std::lock_guard<std::mutex> display(display_lock_);
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.display_ready || it->second.display_obj != obj)
+        return kIOReturnNotReady;
+    }
     RgfxSharedEventSetValue set = {};
     set.header.type = RGFX_CMD_SHARED_EVENT_SET_VALUE;
     set.obj_id = obj;
