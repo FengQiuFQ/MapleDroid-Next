@@ -7,7 +7,135 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <TargetConditionals.h>
+#include <errno.h>
 #include "ctprobe.h"
+
+// Foundation publishes these methods on macOS; they are runtime-only on iOS.
+// Use our declarations for the selected ABI, not a replacement Foundation class.
+@interface CTTestInterface : NSObject
++ (id)interfaceWithProtocol:(Protocol *)protocol;
+@end
+@interface CTTestConnection : NSObject
+@property(strong) id exportedInterface;
+@property(strong) id exportedObject;
+- (id)initWithListenerEndpoint:(id)endpoint;
+- (void)resume;
+- (void)invalidate;
+@end
+@interface CTTestListener : NSObject
++ (id)anonymousListener;
+@property(weak) id delegate;
+@property(readonly) id endpoint;
+- (void)resume;
+- (void)invalidate;
+@end
+
+static id local_endpoint;
+static IMP original_connect;
+static unsigned redirects;
+
+// Redirect only the native consumer in this isolated test process. No launchd
+// registration, system service replacement or fixture reaches a production job.
+typedef id (*CTInit)(id, SEL, id, NSUInteger) __attribute__((ns_returns_retained));
+static id local_connect(id self, SEL selector, NSString *name, NSUInteger options)
+    __attribute__((ns_returns_retained));
+static id local_connect(id self, SEL selector, NSString *name, NSUInteger options) {
+  if ([name isEqualToString:@"com.apple.commcenter.coretelephony.xpc"]) {
+    @synchronized(local_endpoint) { ++redirects; }
+    return [(CTTestConnection *)self initWithListenerEndpoint:local_endpoint];
+  }
+  return ((CTInit)original_connect)(self, selector, name, options);
+}
+
+@interface CTMissingContext : NSObject
+@property(strong) Protocol *serviceProtocol;
+@property(strong) NSMutableArray *peers;
+@property unsigned reads;
+@property unsigned notificationRequests;
+@property unsigned unsupported;
+@end
+
+@implementation CTMissingContext
+- (BOOL)listener:(id)listener shouldAcceptNewConnection:(CTTestConnection *)peer {
+  (void)listener;
+  peer.exportedInterface = [(id)NSClassFromString(@"NSXPCInterface") interfaceWithProtocol:self.serviceProtocol];
+  peer.exportedObject = self;
+  @synchronized(self) { [self.peers addObject:peer]; }
+  [peer resume];
+  return YES;
+}
+- (void)contextUnavailable:(void (^)(id, NSError *))reply {
+  @synchronized(self) { ++self.reads; }
+  reply(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODATA userInfo:nil]);
+}
+- (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
+  [self contextUnavailable:reply];
+}
+- (void)getSubscriptionInfo:(void (^)(id, NSError *))reply {
+  [self contextUnavailable:reply];
+}
+- (void)getActiveContexts:(void (^)(id, NSError *))reply {
+  [self contextUnavailable:reply];
+}
+- (void)registerForNotifications:(NSArray *)events completion:(void (^)(NSError *))reply {
+  (void)events;
+  @synchronized(self) { ++self.notificationRequests; }
+  reply([NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
+}
+- (void)doesNotRecognizeSelector:(SEL)selector {
+  // Selector names only. Never print invocation arguments, descriptions or data.
+  @synchronized(self) { ++self.unsupported; }
+  printf("ctnative unsupported_selector=%s\n", sel_getName(selector));
+  [super doesNotRecognizeSelector:selector];
+}
+@end
+
+static BOOL native_context_boundary(Protocol *protocol) {
+  Class connection = NSClassFromString(@"NSXPCConnection");
+  SEL selector = NSSelectorFromString(@"initWithMachServiceName:options:");
+  Method constructor = class_getInstanceMethod(connection, selector);
+  CTTestListener *listener = [(id)NSClassFromString(@"NSXPCListener") anonymousListener];
+  if (!constructor || !listener) return NO;
+  CTMissingContext *owner = [CTMissingContext new];
+  owner.serviceProtocol = protocol;
+  owner.peers = [NSMutableArray new];
+  listener.delegate = owner;
+  local_endpoint = listener.endpoint;
+  [listener resume];
+  original_connect = method_setImplementation(constructor, (IMP)local_connect);
+  BOOL empty = NO;
+  @try {
+    // Exercise the real SDK consumer, not a handcrafted NSXPC request. It must
+    // observe an explicit source-mapping failure rather than a synthetic SIM.
+    CTTelephonyNetworkInfo *info = [CTTelephonyNetworkInfo new];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+    for (;;) {
+      @synchronized(owner) { if (owner.reads || owner.unsupported) break; }
+      if (deadline.timeIntervalSinceNow <= 0) break;
+      [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:deadline];
+    }
+    NSString *active = info.dataServiceIdentifier;
+    NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
+    empty = active.length == 0 && rats.count == 0;
+  } @catch (id exception) {
+    (void)exception;
+    puts("ctnative consumer=exception");
+  } @finally {
+    method_setImplementation(constructor, original_connect);
+    [listener invalidate];
+    @synchronized(owner) {
+      for (CTTestConnection *peer in owner.peers) [peer invalidate];
+    }
+  }
+  BOOL reached = NO;
+  @synchronized(owner) {
+    printf("ctnative actual_consumer_redirects=%u context_requests=%u notification_requests=%u empty=%d unsupported=%u\n",
+           redirects, owner.reads, owner.notificationRequests, empty, owner.unsupported);
+    reached = redirects && owner.reads && empty && !owner.unsupported;
+  }
+  local_endpoint = nil;
+  return reached;
+}
 
 static struct objc_method_description method(Protocol *protocol, SEL selector) {
   struct objc_method_description d = protocol_getMethodDescription(protocol, selector, YES, YES);
@@ -61,6 +189,7 @@ int main(void) {
     // Constructor presence alone does not supply a valid mapping for a live line.
     puts("ctnative source_mapping=missing_slot_and_context ui_acceptance=unproven");
     if (!valid) return 73;
+    if (!native_context_boundary(protocol)) return 74;
     puts("done");
     return 0;
   }

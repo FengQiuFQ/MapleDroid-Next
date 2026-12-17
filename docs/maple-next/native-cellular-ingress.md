@@ -80,9 +80,10 @@ GitHub Actions only; no local full build or phone access:
 - `tests/guest/ctnative.m`: queries the actual loaded CoreTelephony service
   protocol and selected native client/context selectors on the guest runtime.
   It checks the three context/notification block-reply signatures without
-  registering a service, creating a SIM context or contacting a radio. A missing
+  registering a system service, creating a SIM context or contacting a radio. A missing
   protocol or incompatible signature fails on iOS; macOS absence is reported
-  separately. This narrows the ABI boundary but is not a consumer-delivery test.
+  separately. The anonymous redirection below exercises a real framework
+  consumer; it is not a production service or system UI delivery test.
 - APK's existing Xcode job compiles and signs the production multi-source
   binary; verify its archive against the submitted head. No independent QA
   APK or device installation is requested here.
@@ -95,6 +96,31 @@ The raw request receiver is not the NSXPC
 UUID/slot/account contexts. Next has no truthful native context mapping for
 the host's generation-only line, so those objects are not constructed here.
 There is also no native change-notification/revocation acknowledgement path.
+
+### Selected native requests and the source boundary
+
+| Input / selector | Current reply | Invalidation |
+| --- | --- | --- |
+| raw `kGetDataStatus` | `kCTRegistrationRadioAccessTechnology` only, from the dated live PS observation | Every request rechecks the lease; loss/withdrawal omits RAT with `ENODATA` |
+| raw `kRegistrationGetProperty` | `kRegistrationRAT` only, from the same observation; no voice/display registration, provider or signal fields | Same-RAT line replacement explicitly withdraws before the new generation |
+| NSXPC `getCurrentDataSubscriptionContext:` | No production mapping exists from the source to a native subscription context | Do not create a UUID/account or select a fixed slot to satisfy this selector |
+| NSXPC `getActiveContexts:` | No production native context set is established | An empty successful set would incorrectly turn unknown mapping into known absence |
+| NSXPC `registerForNotifications:completion:` | Native registration and callback lifecycle are still unimplemented | Do not acknowledge notification registration that has no delivery/revoke path |
+
+The standalone `ctnative` regression redirects the real
+`CTTelephonyNetworkInfo` consumer's NSXPC connection to an **anonymous test-only**
+listener. That listener returns an explicit mapping error, not a synthetic
+subscription. It checks whether the actual native consumer reaches a context
+request and handles unavailable mapping without acquiring a fabricated active
+line. The redirect is restored in `finally`, is confined to the test process,
+and is not compiled into the production daemon. It registers no system name
+and logs only selectors/counters, never arguments or identifiers. This is an
+executable negative control for the system-consumer boundary, not evidence that
+any of the three system surfaces works.
+
+The regular-app source already supplies its PS/WWAN fields. Root read access
+does not resolve the native context ABI or create a legitimate notification
+owner. No Root path, additional permission or radio control is added here.
 
 In the shared release window, first establish whether the actual native
 consumer requests `kGetDataStatus` and accepts omitted unknown fields/nonzero
