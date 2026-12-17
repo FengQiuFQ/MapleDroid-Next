@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell immutable snapshot pre-mmap boundary
+on:
+  push:
+    branches: [qa/russell-shared-premap-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare original port and synchronized empty lookup
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=85c41a3be5b7c189e44ca6ff79899f08c1841fb1
+          old=a0b85fa2f1a81207470027cda40c13d4e6c97025
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-shared-premap.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          export TMPDIR="$RUNNER_TEMP/snapshot-temp"
+          mkdir -p "$TMPDIR"
+          build_shared() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections tests/host/memobjsharedsnapshottest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/shared-$1"
+          }
+          git show "$old:kernel/memobj.cpp" > kernel/memobj.cpp
+          build_shared old
+          set +e
+          timeout 30 "$RUNNER_TEMP/shared-old" > "$RUNNER_TEMP/shared-old.log" 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          grep -Fx "FAIL before single shared handoff VM_COPY leaves the owner's shared alias coherent" "$RUNNER_TEMP/shared-old.log"
+          grep -Fx "FAIL before split shared handoff VM_COPY leaves the owner's shared alias coherent" "$RUNNER_TEMP/shared-old.log"
+          git show "$head:kernel/memobj.cpp" > kernel/memobj.cpp
+          for name in memobjtest memobjsnapshotpintest memobjsharedsnapshottest; do
+            extra=()
+            if [ "$name" = memobjtest ]; then extra=(kernel/memobj.cpp); fi
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections "tests/host/$name.cpp" "${extra[@]}" kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/$name"
+            timeout 90 "$RUNNER_TEMP/$name" > "$RUNNER_TEMP/$name.log" 2>&1
+            tail -n 25 "$RUNNER_TEMP/$name.log"
+          done
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: immutable-snapshot-premap-verdicts
+          path: |
+            ${{ runner.temp }}/shared-old.log
+            ${{ runner.temp }}/memobj*.log
+          if-no-files-found: ignore
