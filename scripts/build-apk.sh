@@ -178,6 +178,25 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+# The signed public SAP service and its actual HTTP consumer travel with the
+# APK. Keep the OneiOS-only FairPlay relay out of /usr/libexec: its selector
+# transport is not Next's Unix transport.
+STORE_KIT=build/store-source-kit
+if [ -d "$STORE_KIT" ]; then
+  mkdir -p "$O/assets/store-runtime/usr/libexec" "$O/assets/store-runtime/source"
+  for component in sapd-ios liboneios-appleid.dylib; do
+    test -s "$STORE_KIT/$component"
+    cp "$STORE_KIT/$component" "$O/assets/store-runtime/usr/libexec/"
+  done
+  for notice in manifest.json LICENSE.OneiOS COPYING.Unicorn LICENSE.BSD-2-Clause-Patent \
+                NOTICE.AppleID corresponding-source.tar.gz; do
+    test -s "$STORE_KIT/$notice"
+    cp "$STORE_KIT/$notice" "$O/assets/store-runtime/source/"
+  done
+  (cd "$O" && zip -q -r base.apk assets/store-runtime)
+else
+  echo "build-apk.sh: no public Store runtime kit"
+fi
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
