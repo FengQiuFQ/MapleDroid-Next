@@ -239,6 +239,7 @@ void lazy_watcher(bool init, bool signal = false) {
   }
   int status = 0;
   bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+  if (!ok) fprintf(stderr, "lazy watcher fixture: init=%d signal=%d child_status=%#x\n", init, signal, status);
   check(ok, init ? "PID 1 retains its pressure watcher" : signal ? "first signal demand starts its watcher" :
                   "leaf omits watcher; real fork, failed-start retry and exec retention work");
 }
