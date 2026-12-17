@@ -11,6 +11,8 @@ on:
       - 'app/src/dev/idroid/panel/Sileo*.java'
       - 'tools/fwprep/pkgjobs*.go'
       - 'tools/fwprep/sileo*.go'
+      - 'tests/host/SileoDisableTest.java'
+      - 'tests/host/test_rootless_off.py'
       - '.github/workflows/rootless-qa.yml'
 permissions:
   contents: read
@@ -85,3 +87,36 @@ jobs:
         with:
           name: rootless-exec-evidence
           path: ${{ runner.temp }}/rootless-*.log
+  disabled-boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Compile the actual fwprep CLI and package regressions
+        run: |
+          tools/fwprep/with-apfs.sh test -count=1 -run 'Test(SyncPackage|Tweak|Sileo)' .
+          tools/fwprep/with-apfs.sh build -o "$RUNNER_TEMP/fwprep" .
+      - name: Real disabled boot preflight, native jobs and user payload preservation
+        run: |
+          python3 -B tests/host/test_rootless_off.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off" | tee "$RUNNER_TEMP/rootless-off.log"
+      - name: Compiled unchecked-child-result negative control
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python3 -B tests/host/test_rootless_off.py --negative-control --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off-negative" > "$RUNNER_TEMP/rootless-off-negative.log" 2>&1; then
+            cat "$RUNNER_TEMP/rootless-off-negative.log"
+            echo 'The unchecked cleanup result unexpectedly stopped boot'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/rootless-off-negative.log"
+          grep -q 'AssertionError: failed cleanup allowed boot' "$RUNNER_TEMP/rootless-off-negative.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-disabled-boot
+          path: |
+            ${{ runner.temp }}/rootless-off*
