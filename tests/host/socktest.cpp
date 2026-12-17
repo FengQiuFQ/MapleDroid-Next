@@ -40,6 +40,7 @@
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/signals.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -50,10 +51,13 @@ static bool limited_probe, lazy_epoll;
 static int probe_epoll = -1;
 static uint64_t mock_time = 1000;
 static std::string store_rows;
+static bool resolver_signal_pending;
 
 namespace idroid {
 char g_exe_path[path::kMax] = "/data/local/tmp/idroid/socktest";
 uint32_t g_log_mask = 0;
+ThreadHost* current_thread() { return nullptr; }
+bool guest_signal_has_pending(ThreadHost*) { return resolver_signal_pending; }
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -1150,9 +1154,19 @@ static int resolver_client = -1;
 enum ResolverFault {
   kSendInterrupted = 1, kSendShort = 2, kRecvInterrupted = 4, kRecvShort = 8,
   kSendZero = 16, kSendFailed = 32, kRecvFailed = 64, kRecvTimeout = 128,
+  kGuestSignal = 256,
 };
 static unsigned resolver_faults;
 static unsigned resolver_injected;
+static void resolver_interrupted(unsigned fault) {
+  resolver_injected |= fault;
+  resolver_faults &= ~fault;
+  if (resolver_faults & kGuestSignal) {
+    resolver_injected |= kGuestSignal;
+    resolver_signal_pending = true;
+  }
+  errno = EINTR;
+}
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
 extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t len) {
   if (resolver_fd < 0) return __real_connect(fd, addr, len);
@@ -1168,9 +1182,7 @@ extern "C" ssize_t __real_send(int, const void*, size_t, int);
 extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags) {
   if (fd == resolver_client) {
     if (resolver_faults & kSendInterrupted) {
-      resolver_injected |= kSendInterrupted;
-      resolver_faults &= ~kSendInterrupted;
-      errno = EINTR;
+      resolver_interrupted(kSendInterrupted);
       return -1;
     }
     if (resolver_faults & kSendZero) { resolver_injected |= kSendZero; return 0; }
@@ -1191,9 +1203,7 @@ extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   // the test socket a different number on another runner.
   if (resolver_faults & (kRecvInterrupted | kRecvShort | kRecvFailed | kRecvTimeout)) {
     if (resolver_faults & kRecvInterrupted) {
-      resolver_injected |= kRecvInterrupted;
-      resolver_faults &= ~kRecvInterrupted;
-      errno = EINTR;
+      resolver_interrupted(kRecvInterrupted);
       return -1;
     }
     if (resolver_faults & kRecvFailed) { resolver_injected |= kRecvFailed; errno = EIO; return -1; }
@@ -1237,6 +1247,7 @@ static void dns_answers() {
     resolver_fd = pair[0];
     resolver_faults = faults;
     resolver_injected = 0;
+    resolver_signal_pending = false;
     constexpr char name[] = "example.invalid";
     memcpy(P<char>(kAddr), name, sizeof name);
     *P<size_t>(kLen) = cap;
@@ -1244,6 +1255,8 @@ static void dns_answers() {
     uint64_t args[] = {0, 0, G(kData), G(kLen), G(kAddr), sizeof name - 1};
     auto result = trap::resolve4(args);
     unsigned injected = resolver_injected;
+    bool signal_pending = resolver_signal_pending;
+    resolver_signal_pending = false;
     resolver_faults = 0;
     resolver_client = -1;
     resolver_fd = -1;
@@ -1254,7 +1267,8 @@ static void dns_answers() {
                         : got < 0 && errno == EAGAIN;
     close(pair[0]);
     close(pair[1]);
-    if (injected != faults || !sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
+    if (injected != faults || signal_pending != bool(faults & kGuestSignal) ||
+        !sent_ok || result.err || *P<size_t>(kLen) != expected.size() * 4) {
       printf("resolver fixture: faults=%u injected=%u got=%zd sent=%d err=%d bytes=%zu expected=%zu\n",
              faults, injected, got, sent_ok, result.err, *P<size_t>(kLen), expected.size() * 4);
       return false;
@@ -1287,6 +1301,10 @@ static void dns_answers() {
   check("dnsproxyd stops on send failure", query(ok + plain + end, 8, {}, kSendFailed, false));
   check("dnsproxyd stops on receive failure", query(ok + plain + end, 8, {}, kRecvFailed));
   check("dnsproxyd stops on receive timeout", query(ok + plain + end, 8, {}, kRecvTimeout));
+  check("dnsproxyd yields an interrupted request to a guest signal",
+        query(ok + plain + end, 8, {}, kSendInterrupted | kGuestSignal, false));
+  check("dnsproxyd yields an interrupted status to a guest signal",
+        query(ok + plain + end, 8, {}, kRecvInterrupted | kGuestSignal));
 }
 
 int main() {
