@@ -223,6 +223,41 @@ public class GpuDriverTest {
         }
     }
 
+    private static void checkFailedRecord(File home) throws Exception {
+        File file = new File(home, "gpu-driver");
+        Gpu.Attempt normal = new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        Gpu.Attempt small = new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        String saved = Gpu.formatRecord(small, "current", true);
+        for (Gpu.Attempt a : Arrays.asList(normal,
+                new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES))) {
+            Files.write(file.toPath(), saved.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Gpu.forgetFailed(home, a, "current");
+            if (!new String(Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8).equals(saved))
+                throw new AssertionError("failed preflight erased another successful mode");
+        }
+        Gpu.forgetFailed(home, small, "other");
+        if (!file.exists()) throw new AssertionError("failed preflight erased another identity");
+        Gpu.forgetFailed(home, small, "current");
+        if (file.exists()) throw new AssertionError("failed remembered mode still reused");
+        if (!Gpu.formatRecord(small, "", true).equals("panvk\\n"))
+            throw new AssertionError("driver-only identity missing or reusable mode persisted");
+        java.lang.reflect.Method remember = Gpu.class.getDeclaredMethod("remember",
+                File.class, Gpu.Attempt.class, String.class, boolean.class);
+        remember.setAccessible(true);
+        remember.invoke(null, home, small, "", true);
+        if (!Files.readAllLines(file.toPath()).equals(Arrays.asList("panvk")))
+            throw new AssertionError("unidentified success did not update overlay driver");
+        File args = new File(home, "gpu-host.args");
+        Files.write(args.toPath(), Arrays.asList("-v"));
+        remember.invoke(null, home, small, "current", true);
+        if (!Files.readAllLines(file.toPath()).equals(Arrays.asList("panvk", "current")))
+            throw new AssertionError("custom arguments retained a reduced mode");
+        Files.delete(args.toPath());
+        Files.write(file.toPath(), Arrays.asList("panvk"));
+        Gpu.forgetFailed(home, small, "");
+        if (file.exists()) throw new AssertionError("failed driver-only record kept");
+    }
+
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         Files.write(marker.toPath(), Arrays.asList("old"));
@@ -273,6 +308,7 @@ public class GpuDriverTest {
         try {
             checkCacheReset(home);
             checkCapabilityRefusal(home);
+            checkFailedRecord(home);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));

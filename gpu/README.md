@@ -116,14 +116,19 @@ in their original relative order and are still tried before that small attempt. 
 reduced mode; the next boot retries the normal floor. Only bundled Mesa modes are saved:
 their implementation belongs to the APK installation. This key does not identify the
 platform driver's version, so its adapter mode always retries the normal floor. A failed
-remembered attempt drops the record and falls through to the original attempts.
+remembered attempt drops only its matching driver, identity and mode record and falls
+through to the original attempts. A failed preflight does not erase another boot's
+driver or mode; exceptional launch exits invalidate the matching record too.
 
 Changing the installation, system, guest, driver preference, Turnip mode or
 `gpu-apps-only` invalidates the record. Unknown identity, explicit driver selection,
 `gpu-host.args`, or an early device-lost report prevents mode promotion. Services-only
 CPU composition is never promoted ahead of app-capable attempts, and CPU permission
 is still required. The saved result proves device creation and a listening host;
-guest rendering and visible frame pacing still need device verification.
+guest rendering and visible frame pacing still need device verification. Custom probe
+arguments disable mode reuse, but keep the ordinary driver identity for the performance
+overlay and macOS device-lost recovery. If the identity itself is unavailable, only
+the successful driver name is recorded; no reduced mode is reused.
 The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
