@@ -174,6 +174,7 @@ void lazy_watcher(bool init, bool signal = false) {
   pid_t child = fork();
   if (!child) {
     alarm(12);
+    kevent::reset_after_fork();  // the fixture itself is a real fork
     proc::test_pid = init ? 1 : 100;
     auto queue = kevent::kqueue_create();
     if (queue.err || created_helpers.load() != (init ? 3 : 2)) _exit(1);
