@@ -198,6 +198,8 @@
     <string name="location_access">Android の位置情報の権限</string>
     <string name="location_allowed">許可済み。ゲスト側でもアプリごとに許可が必要です。</string>
     <string name="location_denied">未許可。マップで現在地を使うには、ここをタップし「権限 → 位置情報」で iDroid の使用中のみ許可してください。</string>
+    <string name="settings_audio_effects">システムの音響効果</string>
+    <string name="settings_audio_effects_detail">対応端末で新しいオーディオトラックに音響効果を適用できるようにします。音と振動がずれる場合はオフにして標準の低遅延モードを使用してください。</string>
     <string name="settings_camera">iPhone のカメラ</string>
     <string name="settings_camera_detail">カメラが不要なときはオフにすると、メモリと GPU の使用量を抑えられます。次回の iOS 起動時に反映されます。</string>
     <string name="camera_permission_off">Android の iDroid 設定でカメラを許可してください。</string>
