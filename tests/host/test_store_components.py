@@ -63,6 +63,18 @@ class SourceKitTest(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     kit.signed_record(binary)
 
+    def test_verified_signature_records_actual_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "fixture"
+            binary.write_bytes(b"synthetic file")
+            cdhash = "ab" * 20
+            result = subprocess.CompletedProcess([], 0, "", f"CDHash={cdhash}\n")
+            with patch.object(kit, "run", side_effect=["arm64", ""]), \
+                    patch.object(kit.subprocess, "run", return_value=result):
+                record = kit.signed_record(binary)
+            self.assertEqual(record["cdhash"], cdhash)
+            self.assertEqual(record["sha256"], kit.hashlib.sha256(b"synthetic file").hexdigest())
+
     def test_missing_cdhash_is_not_replaced_with_a_placeholder(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "fixture"

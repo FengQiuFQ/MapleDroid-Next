@@ -14,7 +14,6 @@ import tempfile
 
 ONEIOS = "8e4f942efdbedd21ca0b25b6224dae0656f706f8"
 UNICORN_SHA256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4"
-ROOT = Path(__file__).resolve().parent.parent
 
 
 def run(*args, **kwargs):
@@ -93,7 +92,8 @@ def build(source, archive, output):
         shutil.copy2(Path(__file__), corresponding / "build-store-components.py")
         vendor_config = run("cargo", "vendor", "--locked", "--manifest-path", manifest,
                             corresponding / "vendor")
-        (corresponding / "vendor-config.toml").write_text(vendor_config + "\n")
+        (corresponding / "vendor-config.toml").write_text(
+            vendor_config.replace(str(corresponding / "vendor"), "vendor") + "\n")
         with tarfile.open(kit / "corresponding-source.tar.gz", "w:gz") as destination:
             destination.add(corresponding, arcname="source")
         shutil.copy2(source / "LICENSE", kit / "LICENSE.OneiOS")
