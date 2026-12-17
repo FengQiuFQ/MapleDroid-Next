@@ -17,7 +17,17 @@
 
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
+
+namespace idroid::trap {
+static int lookups;
+static bool entitled;
+bool entitlement(const char* path, const char* key, char*, size_t) {
+  ++lookups;
+  return entitled && !strcmp(key, sensors::kReaderEntitlement) && !strcmp(path, g_exe_path);
+}
+}  // namespace idroid::trap
 
 namespace idroid {
 char g_exe_path[path::kMax];
@@ -44,8 +54,8 @@ using namespace idroid;
 static int failures = 0;
 
 static void check_str(const char* what, const char* got, const char* want) {
-  if (strcmp(got, want) != 0) {
-    printf("FAIL %s: got '%s', want '%s'\n", what, got, want);
+  if (!got || strcmp(got, want) != 0) {
+    printf("FAIL %s: got '%s', want '%s'\n", what, got ? got : "(null)", want);
     ++failures;
   } else {
     printf("ok   %s\n", what);
@@ -137,6 +147,16 @@ int main() {
   proc::ExecImage img{};
   proc::Info info{};
 
+  const char* inherited[] = {"HOME=/var/mobile/Containers/Data/Caller", nullptr, nullptr};
+  check_str("caller fallback", proc::spawn_home("", inherited), "/var/mobile/Containers/Data/Caller");
+  inherited[1] = "CFFIXED_USER_HOME=/private/var/mobile/Containers/Data/Configured";
+  check_str("configured fixed home wins", proc::spawn_home("", inherited), inherited[1] + 18);
+  check_str("explicit container wins", proc::spawn_home("/explicit", inherited), "/explicit");
+  const char* configured[] = {"HOME=/var/root", "HOME=/private/var/containers/Data/Only", nullptr};
+  check_str("configured home only", proc::spawn_home("", configured), configured[1] + 5);
+  configured[1] = nullptr;
+  check("no match preserves inheritance", !proc::spawn_home("", configured));
+
   // 1. /var symlink prefix resolves to /private/var (matching dyld executable_path and XNU vn_getpath).
   record("/var/containers/Bundle/Application/UUID-1/Demo.app/Demo");
   check_str("var symlink canonical_out", canonical, want);
@@ -149,6 +169,13 @@ int main() {
   check("image_of records executable inode", img.ino != 0);
   if (have_private_fd)
     check("image_of holds open executable fd", img.fd >= 0 && proc::is_image_fd(img.fd));
+
+  trap::entitled = true;
+  check("reader cached for this image", proc::location_reader() && proc::location_reader() && trap::lookups == 1);
+  trap::entitled = false;
+  check("same path exec invalidates allow", record(want) && !proc::location_reader() && trap::lookups == 2);
+  trap::entitled = true;
+  check("same path exec invalidates denial", record(want) && proc::location_reader() && trap::lookups == 3);
 
   // 2. Chained symlink whose basename differs from target resolves both path and comm to target.
   canonical[0] = 0;

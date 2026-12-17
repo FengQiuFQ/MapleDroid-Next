@@ -368,19 +368,6 @@ Sys motion_value(const uint64_t* a) {
 constexpr char kLocationName[] = "net.idroid.location";
 constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 
-// Whether this process's program may read net.idroid.location: its signature carries
-// sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
-bool location_reader() {
-  static char checked[sizeof g_exe_path];
-  static bool allowed;
-  if (strcmp(checked, g_exe_path) != 0) {
-    char value[8];
-    allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
-    std::snprintf(checked, sizeof checked, "%s", g_exe_path);
-  }
-  return allowed;
-}
-
 // net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
 // read only, and only by a program entitled to it (EPERM for any other: an app gets where
 // it is from locationd, as the user lets it). The value: u32 count of fixes, u32 0, i64 age
@@ -392,7 +379,7 @@ Sys location_value(const uint64_t* a, ThreadHost* th, bool blocking_wait) {
     sensors::Fix fix;
   } v{};
   static_assert(sizeof v == 52);
-  if (!location_reader()) return Sys::fail(d::EPERM_);
+  if (!proc::location_reader()) return Sys::fail(d::EPERM_);
   if (!blocking_wait && a[4]) return Sys::fail(d::EPERM_);
   uint32_t seen_gen = 0;
   int32_t timeout_ms = -1;

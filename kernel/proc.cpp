@@ -42,6 +42,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "sensors.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -186,6 +187,8 @@ bool may_fork() {
 // This process's host descriptor on its executable (ExecImage::fd), at a high number the
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
+// Replaced on every exec, even when the new program has the same path.
+std::atomic<int> g_location_reader{-1};
 const char* g_bili_profile = nullptr;
 
 // Under the process lock, claim the task once. The IPC slot and the process
@@ -413,7 +416,18 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+bool location_reader() {
+  int allowed = g_location_reader.load(std::memory_order_relaxed);
+  if (allowed < 0) {
+    char value[8];
+    allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
+    g_location_reader.store(allowed, std::memory_order_relaxed);
+  }
+  return allowed != 0;
+}
+
 int record_exec_image(const char* gpath, char* host_out) {
+  g_location_reader.store(-1, std::memory_order_relaxed);
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
@@ -446,7 +460,23 @@ int record_exec_image(const char* gpath, char* host_out) {
   return error ? -error : fd;
 }
 
-void exec_image(const char* path_in, const char* const* argv, const char* const* envp, char** append) {
+const char* spawn_home(const char* explicit_path, const char* const* envp) {
+  if (explicit_path[0]) return explicit_path;
+  auto container = [](std::string_view v) {
+    return v.starts_with("/private/var/mobile/Containers/Data/") ||
+           v.starts_with("/var/mobile/Containers/Data/") ||
+           v.starts_with("/private/var/containers/Data/");
+  };
+  const char* home = nullptr;
+  for (auto p = envp; p && *p; ++p) {
+    if (!strncmp(*p, "CFFIXED_USER_HOME=", 18) && container(*p + 18)) return *p + 18;
+    if (!home && !strncmp(*p, "HOME=", 5) && container(*p + 5)) home = *p + 5;
+  }
+  return home;
+}
+
+void exec_image(const char* path_in, const char* const* argv, const char* const* envp,
+                char** append, const char* spawn_container) {
   char host[path::kMax];
   const int fd = record_exec_image(path_in, host);
   const char* resolved = g_exe_path;
@@ -454,6 +484,9 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     const char* added[kExtraEnv];
     const int n = guest_env(resolved, added);
     for (int i = 0; i < n; ++i) append[i] = strdup(added[i]);
+    if (n && spawn_container && !spawn_container[0]) {
+      if (const char* home = spawn_home(spawn_container, envp)) set_container(0, home);
+    }
   }
   int argc = 0;
   while (argv && argv[argc]) ++argc;
@@ -985,24 +1018,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const char* spawn_path = spawn_has_chdir ? gpath : canonical;
   char** append;
   char** envp = copy_strings(a[4], &append);
-  if (!spawn_container[0] && envp) {
-    // Fallback when launchd/runningboardd passes the app's Data container via
-    // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
-    auto is_container_home = [](const char* v) {
-      return strncmp(v, "/private/var/mobile/Containers/Data/", 36) == 0 ||
-             strncmp(v, "/var/mobile/Containers/Data/", 28) == 0 ||
-             strncmp(v, "/private/var/containers/Data/", 29) == 0;
-    };
-    const char* found = nullptr;
-    for (char** s = envp; *s; ++s) {
-      if (strncmp(*s, "CFFIXED_USER_HOME=", 18) == 0 && is_container_home(*s + 18)) {
-        found = *s + 18;
-        break;
-      }
-      if (!found && strncmp(*s, "HOME=", 5) == 0 && is_container_home(*s + 5)) found = *s + 5;
-    }
-    if (found) snprintf(spawn_container, sizeof spawn_container, "%s", found);
-  }
+  // Publish the caller's fallback while the child is starting. The configured
+  // environment is selected only after file actions, so it may refine this.
+  const char* initial_container = spawn_home(spawn_container, envp);
 
   int32_t pid;
   int slot;   // the child's task
@@ -1016,9 +1034,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       adopt_persona(self(), persona);
     }
     if (spawn_sandbox) self().sandboxed = true;
-    if (spawn_container[0]) {
+    if (initial_container) {
       shm::Hold h(g->lock);
-      snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      snprintf(self().container, sizeof self().container, "%s", initial_container);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -1045,7 +1063,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
-    if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
+    if (initial_container) snprintf(p.container, sizeof p.container, "%s", initial_container);
     else memcpy(p.container, self().container, sizeof p.container);
     if (have_persona) adopt_persona(p, persona);
     p.task = slot;
@@ -1230,7 +1248,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp, append);
+  exec_image(gpath, argv, envp, append, spawn_container);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling

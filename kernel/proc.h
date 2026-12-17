@@ -33,10 +33,15 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // On failure return a negative Darwin errno and retain the path for diagnostics.
 int record_exec_image(const char* guest_path, char* host_out);
 
+// The location reader entitlement is cached only for this image.
+bool location_reader();
+// An explicit container wins over CFFIXED_USER_HOME, then HOME.
+const char* spawn_home(const char* explicit_path, const char* const* envp);
+
 // argv and envp are host snapshots. For guest launches, append points at
 // the reserved end of envp for options selected after the child's file actions.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp,
-                             char** append = nullptr);
+                             char** append = nullptr, const char* spawn_container = nullptr);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
