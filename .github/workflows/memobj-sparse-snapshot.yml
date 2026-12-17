@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Sparse first snapshots
+on:
+  pull_request:
+    paths:
+      - 'kernel/memobj.cpp'
+      - 'tests/host/memobjtest.cpp'
+      - 'tests/host/memobjsparsetest.cpp'
+      - '.github/workflows/memobj-sparse-snapshot.yml'
+permissions:
+  contents: read
+jobs:
+  sparse:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check allocation before any snapshot-hole reads
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
+                 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          c++ "${flags[@]}" tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-sparse"
+          timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-sparse" 2>&1 | tee "$RUNNER_TEMP/sparse.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sparse-first-snapshots
+          path: ${{ runner.temp }}/sparse.log
+          retention-days: 7
