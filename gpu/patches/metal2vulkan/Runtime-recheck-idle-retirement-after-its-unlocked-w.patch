@@ -1,4 +1,4 @@
-From 51f111dede42b4fc15967e74b5b443a70fbf4a49 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
  <cnmsgkqing@hotmail.com>
 Date: Thu, 17 Dec 2026 05:31:18 +0000
@@ -33,7 +33,7 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  1 file changed, 196 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 28dfff6..f26a123 100644
+index 28dfff675a2e16d04c3ce5ca2b2fab410b6810c1..f26a1239953e3292ec7f783a2ebdde9741ba1baf 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -4102,7 +4102,7 @@ fn idle_step<'a>(
@@ -251,6 +251,3 @@ index 28dfff6..f26a123 100644
 +        exercise(true, false);
 +    }
 +}
--- 
-2.52.0.windows.1
-
