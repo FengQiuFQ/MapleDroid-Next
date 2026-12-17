@@ -21,6 +21,7 @@ std::string shim;
 int mutate_at_stack;
 int replace_at_stack;
 int failures;
+int drained_readers;
 idroid::ThreadHost host_thread{};
 
 void check(bool ok, const char* what) {
@@ -48,6 +49,12 @@ void logf(const char*, ...) {}
 [[noreturn]] void fatal(const char*, ...) { abort(); }
 ThreadHost* current_thread() { return &host_thread; }
 ThreadHost* thread_prepare() { return &host_thread; }
+// No suspender threads run in this fixture. Keep the real inline call
+// publication exchange, replacing only the wait for those absent readers.
+void drain_call_reader() {
+  check(host_thread.call_state == 0, "exec closes publication before draining readers");
+  ++drained_readers;
+}
 void guest_signals_on_exec(ThreadHost*) {}
 void guest_signals_on_fork(ThreadHost*) {}
 bool guest_sigchld_autoreap() { return false; }
@@ -169,7 +176,9 @@ static void exec(bool inherited) {
   std::jmp_buf here;
   auto previous = entered;
   entered = &here;
+  host_thread.call_state = 2;  // an old call frame claimed by a suspender
   if (!setjmp(here)) p::exec_image(app, argv, envp);
+  check(host_thread.call_state == 0, "exec retires the old call publication");
   entered = previous;
 }
 
@@ -236,6 +245,7 @@ int main() {
   unsetenv("IDROID_ALLOW_DYLD_INSERT");
   check(!relaxed(), "removing explicit override reveals the image decision");
   std::filesystem::remove_all(root);
+  printf("exec fixture drained readers: %d\n", drained_readers);
   printf("exec injection snapshot: %s\n", failures ? "FAILED" : "passed");
   return failures != 0;
 }

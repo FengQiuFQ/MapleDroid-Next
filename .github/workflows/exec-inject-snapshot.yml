@@ -20,6 +20,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
+      - name: Record the actual integration source
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git show -s --format="checkout %H%nparents %P" HEAD
+            git ls-tree HEAD -- kernel/proc.cpp kernel/proc.h kernel/codesign.cpp kernel/signals.cpp kernel/signals.h tests/host/execinjecttest.cpp
+          } | tee "$RUNNER_TEMP/exec-inject-sources.log"
       - name: Build the real exec, fork, image and STATUS regression
         shell: bash
         run: |
@@ -86,6 +94,7 @@ jobs:
         with:
           name: exec-inject-snapshot
           path: |
+            ${{ runner.temp }}/exec-inject-sources.log
             ${{ runner.temp }}/exec-inject.log
             ${{ runner.temp }}/exec-inject-before.log
             ${{ runner.temp }}/exec-inject-delayed.log
