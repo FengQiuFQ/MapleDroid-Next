@@ -49,8 +49,15 @@ jobs:
           path: build/mescal-source
           sparse-checkout: tools/sapd
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: b97f047de062f8cdcdfb086e1a43fa7027cd1402
+          path: build/mescal-trace-before
+          sparse-checkout: scripts/store-components/sapd-reject-incomplete-body.patch
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Real source, precise red controls and asynchronous candidate regressions
-        run: python3 scripts/test-mescal-consumer.py --oneios build/mescal-source --work "$RUNNER_TEMP/mescal-qa"
+        run: python3 scripts/test-mescal-consumer.py --oneios build/mescal-source --work "$RUNNER_TEMP/mescal-qa" --trace-control build/mescal-trace-before/scripts/store-components/sapd-reject-incomplete-body.patch
       - name: Compile and sign the patched production iOS consumer
         run: |
           SOURCE="$RUNNER_TEMP/mescal-qa/source/tools/sapd/compat/OneiOSAppleID.mm"

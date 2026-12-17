@@ -6,8 +6,12 @@
 #include <atomic>
 #include <climits>
 #include <initializer_list>
+static const char *fixtureProcessName = "AppStore";
+static const char *fixture_getprogname(void) { return fixtureProcessName; }
 #define ONEIOS_APPLEID_TEST 1
+#define getprogname fixture_getprogname
 #include ONEIOS_APPLEID_SOURCE
+#undef getprogname
 
 static void require(bool ok, const char *message) {
     if (!ok) { fprintf(stderr, "FAIL %s\n", message); exit(1); }
@@ -39,6 +43,7 @@ static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8Str
 @end
 @implementation FixtureMutable
 - (BOOL)finishWithResult:(id)result {
+    if ([scenario isEqual:@"trace-rejected-finish"]) { dispatch_semaphore_signal(self.done); return NO; }
     @synchronized(self) { if (self.finishes) return NO; self.result = result; self.finishes++; }
     dispatch_semaphore_signal(self.done); return YES;
 }
@@ -81,10 +86,10 @@ static NSData *reply(void) { return [@"fixture-only" dataUsingEncoding:NSUTF8Str
             [self.client URLProtocol:self didFailWithError:transportError];
             return;
         }
-        NSInteger status = [scenario isEqual:@"http-503"] ? 503 : 200;
+        NSInteger status = [scenario hasSuffix:@"http-503"] ? 503 : 200;
         NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:@{}];
         [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-        if (![scenario isEqual:@"empty"]) [self.client URLProtocol:self didLoadData:reply()];
+        if (![scenario hasSuffix:@"empty"]) [self.client URLProtocol:self didLoadData:reply()];
         [self.client URLProtocolDidFinishLoading:self];
     });
 }
@@ -168,8 +173,14 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         require(argc == 2, "one scenario required");
         scenario = [NSString stringWithUTF8String:argv[1]];
+        BOOL trace = [scenario containsString:@"trace-"] && ![scenario isEqual:@"trace-disabled"];
+        if (trace) setenv("OS_ACTIVITY_DT_MODE", "1", 1); else unsetenv("OS_ACTIVITY_DT_MODE");
+        if ([scenario isEqual:@"trace-music-success"]) fixtureProcessName = "Music";
+        if ([scenario isEqual:@"trace-excluded-role"]) fixtureProcessName = "unrelated-fixture";
         nativeReply = [NSObject new];
-        transportError = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil];
+        transportError = [NSError errorWithDomain:([scenario isEqual:@"trace-unknown-error"] ? @"fixture.private.domain" : NSURLErrorDomain)
+                                             code:([scenario isEqual:@"trace-cancel-error"] ? NSURLErrorCancelled : NSURLErrorTimedOut)
+                                         userInfo:@{NSLocalizedDescriptionKey: @"fixture-private-description", @"fixture-private-key": @"fixture-private-value"}];
         started = dispatch_semaphore_create(0); releaseReply = dispatch_semaphore_create(0);
         setenv("ONEIOS_SAPD_URL", "mescal-fixture://sapd/sign", 1);
         [NSURLProtocol registerClass:FixtureProtocol.class];
@@ -193,18 +204,35 @@ int main(int argc, char **argv) {
                 : class_getClassMethod(mescalClass, sel_registerName("signaturePromiseFromData:type:bag:"));
             require(method_getImplementation(m) == ([scenario isEqual:@"bad-session-abi"] ? (IMP)nativeSession : (IMP)nativeClass), "incompatible method replaced");
         } else require(activated, "valid activation failed");
-        if ([scenario isEqual:@"invalid-input"]) {
+        if ([scenario hasSuffix:@"invalid-input"]) {
             for (id value in @[[NSNull null], @"not-data", [NSData data], [NSMutableData dataWithLength:(1 << 20) + 1]]) {
                 require(callSession(value) == nativeReply && callClass(value, 1) == nativeReply, "invalid input was not forwarded");
             }
             require(callSession(nil) == nativeReply && callClass(nil, 1) == nativeReply, "nil input was not forwarded");
             require(requests == 0 && nativeCalls == 10, "invalid input started signing");
-        } else if ([scenario isEqual:@"unknown-type"]) {
+        } else if ([scenario hasSuffix:@"unknown-type"]) {
             for (NSInteger type : {0L, 2L, LONG_MIN, LONG_MAX}) require(callClass(input(), type) == nativeReply, "unknown mode changed");
             require(requests == 0 && nativeCalls == 4, "unknown mode started signing");
         } else if ([scenario isEqual:@"missing-promise"] || [scenario isEqual:@"bad-promise"]) {
             require(callSession(input()) == nativeReply && callClass(input(), 1) == nativeReply, "unusable promise changed native path");
             require(requests == 0 && nativeCalls == 2, "unusable promise started signing");
+        } else if ([scenario isEqual:@"trace-budget"] || [scenario isEqual:@"trace-concurrent"]) {
+            unsigned count = [scenario isEqual:@"trace-budget"] ? 70 : 4;
+            NSMutableArray *promises = [NSMutableArray array];
+            for (unsigned i = 0; i < count; ++i) {
+                AMSPromise *promise = callSession(input());
+                require([promise isKindOfClass:AMSPromise.class], "missing budget/concurrent Promise");
+                [promises addObject:promise];
+            }
+            for (unsigned i = 0; i < count; ++i) {
+                require(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0, "batch request never started");
+                dispatch_semaphore_signal(releaseReply);
+            }
+            for (AMSPromise *promise in promises) {
+                require(dispatch_semaphore_wait(promise.done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0, "batch completion missing");
+                require(promise.finishes == 1 && [promise.result isEqual:reply()] && promise.error == nil, "batch result changed");
+            }
+            require(requests == count && nativeCalls == 0, "batch request count changed");
         } else {
             IMP first = class_getMethodImplementation(sessionClass, sel_registerName("signData:bag:"));
             oneios_appleid_activate_store_signing(Nil, NULL);
@@ -218,12 +246,17 @@ int main(int argc, char **argv) {
             require(promise.finishes == 0 && requests == 1 && nativeCalls == 0, "request was not asynchronous or repeated");
             dispatch_semaphore_signal(releaseReply);
             require(dispatch_semaphore_wait(promise.done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0, "Promise never completed");
-            require(promise.finishes == 1 && nativeCalls == 0, "completion fell back to native signing");
+            require(promise.finishes == ([scenario isEqual:@"trace-rejected-finish"] ? 0 : 1) && nativeCalls == 0, "completion fell back to native signing");
             if ([scenario hasSuffix:@"error"]) require(promise.error.code == transportError.code && [promise.error.domain isEqual:transportError.domain] && promise.result == nil, "native error domain/code lost");
-            else if ([scenario isEqual:@"empty"] || [scenario isEqual:@"http-503"])
-                require(promise.result == nil && promise.error != nil && promise.error.code == ([scenario isEqual:@"empty"] ? 200 : 503), "HTTP failure completed successfully");
+            else if ([scenario hasSuffix:@"empty"] || [scenario hasSuffix:@"http-503"])
+                require(promise.result == nil && promise.error != nil && promise.error.code == ([scenario hasSuffix:@"empty"] ? 200 : 503), "HTTP failure completed successfully");
+            else if ([scenario isEqual:@"trace-rejected-finish"])
+                require(promise.result == nil && promise.error == nil, "rejected finish changed Promise");
             else require([promise.result isEqual:reply()] && promise.error == nil, "successful fixture bytes not delivered");
         }
+        // NSURLSession runs completions on this queue. Drain it so trace-after-finish
+        // is observed without sleeps or a race against the fixture's done signal.
+        [oneios_sapd_session().delegateQueue waitUntilAllOperationsAreFinished];
         printf("PASS %s\n", argv[1]);
     }
     return 0;
