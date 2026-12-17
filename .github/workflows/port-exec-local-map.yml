@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream exec-local-map port
+on:
+  push:
+    branches: [qa/port-exec-local-map-1217]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact port and run original host regression
+        run: |
+          set -euo pipefail
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          port=eaddd9af37bd6958e67ba34a84ad0ce16af3e407
+          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git rev-parse "$port^")" = "$base"
+          test "$(git diff --name-only "$port" HEAD)" = .github/workflows/port-exec-local-map.yml
+          git diff --check "$base" "$port"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$port"
+          test "$(uname -m)" = aarch64
+          c++ --version | head -1
+          opts=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${opts[@]}" tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobjtest"
+          export TMPDIR=/dev/shm
+          timeout 120 "$RUNNER_TEMP/memobjtest" | tee "$RUNNER_TEMP/memobjtest.log"
+          grep -Eq '^memobjtest: [0-9]+ passed, 0 failed$' "$RUNNER_TEMP/memobjtest.log"
