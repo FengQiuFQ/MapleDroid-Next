@@ -40,6 +40,7 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
       - name: Build production fwprep and check override ownership
+        id: fwprep
         working-directory: tools/fwprep
         run: |
           ./with-apfs.sh test -run 'Test(AppleServiceOverrideOwnership|DemandJobMigrationRetry|PhoneOnlyDemandJobs|JobRepruneOldRoot|Account)' ./...
@@ -83,7 +84,7 @@ jobs:
         if: '!cancelled()'
         run: python3 -B tests/host/test_apple_services.py --suite lifecycle --output build/apple-services-qa/candidate
       - name: Production fwprep job followed by Java on repeated boots
-        if: '!cancelled()'
+        if: '!cancelled() && steps.fwprep.outcome == ''success'''
         run: |
           python3 -B tests/host/test_apple_services.py --suite boot \
             --fwprep build/apple-services-qa/fwprep --output build/apple-services-qa/boot

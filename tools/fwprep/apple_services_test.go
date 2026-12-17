@@ -30,7 +30,7 @@ func TestAppleServiceOverrideOwnership(t *testing.T) {
 			live := map[string]any{"native": original["native"]}
 			choices := map[string]any{"test.unrelated": true}
 			for i, label := range appleServiceLabels {
-				if !slices.Contains(phoneDemandLabels, label) || slices.Contains(disabledLabels(false), label) {
+				if !slices.Contains(launchdReenabledLabels, label) || slices.Contains(disabledLabels(false), label) {
 					t.Fatalf("phone policy would undo Java recovery: %s", label)
 				}
 				if !slices.Contains(disabledLabels(true), label) {

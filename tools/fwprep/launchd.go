@@ -307,13 +307,18 @@ var accountServiceLabels = []string{
 //	com.apple.biomed and com.apple.searchd: assetsd looks up biomed and
 //	com.apple.spotlight.IndexAgent. The latter is served by searchd on
 //	24B156. The similarly named IndexAgent job serves spotlight.userfs.
-var phoneDemandLabels = slices.Concat([]string{
+var phoneDemandLabels = []string{
 	"com.apple.biomed",
 	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.rapportd",
-}, appleServiceLabels)
+	"com.apple.amsengagementd",
+	"com.apple.devicecheckd",
+	"com.apple.ind",
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
+}
 
 // The app's AppleServicesEnabler restores these same native definitions, but
 // fwprep alone owns override migration. Only a missing live job backed by the
