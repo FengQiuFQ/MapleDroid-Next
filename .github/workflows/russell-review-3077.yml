@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell PR 3077 targeted review fix
+on:
+  push:
+    branches: [qa/russell-review-3077-1217-v2]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Check exact contribution and targeted regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=8015c4d8421f5dfc6d1eb6d60b44463d63886cb9
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-review-3077.yml
+          git diff --check "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/knownfiletest.cpp -o "$RUNNER_TEMP/knownfiletest"
+          timeout 30 "$RUNNER_TEMP/knownfiletest"
+          # Force the no-complete-page branch without claiming a native 64 KiB host.
+          cat > "$RUNNER_TEMP/knownfile-largepage.cpp" <<'CPP'
+          #include <unistd.h>
+          static long test_pagesize(int name) {
+            return name == _SC_PAGESIZE ? 2 * 1024 * 1024 : sysconf(name);
+          }
+          #define sysconf test_pagesize
+          #include "tests/host/knownfiletest.cpp"
+          CPP
+          c++ "${flags[@]}" -I. "$RUNNER_TEMP/knownfile-largepage.cpp" -o "$RUNNER_TEMP/knownfile-largepage"
+          timeout 30 "$RUNNER_TEMP/knownfile-largepage" 2>&1 | tee "$RUNNER_TEMP/largepage.log"
+          grep -Fx 'knownfiletest: no complete host page; skipping mprotect check' "$RUNNER_TEMP/largepage.log"
+          grep -Fx 'knownfiletest: all ok' "$RUNNER_TEMP/largepage.log"
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
