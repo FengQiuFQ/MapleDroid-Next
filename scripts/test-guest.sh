@@ -11,7 +11,7 @@
 cd "$(dirname "$0")/.." || exit 1
 HOST=1
 if [ "${1:-}" = --no-host ]; then HOST=0; shift; fi
-TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst ctstatus ctnative manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion motionattitude timebase itimer aio threadinfo torch quickactions csreplace once location}"
+TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst ctstatus ctnative ctpublish manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion motionattitude timebase itimer aio threadinfo torch quickactions csreplace once location}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
@@ -23,10 +23,10 @@ fi
 # Keep the same "done" verdict. Network also prints addresses and gateways:
 # report only fixed subtest names, once each, and only on a failing run.
 passed() {
-  if [ "$1" = ctnative ]; then
+  if [ "$1" = ctnative ] || [ "$1" = ctpublish ]; then
     # This test emits only selected selector names and anonymous counters.
     # Keep the first failing native boundary visible, not framework payloads.
-    LC_ALL=C awk '/^ctnative / { print } /^done$/ { ok = 1 } END { exit !ok }'
+    LC_ALL=C awk '/^ctnative |^ctpublish / { print } /^done$/ { ok = 1 } END { exit !ok }'
     return
   fi
   if [ "$1" != network ]; then grep -q '^done$'; return; fi
