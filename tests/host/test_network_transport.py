@@ -175,7 +175,46 @@ public class TransportReplay {
     }
 }
 """
-ROUTE_INTERFACE_DRIVER = '// Synthetic route records; exercise the real production NET_RT_DUMP serializer.\n#include <cstdio>\n#include <cstring>\n#include "kernel/network_route.h"\n#include "kernel/trap.h"\nnamespace idroid::wifi {\nbool enabled() { return false; }\nbool powered() { return false; }\nbool associated() { return false; }\n}\nnamespace idroid::proc { int32_t self_pid() { return 1; } }\nnamespace idroid::trap {\nstatic NetworkRoute fixture;\nNetworkRoute network_route() { return fixture; }\nuint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }\nuint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }\nbool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }\nbool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }\nSys net_mib(const int*, unsigned, uint64_t, uint64_t);\n}\nint main() {\n  using namespace idroid::trap;\n  fixture.addr = 1; fixture.mask = 0xffffff; fixture.published = true; fixture.flags = 0x0864;\n  const int name[] = {4,17,0,2,1,0};\n  unsigned char bytes[256] = {};\n  auto dump = [&] {\n    uint64_t size = sizeof bytes;\n    auto result = net_mib(name, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&size));\n    return result.err ? UINT64_MAX : size;\n  };\n  if (!fixture.routed() || dump() != 0) {\n    fprintf(stderr, "NET_RT_DUMP published nondefault omitted: FAILED\\n"); return 1;\n  }\n  fixture.flags |= 1;\n  if (!fixture.routed() || dump() != 144 || bytes[2] != 5 || bytes[3] != 4) return 2;\n  fixture.addr = 0;\n  if (fixture.routed() || dump() != 0) return 3;\n  puts("route interface replay: 3 cases ok");\n}\n'
+ROUTE_INTERFACE_DRIVER = r"""// Synthetic route records; exercise the real production NET_RT_DUMP serializer.
+#include <cstdio>
+#include <cstring>
+#include "kernel/network_route.h"
+#include "kernel/trap.h"
+namespace idroid::wifi {
+bool enabled() { return false; }
+bool powered() { return false; }
+bool associated() { return false; }
+}
+namespace idroid::proc { int32_t self_pid() { return 1; } }
+namespace idroid::trap {
+static NetworkRoute fixture;
+NetworkRoute network_route() { return fixture; }
+uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
+uint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }
+bool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }
+bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }
+Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
+}
+int main() {
+  using namespace idroid::trap;
+  fixture.addr = 1; fixture.mask = 0xffffff; fixture.published = true; fixture.flags = 0x0864;
+  const int name[] = {4,17,0,2,1,0};
+  unsigned char bytes[256] = {};
+  auto dump = [&] {
+    uint64_t size = sizeof bytes;
+    auto result = net_mib(name, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&size));
+    return result.err ? UINT64_MAX : size;
+  };
+  if (!fixture.routed() || dump() != 0) {
+    fprintf(stderr, "NET_RT_DUMP published nondefault omitted: FAILED\n"); return 1;
+  }
+  fixture.flags |= 1;
+  if (!fixture.routed() || dump() != 144 || bytes[2] != 5 || bytes[3] != 4) return 2;
+  fixture.addr = 0;
+  if (fixture.routed() || dump() != 0) return 3;
+  puts("route interface replay: 3 cases ok");
+}
+"""
 
 class NetworkTransportTest(unittest.TestCase):
     def test_same_address_capabilities_and_multi_network_records(self):
