@@ -169,13 +169,12 @@ struct Task {
   int32_t pid;
   uint32_t task_port;           // port id of its task port
   uint32_t task_name_port;      // port id of its restricted task_name port
-  uint32_t special[16];         // special ports (port ids, a send right each)
+  uint64_t special[16];         // special ports (port keys, a send right each)
   uint32_t registered[3];       // mach_ports_register / PSPA_REGISTERED_PORTS
   uint32_t name_next;
   uint32_t name_hi;             // one past highest name index ever allocated in this task
   std::atomic<uint32_t> events; // kevent notifications for this task (shared futex)
   std::atomic<uint32_t> waiters; // watch_main threads currently sleeping on &events
-  uint32_t ring[kRing];         // ports whose watcher must be told (by port id), each once
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
@@ -205,6 +204,9 @@ struct Ipc {
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
+  // Keep task scans and new_task's reset off the 4 KiB of port ids per task.
+  // Resetting both indices empties a reused ring; post_hook writes each id before advancing the tail.
+  uint32_t rings[kMaxTasks][kRing];
 };
 
 Ipc* g;                // shared
@@ -522,7 +524,7 @@ void post_hook(Port& p, uint32_t id) {
   if (!p.hook_posted) {
     uint32_t next = (t.ring_tail + 1) % kRing;
     if (next != t.ring_head) {
-      t.ring[t.ring_tail] = id;
+      g->rings[p.hook_task][t.ring_tail] = id;
       t.ring_tail = next;
       p.hook_posted = true;
     } else {
@@ -1680,7 +1682,7 @@ void* watch_main(void*) {
         }
       }
       while (nbatch < 32 && t.ring_head != t.ring_tail) {
-        uint32_t id = t.ring[t.ring_head];
+        uint32_t id = g->rings[g_task][t.ring_head];
         t.ring_head = (t.ring_head + 1) % kRing;
         Port& p = g->ports[id];
         // A queued port id can outlive the hook that posted it.
@@ -1809,9 +1811,9 @@ int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
     }
   }
   for (int i = 0; i < 16; ++i) {
-    uint32_t id = g->tasks[parent].special[i];
-    if (id && id != kDead && g->ports[id].alive) {
-      g->tasks[t].special[i] = id;
+    uint64_t key = g->tasks[parent].special[i];
+    if (uint32_t id = port_for_key(key)) {
+      g->tasks[t].special[i] = key;
       g->ports[id].srights++;
     }
   }
@@ -1879,7 +1881,7 @@ void task_destroy(int t, int32_t pid) {
     if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
       notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
   }
-  for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
+  for (int i = 0; i < 16; ++i) drop_send(port_for_key(tk.special[i]));
   for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
   // Its threads and semaphores go with it (whoever else holds a right has a dead name).
   while (uint32_t id = tk.owned_head) {
@@ -1970,7 +1972,10 @@ int special_port_get(int t, int which, uint32_t* name) {
   IpcHold h;
   *name = 0;
   if (t < 0 || t >= kMaxTasks || which < 0 || which >= 16) return 4;
-  uint32_t id = g->tasks[t].special[which];
+  const uint64_t key = g->tasks[t].special[which];
+  uint32_t id = key ? port_for_key(key) : 0;
+  // Retained rights die with their receiver, not with its reusable table slot.
+  if (key && !id) id = kDead;
   // TASK_KERNEL_PORT (1), TASK_INSPECT_PORT (5), TASK_READ_PORT (6): the task port;
   // TASK_NAME_PORT (3): the restricted task_name port.
   if (which == 1 || which == 5 || which == 6) id = g->tasks[t].task_port;
@@ -1993,8 +1998,8 @@ int special_port_set(int t, int which, uint32_t name) {
     id = e->port;
     g->ports[id].srights++;
   }
-  drop_send(g->tasks[t].special[which]);
-  g->tasks[t].special[which] = id;
+  drop_send(port_for_key(g->tasks[t].special[which]));
+  g->tasks[t].special[which] = id ? port_key(id) : 0;
   return 0;
 }
 

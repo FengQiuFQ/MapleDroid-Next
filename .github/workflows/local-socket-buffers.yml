@@ -22,14 +22,14 @@ jobs:
           set -euo pipefail
           build() {
             c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-              -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp \
+              -Wl,--wrap=unlink -Wl,--wrap=connect tests/host/socktest.cpp kernel/bsd_net.cpp \
               kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"
           }
           cp kernel/bsd_net.cpp "$RUNNER_TEMP/bsd-net-candidate.cpp"
           git fetch --no-tags --depth=1 origin df6fb013fb5ed8598ffee8fac6843d1c2e19c5fe
           git show df6fb013fb5ed8598ffee8fac6843d1c2e19c5fe:kernel/bsd_net.cpp > kernel/bsd_net.cpp
           build
-          if timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-before.log" 2>&1; then
+          if SOCKTEST_SKIP_TIMEOUT_FAULTS=1 timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-before.log" 2>&1; then
             echo 'Baseline unexpectedly returned real local buffer sizes'
             exit 1
           fi
