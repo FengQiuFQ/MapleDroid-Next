@@ -2667,6 +2667,37 @@ void net_lo_closed(int port) {
   if (lo_stale(un, len)) unlink(un.sun_path);
 }
 
+// dnsproxyd prefixes each native sockaddr and canonical name with a
+// big-endian length. A name can be returned even without AI_CANONNAME.
+static size_t read_dnsproxyd_answers(int fd, uint8_t* out, size_t cap) {
+  auto read_exact = [fd](void* dst, size_t size) {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (size) {
+      ssize_t n = recv(fd, p, size, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      p += n;
+      size -= n;
+    }
+    return true;
+  };
+  size_t written = 0;
+  // Bound ignored records too, since they consume no output space.
+  for (unsigned i = 0; i < 256 && cap - written >= 4; ++i) {
+    uint32_t present, header[5], name_len;
+    if (!read_exact(&present, sizeof present) || !present || !read_exact(header, sizeof header)) break;
+    const size_t size = ntohl(header[4]);
+    sockaddr_storage addr{};
+    if (size > sizeof addr || !read_exact(&addr, size) || !read_exact(&name_len, sizeof name_len)) break;
+    char name[1024];
+    if (ntohl(name_len) > sizeof name || !read_exact(name, ntohl(name_len))) break;
+    if (size != sizeof(sockaddr_in) || addr.ss_family != AF_INET) continue;
+    memcpy(out + written, &reinterpret_cast<const sockaddr_in*>(&addr)->sin_addr, 4);
+    written += 4;
+  }
+  return written;
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -2697,18 +2728,7 @@ Sys resolve4(const uint64_t* a) {
     used_android_dns = true;
     if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
         !memcmp(status, "222", 4)) {
-      // Presence, flags, family, type, protocol and address length are big-endian.
-      // The sockaddr itself is native. No canonical name was requested.
-      uint32_t present;
-      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-      static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-             result.addr.sin_family == AF_INET && !result.canon_len) {
-        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-        *len += 4;
-      }
+      *len = read_dnsproxyd_answers(fd, gp<uint8_t>(a[2]), cap);
     }
   }
   close(fd);
