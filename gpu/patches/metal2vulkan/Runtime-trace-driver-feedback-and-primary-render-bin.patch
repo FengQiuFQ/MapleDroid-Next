@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:33:06 +0000
+Subject: [PATCH] Runtime: trace driver feedback and primary render binds
+
+Port the #140 opt-in diagnostic to 13d88d6e after #154. Match dual-form disk-backed render content only. Exclude pipeline libraries and their links, which have different feedback semantics. Keep the release code path uninstrumented.
+
+MapleDroid-Next: b193b290 (#140)
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/Cargo.toml        |   4 +
+ crates/metal2vulkan-runtime/src/render.rs     | 144 +++++++++++++++++-
+ .../src/render_encoder.rs                     |   4 +
+ 3 files changed, 149 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/Cargo.toml b/crates/metal2vulkan-runtime/Cargo.toml
+index 95e7e64967b38547417f2d96b09555f0a9ebb62d..568715878d7dc1e205d5cb944a4f514de638ac21 100644
+--- a/crates/metal2vulkan-runtime/Cargo.toml
++++ b/crates/metal2vulkan-runtime/Cargo.toml
+@@ -18,6 +18,10 @@ autoexamples = false
+ name = "metal2vulkan_runtime"
+ path = "src/lib.rs"
+ 
++[features]
++# Opt-in diagnostics for disk-backed render contents on native Vulkan 1.3.
++trace-pso = []
++
+ [dependencies]
+ # The Vulkan API. Nothing is linked at build time: the instance opens the loader with `dlopen`.
+ ash = { workspace = true, features = ["std", "loaded"] }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index b3ec82e7fdc92b3275b0e6d11b1dc6667ba9c049..0012c740a08df81d52e5e004b9d457e026931db3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -578,6 +578,8 @@ pub(crate) struct RenderCompiled {
+     /// The content's number, which no other content of the process takes: the key of its
+     /// executions' shapes (`crate::indirect`), which outlive no content they name.
+     pub(crate) id: u64,
++    #[cfg(feature = "trace-pso")]
++    trace: Option<Trace>,
+     /// For the device tests: where held, the meeting of the two forms' makes of one make of both
+     /// ([`RenderCompiled::make_formed`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1449,6 +1451,8 @@ impl crate::Device {
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<RenderPipelineState, Error> {
+         refuse(descriptor)?;
++        #[cfg(feature = "trace-pso")]
++        let requested = host_time();
+         let core = self.core();
+         if encode {
+             core.counters.count(Metric::ContentLookupsAtEncode);
+@@ -1517,6 +1521,25 @@ impl crate::Device {
+                     if own && (!kept || bared) {
+                         cache::keep_record(core, content, &lowerings);
+                     }
++                    #[cfg(feature = "trace-pso")]
++                    let compiled = {
++                        let mut compiled = compiled;
++                        if !encode
++                            && !core.pipeline_libraries
++                            && kept
++                            && !bared
++                            && !compiled.draws.patches
++                            && compiled.bare.is_some()
++                            && compiled.words.is_none()
++                        {
++                            compiled.trace = Some(Trace {
++                                requested,
++                                loaded: host_time(),
++                                bound: Default::default(),
++                            });
++                        }
++                        compiled
++                    };
+                     Ok((core.kernels).keep_render(key, Arc::new(compiled), &core.counters))
+                 })();
+                 let nanos = host_time().saturating_sub(began);
+@@ -2772,6 +2795,8 @@ impl RenderCompiled {
+             indirect: content.indirect,
+             mesh,
+             id: CONTENT_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++            #[cfg(feature = "trace-pso")]
++            trace: None,
+             content: content.made_for,
+             twin: OnceLock::new(),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -3620,12 +3645,41 @@ impl RenderCompiled {
+             eprintln!("metal2vulkan: pipeline: {}", described());
+         }
+         let made = if subset.is_empty() {
+-            made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
++            #[cfg(feature = "trace-pso")]
++            let trace = self.trace.as_ref().filter(|_| {
++                topology == vk::PrimitiveTopology::TRIANGLE_LIST && raster == Raster::default()
++            });
++            #[cfg(feature = "trace-pso")]
++            let mut feedback = vk::PipelineCreationFeedback::default();
++            #[cfg(feature = "trace-pso")]
++            let mut report = vk::PipelineCreationFeedbackCreateInfo::default()
++                .pipeline_creation_feedback(&mut feedback);
++            #[cfg(feature = "trace-pso")]
++            if trace.is_some() {
++                info = info.push_next(&mut report);
++            }
++            #[cfg(feature = "trace-pso")]
++            let mut span = (0, 0);
++            let made = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
++                #[cfg(feature = "trace-pso")]
++                if trace.is_some() {
++                    span.0 = host_time();
++                }
+                 // SAFETY: the modules, the layout and the cache are the device's; each module
+                 // holds its constants fixed; the formats are the attachments' the translator maps
+                 // for the device, for the features device creation enabled.
+-                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+-            })
++                let result = unsafe { core.device.create_graphics_pipelines(cache, &[info], None) };
++                #[cfg(feature = "trace-pso")]
++                if trace.is_some() {
++                    span.1 = host_time();
++                }
++                result
++            });
++            #[cfg(feature = "trace-pso")]
++            if let Some(trace) = trace {
++                trace.created(self.id, inputs, span, made.is_ok(), feedback);
++            }
++            made
+         } else {
+             let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+             let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
+@@ -4207,6 +4261,90 @@ impl RenderPipelineState {
+     }
+ }
+ 
++// Only disk records with two forms and no words twin. Join by process and content id.
++// The request interval precedes publication, even for the helper's create.
++#[cfg(feature = "trace-pso")]
++struct Trace {
++    requested: u64,
++    loaded: u64,
++    bound: std::sync::atomic::AtomicU8,
++}
++
++#[cfg(feature = "trace-pso")]
++impl Trace {
++    fn created(
++        &self,
++        id: u64,
++        own: bool,
++        (start, end): (u64, u64),
++        ok: bool,
++        fb: vk::PipelineCreationFeedback,
++    ) {
++        use std::io::Write;
++        let (status, ns) = feedback_status(ok, fb);
++        let _ = writeln!(
++            std::io::stderr().lock(),
++            "m2v-pso create {id} {} {} {} {start} {end} {status} {ns}",
++            self.requested,
++            self.loaded,
++            u8::from(own)
++        );
++    }
++}
++
++// 0 unavailable, 1 valid with no reported application hit, 2 application hit, 3 failure.
++#[cfg(feature = "trace-pso")]
++fn feedback_status(ok: bool, fb: vk::PipelineCreationFeedback) -> (u8, u64) {
++    use vk::PipelineCreationFeedbackFlags as F;
++    if !ok {
++        (3, 0)
++    } else if !fb.flags.contains(F::VALID) {
++        (0, 0)
++    } else {
++        let hit = fb.flags.contains(F::APPLICATION_PIPELINE_CACHE_HIT);
++        (1 + u8::from(hit), fb.duration)
++    }
++}
++
++#[cfg(all(test, feature = "trace-pso"))]
++#[test]
++fn feedback_requires_a_successful_create_and_valid_report() {
++    use vk::PipelineCreationFeedbackFlags as F;
++    let report = |flags| vk::PipelineCreationFeedback {
++        flags,
++        duration: 17,
++    };
++    let hit = F::APPLICATION_PIPELINE_CACHE_HIT;
++    assert_eq!(feedback_status(false, report(F::VALID | hit)), (3, 0));
++    assert_eq!(feedback_status(true, report(hit)), (0, 0));
++    assert_eq!(feedback_status(true, report(F::VALID)), (1, 17));
++    assert_eq!(feedback_status(true, report(F::VALID | hit)), (2, 17));
++}
++
++#[cfg(feature = "trace-pso")]
++impl RenderCompiled {
++    /// First actual graphics bind per primary form. Skip lookups and non-primary variants.
++    pub(crate) fn trace_bind(&self, own: bool, pipeline: vk::Pipeline) {
++        use std::io::Write;
++        let Some(trace) = &self.trace else {
++            return;
++        };
++        let bit = 1 << u8::from(own);
++        if trace.bound.load(Relaxed) & bit == 0
++            && self.cells_of(own).0.primary.get() == Some(pipeline)
++            && trace.bound.fetch_or(bit, Relaxed) & bit == 0
++        {
++            let at = host_time();
++            let _ = writeln!(
++                std::io::stderr().lock(),
++                "m2v-pso bind {} {} {at}",
++                self.id,
++                u8::from(own)
++            );
++        }
++    }
++}
++
+ impl Drop for RenderInner {
+     fn drop(&mut self) {
+         self.numbered.release(&self.compiled.core);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 755a9fa05db8e6dd540c971ef0ac7187ce139fd0..16284bc5bc11658a234e43b1b17cfe2604810539 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5031,6 +5031,10 @@ impl RenderCommandEncoder {
+             if bind {
+                 core.device
+                     .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
++                #[cfg(feature = "trace-pso")]
++                if let Some(state) = &self.pipeline {
++                    state.inner.compiled.trace_bind(own_inputs, pipeline);
++                }
+                 // A discarding pipeline's one dynamic state of its own, which a bind of any other
+                 // pipeline leaves undefined.
+                 if discards {

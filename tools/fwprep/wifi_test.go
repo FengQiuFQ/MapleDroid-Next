@@ -197,3 +197,81 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 		t.Fatalf("ServiceOrder after remove = %#v, want [%s]", order, existingID)
 	}
 }
+
+func TestJobPreferencesAfterNativeRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		valid, opt     bool
+		existing, want string
+	}{
+		{"healthy", true, true, "", "Synthetic"},
+		{"opted-in", false, true, "", "Synthetic"},
+		{"opted-out", false, false, "", ""},
+		{"keep-name", false, true, "Custom", "Custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			live := filepath.Join(root, "System/Library/xpc/launchd.plist")
+			stamp := filepath.Join(filepath.Dir(live), ".launchd.pruned")
+			prefs := filepath.Join(root, scPrefsRelPath)
+			ark := filepath.Join(root, lockdownNamePath)
+			for _, p := range []string{live, prefs, ark} {
+				if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const native = "/System/Library/LaunchDaemons/com.apple.amsaccountsd.plist"
+			var value any = false
+			if tc.valid {
+				value = map[string]any{"Label": "com.apple.amsaccountsd"}
+			}
+			if err := writePlist(live, map[string]any{"LaunchDaemons": map[string]any{native: value}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(live+".orig", []byte("bad original"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stamp, []byte(launchdPruneVersion), 0644); err != nil {
+				t.Fatal(err)
+			}
+			initial := map[string]any{"CurrentSet": "/Sets/S", "Sets": map[string]any{"S": map[string]any{}}, "Keep": true}
+			if tc.existing != "" {
+				initial["System"] = map[string]any{"System": map[string]any{"ComputerName": tc.existing}}
+			}
+			if err := writePlist(prefs, initial); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePlist(ark, map[string]any{"-DeviceName": "Synthetic"}); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"-root", root}
+			if tc.opt {
+				args = append(args, "-bluetooth-name")
+			}
+			for i := 1; i <= 2; i++ {
+				err := jobCmd(args)
+				jobs := readDict(t, live)["LaunchDaemons"].(map[string]any)
+				orig, _ := os.ReadFile(live + ".orig")
+				st, _ := os.ReadFile(stamp)
+				if !reflect.DeepEqual(jobs[native], value) || !reflect.DeepEqual(jobs[installerJobKey], installerJob()) || string(orig) != "bad original" || string(st) != launchdPruneVersion {
+					t.Fatal("launchd invariant")
+				}
+				doc := readDict(t, prefs)
+				services, _ := doc["NetworkServices"].(map[string]any)
+				svc, _ := services[wifiServiceID].(map[string]any)
+				iface, _ := svc["Interface"].(map[string]any)
+				system, _ := doc["System"].(map[string]any)
+				names, _ := system["System"].(map[string]any)
+				name, _ := names["ComputerName"].(string)
+				wifi := iface["DeviceName"] == "en0"
+				t.Logf("mode=%s try=%d en0=%t name=%q sourceErr=%t", tc.name, i, wifi, name, err != nil)
+				if !wifi || name != tc.want || doc["Keep"] != true {
+					t.Error("network preference mismatch")
+				}
+				if tc.valid == (err != nil) {
+					t.Errorf("unexpected source result: %v", err)
+				}
+			}
+		})
+	}
+}

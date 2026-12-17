@@ -134,6 +134,7 @@ void test_entry_slots() {
   struct Slot {
     bool used;
     int value;
+    uint32_t gen = 0;
   };
   constexpr int n = 4096;
   Slot entries[n]{};
@@ -150,8 +151,10 @@ void test_entry_slots() {
   same = true;
   for (int i : {1, 64, 65, n - 1})
     if (slots.insert(entries, {true, i}) != i) same = false;
+  const auto generation = entries[n - 1].gen;
   slots.release(entries, n - 1);
-  check(same && slots.insert(entries, {true, n - 1}) == n - 1,
+  check(same && slots.insert(entries, {true, n - 1}) == n - 1 &&
+            entries[n - 1].gen == generation + 1,
         "entry slots: reclaim in lowest-id order and retry the last slot");
 
   std::mt19937 random(71);
@@ -178,9 +181,9 @@ void test_entry_maps() {
   const std::string prefix = "/.ikernel-shm/mem-";
   const std::string text = prefix + "27 (deleted)\n" + std::string(2048, 'x') + prefix + "4095\n" +
                            prefix + "0\n" + prefix + "4096\n" + prefix + std::string(80, '9') + "\n" + prefix + "1023";
-  auto scan = [&](bool (&mapped)[4096], size_t piece, int error) {
+  auto scan = [&](bool (&cand)[4096], size_t& remaining, size_t piece, int error) {
     size_t pos = 0;
-    return mark_mapped_entries(mapped, [&](char* buf, size_t cap) -> int {
+    return exclude_mapped_entries(cand, remaining, [&](char* buf, size_t cap) -> int {
       if (pos && error) {
         errno = error;
         error = 0;
@@ -194,14 +197,32 @@ void test_entry_maps() {
   };
   bool right = true;
   for (size_t piece = 1; piece <= 128; ++piece) {
-    bool mapped[4096] = {};
-    right = right && scan(mapped, piece, EINTR) && mapped[27] && mapped[1023] && mapped[4095] &&
-            std::count(mapped, mapped + 4096, true) == 3;
+    bool cand[4096];
+    std::fill_n(cand, 4096, true);
+    size_t remaining = 4096;
+    right = right && scan(cand, remaining, piece, EINTR) && !cand[27] && !cand[1023] && !cand[4095] &&
+            remaining == 4093 && std::count(cand, cand + 4096, false) == 3;
   }
   check(right, "entry names and ids across short reads, EINTR, long paths and EOF");
 
-  bool partial[4096] = {};
-  check(!scan(partial, 64, EIO) && partial[27], "a read error after a mapping leaves the scan incomplete");
+  bool cand[4096] = {};
+  cand[27] = cand[42] = true;
+  size_t remaining = 2;
+  check(!scan(cand, remaining, 64, EIO) && !cand[27] && cand[42] && remaining == 1,
+        "a read error with an unseen candidate leaves the scan incomplete");
+
+  cand[27] = true;
+  remaining = 2;
+  check(scan(cand, remaining, 7, 0) && !cand[27] && cand[42] && remaining == 1,
+        "unrelated and repeated mappings do not exhaust the candidates");
+  const std::string peer = prefix + "27\n" + prefix + "42\n";
+  int reads = 0;
+  bool done = exclude_mapped_entries(cand, remaining, [&](char* buf, size_t) -> int {
+    if (++reads > 1) return 0;
+    memcpy(buf, peer.data(), peer.size());
+    return static_cast<int>(peer.size());
+  });
+  check(done && reads == 1 && !remaining && !cand[42], "stop as soon as a peer maps the last candidate");
 }
 
 void test_notes() {

@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Window brightness QA
+
+on:
+  pull_request:
+    paths: ['app/src/dev/idroid/panel/**', 'tests/android/test_window_brightness.py', '.github/workflows/brightness-qa.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ownership:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Brightness callbacks and lifecycle
+        run: |
+          mkdir -p build/brightness-qa
+          python3 -B tests/android/test_window_brightness.py | tee build/brightness-qa/ownership.log
+      - name: Missing foreground guard negative control
+        run: |
+          if python3 -B tests/android/test_window_brightness.py --unguarded > build/brightness-qa/negative.log 2>&1; then
+            cat build/brightness-qa/negative.log
+            echo 'unguarded window unexpectedly passed'
+            exit 1
+          fi
+          cat build/brightness-qa/negative.log
+          grep -q 'background owner retained' build/brightness-qa/negative.log
+          git rev-parse HEAD > build/brightness-qa/head.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-brightness-qa
+          path: build/brightness-qa/
+          if-no-files-found: error

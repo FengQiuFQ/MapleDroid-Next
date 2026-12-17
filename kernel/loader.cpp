@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "bili_snapshot.h"
+#include "codesign_parse.h"
 #include "identity.h"
 #include "isa_compat.h"
 
@@ -77,6 +79,12 @@ bool needs_metal() {
   if (gpu::restricted() || (identity::ios() && gpu::kept_from("backboardd")))
     return !gpu::kept_from_here();
   return true;
+}
+// A process excluded with --gpu-not has no accelerator even when the
+// window server uses Metal. Its private app patches must not cross exec.
+bool g_cache_cpu_apps = false;
+bool needs_cpu_apps() {
+  return identity::phone() && (!gpu::present() || gpu::kept_from_here());
 }
 bool g_cache_overflow = false;
 
@@ -239,8 +247,9 @@ void restore_metal_compositor() {
 // before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
-// With software compositing, idroid-cpu supplies this cache's fallbacks.
-// Its terminator keeps a short read from installing a partial overlay.
+// With software compositing, idroid-cpu supplies this cache's fallbacks;
+// for a phone process without Metal, idroid-cpu-apps supplies app fallbacks.
+// Their terminators keep a short read from installing a partial overlay.
 void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
   snprintf(p, sizeof p, "%s/%s", host_dir, file);
@@ -253,7 +262,7 @@ void apply_cache_words(const char* host_dir, const char* file) {
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
   if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
-  if (strcmp(file, "idroid-cpu") == 0) {
+  if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0) {
     if (memcmp(text + n - 4, "end\n", 4) != 0) return;
     n -= 4;
   }
@@ -460,17 +469,16 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   std::sort(patches.begin(), patches.end());
   uint8_t page_buf[vm::kPage];
   for (size_t i = 0; i < patches.size();) {
-    uint64_t page = vm::round_down(patches[i].first);
-    memcpy(page_buf, reinterpret_cast<const void*>(page), vm::kPage);
-    size_t j = i;
-    while (j < patches.size() && vm::round_down(patches[j].first) == page) {
-      uint64_t off = patches[j].first - page;
-      memcpy(page_buf + off, &patches[j].second, 4);
-      ++j;
-    }
-    if (!vm::write_code(page, page_buf, vm::kPage))
+    const uint64_t first = patches[i].first;
+    const uint64_t page = vm::round_down(first);
+    size_t j = i + 1;
+    while (j < patches.size() && vm::round_down(patches[j].first) == page) ++j;
+    // Keep one write per guest page without dirtying smaller host pages on either side.
+    const size_t len = patches[j - 1].first - first + sizeof(uint32_t);
+    memcpy(page_buf, reinterpret_cast<const void*>(first), len);
+    for (; i < j; ++i) memcpy(page_buf + (patches[i].first - first), &patches[i].second, 4);
+    if (!vm::write_code(first, page_buf, len))
       fatal("fast-svc patch page %#llx: %s", (unsigned long long)page, strerror(errno));
-    i = j;
   }
 }
 
@@ -582,8 +590,14 @@ int g_nknown;
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
-    g_known[g_nknown] = {dev, ino, {}};
-    snprintf(g_known[g_nknown].path, sizeof g_known[0].path, "%s", guest_path);
+    // Exec restarts at slot zero. Keep identical inherited records shared
+    // and write only the new C string when a path changes.
+    KnownFile& file = g_known[g_nknown];
+    if (file.dev != dev || file.ino != ino || strcmp(file.path, guest_path) != 0) {
+      file.dev = dev;
+      file.ino = ino;
+      snprintf(file.path, sizeof file.path, "%s", guest_path);
+    }
     ++g_nknown;
   }
 }
@@ -649,6 +663,8 @@ void map_shared_cache(const char* guest_dir) {
   if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
     apply_cache_words(host, "idroid-cpu");
   }
+  g_cache_cpu_apps = needs_cpu_apps();
+  if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
@@ -693,7 +709,8 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
+      !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
@@ -720,18 +737,28 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+// Standalone dyld also needs the SVC locations. Collect them during the
+// mandatory pass over every executable word, before the image can run.
+template <bool collect_svc>
+static void rewrite_text(uint64_t addr, uint64_t len, std::vector<uint64_t>* sites) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
+  bool after_svc = false;
   for (uint64_t i = 0; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
+    uint32_t word = w[i];
+    if ((word & 0xFFFFFFE0u) == 0xD53BD060u) {
+      w[i] = word = 0xAA1203E0u | (word & 31);
       ++hits;
-    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
-      w[i] = kMovFromXzr | (w[i] & 31);
+    } else if ((word & kMrsTpidrMask) == kMrsTpidrEl0) {
+      w[i] = word = kMovFromXzr | (word & 31);
       ++hits;
+    }
+    if constexpr (collect_svc) {
+      // Test the rewritten successor, just as the separate pass did.
+      if (after_svc && is_safe_svc_next(word)) sites->push_back(addr + (i - 1) * 4);
+      after_svc = word == kSvcInsn;
     }
   }
   if (hits) {
@@ -740,13 +767,42 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+  rewrite_text<false>(addr, len, nullptr);
+}
+
+// Look only in mapped dyld data segments. An absent or inconsistent section
+// leaves the initial record empty and does not change whether the image loads.
+static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped, Image* out) {
+  const char* name = reinterpret_cast<const char*>(seg + 8);
+  if (strncmp(name, "__DATA", 16) && strncmp(name, "__DATA_DIRTY", 16)) return;
+  uint32_t nsects = rd<uint32_t>(seg + 64);
+  if (nsects > (cmdsize - 72) / 80) return;  // segment_command_64 followed by section_64
+  uint64_t base = rd<uint64_t>(seg + 24), span = rd<uint64_t>(seg + 32);
+  if (mapped < base) return;
+  for (uint32_t i = 0; i < nsects; ++i) {
+    const uint8_t* sect = seg + 72 + i * 80;
+    if (memcmp(sect, "__all_image_info", 16) || memcmp(sect + 16, seg + 8, 16)) continue;
+    uint64_t addr = rd<uint64_t>(sect + 32), size = rd<uint64_t>(sect + 40);
+    if (!size || size > span || addr < base || addr - base > span - size) continue;
+    out->all_image_info_addr = mapped + (addr - base);
+    out->all_image_info_size = size;
+    return;
+  }
+}
+
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out, bool record_identity = false) {
+  *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st) != 0) {
+    int e = darwin::err(errno);
+    close(fd);
+    return e;
+  }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t fat[8];
   if (pread(fd, fat, 8, 0) == 8) {
@@ -794,6 +850,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   // The header states the command table's size; it has to be in the slice, and the
   // commands inside it (XNU checks both before it reads any command).
   uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
+  if (record_identity)
+    out->has_entitlements_hash = trap::codesign_parse::entitlements_hash(fd, base, limit, out->entitlements_hash);
   if (!macho::commands_in_file(sizeofcmds, limit)) {
     close(fd);
     return 8;  // ENOEXEC
@@ -884,19 +942,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            std::vector<uint64_t> sites;
+            if (filetype == 7 && dyld_tramp)
+              rewrite_text<true>(vmaddr, filesize, &sites);
+            else
+              rewrite_tpidrro(vmaddr, filesize);
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
-              std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
-              }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
                   emit_svc_trampoline(dyld_tramp, vm::kPage, sites)) {
@@ -924,6 +980,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         }
         vm::mark(vmaddr, vmsize, true);
         memobj::bump_maps_gen();
+        if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -940,10 +997,18 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
+  out->host_dev = st.st_dev;
+  out->size = st.st_size;
+  out->ctime_sec = st.st_ctim.tv_sec;
+  out->ctime_nsec = st.st_ctim.tv_nsec;
+  out->slice_offset = base;
+  out->slice_size = limit;
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
+int map_executable(const char* guest_path, Image* out, bool record_identity) {
+  return map_macho(guest_path, 2, out, record_identity);
+}
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
@@ -1008,6 +1073,12 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   for (int i = 0; i < argc; ++i) ptrs[np++] = push_str(argv[i]);
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
+  if (panel::bili_fd >= 0 && nenv >= 2) {
+    // The two panel entries were appended last. Preserve their provenance
+    // through a subsequent exec without filtering caller-owned equal strings.
+    panel::bili_mode_addr = ptrs[np - 2];
+    panel::bili_library_addr = ptrs[np - 1];
+  }
   ptrs[np++] = 0;
   ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);

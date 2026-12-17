@@ -320,9 +320,23 @@ namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { std::abort(); }
+namespace shm {
+bool wait(std::atomic<uint32_t>*, uint32_t, int64_t, bool*) { std::abort(); }
+}
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
-namespace proc { bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; } }
+namespace trap {
+bool necp_has_route_watch() { std::abort(); }
+void necp_route_event() { std::abort(); }
+void necp_route_tick() { std::abort(); }
+}
+namespace proc {
+std::atomic<uint32_t>* events_word() { std::abort(); }
+bool poll_children() { std::abort(); }
+int32_t self_pid() { return 100; }
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+}  // namespace proc
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
 void kevent_request(bool manager) { ++requests[manager]; }
@@ -337,20 +351,25 @@ static void post(ReadyHook hook, uint64_t cookie) {
 void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) { post(hook, cookie); }
 void clear_ready_hook(uint32_t) {}
 // Also exercise this test when stacked with Maple #22's registration cookies.
-void set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>*) {
+uint64_t set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie, const std::atomic<uint64_t>*) {
   post(hook, cookie);
+  return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-bool peek(uint32_t, uint32_t*, uint32_t*) {
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t key) {
+  if (key != 1) std::abort();
   if (auto run = on_peek) {
     on_peek = nullptr;
     run();
   }
   return message;
 }
+bool rearm_ready_hook(uint32_t name, uint64_t key, uint64_t, const std::atomic<uint64_t>&) {
+  return peek(name, nullptr, nullptr, key);
+}
 uint64_t receive_into(uint32_t name, uint64_t, uint64_t buf, uint32_t cap,
-                      uint32_t* got, uint32_t* member, bool* more) {
-  if (!fake_receive || cap < 24) std::abort();
+                      uint32_t* got, uint32_t* member, bool* more, uint64_t key) {
+  if (!fake_receive || cap < 24 || key != 1) std::abort();
   uint32_t header[6]{20, 24, name, 0, 0, 0};
   std::memcpy(reinterpret_cast<void*>(buf), header, sizeof header);
   *member = name;

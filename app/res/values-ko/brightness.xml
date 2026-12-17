@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">iDroid 밝기</string>
+    <string name="panel_brightness_follow">시스템 밝기 따르기</string>
+    <string name="panel_guest">게스트 밝기 사용</string>
+    <string name="panel_guest_detail">주변광 조절이 꺼져 있으면 iPhone 제어 센터에서 전면 창의 밝기를 조절합니다. 화면 속 화면에서는 일시 중지됩니다.</string>
+</resources>

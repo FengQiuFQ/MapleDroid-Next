@@ -92,32 +92,64 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | --- | --- |
 | `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
 | `--only PROG,…` | Trace only the named programs |
+| `--log store-net` | Opt in to bounded, numeric network observations for AppStore and Music. `--only` can narrow this further. See [Store network observations](#store-network-observations). |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
-| `--panel-port N` | TCP port for the panel link (`0` disables it) |
+| `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
+| `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
+| `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone guest. Off by default. |
+| `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guest. Can be combined with `--avc-decoder`. Off by default. |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
+
+### Store network observations
+
+Check Today, Search and the Music catalog with normal settings first. For a
+separate diagnostic run use `--log store-net` alone with a file-backed boot
+log. Pipes and terminals disable this option at boot and image selection.
+Guest output may share the file. These rows are diagnostic hints only.
+Do not use them as authenticated evidence or an acceptance criterion.
+Only standard /Applications
+and UUID bundle-container launch paths qualify. Other spellings, including
+paths with dot components, give no observations. Keep only numeric
+`store-net APP STAGE RESULT ORDINAL` counts. APP is 1 for AppStore and 2 for
+Music. Each process starts a separate 1-based counter per stage. Each stage
+stops after 128 events plus a single -3 truncation marker at ordinal 129.
+
+Start capture before a fresh app process launches. Keep one continuous
+capture through the first tab switch and track ordinal coverage from launch.
+Use a new process for another run. Reject a stage for the rest of the run
+on reaching 128, even without the marker. Discard gaps, duplicates, process
+changes and ambiguous windows. The sink is best effort. A lost final write
+can go undetected, so silence always means unknown. Only report observed
+counts as lower bounds.
+
+| Stage | Result |
+| --- | --- |
+| 1 | Delivered NECP result. Bit 0 means satisfied and bit 1 means global internet. |
+| 2 | IP connect result. 0 means immediate success. 35–37 are transient Darwin errors. |
+| 3 | IP SO_ERROR. 0 means no pending error. -2 means incomplete or failed copyout. |
+
+Stages 2 and 3 retain Darwin errors 49–54, 60, 61, 64 and 65. Other errors
+map to -1. No extra socket reads are made. The observations cover app processes
+only. Background traffic and concurrent connections can overlap a page visit.
+Without a native request and matching completion, keep its error domain unknown.
 
 ## Panel link & audio link (`tools/panel.py`)
 
 **Panel link (port `27042`):** served by `backboardd` once it starts (roughly 20 seconds
 into a boot; connecting earlier hangs waiting for the listener). Serves multiple clients at
-once, including the Android app and `tools/panel.py`. In the app, when another program has
-ports `27042`/`27043` at boot (or `ikernel.args` sets `--panel-port`), the app records the
-active port in `files/panel.port` for the phone or `files/watch/panel.port` for the watch
-(absent for the usual port `27042`).
+once. A system booted from the shell (`scripts/boot.sh`) serves it on TCP. The app's system
+serves it only on its private socket (`files/panel.sock`), which `adb forward` cannot
+reach; for `tools/panel.py` add `--panel-port 27042` to `files/ikernel.args` (one option
+per line) and restart iOS, which opens TCP as well.
 
 ```sh
 adb forward tcp:27042 tcp:27042
-tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
-
-# When relocated in the app (keep local port 27042, forward to the recorded device port):
-PORT=$(adb shell run-as dev.idroid.panel cat files/panel.port)  # or files/watch/panel.port
-adb forward tcp:27042 tcp:$PORT
 tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 ```
 
@@ -125,15 +157,11 @@ Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a 
 local port (`PANEL_PORT`, default `27142`).
 
 **Audio link (port `27043`):** streams 16-bit stereo 48 kHz PCM from `/dev/idroid-audio`
-whenever iOS plays sound (when the app relocates the panel link to `PORT`, the audio link
-uses `PORT + 1`):
+whenever iOS plays sound, on the port after the panel link's (the app's system: on
+`files/audio.sock`, and on TCP with `--panel-port` as above):
 
 ```sh
 adb forward tcp:27043 tcp:27043
-tools/panel.py listen out.wav 10
-
-# When relocated in the app (keep local port 27043, forward to PORT + 1):
-adb forward tcp:27043 tcp:$((PORT + 1))
 tools/panel.py listen out.wav 10
 ```
 

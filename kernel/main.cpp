@@ -13,7 +13,9 @@
 #include <cstring>
 #include <string>
 
+#include "avc.h"
 #include "battery.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "sensors.h"
@@ -25,6 +27,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "store_net.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -48,8 +51,9 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -59,7 +63,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}};
+      {"frames", Log::kFrames}, {"store-net", Log::kStoreNet}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -103,6 +107,8 @@ int main(int argc, char** argv) {
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
+    else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -130,6 +136,14 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
+      const char* path = argv[++i];
+      hostlink::g_panel_socket = *path ? path : nullptr;
+    }
+    else if (!strcmp(argv[i], "--audio-socket") && i + 1 < argc) {
+      const char* path = argv[++i];
+      hostlink::g_audio_socket = *path ? path : nullptr;
+    }
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
       unsigned pw = 0, ph = 0, ppi = 0;
       const int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
@@ -146,6 +160,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -175,6 +190,8 @@ int main(int argc, char** argv) {
   rlimit was, files;
   bool have_limits = fileport::raise_open_files(was, files);
   log_init();
+  if (log_on(Log::kStoreNet) && !store_net::regular_log(kLogFd))
+    g_log_mask &= ~static_cast<uint32_t>(Log::kStoreNet);
   if (!have_limits) logf("ikernel: cannot read open-file limit");
   else if (files.rlim_cur != was.rlim_cur || files.rlim_cur <= fileport::kPrivate)
     logf("ikernel: open files per process: %llu, was %llu%s",
@@ -248,7 +265,9 @@ int main(int argc, char** argv) {
       closedir(d);
     }
   }
+  cpu_topo::init();
   shm::init();
+  trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

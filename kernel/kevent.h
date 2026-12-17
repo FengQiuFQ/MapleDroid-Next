@@ -14,8 +14,12 @@ constexpr int kMaxKqs = 4096;
 
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
+bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
+// After publishing a child and releasing the process table lock, request the
+// local watcher. Safe before kqueue creation.
+void watch_processes();
 // Wake timer_main if running (without starting helper threads).
 void wake_timers();
 // A new stream socket: its read and write filters stay quiet until socket_ready (a connect,

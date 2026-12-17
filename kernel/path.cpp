@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "bili_snapshot.h"
 #include "darwin.h"
 #include "log.h"
 
@@ -56,9 +57,13 @@ bool to_host(const char* guest, char* host) {
 }
 
 constexpr size_t kSysCacheSlots = 1024;
-struct alignas(64) SysCacheSlot {
+// Keep root invalidation and the lock writes on a fork child's cache hits
+// off the payload pages. Unsealed roots never need these payloads.
+struct SysCacheState {
   std::atomic_flag busy{};
   bool valid{false};
+};
+struct alignas(64) SysCacheSlot {
   uint8_t kind{0};  // 1 = dir, 2 = symlink
   uint16_t klen{0};
   uint16_t tlen{0};
@@ -66,7 +71,8 @@ struct alignas(64) SysCacheSlot {
   char key[256];
   char target[256];
 };
-SysCacheSlot g_sys_cache[kSysCacheSlots];
+constinit SysCacheState g_sys_state[kSysCacheSlots]{};
+constinit SysCacheSlot g_sys_cache[kSysCacheSlots]{};
 
 uint64_t fnv1a(const char* s, size_t n) {
   uint64_t h = 14695981039346656037ull;
@@ -97,10 +103,12 @@ bool is_cacheable_system_prefix(const char* guest, size_t len) {
 
 bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_out,
                       char* target_out, size_t* tlen_out) {
-  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
-  if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+  const size_t index = h & (kSysCacheSlots - 1);
+  auto& state = g_sys_state[index];
+  if (state.busy.test_and_set(std::memory_order_acquire)) return false;
+  const auto& slot = g_sys_cache[index];
   bool hit = false;
-  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.key, key, klen) == 0) {
+  if (state.valid && slot.hash == h && slot.klen == klen && memcmp(slot.key, key, klen) == 0) {
     if (slot.kind == 1) {
       *kind_out = 1;
       hit = true;
@@ -111,16 +119,18 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_ou
       hit = true;
     }
   }
-  slot.busy.clear(std::memory_order_release);
+  state.busy.clear(std::memory_order_release);
   return hit;
 }
 
 void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
                       const char* target, size_t tlen) {
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
-  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
-  if (slot.busy.test_and_set(std::memory_order_acquire)) return;
-  slot.valid = false;
+  const size_t index = h & (kSysCacheSlots - 1);
+  auto& state = g_sys_state[index];
+  if (state.busy.test_and_set(std::memory_order_acquire)) return;
+  auto& slot = g_sys_cache[index];
+  state.valid = false;
   slot.hash = h;
   slot.klen = static_cast<uint16_t>(klen);
   slot.kind = kind;
@@ -131,8 +141,8 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   } else {
     slot.tlen = 0;
   }
-  slot.valid = true;
-  slot.busy.clear(std::memory_order_release);
+  state.valid = true;
+  state.busy.clear(std::memory_order_release);
 }
 
 }  // namespace
@@ -146,7 +156,7 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
-  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
+  for (auto& state : g_sys_state) state.valid = false;
 }
 
 const char* root() { return g_root; }
@@ -159,6 +169,7 @@ void set_shm_parent(const char* dir) {
 
 const char* shm_dir() { return g_shm; }
 const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
+const char* process_cwd() { return g_cwd; }
 
 int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
@@ -201,6 +212,12 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
     pending[0] = '/';
     prefixed = true;
+  }
+  if (panel::bili_fd >= 0 && !strcmp(pending, panel::kBiliPath)) {
+    if (guest_out) strcpy(guest_out, panel::kBiliPath);
+    strcpy(host_out, panel::bili_host);
+    if (st_out && have_st) *have_st = fstat(panel::bili_fd, st_out) == 0;
+    return 0;
   }
   size_t olen;
   if (guest[0] == '/') {

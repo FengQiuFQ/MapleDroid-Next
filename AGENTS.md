@@ -16,16 +16,31 @@ patch sequence after every sync. Keep local signing files and raw device data pr
 
 Claim a specific hot path, branch and test on the [Next board](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4#issuecomment-7703090995).
 Work in a separate checkout. When the source establishes redundant work, remove
-it and test the affected behavior without waiting for device access. Build,
-run a targeted regression, sign off the commit and open a focused Next draft.
-Record the before/after evidence or a concrete blocker. Continue with the next
-hot path; route cross-branch review to one owner rather than every developer.
+it without waiting for device access. Sign off the commit and open a focused
+Next draft. Run builds and targeted regressions on GitHub Actions. Reuse checks
+for the same revision and avoid repeating them locally. Keep local work to
+source edits, analysis of existing data and device verification.
 
-Mark the draft ready when the fix reproduces against the baseline, the relevant
-tests pass and dependencies are clear. State what still needs hardware. The
-integrator batches compatible changes for device testing and keeps separate
-same-base A/B builds for risky rendering or synchronization changes. Review
-readiness is not a claim of real-device improvement.
+For a device candidate, dispatch APK on the candidate branch with `next_qa`
+enabled. Match the run SHA and artifact checksum. This builds the isolated
+`dev.maple.framelab` package with version code 350 and a temporary key.
+Keep Daily signing files private. Preserve the installed package and data
+until the package ID, version and signing certificate match the intended
+upgrade. The normal APK and release paths retain their original identity.
+
+Each owner takes their change through diagnosis, implementation, targeted
+regression, a signed-off PR, review fixes, merge and verification on the remote
+Next branch. Resolve overlaps with the other owner before merging. Check the
+tested head and dependencies again after a base update. Record the result,
+remaining device checks and a rollback point. If blocked, name the exact
+dependency and advance independent work in the same area.
+
+Batch compatible changes in one device candidate. The release owner coordinates
+the package, data preservation and exclusive device access. Each contributor
+prepares their checks, runs them in the assigned window or reuses a shared
+capture, analyzes the result and fixes regressions. Share one gesture sequence
+across performance teams. Keep risky rendering or synchronization changes
+independently reversible. Record code integration and device acceptance separately.
 
 Prioritize visible stalls during app launch, switching, notification animations and
 rapid scroll reversals on SM8850 / Adreno 840. Investigate CPU waits, memory pressure,
@@ -129,13 +144,14 @@ emulation:
   (`libfwprep.so`) and computer-side scripts run `tools/fwprep`. Put new shared-cache code
   patches in `codePatches` in `tools/fwprep/cache.go` (apply incrementally with
   `fwprep cache -patch-only DIR`).
-- **GPU patches live in `gpu/patches/`,** a series per upstream source
-  (`gpu/patches/NAME/NNNN-*.patch`, one change a patch). Work in `work/src/reims-vgpu` and
-  `work/src/metal2vulkan` on the branch `idroid`, where each patch is a commit: a new change is
-  a new commit, a change to an existing patch a `--fixup` of its commit squashed in
-  (`git rebase -i --autosquash refs/idroid/base`). Then run `scripts/gpu-sources.sh save` to
-  export the patches ([gpu/README.md](gpu/README.md), "The patches"). Never commit anything
-  under `work/` or `build/`.
+- **GPU patches live in `gpu/patches/`,** a series per upstream source: unnumbered
+  `<slug>.patch` files (one change a patch) listed in apply order in `gpu/patches/NAME/series`.
+  Work in `work/src/reims-vgpu` and `work/src/metal2vulkan` on the branch `idroid`, where each
+  patch is a commit: a new change is a new commit, a change to an existing patch a `--fixup` of
+  its commit squashed in (`git rebase -i --autosquash refs/idroid/base`). Then run
+  `scripts/gpu-sources.sh save` to export the patches and update `series`
+  ([gpu/README.md](gpu/README.md), "The patches"). Never commit anything under `work/` or
+  `build/`.
 - **Android app execution model.** `app/` (`dev.idroid.panel`) is plain Java with no Gradle
   (`scripts/build-apk.sh`). The app itself can only execute binaries packaged as native
   libraries (`lib/arm64/lib*.so`); however, `adb shell run-as dev.idroid.panel` can execute

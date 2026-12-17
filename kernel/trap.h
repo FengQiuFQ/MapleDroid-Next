@@ -42,6 +42,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n);
 
 // Implemented per family.
 Sys bsd(Ctx& c, int num, const uint64_t* a);
+void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // Forget psynch handoffs. Only a fork child may discard other threads' claims.
@@ -56,6 +57,16 @@ void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+// Snapshot only in the single-threaded spawn child, after file actions and before Exec.
+struct SpawnNetFds {
+  void snapshot();
+  bool contains(int fd) const { return unsigned(fd) < kLimit && (bits[fd >> 6] & (1ull << (fd & 63))); }
+
+ private:
+  static constexpr unsigned kLimit = 1024;
+  uint64_t bits[kLimit / 64];
+};
+bool net_is_internal_fd(int fd);
 void necp_before_fork();
 void necp_after_fork();
 enum class NecpReset { Fork, Spawn, Exec };
@@ -64,6 +75,15 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+
+// Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
+// openbyid_np to resolve file-reference URLs and bookmarks across processes.
+void init_ino_cache();
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
+void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale = nullptr);
 
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per
@@ -74,6 +94,11 @@ int32_t volume_dev(int fd);
 
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
+
+// fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner and the mode of a
+// descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
+// moves the owner and the owner moves the group to one of its own. 0 or an errno.
+int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);
