@@ -33,7 +33,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools llvm
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-views.gpg > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-views.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm-views.list
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-21
+          export PATH="/usr/lib/llvm-21/bin:$PATH"
+          echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
           driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
           test -n "$driver"
           echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
@@ -52,6 +58,8 @@ jobs:
           test "$code" -eq 101
           grep -F 'test result: FAILED. 0 passed; 2 failed' "$RUNNER_TEMP/view-proof/before.txt"
           grep -F 'creates=2' "$RUNNER_TEMP/view-proof/before.txt"
+          timeout 120 cargo test -p metal2vulkan-runtime --lib 'tests::view::' -- --test-threads=1 --nocapture > "$RUNNER_TEMP/view-proof/baseline-views.txt" 2>&1
+          grep -F '6 passed; 0 failed' "$RUNNER_TEMP/view-proof/baseline-views.txt"
       - name: Share identical views and prove count, read-write and lifetime
         working-directory: build/gpu-patches/metal2vulkan
         run: |
