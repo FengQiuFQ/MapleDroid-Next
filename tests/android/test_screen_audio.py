@@ -19,8 +19,13 @@ class Context {
     static final int MODE_PRIVATE = 0;
     Boolean optIn;
     Context getApplicationContext(){return this;}
-    Context getSharedPreferences(String name,int mode){Test.check("panel".equals(name));return this;}
+    Boolean effects;
+    SharedPreferences getSharedPreferences(String name,int mode){Test.check("panel".equals(name));return this::getBoolean;}
     boolean getBoolean(String key,boolean fallback){
+        if("audio-effects".equals(key)){
+            Test.check(!fallback);
+            return effects==null?fallback:effects;
+        }
         Test.check("stopPhoneOnTaskRemoval".equals(key) && !fallback);
         return optIn == null ? fallback : optIn;
     }
@@ -32,6 +37,7 @@ class Context {
         return cls.cast(cls == PowerManager.class ? power : audio);
     }
 }
+interface SharedPreferences { boolean getBoolean(String key,boolean fallback); }
 class ActivityManager {
     static class AppTask {
         Intent baseIntent;
@@ -167,12 +173,12 @@ class AudioTrack {
     static final int PLAYSTATE_PLAYING=3;
     static AudioTrack current;
     int frames, state, lastSample;
-    boolean stall,failWrite;
+    boolean stall,failWrite,lowLatency;
     final CountDownLatch released=new CountDownLatch(1);
     AudioTrack(){current=this;}
     int getPlayState(){return state;}
     static int getMinBufferSize(int r,int m,int e) {return 4096;}
-    int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){}
+    int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){Test.check(t==1200);}
     int getPlaybackHeadPosition(){return stall?0:frames;} int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
     int write(byte[] b,int o,int n){if(failWrite)return -1;frames+=n/4;lastSample=b[o];return n;}
@@ -180,8 +186,10 @@ class AudioTrack {
     void pause(){state=2;} void flush(){if(state!=2)throw new AssertionError();frames=0;}
     static class Builder {
         Builder setAudioAttributes(AudioAttributes a){return this;} Builder setAudioFormat(AudioFormat f){return this;}
-        Builder setBufferSizeInBytes(int n){return this;} Builder setTransferMode(int m){return this;}
-        Builder setPerformanceMode(int m){return this;} AudioTrack build(){return new AudioTrack();}
+        boolean low;
+        Builder setBufferSizeInBytes(int n){Test.check(n==11520);return this;} Builder setTransferMode(int m){return this;}
+        Builder setPerformanceMode(int m){Test.check(m==PERFORMANCE_MODE_LOW_LATENCY);low=true;return this;}
+        AudioTrack build(){AudioTrack track=new AudioTrack();track.lowLatency=low;return track;}
     }
 }
 class Kernel {
@@ -267,7 +275,7 @@ class Test {
         HostSocket socket=HostSocket.current=new HostSocket();
         a.enter();
         if(newBoot)Kernel.boot++; // Kernel.boot runs after onStart takes the speaker
-        a.sound.start(AudioLink.socketPath(a));socket.waitForRead();
+        a.sound.start(a,AudioLink.socketPath(a));socket.waitForRead();
         socket.write(1,count);
         return socket;
     }
@@ -350,6 +358,32 @@ class Test {
         s.optIn=null;
         System.out.println("Swipe passed: opt-in, screen off, release, busy, inbox, transaction, reopen, boot, reattach");
     }
+    static void effects()throws Exception{
+        for(Device device:new Device[]{Device.PHONE,Device.OTHER}){
+            Device.selected=device;
+            for(Boolean choice:new Boolean[]{null,true,false}){
+                a.effects=choice;
+                HostSocket socket=music(10);
+                check(AudioTrack.current.lowLatency==(device!=Device.PHONE || !Boolean.TRUE.equals(choice)));
+                s.power.interactive=true;a.hide();stopped(socket);s.power.interactive=false;
+            }
+        }
+        Device.selected=Device.PHONE;
+        a.effects=true;
+        HostSocket socket=music(10);
+        AudioTrack track=AudioTrack.current;
+        a.hide();confirm(socket);
+        a.effects=false;
+        a.enter();event().run();
+        socket.write(2,1);
+        check(AudioTrack.current==track && !track.lowLatency && track.lastSample==2);
+        HostSocket next=HostSocket.current=new HostSocket();
+        socket.chunks.add(-1);next.waitForRead();next.write(1,1);
+        check(AudioTrack.current!=track && AudioTrack.current.lowLatency);
+        s.power.interactive=true;a.hide();stopped(next);s.power.interactive=false;
+        a.effects=null;
+        System.out.println("Audio effects passed: phone opt-in, 60/25 ms, handoff, reconnect, non-phone default");
+    }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
         // Idle terminates the chain in either publishing order. A normal
@@ -368,6 +402,7 @@ class Test {
         HostSocket off=music(120); a.hide();stopped(off); // no running service
         s.startTest();
         swipe();
+        effects();
         for(int i=0;i<7;i++){
             s.power.interactive=i==0; s.power.saver=i==1; s.power.idle=i==2;
             a.finish=i==3; a.changing=i==4; a.mac=i==5; a.watch=i==6;
@@ -555,7 +590,7 @@ class Test {
         returning.write(-2,1);returning.write(4,1);
         check(AudioTrack.current.frames>0 && AudioTrack.current.lastSample==4);
         a.hide();confirm(returning);a.enter();event().run();
-        Kernel.boot++;a.sound.start(AudioLink.socketPath(a));
+        Kernel.boot++;a.sound.start(a,AudioLink.socketPath(a));
         HostSocket reconnected=HostSocket.current=new HostSocket();
         returning.chunks.add(-1);reconnected.waitForRead();reconnected.write(1,1);
         a.hide();confirm(reconnected);
@@ -604,7 +639,7 @@ class Test {
             AudioFocusRequest old=s.audio.held;
             a.enter();event().run();check(a.sound==original && s.audio.held==null && s.type==1);
             old.listener.accept(-1); // after intentional release
-            a.sound.start(AudioLink.socketPath(a));
+            a.sound.start(a,AudioLink.socketPath(a));
             socket.write(2,2);check(HostSocket.connections==connections);
             a.hide();confirm(socket);old.listener.accept(-1);check(!socket.closed); // stale loss after second handoff
             s.onTaskRemoved(new Intent(Context.class));check(!socket.closed);

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -1278,6 +1279,18 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_READ:
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
+      // A sibling reader may have drained a shared resolver socket since
+      // epoll activated it. Keep EOF, pending errors and empty datagrams
+      // deliverable. A failed poll says nothing about readiness.
+      pollfd pf{fd, static_cast<short>(k.kev.filter == EVFILT_READ ? (POLLIN | POLLRDHUP) : POLLOUT), 0};
+      int polled;
+      do polled = poll(&pf, 1, 0);
+      while (polled < 0 && errno == EINTR);
+      if (polled == 0) {
+        k.active = false;
+        epoll_arm(i);
+        return false;
+      }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
         // A listening socket: the data is its queue's length in XNU, which Linux does not
@@ -1302,6 +1315,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // g_lock is dropped to look at the port. A message that arrives meanwhile activates
       // the knote (port_ready / ports_ready), and what is found here must not undo that:
       // the knote stays active unless nothing arrived since.
+      const auto epoch = g_queue_epoch;
       uint32_t seen = k.activations;
       if (k.kev.fflags & MACH_RCV_MSG) {
         uint64_t buf = k.kev.ext[0];
@@ -1317,10 +1331,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, key);
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
+          if (epoch != g_queue_epoch) return false;
           k.active = (r == 0x10004003) && (k.activations != seen);
           return false;
         }
-        if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
+        // Use the snapshot while unlocked; exec can already have reused k.
+        if (r == 0 && stack_data && !out->ext[1] && data_top) {
           uint32_t full = got + 68;
           uint64_t dst = (*data_top - full) & ~7ull;
           memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
@@ -1328,18 +1344,20 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           *data_top = dst;
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
-                    (unsigned long long)r, cap, got, stack_data, (unsigned long long)k.kev.ext[0], (unsigned long long)k.kev.ext[1]);
+                    (unsigned long long)r, cap, got, stack_data, (unsigned long long)out->ext[0], (unsigned long long)out->ext[1]);
         out->fflags = static_cast<uint32_t>(r);
         out->ext[0] = r == 0 ? buf : 0;
         out->ext[1] = r == 0 || r == 0x10004004 ? got : 0;
         out->data = r == 0x10004004 ? member : 0;  // MACH_RCV_LARGE_IDENTITY
         g_lock.lock();
+        if (epoch != g_queue_epoch) return false;
         k.active = more || k.activations != seen;
       } else {
         temp_unlock();
         bool ready = ipc::peek(name, &size, &member, key);
+        g_lock.lock();
+        if (epoch != g_queue_epoch) return false;
         if (!ready) {
-          g_lock.lock();
           k.active = k.activations != seen;
           return false;
         }
@@ -1347,7 +1365,6 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         // results, none here (the registration's fflags stay in the knote).
         out->data = member;
         out->fflags = 0;
-        g_lock.lock();
         k.active = true;
       }
       break;
@@ -1419,44 +1436,55 @@ void try_reclaim_closed_kq(int kq) {
 int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
             int manager = -1, bool* drained = nullptr) {
   const uint64_t revision = g_workq_revision;
+  const auto epoch = g_queue_epoch;
   // A foreign owner defers the workloop's thread requests, not its other
   // events. Filter this collection only: a Mach lookup can unlock and let
   // a different queue reuse the slot, so never restore enabled by index.
   const Kq& q = g_kqs[kq];
-  const bool defer_requests = q.wl_id && q.owner && q.owner != q.servicer;
   auto eligible = [&](const Knote& k) {
     return k.enabled && k.active && !k.busy &&
-           !(defer_requests && k.kev.filter == EVFILT_WORKLOOP) &&
+           !(k.kev.filter == EVFILT_WORKLOOP && q.wl_id && q.owner && q.owner != q.servicer) &&
            (manager < 0 || is_manager(k.kev.qos) == (manager == 1));
   };
   constexpr int kCandidates = 128;
   int cands[kCandidates];
-  int nc = 0;
-  for (uint16_t cur = q.knote_head; cur && nc < kCandidates; cur = g_knotes[cur - 1].kq_next) {
-    int i = cur - 1;
-    if (eligible(g_knotes[i])) cands[nc++] = i;
-  }
-  int n = 0;
-  for (int ci = 0; ci < nc && n < max; ++ci) {
-    int i = cands[ci];
-    Knote& k = g_knotes[i];
-    if (!k.used || k.kq != kq || !eligible(k)) continue;
-    // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-    // must not be delivered twice or deleted under it.
-    k.busy = true;
-    bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
-    if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
-    g_knotes[i].busy = false;
-    if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
-    if (g_knotes[i].used && g_knotes[i].dying) {
-      drop(i);
-      try_reclaim_closed_kq(kq);
+  int n = 0, nc;
+  // Continue past an empty batch, not through an unbounded stream of
+  // new registrations. A Mach lookup can unlink or recycle the cursor.
+  int remaining = g_knote_end;
+  uint16_t cur = q.knote_head;
+  do {
+    nc = 0;
+    for (; cur && nc < kCandidates; cur = g_knotes[cur - 1].kq_next) {
+      int i = cur - 1;
+      if (eligible(g_knotes[i])) cands[nc++] = i;
     }
-    if (g_busy_waiters > 0) {
-      g_busy_seq.fetch_add(1, std::memory_order_release);
-      queue_wake(&g_busy_seq, true);
+    remaining -= nc;
+    for (int ci = 0; ci < nc && n < max; ++ci) {
+      int i = cands[ci];
+      Knote& k = g_knotes[i];
+      if (!k.used || k.kq != kq || !eligible(k)) continue;
+      // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+      // must not be delivered twice or deleted under it.
+      k.busy = true;
+      bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+      if (epoch != g_queue_epoch) return 0;  // even the busy slot can now belong to a new image
+      if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
+      g_knotes[i].busy = false;
+      if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
+      if (g_knotes[i].used && g_knotes[i].dying) {
+        drop(i);
+        if (epoch != g_queue_epoch) return 0;
+        try_reclaim_closed_kq(kq);
+      }
+      if (g_busy_waiters > 0) {
+        g_busy_seq.fetch_add(1, std::memory_order_release);
+        queue_wake(&g_busy_seq, true);
+      }
     }
-  }
+    if (n || !max || !cur || remaining <= 0) break;
+    if (!g_knotes[cur - 1].used || g_knotes[cur - 1].kq != kq) cur = q.knote_head;
+  } while (cur);
   // All candidates were visited if they fit in one delivery and the list
   // was not truncated. Even a full batch can have emptied the workqueue.
   if (drained) *drained = kq == g_workq_kq && nc <= max && nc < kCandidates && revision == g_workq_revision;
@@ -1838,6 +1866,10 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   q.servicing = true;
   q.servicer = thread;
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
+  if (epoch != g_queue_epoch) {
+    *data_left = data_size;
+    return 0;
+  }
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
   if (q.servicing) arm_wl_watchdog();
@@ -2522,6 +2554,11 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   uint64_t top = data_buf + data_size;
   bool drained;
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true, manager ? 1 : 0, &drained);
+  if (epoch != g_queue_epoch) {
+    if (pending) *pending = false;
+    *data_left = data_size;
+    return 0;
+  }
   if (pending) *pending = !drained && workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)

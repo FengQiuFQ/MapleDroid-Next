@@ -174,6 +174,73 @@ void busy_with_other_work() {
   check(!kevent::workq_pending(true), "manager isolation");
 }
 
+// A full batch (128) of ports that are found empty delivers nothing; the event behind it,
+// whose wakeup is spent, is still delivered by the same collection.
+void batch() {
+  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // head-inserted: last scanned
+  Event ports[130]{};
+  for (unsigned i = 0; i < 130; ++i) ports[i] = {300 + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  Event events[16]{};
+  uint64_t left;
+  int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, nullptr);
+  check(n == 1 && events[0].id == 200, "event behind a batch of empty ports");
+  for (auto& port : ports) port.flags = 2;
+  kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  check(!kevent::workq_pending(false), "batch drained");
+}
+
+// A thread request without a debounce word can only be deferred by the
+// collector. Discover its owner during the first (unlocked) port lookup.
+void batch_owner() {
+  Event changes[129]{{86, -17, 1, 0x400, 0, 1, 0, 0, {}}};
+  for (unsigned i = 1; i < 129; ++i) changes[i] = {600 + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
+  on_peek = [] {
+    uint64_t owner = kOther;
+    Event discover{86, -17, 0, 0, 0, 0x80, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}};
+    Batch other{};
+    check(!serve(86, kOther, &discover, 1, other), "discover owner during scan");
+  };
+  Batch batch{};
+  check(!serve(86, kSelf, changes, 129, batch) && !on_peek, "rescan defers to newly discovered owner");
+  check(serve(86, kOther, nullptr, 0, batch) == 1 && batch.events[0].id == 86,
+        "new owner receives thread request");
+}
+
+void post_ports(unsigned first, unsigned count) {
+  for (unsigned i = 0; i < count; ++i) {
+    Event port{first + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
+    kevent::workq_apply(reinterpret_cast<uint64_t>(&port), 1);
+  }
+}
+
+void batch_interleavings() {
+  Event events[16]{};
+  uint64_t left;
+  bool pending = true;
+  auto drain = [&] {
+    return kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, &pending);
+  };
+  kevent::reset_after_fork(false);
+  // The first scan sees slots 128..1. Exec installs a new queue in the
+  // same slot and a one-shot in slot 0, outside that candidate array.
+  post_ports(800, 129);
+  on_peek = [] {
+    kevent::reset_after_fork(false);
+    Event replacement{940, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+    kevent::workq_apply(reinterpret_cast<uint64_t>(&replacement), 1);
+  };
+  check(!drain() && !pending && !on_peek, "old collector stops at exec");
+  check(drain() == 1 && events[0].id == 940 && !pending, "replacement queue retains its one-shot");
+
+  kevent::reset_after_fork(false);
+  post_ports(1000, 128);
+  on_peek = [] { post_ports(1200, 128); };
+  check(!drain() && pending && !on_peek, "arrival cannot extend the original full scan indefinitely");
+  check(!drain() && !pending, "next worker drains the refill");
+}
+
 void workq() {
   Event changes[] = {{51, -8, 1, 0x400, 0, 0, 0, 0, {}},
                      {53, -10, 0x11, kManager, 0, 0x01000000, 0, 0, {}}};
@@ -399,6 +466,9 @@ int main(int argc, char** argv) {
   foreign_request();
   recycled_request();
   workq();
+  batch();
+  batch_owner();
+  batch_interleavings();
   if (failures) return 1;
   puts("kevent: workloop ownership and workqueue rescan passed");
 }

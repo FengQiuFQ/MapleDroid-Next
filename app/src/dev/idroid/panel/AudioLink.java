@@ -48,12 +48,14 @@ final class AudioLink {
     static final int HANDOFF_MS = 250;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
+    static final String AUDIO_EFFECTS = "audio-effects";
 
     private volatile boolean running = true;
     private boolean started;
     private File path;
     private volatile HostSocket socket;
     private Thread thread;
+    private android.content.SharedPreferences phoneSettings;
     private volatile int latencyMs;
     private int boot;
     private AudioTrack active;
@@ -226,8 +228,10 @@ final class AudioLink {
         return new File(Kernel.home(c), "audio.sock");
     }
 
-    synchronized void start(File path) {
+    synchronized void start(android.content.Context app, File path) {
         if (!running || started || path == null) return;
+        if (app != null && Device.current(app) == Device.PHONE)
+            phoneSettings = app.getSharedPreferences("panel", 0);
         this.path = path;
         started = true;
         thread = new Thread(this::run, "audio-link");
@@ -287,7 +291,7 @@ final class AudioLink {
                 if (minBytes <= 0) throw new IOException("AudioTrack.getMinBufferSize: " + minBytes);
                 int bufBytes = Math.max(minBytes, rate * BUFFER_MS / 1000 * frame);
                 bufBytes += (frame - bufBytes % frame) % frame;
-                track = new AudioTrack.Builder()
+                AudioTrack.Builder builder = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
@@ -295,9 +299,11 @@ final class AudioLink {
                                 .setSampleRate(rate).setChannelMask(mask)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                         .setBufferSizeInBytes(bufBytes)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                        .build();
+                        .setTransferMode(AudioTrack.MODE_STREAM);
+                // Only a new track picks up the setting. Screen-off handoffs keep the live track.
+                if (phoneSettings == null || !phoneSettings.getBoolean(AUDIO_EFFECTS, false))
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+                track = builder.build();
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the
