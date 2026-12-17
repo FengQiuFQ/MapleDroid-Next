@@ -7,6 +7,7 @@
 // (mach_msg_destroy frees the memory only when it is true).
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -333,9 +334,44 @@ static void service_handoff() {
         "handoff: release broker names");
 }
 
+// The sender and the watcher's task are different. Publish the send right only
+// after registration, so the synchronous "already ready" path cannot satisfy this.
+static void remote_watch(int pid) {
+  const int worker = ipc::task_create_for_spawn(pid, ipc::current_task());
+  if (worker < 0) fatal("msgtest: no watcher task");
+  const pid_t child = fork();
+  if (child < 0) fatal("msgtest: fork watcher");
+  if (!child) {
+    alarm(5);
+    shm::reset_after_fork();
+    ipc::become_task(worker);
+    static std::atomic<uint64_t> seen{0};
+    uint32_t port = ipc::port_allocate(1);
+    if (!port || !ipc::set_ready_hook(port, [](uint64_t cookie) { seen.store(cookie); }, pid) ||
+        ipc::special_port_set(worker, 4, port)) _exit(1);
+    for (int i = 0; i < 1000 && !seen.load(); ++i) usleep(1000);
+    _exit(seen.load() == static_cast<uint64_t>(pid) && ipc::peek(port, nullptr) ? 0 : 2);
+  }
+  uint32_t dest = 0;
+  for (int i = 0; i < 1000 && !dest; ++i) {
+    if (ipc::special_port_get(worker, 4, &dest)) break;
+    if (!dest) usleep(1000);
+  }
+  uint32_t request[] = {19, 24, dest, 0, 0, 46};  // COPY_SEND
+  check(dest && !ipc::kernel_send(dest, 19, reinterpret_cast<const uint8_t*>(request), sizeof request),
+        "post to the remote watcher");
+  int status;
+  check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "remote watcher receives the right cookie");
+  ipc::task_destroy(worker, pid);
+  if (dest) ipc::port_deallocate(dest);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  remote_watch(206);
+  remote_watch(207);  // Reuse the slot with the preceding watcher's port id still in the ring.
   service_handoff();
   // TASK_BOOTSTRAP_PORT (Darwin task_special_ports.h). A standalone ctlookup
   // gets success with no name. An inherited right may die after the get.
