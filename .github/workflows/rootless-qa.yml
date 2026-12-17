@@ -12,6 +12,7 @@ on:
       - 'tools/fwprep/pkgjobs*.go'
       - 'tools/fwprep/sileo*.go'
       - 'tests/host/SileoDisableTest.java'
+      - 'tests/host/SileoPayloadTest.java'
       - 'tests/host/test_rootless_off.py'
       - '.github/workflows/rootless-qa.yml'
 permissions:
@@ -103,6 +104,16 @@ jobs:
       - name: Real disabled boot preflight, native jobs and user payload preservation
         run: |
           python3 -B tests/host/test_rootless_off.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off" | tee "$RUNNER_TEMP/rootless-off.log"
+      - name: Verify real pinned Procursus and Sileo payload installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rootless-real/classes" "$RUNNER_TEMP/rootless-real/home"
+          javac --release 8 -Xlint:all -Xlint:-options -Werror -d "$RUNNER_TEMP/rootless-real/classes" \
+            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java \
+            tests/host/SileoPayloadTest.java
+          timeout 180 java -ea -cp "$RUNNER_TEMP/rootless-real/classes" dev.idroid.panel.SileoPayloadTest \
+            "$RUNNER_TEMP/fwprep" "$RUNNER_TEMP/rootless-real/home" | tee "$RUNNER_TEMP/rootless-real-payloads.log"
       - name: Compiled unchecked-child-result negative control
         shell: bash
         run: |
@@ -120,3 +131,4 @@ jobs:
           name: rootless-disabled-boot
           path: |
             ${{ runner.temp }}/rootless-off*
+            ${{ runner.temp }}/rootless-real-payloads.log
