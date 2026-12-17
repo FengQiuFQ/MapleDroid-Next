@@ -482,7 +482,9 @@ static void remote_watch(int pid) {
     ipc::become_task(worker);
     static std::atomic<uint64_t> seen{0};
     uint32_t port = ipc::port_allocate(1);
-    if (!port || !ipc::set_ready_hook(port, [](uint64_t cookie) { seen.store(cookie); }, pid) ||
+    if (!port) _exit(1);
+    ipc::set_ready_hook(port, [](uint64_t cookie) { seen.store(cookie); }, pid);
+    if (
         ipc::special_port_set(worker, 4, port)) _exit(1);
     for (int i = 0; i < 1000 && !seen.load(); ++i) usleep(1000);
     _exit(seen.load() == static_cast<uint64_t>(pid) && ipc::peek(port, nullptr) ? 0 : 2);
