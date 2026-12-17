@@ -33,14 +33,23 @@ namespace idroid {
 ThreadHost* current_thread() { return nullptr; }
 
 static std::atomic<int> created_helpers{0}, failed_helpers{0};
-static std::atomic<bool> fail_helpers{false};
+static std::atomic<bool> fail_helpers{false}, fail_every_helper{false};
+static std::atomic<bool> stall_failed_helper{false}, stalled_helper{false}, release_failed_helper{false};
 using HostStart = void* (*)(void*);
 static std::atomic<HostStart> failed_start{nullptr};
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   if (fail_helpers.load()) {
+    if (fail_every_helper.load()) { ++failed_helpers; return EAGAIN; }
     HostStart expected = nullptr;
     failed_start.compare_exchange_strong(expected, main);
-    if (failed_start.load() == main) { ++failed_helpers; return EAGAIN; }
+    if (failed_start.load() == main) {
+      if (stall_failed_helper.load()) {
+        stalled_helper.store(true, std::memory_order_release);
+        while (!release_failed_helper.load(std::memory_order_acquire)) usleep(1000);
+      }
+      ++failed_helpers;
+      return EAGAIN;
+    }
   }
   int error = pthread_create(t, attr, main, arg);
   if (!error) ++created_helpers;
@@ -289,12 +298,14 @@ void early_watcher_demand(bool republish) {
     alarm(8);
     kevent::reset_after_fork();
     fail_helpers.store(true);
+    fail_every_helper.store(republish);
     kevent::watch_processes();
-    if (failed_helpers.load() != 1 || created_helpers.load() != 0) _exit(1);
+    if (failed_helpers.load() != (republish ? 2 : 1) || created_helpers.load() != (republish ? 0 : 1)) _exit(1);
     fail_helpers.store(false);
+    fail_every_helper.store(false);
     if (republish) {
-      // No kqueue/timer has been created. Only another child publication
-      // can recover this initial failure; it must not be suppressed forever.
+      // Both initial helpers failed. With no retry service, later child
+      // publication must still be able to recover the failed request.
       kevent::watch_processes();
       for (int i = 0; i < 200 && proc::g_child_scans.load() == 0; ++i) sleep_ms(1);
       if (created_helpers.load() != 1 || proc::g_child_scans.load() == 0) _exit(3);
@@ -311,16 +322,26 @@ void early_watcher_demand(bool republish) {
 
 // kevent_id applies subscriptions before start_threads. A failed process
 // watcher must create one retry timer and coalesce the remaining registrations.
-void early_subscription_batch(bool prior_publication = false) {
+void early_subscription_batch(bool prior_publication = false, bool overlap = false) {
   using namespace idroid;
   pid_t child = fork();
   if (!child) {
     alarm(8);
     kevent::reset_after_fork();
     fail_helpers.store(true);
+    pthread_t publisher{};
+    if (overlap) {
+      stall_failed_helper.store(true);
+      if (pthread_create(&publisher, nullptr, [](void*) -> void* {
+            kevent::watch_processes();
+            return nullptr;
+          }, nullptr)) _exit(7);
+      for (int i = 0; i < 2000 && !stalled_helper.load(std::memory_order_acquire); ++i) sleep_ms(1);
+      if (!stalled_helper.load(std::memory_order_acquire)) _exit(8);
+    }
     if (prior_publication) {
       kevent::watch_processes();
-      if (failed_helpers.load() != 1 || created_helpers.load() != 0) _exit(6);
+      if (failed_helpers.load() != 1 || created_helpers.load() != 1) _exit(6);
     }
     proc::count_failure_batch = true;
     KeventQos watches[20]{};
@@ -333,7 +354,8 @@ void early_subscription_batch(bool prior_publication = false) {
     uint64_t args[8] = {id, reinterpret_cast<uint64_t>(watches), 20, 0, 0, 0, 0, 0};
     auto registered = kevent::kevent(ctx, 375, args);
     proc::count_failure_batch = false;
-    if (registered.err || proc::proc_batch_attempts != 1 || proc::signal_batch_attempts != 1) {
+    const int attempts = overlap ? 0 : 1;
+    if (registered.err || proc::proc_batch_attempts != attempts || proc::signal_batch_attempts != attempts) {
       fprintf(stderr, "pre-timer subscription attempts: PROC=%d SIGNAL=%d, expected 1/1\n",
               proc::proc_batch_attempts, proc::signal_batch_attempts);
       _exit(1);
@@ -341,6 +363,10 @@ void early_subscription_batch(bool prior_publication = false) {
     const int requests = threads::g_wl_requests.load();
     proc::g_execs.fetch_add(1);
     fail_helpers.store(false);
+    if (overlap) {
+      release_failed_helper.store(true, std::memory_order_release);
+      if (pthread_join(publisher, nullptr)) _exit(9);
+    }
     // poll_children precedes knote activation; the worker request is issued
     // under g_lock, so waiting for it also orders the subsequent collection.
     for (int i = 0; i < 2000 && (created_helpers.load() < 2 || threads::g_wl_requests.load() <= requests); ++i) sleep_ms(1);
@@ -363,13 +389,15 @@ void early_subscription_batch(bool prior_publication = false) {
   int status = 0;
   const bool ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
   if (!ok) fprintf(stderr, "early subscription child_status=%#x\n", status);
-  check(ok, prior_publication ? "failed early child publication does not strand workloop subscriptions" :
+  check(ok, overlap ? "overlapping child startup failure does not strand workloop subscriptions" :
+            prior_publication ? "failed early child publication does not strand workloop subscriptions" :
                                 "pre-timer workloop subscriptions coalesce failure and retain the same events");
 }
 
 int main(int argc, char** argv) {
   early_subscription_batch();
   early_subscription_batch(true);
+  early_subscription_batch(false, true);
   early_watcher_demand(false);
   early_watcher_demand(true);
   if (argc == 2 && !strcmp(argv[1], "--retry-only")) {

@@ -955,9 +955,10 @@ void request_proc_watcher(bool publication) {
   }
   if (requested && (g_proc_started.load() || g_timer_live.load())) return;
   if (!start_proc_watcher()) {
-    // A workloop registration may precede start_threads. Ensure its retained
-    // subscriptions have a timer-backed retry, rather than retrying per knote.
-    if (!publication) start_timer_helper();
+    // A subscription can overlap this attempt while its start claim is held.
+    // Any failed request must therefore provide the timer-backed retry, even
+    // when child publication initiated it before the first kqueue.
+    start_timer_helper();
     kick_timers();
   }
 }
