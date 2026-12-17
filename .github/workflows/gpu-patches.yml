@@ -1,47 +1,35 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU present waits and GCC13 payload accounting
+name: DeliveryGPU unconfirmed swap ownership
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  scoped:
+  swap-ownership:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kind: present-waiters
-            head: fb8077836e3f8ae9a074e018b3d235bc5f7d0742
-          - kind: reply-allocator
-            head: de27a14bb3a870efed688fb1edf4b4730271ec54
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.head }}
+          ref: 9bded2dff3af939f665b45071abe294ac173a23b
           fetch-depth: 1
-      - name: Exact head and focused regressions only
+      - name: Actual reply consumer and hide lifetime regressions
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
+          test "$(git rev-parse HEAD)" = 9bded2dff3af939f665b45071abe294ac173a23b
           ulimit -c 0
-          if [ '${{ matrix.kind }}' = present-waiters ]; then
-            python3 -B tests/host/test_gpu_present_waiters.py
-          else
-            g++-13 --version
-            CXX=g++-13 python3 -B tests/host/test_gpu_control_reply_storage.py
-            CXX=g++-13 CONTROL_REPLY_SANITIZERS=1 python3 -B tests/host/test_gpu_control_reply_storage.py
-          fi
-      - name: Actual Android ARM64 Host object for changed present code
-        if: matrix.kind == 'present-waiters'
+          python3 -B tests/host/test_gpu_unconfirmed_swap.py
+      - name: Android ARM64 affected objects only
         run: |
           set -euo pipefail
-          mkdir -p build/gpu-host-qa
-          scripts/gpu-sources.sh reims-vgpu
           NDK="$ANDROID_HOME/ndk/29.0.14206865"
           [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
           export ANDROID_NDK="$NDK"
+          cmake -S . -B build/android -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33
+          ninja -C build/android CMakeFiles/ikernel.dir/kernel/gpu.cpp.o CMakeFiles/ikernel.dir/kernel/iokit.cpp.o
+          scripts/gpu-sources.sh reims-vgpu
           . gpu/env.sh
+          mkdir -p build/gpu-host-qa
           "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/crates/reims-vgpu-c/include" -I "$RVG/guest/kext/src" -I kernel -c gpu/host/gpu-host.cpp -o build/gpu-host-qa/host.o
-          sha256sum build/gpu-host-qa/host.o
+          "$CXX_aarch64_linux_android" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -I kernel -c tests/host/iokittest.cpp -o build/gpu-host-qa/iokittest.o
+          sha256sum build/gpu-host-qa/*.o build/android/CMakeFiles/ikernel.dir/kernel/{gpu,iokit}.cpp.o
