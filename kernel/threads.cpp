@@ -97,8 +97,7 @@ void* host_thread_main(void* arg) {
   guest_signals_set_mask(th, s.sigmask);
   // Establish the initial hold before publishing the port to live_find.
   // A thread outside the live table could never be resumed.
-  const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  const bool hold = s.suspended && thread_hold_start(th);
   th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
@@ -122,9 +121,10 @@ void* host_thread_main(void* arg) {
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
   // The creator can resume us as soon as it sees the TSD slot and port.
   if (s.ready) sem_post(s.ready);
-  // A resume followed by a new suspend can leave the count at one. Acknowledge
-  // it with park's normal handoff, without advertising guest registers yet.
-  if (hold) stop_if_suspended(th, nullptr);
+  if (hold && !thread_wait_start(th)) {
+    thread_retire();
+    return nullptr;
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 

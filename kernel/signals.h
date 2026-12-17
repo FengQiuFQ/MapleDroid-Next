@@ -61,6 +61,7 @@ struct ThreadHost {
   uint32_t fast_fpcr;
   // Published only during a location wait. Never changes the fix generation.
   std::atomic<uint32_t>* location_wait;
+  bool start_pending;  // protected by RetiredHold until first guest entry or exec
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -82,8 +83,9 @@ static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 // Sets up the calling host thread to run guest code: alternate stack with its
 // ThreadHost, pointer-authentication keys off. Returns the block.
 ThreadHost* thread_prepare();
-// Whether thread_suspend_port / thread_resume_port can find this thread (the table holds 1024).
-bool thread_registered(const ThreadHost* th);
+// Establish a hold only for a registered thread. A cancelled start must retire.
+bool thread_hold_start(ThreadHost* th);
+bool thread_wait_start(ThreadHost* th);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
