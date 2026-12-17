@@ -25,6 +25,7 @@ void idroid_follow_lines(void) { abort(); }
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply;
 - (void)getCurrentDataServiceDescriptor:(void (^)(id, NSError *))reply;
 - (void)copyRadioAccessTechnology:(id)context completion:(void (^)(id, NSError *))reply;
+- (BOOL)supportsCellular;
 @end
 @interface CTNativeTestProxy : NSObject
 - (void)getDescriptorsForDomain:(NSInteger)domain completion:(void (^)(id, NSError *))reply;
@@ -32,6 +33,8 @@ void idroid_follow_lines(void) { abort(); }
 - (void)getCurrentDataServiceDescriptor:(void (^)(id, NSError *))reply;
 - (void)getDataStatus:(id)context completion:(void (^)(id, NSError *))reply;
 - (void)registerForNotifications:(NSArray *)events completion:(void (^)(NSError *))reply;
+- (void)getSubscriptionInfo:(void (^)(id, NSError *))reply;
+- (void)getStewieSupport:(void (^)(id, NSError *))reply;
 @end
 
 static unsigned checks;
@@ -59,6 +62,8 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
 // Selected request metadata only, never descriptions, identifiers or payloads.
 @interface CTNativeTestService : IDroidCTService
 @property unsigned contextReads;
+@property unsigned descriptorReads;
+@property unsigned envelopeReads;
 @end
 @implementation CTNativeTestService
 - (void)getCurrentDataSubscriptionContext:(void (^)(id, NSError *))reply {
@@ -66,7 +71,13 @@ static BOOL wait_for(dispatch_semaphore_t signal) {
   puts("ctpublish handler=getCurrentDataSubscriptionContext:");
   [super getCurrentDataSubscriptionContext:reply];
 }
+- (void)getCurrentDataServiceDescriptor:(void (^)(id, NSError *))reply {
+  @synchronized(self) { ++_descriptorReads; }
+  puts("ctpublish handler=getCurrentDataServiceDescriptor:");
+  [super getCurrentDataServiceDescriptor:reply];
+}
 - (void)sendRequest:(id)request completionHandler:(void (^)(id, NSError *))reply {
+  @synchronized(self) { ++_envelopeReads; }
   printf("ctpublish request_class=%s\n", class_getName([request class]));
   [super sendRequest:request completionHandler:reply];
 }
@@ -106,6 +117,8 @@ static id read_value(id peer, unsigned kind, id context, NSInteger *code) {
     case 2: [peer getCurrentDataServiceDescriptor:reply]; break;
     case 3: [peer getDataStatus:context completion:reply]; break;
     case 4: [peer copyRadioAccessTechnology:context completion:reply]; break;
+    case 5: [peer getSubscriptionInfo:reply]; break;
+    case 6: [peer getStewieSupport:reply]; break;
   }
   if (!wait_for(done)) { *code = ETIMEDOUT; return nil; }
   *code = failure ? ([failure.domain isEqual:NSPOSIXErrorDomain] ? failure.code : EIO) : 0;
@@ -225,6 +238,26 @@ static BOOL exercise(void) {
   CHECK([read_value(proxy, 2, nil, &code) isEqual:oldDescriptor] && !code);
   CHECK(!read_value(proxy, 3, oldContext, &code) && code == ENODATA);
   puts("ctpublish native_model_and_nsxpc=accepted");
+  // Replay the exact selectors from the unified b97f047d device abort.
+  // Their actual NSXPC ABI must match before the process is exposed to calls.
+  for (NSString *name in @[@"getSubscriptionInfo:", @"getStewieSupport:"]) {
+    struct objc_method_description d = ct_method(protocol, NSSelectorFromString(name));
+    NSMethodSignature *abi = d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : nil;
+    CHECK(abi && abi.numberOfArguments == 3 && !strcmp(abi.methodReturnType, "v") &&
+          !strcmp([abi getArgumentTypeAtIndex:2], "@?"));
+  }
+  id subscriptionInfo = read_value(proxy, 5, nil, &code);
+  CHECK(subscriptionInfo && !code &&
+        [subscriptionInfo isKindOfClass:NSClassFromString(@"CTXPCServiceSubscriptionInfo")]);
+  NSArray *subscriptions = [subscriptionInfo valueForKey:@"subscriptions"];
+  CHECK(subscriptions.count == 1 && [subscriptions.firstObject isEqual:oldContext]);
+  NSArray *valid = [subscriptionInfo valueForKey:@"subscriptionsValid"];
+  NSArray *inUse = [subscriptionInfo valueForKey:@"subscriptionsInUse"];
+  printf("ctpublish subscription_classifications valid=%lu in_use=%lu\n",
+         (unsigned long)valid.count, (unsigned long)inUse.count);
+  CHECK(!valid.count && !inUse.count);
+  CHECK(!read_value(proxy, 6, nil, &code) && code == ENOTSUP);
+  puts("ctpublish device_abort_selectors=accepted");
 
   // An actual CoreTelephonyClient consumes the production container/context.
   Class cls = NSClassFromString(@"NSXPCConnection");
@@ -246,6 +279,36 @@ static BOOL exercise(void) {
   puts("ctpublish actual_descriptor_client=accepted unscoped_context=client_no_device");
   CHECK([read_value(client, 4, oldContext, &code) isEqual:CTRadioAccessTechnologyLTE] && !code);
   puts("ctpublish actual_context_scoped_radio=accepted");
+  // Exercise the native current-data descriptor and public info consumer,
+  // not just a manually context-scoped request. Never print routing keys.
+  NSInteger currentCode = 0;
+  id currentDescriptor = read_value(client, 2, nil, &currentCode);
+  printf("ctpublish current_descriptor_present=%d current_descriptor_error=%ld\n",
+         currentDescriptor != nil, (long)currentCode);
+  for (NSString *name in @[@"supportsCellular", @"getCurrentDataServiceDescriptor:",
+                           @"getCurrentDataSubscriptionContext:"]) {
+    Method getter = class_getInstanceMethod([client class], NSSelectorFromString(name));
+    printf("ctpublish consumer_selector=%s encoding=%s\n", name.UTF8String,
+           getter ? method_getTypeEncoding(getter) : "absent");
+  }
+  CTTelephonyNetworkInfo *info = [CTTelephonyNetworkInfo new];
+  NSDate *infoDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+  BOOL infoRead = NO;
+  while (infoDeadline.timeIntervalSinceNow > 0) {
+    NSString *key = info.dataServiceIdentifier;
+    NSDictionary *rats = info.serviceCurrentRadioAccessTechnology;
+    infoRead = key.length && [rats[key] isEqual:CTRadioAccessTechnologyLTE];
+    if (infoRead) break;
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  @synchronized(owner) {
+    printf("ctpublish native_info_accepted=%d descriptors=%u contexts=%u envelopes=%u\n",
+           infoRead, owner.descriptorReads, owner.contextReads, owner.envelopeReads);
+  }
+  printf("ctpublish consumer_supports_cellular=%d\n", [client supportsCellular]);
+  CHECK(!currentDescriptor && currentCode == ENODEV);
+  CHECK(!infoRead);
+  puts("ctpublish unscoped_consumer=client_no_device ui_acceptance=unverified");
 
   struct IDroidSubscription heartbeat = first;
   heartbeat.sampled = idroid_line_now();
@@ -323,6 +386,8 @@ static BOOL exercise(void) {
   [owner expire];
   CHECK(wait_for(delegate.signal));
   CHECK(!read_value(proxy, 1, nil, &code) && code == ENODATA);
+  CHECK(!read_value(proxy, 5, nil, &code) && code == ENODATA);
+  CHECK(!read_value(proxy, 6, nil, &code) && code == ENOTSUP);
   puts("ctpublish replacement_loss_expiry_replay=accepted");
   BOOL renewal = delayed_renewal(owner, proxy);
   BOOL unregistered = unregistered_gap(owner, proxy);

@@ -11,7 +11,7 @@
 cd "$(dirname "$0")/.." || exit 1
 HOST=1
 if [ "${1:-}" = --no-host ]; then HOST=0; shift; fi
-TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst ctstatus ctnative ctpublish ctwatch manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion motionattitude timebase itimer aio threadinfo torch quickactions csreplace once location}"
+TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst ctstatus ctnative ctpublish ctreject ctwatch manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion motionattitude timebase itimer aio threadinfo torch quickactions csreplace once location}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
@@ -23,10 +23,10 @@ fi
 # Keep the same "done" verdict. Network also prints addresses and gateways:
 # report only fixed subtest names, once each, and only on a failing run.
 passed() {
-  if [ "$1" = ctnative ] || [ "$1" = ctpublish ] || [ "$1" = ctwatch ]; then
+  if [ "$1" = ctnative ] || [ "$1" = ctpublish ] || [ "$1" = ctreject ] || [ "$1" = ctwatch ]; then
     # This test emits only selected selector names and anonymous counters.
     # Keep the first failing native boundary visible, not framework payloads.
-    LC_ALL=C awk '/^ctnative |^ctpublish |^ctwatch / { print } /^done$/ { ok = 1 } END { exit !ok }'
+    LC_ALL=C awk '/^ctnative |^ctpublish |^ctreject |^ctwatch / { print } /^done$/ { ok = 1 } END { exit !ok }'
     return
   fi
   if [ "$1" != network ]; then grep -q '^done$'; return; fi
@@ -60,6 +60,16 @@ run_native() {
 
 failed=0
 for t in $TESTS; do
+  if [ "$t" = ctreject ]; then
+    for mode in subscription stewie unsupported; do
+      if run_native "$t" "$mode"; then
+        echo "ok      $t/$mode"
+      else
+        echo "FAILED  $t/$mode"; failed=1
+      fi
+    done
+    continue
+  fi
   if [ "$t" = ctnative ]; then
     # Native clients can share a process-wide connection. Isolate their error
     # paths so the missing-descriptor control cannot poison a later request.
