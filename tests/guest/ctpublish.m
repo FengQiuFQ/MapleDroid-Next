@@ -117,6 +117,62 @@ static struct IDroidSubscription source(uint64_t session, uint32_t generation) {
   };
 }
 
+static BOOL delayed_renewal(CTNativeTestService *owner, id proxy) {
+  struct IDroidSubscription initial = source(10, 40);
+  initial.expires = initial.sampled + 200 * NSEC_PER_MSEC;
+  [owner updateSource:&initial];
+  NSInteger code = 0;
+  id original = read_value(proxy, 1, nil, &code);
+  CHECK(original && !code);
+  struct IDroidSubscription timely = initial;
+  timely.sampled = idroid_line_now();
+  timely.expires = timely.sampled + 2 * NSEC_PER_SEC;
+  CHECK(timely.sampled < initial.expires);
+  usleep(250000); // the transport accepted a renewal before the owner's queue ran
+  [owner updateSource:&timely];
+  CHECK([read_value(proxy, 1, nil, &code) isEqual:original] && !code);
+  // If a timer/read already withdrew, accept a newer live sample under a new
+  // native identity; the old context must stay retired.
+  timely.sampled = idroid_line_now();
+  timely.expires = timely.sampled + 200 * NSEC_PER_MSEC;
+  [owner updateSource:&timely];
+  struct IDroidSubscription queued = timely;
+  queued.sampled = idroid_line_now();
+  queued.expires = queued.sampled + 2 * NSEC_PER_SEC;
+  usleep(250000);
+  [owner expire];
+  CHECK(!read_value(proxy, 1, nil, &code) && code == ENODATA);
+  [owner updateSource:&queued];
+  id replacement = read_value(proxy, 1, nil, &code);
+  CHECK(replacement && !code && ![replacement isEqual:original]);
+  CHECK(!read_value(proxy, 3, original, &code) && code == ESTALE);
+  return YES;
+}
+
+static BOOL unregistered_gap(CTNativeTestService *owner, id proxy) {
+  struct IDroidSubscription line = {.opened = idroid_line_now(), .session = 11};
+  struct IDroidCellularSample sample = {{41, IDROID_PS_UNREGISTERED, IDROID_RAT_UNKNOWN}, 200 * NSEC_PER_MSEC};
+  struct IDroidCellularLine events[2];
+  uint64_t now = idroid_line_now();
+  CHECK(idroid_receive_line(&line, &sample, sizeof sample, now, now, events) == 1);
+  [owner updateSource:&line];
+  NSInteger code = 0;
+  id original = read_value(proxy, 1, nil, &code);
+  CHECK(original && !code && !line.active_since);
+  usleep(250000);
+  now = idroid_line_now();
+  sample.remaining_ns = 2 * NSEC_PER_SEC;
+  CHECK(idroid_receive_line(&line, &sample, sizeof sample, now, now, events) == 2);
+  struct IDroidSubscription withdrawn = line;
+  idroid_revoke_line(&withdrawn);
+  [owner updateSource:&withdrawn];
+  [owner updateSource:&line];
+  id replacement = read_value(proxy, 1, nil, &code);
+  CHECK(replacement && !code && ![replacement isEqual:original] && !line.active_since);
+  CHECK(!read_value(proxy, 3, original, &code) && code == ESTALE);
+  return YES;
+}
+
 static BOOL exercise(void) {
   [CTTelephonyNetworkInfo class];
   Protocol *protocol = NSProtocolFromString(@"CTXPCServiceInterface");
@@ -243,6 +299,10 @@ static BOOL exercise(void) {
   CHECK(wait_for(delegate.signal));
   CHECK(!read_value(proxy, 1, nil, &code) && code == ENODATA);
   puts("ctpublish replacement_loss_expiry_replay=accepted");
+  BOOL renewal = delayed_renewal(owner, proxy);
+  BOOL unregistered = unregistered_gap(owner, proxy);
+  printf("ctpublish delayed_renewal=%d unregistered_gap=%d\n", renewal, unregistered);
+  CHECK(renewal && unregistered);
   method_setImplementation(method, originalConnect);
   if (simple) method_setImplementation(simple, originalSimple);
   [connection invalidate];
