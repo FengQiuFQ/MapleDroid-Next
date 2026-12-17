@@ -20,7 +20,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  2 files changed, 13 insertions(+), 4 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index f581272e7030707ff7ec4ec23f721b87b714f862..1d41e4e5c7f1979e8228f1874010c8fe85568111 100644
+index ff25047239e98a3f27a1e5f423202bd6b555d5a0..4392733bd028d360b19ae5631937a53849a13a07 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -4395,6 +4395,12 @@
@@ -48,7 +48,7 @@ index f581272e7030707ff7ec4ec23f721b87b714f862..1d41e4e5c7f1979e8228f1874010c8fe
                  self.argument_layout(poster, message);
                  return;
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
-index fe47621aa14769ec650b15ddc1131883830ee424..215552526135e4688bc7568cf1c8d6cd495ebc26 100644
+index 5881f76549d2726cf162835b3bed74b55366f4c4..d390ba76755199ace6c01389f0c2edd9ff994e6f 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs
 +++ b/crates/reims-vgpu/src/graphics/tests.rs
 @@ -4264,7 +4264,14 @@
