@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Camera outputs QA
+on:
+  pull_request:
+    paths:
+      - 'guest/camera/**'
+      - 'tests/host/CameraOutputsTest.m'
+      - 'tools/fwprep/camera*.go'
+      - 'scripts/build-camera.sh'
+      - '.github/workflows/camera-outputs-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: camera-outputs-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  outputs:
+    # This provider uses public CoreVideo/Accelerate APIs available on the
+    # standard macOS image; leave the Xcode 27 pool for the unified package.
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Compile the real arm64e camera provider
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          scripts/build-camera.sh
+          git rev-parse HEAD > build/camera/SOURCE_SHA
+          shasum -a 256 build/camera/ISP.mediacapture > build/camera/SHA256SUMS
+      - name: Real pump and CoreVideo pools under ASan and UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx clang -O1 -g -Wall -Werror -fno-objc-arc \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia \
+            -framework CoreVideo -framework Accelerate -o "$RUNNER_TEMP/camera-outputs"
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+            "$RUNNER_TEMP/camera-outputs" 2>&1 | tee build/camera/outputs.log
+      - name: The reviewed startup race and stale shutter admission must fail independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp guest/camera/provider.m "$RUNNER_TEMP/camera-provider.good.m"
+          trap 'cp "$RUNNER_TEMP/camera-provider.good.m" guest/camera/provider.m' EXIT
+          ulimit -c 0
+          for mode in startup-pair still-session; do
+            revision=172b246f03c027e1f133a1087ace886d361192da
+            if [ "$mode" = still-session ]; then
+              revision=a15e2536c14391fbb51a68655cf4cd4413c9b1d0
+            fi
+            git fetch --no-tags --depth=1 origin "$revision"
+            git show FETCH_HEAD:guest/camera/provider.m > guest/camera/provider.m
+            xcrun --sdk macosx clang -O1 -g -Wall -Werror -fno-objc-arc \
+              tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia \
+              -framework CoreVideo -framework Accelerate -o "$RUNNER_TEMP/camera-reviewed"
+            if "$RUNNER_TEMP/camera-reviewed" "--$mode" > "build/camera/old-$mode.log" 2>&1; then
+              cat "build/camera/old-$mode.log"
+              echo "the reviewed $mode regression unexpectedly passed"; exit 1
+            fi
+          done
+          grep -F 'CVPixelBufferGetWidth(pixel) == 8' build/camera/old-startup-pair.log
+          grep -F 'a changed still recipient requires restart' build/camera/old-still-session.log
+      - name: The old stale snapshot must fail the dynamic-output regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp guest/camera/provider.m "$RUNNER_TEMP/camera-provider.good.m"
+          trap 'cp "$RUNNER_TEMP/camera-provider.good.m" guest/camera/provider.m' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('guest/camera/provider.m')
+          source = p.read_text()
+          refresh = 'active && (!outputs || state->outputsChanged)'
+          assert source.count(refresh) == 1
+          p.write_text(source.replace(refresh, 'active && !outputs'))
+          PY
+          xcrun --sdk macosx clang -O1 -g -Wall -Werror -fno-objc-arc \
+            tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia \
+            -framework CoreVideo -framework Accelerate -o "$RUNNER_TEMP/camera-stale"
+          ulimit -c 0
+          if "$RUNNER_TEMP/camera-stale" > build/camera/stale-snapshot.log 2>&1; then
+            cat build/camera/stale-snapshot.log
+            echo 'the stale output snapshot unexpectedly passed'; exit 1
+          fi
+          grep -F 'previews == 4 && frames == 2 && photos == 1' build/camera/stale-snapshot.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: camera-outputs-${{ github.event.pull_request.head.sha || github.sha }}
+          path: build/camera/
