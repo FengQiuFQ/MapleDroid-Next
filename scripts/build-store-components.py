@@ -30,6 +30,25 @@ def source_check(source, archive):
         raise ValueError("Unicorn 2.1.4 source archive digest mismatch")
 
 
+def export_source(source, destination):
+    """Build and package from one immutable checkout snapshot."""
+    archive = destination.parent / "oneios-source.tar"
+    with archive.open("wb") as output:
+        subprocess.run(["git", "-C", str(source), "archive", ONEIOS,
+                        "tools/sapd", "LICENSE"], check=True, stdout=output)
+    destination.mkdir()
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(destination, filter="data")
+    return archive
+
+
+def snapshot_archive(archive, destination):
+    contents = archive.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != UNICORN_SHA256:
+        raise ValueError("Unicorn 2.1.4 source archive digest mismatch")
+    destination.write_bytes(contents)
+
+
 def signed_record(binary, architecture="arm64"):
     if binary.is_symlink() or not binary.is_file():
         raise ValueError("missing regular component output")
@@ -54,10 +73,14 @@ def build(source, archive, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sapd-build-", dir=output.parent) as temporary:
         work = Path(temporary)
-        with tarfile.open(archive) as bundle:
+        source_snapshot = work / "oneios"
+        source_archive = export_source(source, source_snapshot)
+        archive_snapshot = work / "unicorn-2.1.4.tar.gz"
+        snapshot_archive(archive, archive_snapshot)
+        with tarfile.open(archive_snapshot) as bundle:
             bundle.extractall(work / "source", filter="data")
         unicorn = work / "source/unicorn-2.1.4"
-        patch = source / "tools/sapd/patches/unicorn-ios.patch"
+        patch = source_snapshot / "tools/sapd/patches/unicorn-ios.patch"
         with patch.open() as patch_input:
             run("patch", "-d", unicorn, "-p1", stdin=patch_input)
         native = work / "unicorn"
@@ -70,7 +93,7 @@ def build(source, archive, output):
         environment = dict(os.environ, SDKROOT=sdk, IPHONEOS_DEPLOYMENT_TARGET="16.5",
                            SAPD_UNICORN_LIB=str(native / "libunicorn.a"),
                            CARGO_TARGET_DIR=str(work / "target"))
-        manifest = source / "tools/sapd/Cargo.toml"
+        manifest = source_snapshot / "tools/sapd/Cargo.toml"
         run("cargo", "build", "--release", "--locked", "--manifest-path", manifest,
             "--target", "aarch64-apple-ios", "-j", "3", env=environment)
         kit = work / "kit"
@@ -78,13 +101,13 @@ def build(source, archive, output):
         binary = kit / "sapd-ios"
         shutil.copy2(work / "target/aarch64-apple-ios/release/sapd", binary)
         run("codesign", "--force", "--sign", "-", "--identifier", "org.mapledroid.sapd",
-            "--entitlements", source / "tools/sapd/sapd-ent.plist", binary)
+            "--entitlements", source_snapshot / "tools/sapd/sapd-ent.plist", binary)
         records = [dict(signed_record(binary), transport="sap-http-8099")]
         companion = kit / "liboneios-fairplay.dylib"
         run("xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64e",
             "-miphoneos-version-min=16.5", "-O2", "-fblocks", "-dynamiclib",
             "-framework", "CoreFoundation", "-framework", "IOKit",
-            source / "tools/sapd/fairplay_serve.c", "-install_name",
+            source_snapshot / "tools/sapd/fairplay_serve.c", "-install_name",
             "/usr/libexec/liboneios-fairplay.dylib", "-o", companion)
         run("codesign", "--force", "--sign", "-", "--identifier",
             "org.mapledroid.fairplay-companion", companion)
@@ -95,10 +118,8 @@ def build(source, archive, output):
         corresponding = work / "corresponding-source"
         corresponding.mkdir()
         original = corresponding / "oneios.tar"
-        with original.open("wb") as destination:
-            subprocess.run(["git", "-C", str(source), "archive", ONEIOS,
-                            "tools/sapd", "LICENSE"], check=True, stdout=destination)
-        shutil.copy2(archive, corresponding / "unicorn-2.1.4.tar.gz")
+        shutil.copy2(source_archive, original)
+        shutil.copy2(archive_snapshot, corresponding / "unicorn-2.1.4.tar.gz")
         shutil.copy2(Path(__file__), corresponding / "build-store-components.py")
         vendor_config = run("cargo", "vendor", "--locked", "--manifest-path", manifest,
                             corresponding / "vendor")
@@ -106,7 +127,7 @@ def build(source, archive, output):
             vendor_config.replace(str(corresponding / "vendor"), "vendor") + "\n")
         with tarfile.open(kit / "corresponding-source.tar.gz", "w:gz") as destination:
             destination.add(corresponding, arcname="source")
-        shutil.copy2(source / "LICENSE", kit / "LICENSE.OneiOS")
+        shutil.copy2(source_snapshot / "LICENSE", kit / "LICENSE.OneiOS")
         shutil.copy2(unicorn / "COPYING", kit / "COPYING.Unicorn")
         (kit / "manifest.json").write_text(json.dumps({
             "schema": 1, "oneios_commit": ONEIOS, "unicorn_archive_sha256": UNICORN_SHA256,

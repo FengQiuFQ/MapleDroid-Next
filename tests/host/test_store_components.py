@@ -43,6 +43,45 @@ class SourceKitTest(unittest.TestCase):
                     kit.build(Path("source"), Path("archive"), output)
             self.assertEqual(marker.read_bytes(), b"synthetic previous artifact")
 
+    def test_source_export_ignores_later_worktree_edits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "checkout"
+            source.mkdir()
+            kit.run("git", "init", source)
+            component = source / "tools/sapd"
+            component.mkdir(parents=True)
+            (component / "fairplay_serve.c").write_bytes(b"synthetic pinned source")
+            (source / "LICENSE").write_bytes(b"synthetic notice")
+            kit.run("git", "-C", source, "add", ".")
+            kit.run("git", "-C", source, "-c", "user.name=Fixture",
+                    "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                    "commit", "-m", "synthetic source")
+            revision = kit.run("git", "-C", source, "rev-parse", "HEAD")
+            (component / "fairplay_serve.c").write_bytes(b"concurrent worktree edit")
+            exported = root / "exported"
+            with patch.object(kit, "ONEIOS", revision):
+                archive = kit.export_source(source, exported)
+            self.assertEqual((exported / "tools/sapd/fairplay_serve.c").read_bytes(),
+                             b"synthetic pinned source")
+            with kit.tarfile.open(archive) as bundle:
+                self.assertEqual(bundle.extractfile("tools/sapd/fairplay_serve.c").read(),
+                                 b"synthetic pinned source")
+
+    def test_unicorn_snapshot_keeps_the_verified_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "archive"
+            snapshot = Path(temporary) / "snapshot"
+            original = b"synthetic public archive"
+            archive.write_bytes(original)
+            with patch.object(kit, "UNICORN_SHA256", kit.hashlib.sha256(original).hexdigest()):
+                kit.snapshot_archive(archive, snapshot)
+                archive.write_bytes(b"concurrent archive replacement")
+                self.assertEqual(snapshot.read_bytes(), original)
+                with self.assertRaisesRegex(ValueError, "digest"):
+                    kit.snapshot_archive(archive, Path(temporary) / "rejected")
+            self.assertFalse((Path(temporary) / "rejected").exists())
+
     def test_missing_binary_is_not_a_manifest_entry(self):
         with self.assertRaisesRegex(ValueError, "regular component"):
             kit.signed_record(Path("missing-binary"))

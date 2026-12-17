@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Real Next relay transport, synthetic bytes and error replies only. The pinned
+// Real Next relay transport, synthetic bytes and transport replies only. The pinned
 // reference is the production #258 fix; no identity or cryptographic call runs.
 #ifndef IDROID_RELAY_SOURCE
 #define IDROID_RELAY_SOURCE "../../kernel/fairplay.cpp"
@@ -21,7 +21,8 @@ int resolve(const char* name, bool, char* out, char*, const char*, bool) {
 
 static bool exchange(const std::vector<uint8_t>& reply, unsigned pause_ms,
                      bool expected, uint32_t expected_status,
-                     const std::vector<uint8_t>& expected_body) {
+                     const std::vector<uint8_t>& expected_body,
+                     unsigned max_elapsed_ms = 0) {
   int listener = socket(AF_UNIX, SOCK_STREAM, 0);
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -42,12 +43,16 @@ static bool exchange(const std::vector<uint8_t>& reply, unsigned pause_ms,
     close(fd);
   });
   uint32_t status = 0x12345678;
-  std::vector<uint8_t> output;
+  std::vector<uint8_t> output{0xa5};
+  const auto started = std::chrono::steady_clock::now();
   bool received = idroid::fairplay::try_userspace_relay(40, {1,2,3}, 4, &status, &output);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
   peer.join();
   close(listener);
   unlink(socket_path);
   return request_ok && received == expected &&
+         (!max_elapsed_ms || elapsed < max_elapsed_ms) &&
          (!expected || (status == expected_status && output == expected_body));
 }
 
@@ -57,16 +62,20 @@ int main() {
   snprintf(socket_path, sizeof socket_path, "%s/relay.sock", directory);
   // 0xe00002d8 (NotReady), native little-endian status and byte count.
   bool ok = exchange({0xd8,0x02,0x00,0xe0, 0,0,0,0}, 0, true, 0xe00002d8, {});
+  ok = exchange({0,0,0,0, 3,0,0,0, 7,8,9}, 0, true, 0, {7,8,9}) && ok;
+  ok = exchange({0,0,0,0, 0,0,0,0}, 0, true, 0, {}) && ok;
   ok = exchange({0xc7,0x02,0x00,0xe0, 3,0,0,0, 7,8,9}, 0,
                 true, 0xe00002c7, {}) && ok;
   ok = exchange({0x00,0x00,0x00,0x00, 8,0,0,0}, 0,
+                true, idroid::fairplay::kIOReturnNoSpace, {}) && ok;
+  ok = exchange({0,0,0,0, 8,0,0,0, 1,2,3,4,5,6,7,8}, 0,
                 true, idroid::fairplay::kIOReturnNoSpace, {}) && ok;
   ok = exchange({0xc2,0x02,0x00,0xe0, 0xff,0xff,0xff,0xff}, 0,
                 true, idroid::fairplay::kIOReturnBadArgument, {}) && ok;
   ok = exchange({}, 0, false, 0, {}) && ok;
   ok = exchange({0xd8,0x02,0x00,0xe0}, 0, false, 0, {}) && ok;
-  ok = exchange({0xc7,0x02,0x00,0xe0, 4,0,0,0, 7,8}, 0, false, 0, {}) && ok;
-  ok = exchange({}, 400, false, 0, {}) && ok;
+  ok = exchange({0,0,0,0, 4,0,0,0, 7,8}, 0, false, 0, {}) && ok;
+  ok = exchange({}, 1200, false, 0, {}, 700) && ok;
   rmdir(directory);
   puts(ok ? "Next Unix relay framing/errors/disconnect/timeout: ok" :
             "Next Unix relay framing/errors/disconnect/timeout: FAILED");

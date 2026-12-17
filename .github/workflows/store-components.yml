@@ -23,12 +23,26 @@ jobs:
           path: build/store-relay-reference
           sparse-checkout: kernel
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: dc616af243cf63da1f7887db25eb45172f4a6c50
+          path: build/store-relay-before
+          sparse-checkout: kernel
+          persist-credentials: false
       - name: Exercise the real Next relay using synthetic error frames
         run: |
-          c++ -std=c++20 -O2 -pthread -Wall -Wextra \
+          c++ -std=c++20 -O2 -pthread -Wall -Wextra -ffunction-sections -fdata-sections \
             '-DIDROID_RELAY_SOURCE="../../build/store-relay-reference/kernel/fairplay.cpp"' \
-            tests/host/fairplayrelaytest.cpp -o "$RUNNER_TEMP/fairplayrelaytest"
+            tests/host/fairplayrelaytest.cpp -Wl,--gc-sections -o "$RUNNER_TEMP/fairplayrelaytest"
           timeout 10 "$RUNNER_TEMP/fairplayrelaytest"
+          c++ -std=c++20 -O2 -pthread -Wall -Wextra -ffunction-sections -fdata-sections \
+            '-DIDROID_RELAY_SOURCE="../../build/store-relay-before/kernel/fairplay.cpp"' \
+            tests/host/fairplayrelaytest.cpp -Wl,--gc-sections -o "$RUNNER_TEMP/fairplayrelay-before"
+          set +e
+          timeout 10 "$RUNNER_TEMP/fairplayrelay-before"
+          result=$?
+          set -e
+          test "$result" -eq 1
   sapd-ios:
     needs: source-contract
     runs-on: macos-15

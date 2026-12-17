@@ -38,6 +38,9 @@ The runner needs Xcode's iPhoneOS SDK, CMake, Ninja, patch, Rust/Cargo and codes
 The builder rejects modified source, a different revision, a bad archive digest,
 an existing output directory, an incorrect per-component output architecture or an invalid
 signature. Only a completely built and verified output directory is published.
+Compilation and corresponding-source packaging use the same private export of
+the pinned OneiOS commit and the same copied, digest-verified Unicorn archive;
+later checkout or input-archive edits do not change either snapshot.
 The manifest records the real executable/dylib SHA-256, CodeDirectory hash, component ABI (arm64 service / arm64e companion)
 and intended `/usr/libexec` deployment paths. No hash is synthesized.
 
@@ -102,7 +105,9 @@ license data. Transport-only tests would not establish native semantics.
 `tests/host/fairplayrelaytest.cpp` invokes the real
 `try_userspace_relay` implementation, not a duplicate parser, against a local
 Unix listener with synthetic bytes. The cloud fixture pins the production #258
-source commit `50757dbc598e2598efa28e590e80f66346774eaa`. It checks the exact
+source commit `50757dbc598e2598efa28e590e80f66346774eaa`; the same tests must fail
+against the old `dc616af243cf63da1f7887db25eb45172f4a6c50` negative control.
+It checks the exact
 12-byte request (no id), 8-byte reply header, unchanged error status with no
 error-body read, `kIOReturnNoSpace` for an oversized success without reading its
 body, disconnect, truncated header/body and silent-peer timeout. No identity
