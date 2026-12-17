@@ -42,7 +42,36 @@ public final class InstallJobsTest {
         check(store.resumeShare(key, file) == null); // already published
         String old = "install-" + java.util.UUID.randomUUID() + "-Old.ipa";
         write(new File(store.shares, old), "old");
-        check(store.resumeShare(old, store.claimShare(old)).name.equals("Old.ipa"));
+        InstallJobs.Job legacy = store.resumeShare(old, store.claimShare(old));
+        check(legacy.name.equals("Old.ipa"));
+
+        // Android stopped before removing the claimed sources. The guest finished the first job.
+        File receipt = new File(store.inbox, ".results/" + job.id);
+        write(receipt, "installed\ndev.example.reader");
+        check(new File(store.inbox, job.id).delete());
+        store.fail(legacy, null, "bad ZIP");
+        for (int i = 0; i < 33; i++)
+            store.fail(new InstallJobs.Job(InstallJobs.newId(), "newer.ipa"), null, "bad ZIP");
+
+        // A regular file makes list() fail even when the test process can bypass permissions.
+        File saved = new File(home, "saved-shares");
+        Files.move(store.pendingShares.toPath(), saved.toPath());
+        write(store.pendingShares, "unavailable");
+        store.recover();
+        check(receipt.isFile() && store.list().size() == 35);
+        Files.delete(store.pendingShares.toPath());
+        Files.move(saved.toPath(), store.pendingShares.toPath());
+
+        // Recovery can trim history before GuestShare scans pending-shares on the next boot.
+        store = new InstallJobs(home);
+        store.recover();
+        check(store.resumeShare(key, store.claimShare(key)) == null);
+        check(store.resumeShare(old, store.claimShare(old)) == null);
+        check(receipt.isFile() && store.list().size() == 34);
+        InstallJobs.deletePart(new File(store.pendingShares, key));
+        InstallJobs.deletePart(new File(store.pendingShares, old));
+        store.recover();
+        check(!receipt.exists() && store.list().size() == 32);
     }
 
     static void clipboard(File home) throws IOException {
@@ -64,7 +93,8 @@ public final class InstallJobsTest {
     }
 
     static void helper(File home) throws IOException {
-        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"};
+        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share",
+                "PlugIns/Folder.appex/Info.plist", "PlugIns/Folder.appex/Folder"};
         for (int omit = -1; omit < parts.length; omit++) {
             File apk = new File(home, "helper.zip");
             try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(apk.toPath()))) {
@@ -82,7 +112,11 @@ public final class InstallJobsTest {
 
     static void metadata(File staging) throws IOException {
         String info = "Payload/Reader.app/Info.plist";
-        for (String second : new String[]{info, "Payload/Other.app/Info.plist"}) {
+        check(InstallJobs.payloadFile(staging, "././" + info).equals(InstallJobs.payloadFile(staging, info)));
+        check(InstallJobs.payloadFile(staging, "./Payload/") == null);
+        check(InstallJobs.payloadFile(staging, "../" + info) == null);
+        check(InstallJobs.payloadFile(staging, "/" + info) == null);
+        for (String second : new String[]{info, "./" + info, "Payload/Other.app/Info.plist"}) {
             InstallJobs.Payload payload = new InstallJobs.Payload();
             payload.entry(staging, info);
             payload.entry(staging, "Payload/Reader.app/PlugIns/Share.appex/Info.plist");
@@ -93,9 +127,23 @@ public final class InstallJobsTest {
         }
     }
 
+    private static void handoff(File home) {
+        InstallJobs store = new InstallJobs(home);
+        String id = InstallJobs.newId();
+        File pending = new File(store.inbox, id);
+        File claim = new File(home, "root/private/var/mobile/Library/iDroidInstallTransactions/" + id);
+        check(!store.guestBusy());
+        check(pending.mkdirs() && store.guestBusy());
+        check(claim.mkdirs() && pending.renameTo(new File(claim, "input")));
+        check(store.guestBusy());
+        InstallJobs.deletePart(claim);
+        check(!store.guestBusy());
+    }
+
     public static void main(String[] args) throws Exception {
         File home = Files.createTempDirectory("ipa-job-test").toFile();
         try {
+            handoff(new File(home, "handoff"));
             clipboard(home);
             helper(home);
             metadata(new File(home, "metadata"));
@@ -105,7 +153,8 @@ public final class InstallJobsTest {
             check(InstallJobs.payloadFile(staged, "iTunesMetadata.plist") == null);
             check(InstallJobs.payloadFile(staged, "Payload/Reader.app/Info.plist")
                     .equals(new File(staged, "Payload/Reader.app/Info.plist").getCanonicalFile()));
-            for (String name : new String[]{"Payload/../.phase", "Payload/../Payload2/data", "Payload/../../other"}) {
+            for (String name : new String[]{"Payload/../.phase", "Payload/../Payload2/data", "Payload/../../other",
+                    "./Payload/../.phase"}) {
                 try {
                     InstallJobs.payloadFile(staged, name);
                     throw new AssertionError(name);

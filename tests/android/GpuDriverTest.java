@@ -31,13 +31,61 @@ public class GpuDriverTest {
         checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
+        List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
+        if (gpuOnly.size() != 5) throw new AssertionError("attempts without CPU drawing");
+        for (Gpu.Attempt a : gpuOnly)
+            if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
+        if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
+            throw new AssertionError("attempts with CPU drawing allowed");
         List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(Gpu.attempts(Device.PAD, system, true, false).get(1),
-                Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        List<Gpu.Attempt> pad = Gpu.attempts(Device.PAD, system, false, false);
+        if (pad.size() != 2) throw new AssertionError("iPad without adapter");
+        checkAttempt(pad.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        // An app-capable driver still wins over wallpaper-only acceleration.
+        List<Gpu.Attempt> adapted = Gpu.attempts(Device.PAD, system, true, false);
+        if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
+        checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
+
+        // Remembered small/adapt attempts jump ahead of full-floor probes on the next boot.
+        List<Gpu.Attempt> panvkSmall = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
+        Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
+        checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
+        Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
+        checkAttempt(systemAdapt.get(0), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+
+        // Stale stamps or an explicit/preferred driver ahead of the saved one are not overridden.
+        List<Gpu.Attempt> stale = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
+        Gpu.promoteRemembered(stale, Arrays.asList("panvk", "old", "small"), "current");
+        checkAttempt(stale.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+
+        List<Gpu.Attempt> overridden = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, false);
+        Gpu.promoteRemembered(overridden, Arrays.asList("panvk", "current", "small"), "current");
+        checkAttempt(overridden.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+
+        // A transient startup timeout does not persist a reduced mode, so the next boot
+        // retries the full floor and recovers once the temporary failure clears.
+        Gpu.Attempt adaptedAttempt = systemAdapt.get(0);
+        if (!Gpu.formatRecord(adaptedAttempt, "current", true).equals("system\ncurrent\nadapt\n"))
+            throw new AssertionError("expected persisted adapt mode");
+        String afterTimeout = Gpu.formatRecord(adaptedAttempt, "current", false);
+        if (!afterTimeout.equals("system\ncurrent\n"))
+            throw new AssertionError("timeout must not persist reduced mode: " + afterTimeout);
+        List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE, system, true, false);
+        Gpu.promoteRemembered(recovered, Arrays.asList(afterTimeout.trim().split("\n")), "current");
+        checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
     public static void main(String[] args) throws Exception {
@@ -66,7 +114,12 @@ public class GpuDriverTest {
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
             if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
+            Files.write(driver.toPath(), Arrays.asList("system", "old"));
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("upgrade from old system stamp");
             Files.write(driver.toPath(), Arrays.asList("system", "current"));
+            if (Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("explicit system overrides soc");
             if (Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("no log");
             Files.write(log.toPath(), Arrays.asList("reims-vgpu: device lost (rt-device-lost)"));
             if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost GPU");
@@ -74,8 +127,33 @@ public class GpuDriverTest {
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("phone");
             Files.write(driver.toPath(), Arrays.asList("turnip", "current"));
             if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered");
+            Files.write(driver.toPath(), Arrays.asList("turnip", "current", "small"));
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("remembered small");
+            Files.write(driver.toPath(), Arrays.asList("system", "current", "adapt"));
+            if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost adapted GPU");
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
+            if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
+            if (!Gpu.needsIdentityPanel(Device.PAD, null))
+                throw new AssertionError("iPad must wait for identity before GPU mode");
+            if (!Gpu.needsIdentityPanel(Device.PHONE, null))
+                throw new AssertionError("phone without display must wait for identity");
+            if (Gpu.needsIdentityPanel(Device.PHONE, new PhoneDisplay(390, 3)))
+                throw new AssertionError("phone with PhoneDisplay should overlap GPU startup");
+            if (Gpu.needsIdentityPanel(Device.WATCH, null))
+                throw new AssertionError("watch does not read identity panel");
+            if (Gpu.needsIdentityPanel(Device.MAC, null))
+                throw new AssertionError("mac does not read identity panel");
+            File argsFile = new File(home, "gpu-host.args");
+            try {
+                Files.write(argsFile.toPath(), Arrays.asList(""));
+                if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("empty gpu-host.args");
+                Files.write(argsFile.toPath(), Arrays.asList("-v", "--trace"));
+                if (!Gpu.hostFlags(home).equals(Arrays.asList("-v", "--trace")))
+                    throw new AssertionError("populated gpu-host.args");
+            } finally {
+                Files.deleteIfExists(argsFile.toPath());
+            }
         } finally {
             for (File f = isp; !f.equals(home); f = f.getParentFile()) Files.deleteIfExists(f.toPath());
             Files.deleteIfExists(log.toPath());

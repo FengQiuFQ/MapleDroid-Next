@@ -35,7 +35,8 @@ func TestApplyLocale(t *testing.T) {
 	}
 	want := localeSettings{Locale: "en_US", Languages: []string{"en-US", "de-DE"}, Hour24: "yes", Dark: "yes",
 		TextSize: "UICTContentSizeCategoryXL", ReduceMotion: "yes", BoldText: "no",
-		Keyboards: []string{"en_US", "de_DE"}}
+		// Distinct Android locales (e.g. de-DE and de-DE-u-nu-latn) can request the same keyboard.
+		Keyboards: []string{"en_US", "de_DE", "de_DE"}}
 	if err := applyLocale(root, want); err != nil {
 		t.Fatal(err)
 	}
@@ -129,5 +130,50 @@ func TestApplyLocaleUndecodableKept(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(global); string(raw) != string(bad) {
 		t.Errorf("file changed: %q", raw)
+	}
+}
+
+func TestApplyReduceTransparency(t *testing.T) {
+	root := t.TempDir()
+	ax := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.Accessibility.plist")
+	apply := func(v string) {
+		t.Helper()
+		if err := applyLocale(root, localeSettings{ReduceTransparency: v}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A first boot on the GPU leaves iOS's own choice alone.
+	if err := os.MkdirAll(filepath.Dir(ax), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != true {
+		t.Fatalf("iOS's choice overwritten: %#v", doc)
+	}
+	// On the CPU it is turned on, once: turned off in iOS, it stays off.
+	if err := writePlist(ax, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	apply("yes")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != true {
+		t.Fatalf("not turned on: %#v", doc)
+	}
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	apply("yes")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != false {
+		t.Fatalf("iOS's choice overwritten: %#v", doc)
+	}
+	// Back on the GPU, what the CPU turned on is undone.
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != false {
+		t.Fatalf("not undone: %#v", doc)
 	}
 }

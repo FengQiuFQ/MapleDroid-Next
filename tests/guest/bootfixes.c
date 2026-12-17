@@ -24,6 +24,7 @@
 #include <sys/attr.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -33,6 +34,7 @@
 
 extern int __proc_info(int callnum, int pid, uint32_t flavor, uint64_t arg, void* buffer, int buffersize);
 extern int __mac_syscall(const char* policy, int call, void* arg);
+extern int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
 extern int fileport_makeport(int fd, mach_port_t* port);
 extern size_t os_proc_available_memory(void);
 extern kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
@@ -61,7 +63,14 @@ static void* pidpath_worker(void* arg) {
   return NULL;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  if (argc == 2 && strcmp(argv[1], "--csops-check") == 0) {
+    uint32_t flags = 0;
+    if (csops(0, 0 /* CS_OPS_STATUS */, &flags, sizeof flags) != 0) return 2;
+    const uint32_t want_hard = 0x100u | 0x200u | 0x800u | 0x2000u;
+    if ((flags & want_hard) != want_hard || (flags & 0x10000000u) != 0) return 3;
+    return 0;
+  }
   int bad = 0;
   {
     // Activity Monitor reads an out-of-line array, with separate CPU and word counts.
@@ -810,6 +819,160 @@ int main(void) {
     int ok = (kr == KERN_SUCCESS && cnt == TASK_VM_INFO_COUNT && avail > 0 && diff <= (64ull << 20));
     printf("os_proc_available_memory: %zu MiB vs limit_bytes_remaining %llu MiB -> %s\n",
            avail >> 20, (unsigned long long)(rem >> 20), ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 17. __mac_syscall("Quarantine", 182): process responsibility query returns the
+  //     responsible audit_token_t and executable path (used by macOS tccd attribution).
+  {
+    int ok = 1;
+    int32_t tok[8] = {};
+    uint64_t zero_len = 0;
+    uint64_t req1[10] = {(uint64_t)getpid(), 1, (uint64_t)(uintptr_t)tok,
+                         (uint64_t)(uintptr_t)&zero_len};
+    if (__mac_syscall("Quarantine", 182, req1) != 0 || tok[1] != (int32_t)geteuid() ||
+        tok[2] != (int32_t)getegid() || tok[3] != (int32_t)getuid() ||
+        tok[4] != (int32_t)getgid() || tok[5] != (int32_t)getpid() || tok[7] != 1) {
+      ok = 0;
+    }
+
+    char path[1024] = {};
+    uint64_t path_len = sizeof path;
+    uint64_t flags = 0, len1 = 64, len2 = 128;
+    char buf1[64] = {}, buf2[128] = {};
+    uint64_t req2[10] = {
+        (uint64_t)getpid(),       1,
+        0,                        (uint64_t)(uintptr_t)&path_len,
+        (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&flags,
+        (uint64_t)(uintptr_t)&len1, (uint64_t)(uintptr_t)buf1,
+        (uint64_t)(uintptr_t)&len2, (uint64_t)(uintptr_t)buf2,
+    };
+    if (__mac_syscall("Quarantine", 182, req2) != 0 || path_len == 0 ||
+        strlen(path) + 1 != path_len || strstr(path, "bootfixes") == NULL ||
+        len1 != 0 || len2 != 0) {
+      ok = 0;
+    }
+
+    uint64_t bad_pid[10] = {999999, 1, (uint64_t)(uintptr_t)tok};
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, bad_pid) != -1 || errno != ESRCH) ok = 0;
+
+    uint64_t tiny_len = 2;
+    char tiny[2] = {};
+    uint64_t small_req[10] = {(uint64_t)getpid(), 1, 0, (uint64_t)(uintptr_t)&tiny_len,
+                              (uint64_t)(uintptr_t)tiny};
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, small_req) != -1 || errno != ERANGE) ok = 0;
+
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, NULL) != -1 || errno != EFAULT) ok = 0;
+
+    printf("quarantine 182: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // Package services default off. A guest cannot turn them on.
+  {
+    int writable = 1, enabled = -1;
+    size_t size = sizeof enabled;
+    (void)sysctlbyname("kern.idroid.packages", NULL, NULL, &writable, sizeof writable);
+    int ok = sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
+             size == sizeof enabled && !enabled;
+    printf("package services disabled: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 18. AF_UNIX LOCAL_PEERPID, stock CS_STATUS preservation without --tweaks,
+  //     /var/jb non-root chown EPERM, and /var/jb link + 0440 mode persistence.
+  {
+    int ok = 1;
+    int sp[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+      ok = 0;
+    } else {
+      pid_t peer = 0;
+      socklen_t plen = sizeof peer;
+      if (getsockopt(sp[0], 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peer, &plen) != 0 ||
+          plen != sizeof peer || peer != getpid()) {
+        ok = 0;
+      }
+      close(sp[0]);
+      close(sp[1]);
+    }
+    uint32_t flags = 0;
+    if (csops(0, 0 /* CS_OPS_STATUS */, &flags, sizeof flags) != 0) {
+      ok = 0;
+    } else {
+      const uint32_t want_hard = 0x100u | 0x200u | 0x800u | 0x2000u;
+      if ((flags & want_hard) != want_hard || (flags & 0x10000000u) != 0) ok = 0;
+    }
+    if (ok && argv && argv[0]) {
+      char* child_argv[] = {argv[0], (char*)"--csops-check", NULL};
+      char* child_env[] = {(char*)"DYLD_INSERT_LIBRARIES=/usr/lib/libSystem.B.dylib", NULL};
+      pid_t cpid = -1;
+      int st = 0;
+      if (posix_spawn(&cpid, argv[0], NULL, NULL, child_argv, child_env) != 0 ||
+          waitpid(cpid, &st, 0) != cpid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        ok = 0;
+      }
+      if (ok) {
+        int created_jb = (mkdir("/var/jb", 0755) == 0);
+        const char* jb_probe = "/var/jb/.bootfixes_csops_test";
+        const char* jb_link = "/var/jb/.bootfixes_link_test";
+        int sfd = open(argv[0], O_RDONLY);
+        int dfd = open(jb_probe, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        int copied = (sfd >= 0 && dfd >= 0);
+        if (copied) {
+          char buf[8192];
+          ssize_t n;
+          while ((n = read(sfd, buf, sizeof buf)) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+              ssize_t w = write(dfd, buf + off, (size_t)(n - off));
+              if (w <= 0) { copied = 0; break; }
+              off += w;
+            }
+            if (!copied) break;
+          }
+          if (n < 0) copied = 0;
+        }
+        if (sfd >= 0) close(sfd);
+        if (dfd >= 0) close(dfd);
+        if (!copied) {
+          ok = 0;
+        } else {
+          char* jb_argv[] = {(char*)jb_probe, (char*)"--csops-check", NULL};
+          pid_t jpid = -1;
+          int jst = 0;
+          if (posix_spawn(&jpid, jb_probe, NULL, NULL, jb_argv, child_env) != 0 ||
+              waitpid(jpid, &jst, 0) != jpid || !WIFEXITED(jst) || WEXITSTATUS(jst) != 0) {
+            ok = 0;
+          }
+          struct stat jbst = {};
+          if (ok && (chmod(jb_probe, 0440) != 0 || stat(jb_probe, &jbst) != 0 ||
+                     (jbst.st_mode & 07777) != 0440)) {
+            ok = 0;
+          }
+          unlink(jb_link);
+          if (ok && (link(jb_probe, jb_link) != 0 || stat(jb_link, &jbst) != 0 || jbst.st_size == 0)) {
+            ok = 0;
+          }
+          unlink(jb_link);
+          if (ok && geteuid() == 0) {
+            if (chown(jb_probe, 0, 0) == 0 && seteuid(501) == 0) {
+              errno = 0;
+              if (chown(jb_probe, 501, 501) != -1 || errno != EPERM) ok = 0;
+              if (seteuid(0) != 0) ok = 0;
+            } else {
+              ok = 0;
+            }
+          }
+        }
+        unlink(jb_probe);
+        if (created_jb) rmdir("/var/jb");
+      }
+    }
+    printf("local-peerpid+csops+jb-chown+mode: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

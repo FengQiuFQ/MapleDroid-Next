@@ -218,6 +218,7 @@ static void arena_free(Block* a) {
 typedef struct Instance {
     VkInstance handle;
     PFN_vkGetInstanceProcAddr gipa;
+    int has_adapted;  // -1: unprobed, 0: no adapted physical device, 1: has adapted device
     PFN_vkDestroyInstance DestroyInstance;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
@@ -630,6 +631,18 @@ static int needs_layout_copy(const VkWriteDescriptorSet* w) {
     return 0;
 }
 
+static VkDescriptorImageInfo* translate_descriptor_images(VkWriteDescriptorSet* write,
+                                                          VkDescriptorImageInfo* next) {
+    const VkDescriptorImageInfo* src = write->pImageInfo;
+    write->pImageInfo = next;
+    for (uint32_t j = 0; j < write->descriptorCount; j++, next++) {
+        *next = src[j];
+        if (is_new_layout(next->imageLayout))
+            next->imageLayout = layout_for(next->imageLayout, aspects_of(view_facts(next->imageView).format));
+    }
+    return next;
+}
+
 static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
                                             const VkWriteDescriptorSet* w, uint32_t nc,
                                             const VkCopyDescriptorSet* c) {
@@ -637,8 +650,13 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
     // Only image descriptors use imageLayout. Other descriptor types may leave
     // pImageInfo unspecified. Count just the arrays that need translating.
     size_t images_needed = 0;
-    for (uint32_t i = 0; i < nw; i++)
-        if (needs_layout_copy(&w[i])) images_needed += w[i].descriptorCount;
+    uint64_t translated = 0;
+    const int use_mask = nw <= 64;
+    for (uint32_t i = 0; i < nw; i++) {
+        if (!needs_layout_copy(&w[i])) continue;
+        images_needed += w[i].descriptorCount;
+        if (use_mask) translated |= UINT64_C(1) << i;
+    }
     if (!images_needed) {
         d->UpdateDescriptorSets(dev, nw, w, nc, c);
         return;
@@ -649,14 +667,17 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
     VkDescriptorImageInfo* infos = images_needed <= 32 ? local_images : malloc(images_needed * sizeof *infos);
     memcpy(ws, w, nw * sizeof *ws);
     VkDescriptorImageInfo* next = infos;
-    for (uint32_t i = 0; i < nw; i++) {
-        if (!needs_layout_copy(&w[i])) continue;
-        ws[i].pImageInfo = next;
-        for (uint32_t j = 0; j < w[i].descriptorCount; j++, next++) {
-            *next = w[i].pImageInfo[j];
-            if (is_new_layout(next->imageLayout))
-                next->imageLayout = layout_for(next->imageLayout, aspects_of(view_facts(next->imageView).format));
+    if (use_mask) {
+        // The count pass already found these writes. Do not scan unchanged
+        // writes or their image arrays again on the way to the driver.
+        while (translated) {
+            unsigned i = (unsigned)__builtin_ctzll(translated);
+            translated &= translated - 1;
+            next = translate_descriptor_images(&ws[i], next);
         }
+    } else {
+        for (uint32_t i = 0; i < nw; i++)
+            if (needs_layout_copy(&w[i])) next = translate_descriptor_images(&ws[i], next);
     }
     d->UpdateDescriptorSets(dev, nw, ws, nc, c);
     if (infos != local_images) free(infos);
@@ -1931,6 +1952,7 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     p->exts = calloc(p->next + 1, sizeof *p->exts);
     in->EnumerateDeviceExtensionProperties(pd, NULL, &p->next, p->exts);
     p->adapted = enabled() && adaptable_api(p->api);
+    if (p->adapted) __atomic_store_n(&in->has_adapted, 1, __ATOMIC_RELEASE);
     if (p->adapted && verified_arm_int64_driver(&props)) {
         VkPhysicalDeviceFeatures f;
         PFN_vkGetPhysicalDeviceFeatures get =
@@ -2626,6 +2648,7 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
 static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
                                           const VkAllocationCallbacks* a, VkInstance* out);
 
+static int instance_has_adapted(Instance* in);
 static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const char* name);
 
 static void VKAPI_CALL DestroyInstance(VkInstance inst, const VkAllocationCallbacks* a) {
@@ -2644,6 +2667,7 @@ static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     Instance* in = calloc(1, sizeof *in);
     in->handle = *out;
     in->gipa = next_gipa;
+    in->has_adapted = -1;
 #define I(n) in->n = (PFN_vk##n)next_gipa(*out, "vk" #n)
     I(DestroyInstance);
     I(EnumeratePhysicalDevices);
@@ -2655,6 +2679,12 @@ static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     I(CreateDevice);
     I(GetDeviceProcAddr);
 #undef I
+    if (instance_has_adapted(in) < 0) {
+        if (in->DestroyInstance) in->DestroyInstance(*out, a);
+        free(in);
+        *out = VK_NULL_HANDLE;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     map_put(&instances, H(*out), in);
     return r;
 }
@@ -2679,13 +2709,71 @@ static const Entry instance_entries[] = {
 };
 #undef E
 
+static int instance_has_adapted(Instance* in) {
+    int v = __atomic_load_n(&in->has_adapted, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    if (!enabled()) {
+        int expected = -1;
+        __atomic_compare_exchange_n(&in->has_adapted, &expected, 0, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        return __atomic_load_n(&in->has_adapted, __ATOMIC_ACQUIRE) > 0;
+    }
+    if (!in->EnumeratePhysicalDevices || !in->GetPhysicalDeviceProperties) return -1;
+    int probed = 0;
+    int found = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t count = 0;
+        VkResult r = in->EnumeratePhysicalDevices(in->handle, &count, NULL);
+        if (r != VK_SUCCESS) break;
+        if (count == 0) {
+            probed = 1;
+            break;
+        }
+        VkPhysicalDevice* pds = calloc(count, sizeof *pds);
+        if (!pds) break;
+        r = in->EnumeratePhysicalDevices(in->handle, &count, pds);
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; i++) {
+                VkPhysicalDeviceProperties props;
+                in->GetPhysicalDeviceProperties(pds[i], &props);
+                if (adaptable_api(props.apiVersion)) {
+                    found = 1;
+                    break;
+                }
+            }
+            free(pds);
+            probed = 1;
+            break;
+        }
+        free(pds);
+        if (r != VK_INCOMPLETE) break;
+    }
+    if (!probed) return -1;
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&in->has_adapted, &expected, found, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return expected;
+    return found;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const char* name) {
     for (size_t i = 0; i < sizeof instance_entries / sizeof *instance_entries; i++)
         if (!strcmp(name, instance_entries[i].name)) return instance_entries[i].fn;
-    // A device-level function asked of the instance: ours where we have one.
-    if (inst)
-        for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++)
-            if (!strcmp(name, device_entries[i].name)) return device_entries[i].fn;
+    // A device-level function asked of the instance: ours where an instance has an adapted
+    // physical device, so entirely unadapted Vulkan 1.3 instances receive the driver's own.
+    if (inst) {
+        for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++) {
+            if (!strcmp(name, device_entries[i].name)) {
+                Instance* in = map_get(&instances, H(inst));
+                if (in) {
+                    int adapted = instance_has_adapted(in);
+                    if (adapted > 0) return device_entries[i].fn;
+                    if (adapted < 0) return NULL;
+                }
+                break;
+            }
+        }
+    }
     PFN_vkVoidFunction f = next_gipa(inst, name);
     if (!f && inst && !strcmp(name, "vkGetPhysicalDeviceToolProperties"))
         f = next_gipa(inst, "vkGetPhysicalDeviceToolPropertiesEXT");

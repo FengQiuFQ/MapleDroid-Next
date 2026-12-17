@@ -6,6 +6,7 @@
 // for the phone. powerd reads it as the service's properties and registers its interest in
 // the service: a new reading is kIOPMMessageBatteryStatusHasChanged to its notification port.
 #pragma once
+#include <chrono>
 #include <cstdint>
 
 namespace idroid::battery {
@@ -27,8 +28,14 @@ inline constexpr int32_t kStatusCharging = 2, kStatusFull = 5;  // BatteryManage
 // The reading every process shares: made once, before the first fork.
 void init();
 
+// Mark the battery link active (when --battery-socket is served), so interest
+// notifications register even before the first reading arrives.
+void enable();
+bool enabled();
+
 // Wait briefly for the Android provider before the first guest program runs.
 bool wait_for_report();
+bool wait_for_report_until(std::chrono::steady_clock::time_point deadline);
 
 // A new reading (the battery link's thread).
 void report(const Report& r);

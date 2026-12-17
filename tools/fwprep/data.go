@@ -93,9 +93,13 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if lockscreen {
-		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+	// The glass clock can disappear when Notification Centre settles, even with
+	// software rendering. Use SpringBoard's plain time style on both surfaces.
+	prefs := map[string]any{"SBDisallowGlassTime": true}
+	if !lockscreen {
+		prefs["SBDontLockEver"] = true
+	}
+	if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), prefs); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -464,7 +468,11 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string, watch bool) error {
+func disableDaemons(dir string, watch bool) error { return disableDaemonsBut(dir, watch, nil) }
+
+// disableDaemonsBut leaves enabled the jobs a package's IOKit service brings back
+// (iokitsvc.go, restoredJobs).
+func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -484,6 +492,10 @@ func disableDaemons(dir string, watch bool) error {
 		delete(disabled, label)
 	}
 	for _, label := range disabledLabels(watch) {
+		if restored[label] {
+			delete(disabled, label)
+			continue
+		}
 		disabled[label] = true
 	}
 	b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")

@@ -4,13 +4,22 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <linux/magic.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <string>
+#include <string_view>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
@@ -24,24 +33,32 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <utility>
 #include <vector>
 
+#include "avc.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "fileport.h"
+#include "lock.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
 #include "torch.h"
 #include "wifi.h"
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
+#include "lock.h"
 #include "memobj.h"
 #include "path.h"
+#include "shm.h"
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -71,9 +88,6 @@ Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
-bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
-void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -92,11 +106,11 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 // Guest path of an open directory fd (for *at calls): the host path minus the root.
 bool fd_guest_path(int fd, char* out) {
   char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = strlen(path::root());
+  size_t rl = path::root_len();
   if (strncmp(host, path::root(), rl) != 0) return false;
   strcpy(out, host[rl] ? host + rl : "/");
   return true;
@@ -115,17 +129,16 @@ bool disk_node(const char* host_path, bool* raw, uint32_t* rdev, char* image) {
 // Is host_path an open disk image? Gives the disk's device number.
 bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
   if (!host) return false;
-  char dir[path::kMax];
   // path::root() is absolute and has no trailing slash; its parent holds disks/.
-  snprintf(dir, sizeof dir, "%s", path::root());
-  char* slash = strrchr(dir, '/');
-  if (!slash) return false;
-  snprintf(slash, sizeof dir - (slash - dir), "/disks/");
-  size_t dlen = strlen(dir);
-  if (strncmp(host, dir, dlen) != 0) return false;
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  while (rl > 0 && root[rl - 1] != '/') --rl;
+  if (!rl) return false;
+  const size_t plen = rl - 1;
+  if (strncmp(host, root, plen) != 0 || strncmp(host + plen, "/disks/", 7) != 0) return false;
   bool raw;
   uint32_t dev = 0;
-  iokit::disk_node(host + dlen, &raw, &dev);
+  iokit::disk_node(host + plen + 7, &raw, &dev);
   if (rdev) *rdev = dev;
   return true;
 }
@@ -133,7 +146,7 @@ bool host_path_is_disk(const char* host, uint32_t* rdev = nullptr) {
 // Is fd an open disk (its image)? Gives the image's stat and the disk's device number.
 bool fd_is_disk(int fd, struct stat* st, uint32_t* rdev = nullptr) {
   char proc[64], host[path::kMax];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  path::format_proc_self_fd(proc, sizeof proc, fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
@@ -166,12 +179,31 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
   return path::resolve(gpth, follow, host_out, nullptr, b);
 }
 
-Sys open_camera(int flags, uint8_t stream) {
-  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
-    return Sys::fail(d::EACCES_);
+// The app container UUID changes on install. A bundle with the same name must
+// not suffice: compare the held exec image with the APK copy outside the guest.
+bool folder_provider() {
+  constexpr char suffix[] = "/Install.app/PlugIns/Folder.appex/Folder";
+  if (!std::string_view(g_exe_path).ends_with(suffix)) return false;
+  proc::ExecImage image;
+  if (!proc::image_of(proc::self_pid(), nullptr, 0, &image) || image.fd < 0) return false;
+  std::string path = std::string(path::root()) + "/../folder-provider/Folder";
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st;
+  bool match = !fstat(fd, &st) && st.st_size > 0 && static_cast<uint64_t>(st.st_size) == image.size;
+  char a[4096], b[4096];
+  for (off_t pos = 0; match && pos < st.st_size; pos += sizeof a) {
+    ssize_t n = std::min<off_t>(sizeof a, st.st_size - pos);
+    match = pread(fd, a, n, pos) == n && pread(image.fd, b, n, pos) == n && !memcmp(a, b, n);
+  }
+  close(fd);
+  return match;
+}
+
+Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 0) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
-  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../camera.sock", path::root()) >=
+  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../%s", path::root(), name) >=
       static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
   int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
   if (fd < 0) return host(fd);
@@ -186,11 +218,31 @@ Sys open_camera(int flags, uint8_t stream) {
     close(fd);
     return Sys::fail(d::EACCES_);
   }
-  const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
-  if (sent != sizeof(stream)) {
-    const int err = sent < 0 ? errno : EIO;
-    close(fd);
-    return Sys::fail(d::err(err));
+  if (stream) {
+    const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
+    if (sent != sizeof(stream)) {
+      const int err = sent < 0 ? errno : EIO;
+      close(fd);
+      return Sys::fail(d::err(err));
+    }
+  } else if (decoder) {
+    // A missing decoder reply must not stall the guest's media daemon.
+    timeval timeout{4, 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
+      const int err = errno;
+      close(fd);
+      return Sys::fail(d::err(err));
+    }
+    int rcvbuf = 4 * 1024 * 1024;
+    int sndbuf = 512 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    uint8_t admitted;
+    if (recv(fd, &admitted, 1, 0) != 1 || !avc::admitted(admitted, decoder)) {
+      close(fd);
+      return Sys::fail(d::EBUSY_);
+    }
   }
   if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
     const int err = errno;
@@ -198,6 +250,12 @@ Sys open_camera(int flags, uint8_t stream) {
     return Sys::fail(d::err(err));
   }
   return host(fd);
+}
+
+Sys open_camera(int flags, uint8_t stream) {
+  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
+    return Sys::fail(d::EACCES_);
+  return open_bridge(flags, "camera.sock", stream);
 }
 
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
@@ -232,7 +290,423 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
-Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+// Guest processes share the host UID. Keep both FIFOs outside the guest root and
+// restrict the device nodes to the iPhone audio service.
+Sys open_microphone(int dflags, bool demand) {
+  // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
+  const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
+  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+      dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
+    return Sys::fail(d::EACCES_);
+  char fifo[path::kMax];
+  if (snprintf(fifo, sizeof fifo, "%s/../%s", path::root(), demand ? "mic-demand.fifo" : "mic-pcm.fifo") >=
+      static_cast<int>(sizeof fifo))
+    return Sys::fail(d::ENAMETOOLONG_);
+  int fd = open(fifo, (demand ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return host(fd);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() ||
+      (st.st_mode & 07777) != 0600 || st.st_nlink != 1) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  return host(fd);
+}
+
+// Guard private reply sockets across guest fork, close, dup and exec.
+Lock g_open_lock;
+std::vector<int> g_pending_opens;
+bool g_execing;
+unsigned g_opening;
+
+struct LockedOpen {
+  bool active;
+  explicit LockedOpen(bool requested) : active(requested) {
+    if (!requested) return;
+    Hold hold(g_open_lock);
+    if (g_execing) active = false;
+    else ++g_opening;
+  }
+  ~LockedOpen() {
+    if (!active) return;
+    Hold hold(g_open_lock);
+    --g_opening;
+  }
+};
+
+// The caller holds the slot stripe. A live destination cannot be
+// allocated by recvmsg until close releases the slot (or dup atomically
+// replaces it). Never hold the open guard across its SO_LINGER wait.
+// For an empty slot, serialize the replacement with descriptor delivery.
+template<class F>
+int change_fd(int fd, F change) {
+  {
+    Hold hold(g_open_lock);
+    for (int pending : g_pending_opens) {
+      if (pending == fd) {
+        errno = EBADF;
+        return -1;
+      }
+    }
+    if (fcntl(fd, F_GETFD) < 0) return change();
+  }
+  return change();
+}
+
+// A successful exclusive creation is the only proof that this caller
+// created the inode. Never leave O_CREAT on the existing-file retry.
+int open_known(const char* path, int flags, mode_t mode, bool& created) {
+  created = false;
+  if (!(flags & O_CREAT)) return open(path, flags);
+  for (int i = 0; i < 16; ++i) {
+    int fd = open(path, flags | O_EXCL, mode);
+    if (fd >= 0) {
+      created = true;
+      return fd;
+    }
+    if (errno != EEXIST || (flags & O_EXCL)) return -1;
+    fd = open(path, flags & ~O_CREAT);
+    if (fd >= 0 || errno != ENOENT) return fd;
+  }
+  errno = EAGAIN;
+  return -1;
+}
+
+// Guest processes must not observe an owner-write window between the
+// host chmod and publication of the narrower guest mode.
+shm::Lock* g_open_mode_lock;
+
+bool needs_write(int flags) {
+  return (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC);
+}
+
+// The guest's mode can be narrower than the host owner's. Only check
+// virtualized regular files, using the opened inode, not a mutable name.
+int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
+  if (!uid) return 0;
+  uint16_t mode;
+  ssize_t n = fd >= 0 ? fgetxattr(fd, d::kModeAttr, &mode, sizeof mode)
+                      : getxattr(path, d::kModeAttr, &mode, sizeof mode);
+  if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return 0;
+  // Linux denies user.* reads on genuinely write-only inodes. A
+  // virtualized mode always has BOTH owner bits on the host.
+  bool unreadable = n < 0 && errno == EACCES;
+  if (!unreadable && n != sizeof mode) return EACCES;
+  struct stat st;
+  if ((fd >= 0 ? fstat(fd, &st) : stat(path, &st)) < 0) return errno;
+  if (!S_ISREG(st.st_mode)) return 0;
+  if (unreadable) return (st.st_mode & 0600) == 0200 ? 0 : EACCES;
+  d::apply_guest_mode(st, path, fd, true, true, false);
+  int shift = uid == st.st_uid ? 6 : gid == st.st_gid ? 3 : 0;
+  return (mode & (2 << shift)) ? 0 : EACCES;
+}
+
+// Only one slot left. Keep the O_PATH reference in a private file
+// table while reusing its slot in this process. No tentative file
+// description is closed here, which would release POSIX record locks.
+int reopen_last_slot(int path, int flags) {
+  pid_t parent = getpid();
+  alignas(16) char stack[16384];
+  int pid = clone([](void* arg) -> int {
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != *static_cast<pid_t*>(arg)) return 1;
+    for (;;) poll(nullptr, 0, -1);
+  }, stack + sizeof stack, 0, &parent);
+  int error = errno;
+  close(path);
+  if (pid < 0) {
+    errno = error;
+    return -1;
+  }
+  char link[64];
+  path::format_proc_pid_fd(link, sizeof link, pid, path);
+  int result = open(link, flags);
+  error = errno;
+  kill(pid, SIGKILL);
+  while (waitpid(pid, nullptr, __WCLONE) < 0 && errno == EINTR) {}
+  errno = error;
+  return result;
+}
+
+// For an ordinary destructive open, pin the inode before checking the
+// virtual mode. Closing O_PATH cannot release POSIX record locks. Keep
+// the private slot protected, but do not hold the guard over a FIFO open.
+int checked_write_open(const char* name, int flags, mode_t mode, bool& created) {
+  const auto& cr = proc::cred();
+  // resolve_impl maps these fixed system devices directly to the host.
+  // They carry no guest mode and need only the returned slot, even for
+  // a SETEXEC redirection with one descriptor left. Never match /dev/fd.
+  if (!cr.euid || !needs_write(flags) || (flags & O_PATH) ||
+      !strcmp(name, "/dev/null") || !strcmp(name, "/dev/zero") ||
+      !strcmp(name, "/dev/random") || !strcmp(name, "/dev/urandom") ||
+      !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full"))
+    return open(name, flags, mode);
+  int pinned;
+  int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
+  {
+    Hold hold(g_open_lock);
+    int how = O_PATH | O_CLOEXEC | (flags & (O_NOFOLLOW | O_DIRECTORY));
+    created = false;
+    for (int i = 0;; ++i) {
+      if (flags & O_CREAT) {
+        int fd = open(name, flags | O_EXCL, mode);
+        if (fd >= 0) {
+          created = true;
+          return fd;
+        }
+        if (errno != EEXIST || (flags & O_EXCL)) return -1;
+      }
+      int path = open(name, how);
+      if (path < 0) {
+        if (errno == ENOENT && (flags & O_CREAT) && i < 15) continue;
+        return -1;
+      }
+      struct stat st;
+      if (fstat(path, &st) || S_ISLNK(st.st_mode)) {
+        close(path);
+        errno = ELOOP;
+        return -1;
+      }
+      if (S_ISREG(st.st_mode)) {
+        char link[64];
+        path::format_proc_self_fd(link, sizeof link, path);
+        shm::Hold mode_guard(*g_open_mode_lock);
+        int error = write_denied(link, -1, cr.euid, cr.egid);
+        int fd = -1;
+        if (!error) {
+          // Return the lowest free slot, including a closed stdout.
+          int moved = fcntl(path, F_DUPFD_CLOEXEC, 0);
+          if (moved < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
+          if (moved >= 0) {
+            close(path);
+            path = moved;
+            path::format_proc_self_fd(link, sizeof link, path);
+            fd = open(link, reopen);
+            if (fd < 0 && errno == EMFILE) return reopen_last_slot(path, reopen);
+          }
+          error = errno;
+        }
+        close(path);
+        errno = error;
+        return fd;
+      }
+      pinned = fcntl(path, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      int error = errno;
+      close(path);
+      if (pinned < 0) {
+        errno = error;
+        return -1;
+      }
+      g_pending_opens.push_back(pinned);
+      break;
+    }
+  }
+  char link[64];
+  path::format_proc_self_fd(link, sizeof link, pinned);
+  int fd = open(link, reopen);
+  int error = errno;
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, pinned);
+  close(pinned);
+  if (error) errno = error;
+  return fd;
+}
+
+// Linux drops *all* of a process's POSIX locks on an inode when it closes
+// even a failed tentative open. Do the open and flock in a separate file
+// table and transfer only a successful description, like a Mach fileport.
+// No SIGCHLD: only the opening thread waits for this non-guest helper.
+struct OpenRequest {
+  const char* path;
+  int flags, op, sender;
+  mode_t mode;
+  pid_t parent;
+  uid_t uid;
+  gid_t gid;
+};
+
+int acquire_open(void* arg) {
+  const auto& r = *static_cast<OpenRequest*>(arg);
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != r.parent) return EIO;
+  // Do not retain a lock that the caller is about to release by close,
+  // or either endpoint of an unrelated pipe. Avoid malloc after clone.
+  // Closing inherited file descriptors isn't enough: an inherited mmap
+  // also pins its open description. This clone has a private address space
+  // and runs on a host stack, outside the guest reservation.
+  if (munmap(reinterpret_cast<void*>(vm::kGuestLo), vm::guest_hi() - vm::kGuestLo)) return errno;
+  int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY);
+  if (dir < 0) return errno;
+  alignas(dirent) char entries[4096];
+  for (;;) {
+    long len = syscall(SYS_getdents64, dir, entries, sizeof entries);
+    if (len < 0) return errno;
+    if (!len) break;
+    for (long pos = 0; pos < len;) {
+      auto* e = reinterpret_cast<dirent*>(entries + pos);
+      pos += e->d_reclen;
+      if (e->d_name[0] == '.') continue;
+      int fd = atoi(e->d_name);
+      if (fd != dir && fd != r.sender) close(fd);
+    }
+  }
+  close(dir);
+  int flags = r.flags & ~O_TRUNC;
+  // An O_RDWR creator keeps write access even if its umask removes
+  // owner write. As for narrow creation modes in do_open, represent
+  // such a mode in the guest attribute so the mapping can have its
+  // own description. Never change the mode of an existing file.
+  bool creating;
+  int fd = open_known(r.path, flags, r.mode, creating);
+  if (fd < 0) return errno;
+  if (!creating && needs_write(r.flags) && r.uid) {
+    shm::Hold mode_guard(*g_open_mode_lock);
+    if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
+  }
+  if (r.flags & O_TRUNC) {
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    if (S_ISDIR(st.st_mode)) return EISDIR;
+  }
+  if (flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
+  if (!creating && needs_write(r.flags) && r.uid) {
+    shm::Hold mode_guard(*g_open_mode_lock);
+    if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
+  }
+  // O_RDONLY alone does not check write access. Do that here, after
+  // the lock wait and before sending anything to the caller. A failed
+  // open or a close here cannot remove the caller's POSIX record locks.
+  if ((r.flags & (O_ACCMODE | O_TRUNC)) == O_TRUNC) {
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    if (S_ISREG(st.st_mode)) {
+      char path[64];
+      path::format_proc_self_fd(path, sizeof path, fd);
+      int writable = open(path, O_WRONLY | O_NONBLOCK);
+      if (writable < 0) return errno;
+      close(writable);
+    }
+  }
+  char byte = creating;
+  iovec iov{&byte, 1};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof fd)]{};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  auto* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  return sendmsg(r.sender, &msg, MSG_NOSIGNAL) == 1 ? 0 : errno;
+}
+
+// The child never truncates. It is safe to cancel even between sendmsg
+// and exit: closing the receiver discards the queued description.
+int wait_open(ThreadHost* th, int child, int receiver) {
+  pollfd event{receiver, POLLIN, 0};
+  int status;
+  for (;;) {
+    int result = waitpid(child, &status, __WCLONE | WNOHANG);
+    if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+    if (result < 0 && errno != EINTR) return errno;
+    if (guest_signal_has_pending(th)) {
+      kill(child, SIGKILL);
+      while (waitpid(child, &status, __WCLONE) < 0 && errno == EINTR) {}
+      return EINTR;
+    }
+    // Bound the gap if the signal arrived just before entering poll.
+    poll(&event, 1, 20);
+  }
+}
+
+int truncate_locked(int fd, int flags) {
+  struct stat st;
+  if (fstat(fd, &st)) return -1;
+  if (!S_ISREG(st.st_mode)) return 0;
+  if ((flags & O_ACCMODE) != O_RDONLY) return ftruncate(fd, 0);
+  // Resolve the transferred inode, even if the original name has moved.
+  // Keep the caller's description read-only.
+  char path[64];
+  path::format_proc_self_fd(path, sizeof path, fd);
+  return truncate(path, 0);
+}
+
+int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op, bool& created) {
+  int receiver, child;
+  {
+    Hold hold(g_open_lock);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -1;
+    receiver = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
+    int error = errno;
+    close(pair[0]);
+    if (receiver < 0) {
+      close(pair[1]);
+      errno = error;
+      return -1;
+    }
+    OpenRequest request{name, flags, op, pair[1], mode, getpid(), proc::cred().euid, proc::cred().egid};
+    constexpr size_t size = 64 * 1024;
+    void* stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    child = stack == MAP_FAILED ? -1 :
+        clone(acquire_open, static_cast<char*>(stack) + size, 0, &request);
+    error = errno;
+    if (stack != MAP_FAILED) munmap(stack, size);
+    close(pair[1]);
+    if (child < 0) {
+      close(receiver);
+      errno = error;
+      return -1;
+    }
+    g_pending_opens.push_back(receiver);
+  }
+  int error = wait_open(th, child, receiver);
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, receiver);
+  // Serialize descriptor installation and truncation with guest close,
+  // replacement and fork. In particular, MSG_CTRUNC must leave data intact.
+  int fd = -1;
+  char byte = 0;
+  if (!error) {
+    iovec iov{&byte, 1};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof fd)]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    int options = MSG_DONTWAIT | ((flags & O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0);
+    ssize_t n = recvmsg(receiver, &msg, options);
+    auto* c = CMSG_FIRSTHDR(&msg);
+    if (n == 1 && c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+      memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    else error = n < 0 ? errno : (msg.msg_flags & MSG_CTRUNC) ? EMFILE : EIO;
+  }
+  close(receiver);
+  if (fd >= 0 && (flags & O_TRUNC) && truncate_locked(fd, flags)) {
+    error = errno;
+    close(fd);
+    fd = -1;
+  }
+  created = byte != 0;
+  if (fd >= 0 && created && (flags & O_ACCMODE) == O_RDWR) {
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_mode & 0600) == 0400) {
+      // The host requires owner write for user xattrs. As in set_guest_mode,
+      // record the guest restriction, restoring the host mode on failure.
+      shm::Hold mode_guard(*g_open_mode_lock);
+      uint16_t masked = st.st_mode & 07777;
+      if (!fchmod(fd, (masked & 0777) | 0200) &&
+          fsetxattr(fd, d::kModeAttr, &masked, sizeof masked, XATTR_CREATE))
+        fchmod(fd, masked & 0777);
+    }
+  }
+  if (error) errno = error;
+  return fd;
+}
+
+Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
@@ -294,10 +768,46 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     }
     return host(fd);
   }
+  // Only the installer daemon may publish iOS's orientation lock state to the host.
+  if (!strcmp(host_path, "/dev/idroid-orientation-lock")) {
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
+      return Sys::fail(d::EACCES_);
+    char file[path::kMax];
+    if (snprintf(file, sizeof file, "%s/../orientation-lock", path::root()) >= static_cast<int>(sizeof file))
+      return Sys::fail(d::ENAMETOOLONG_);
+    int fd = open(file, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return host(fd);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        st.st_nlink != 1) {
+      close(fd);
+      return Sys::fail(d::EACCES_);
+    }
+    if (ftruncate(fd, 0) != 0) {
+      int err = errno;
+      close(fd);
+      return Sys::fail(d::err(err));
+    }
+    return host(fd);
+  }
+  if (avc::requested && (!strcmp(host_path, avc::kDevice) || !strcmp(host_path, avc::kHevcDevice))) {
+    unsigned codec = !strcmp(host_path, avc::kDevice) ? avc::kAvc : avc::kHevc;
+    if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
+    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
+      return Sys::fail(d::EACCES_);
+    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, codec);
+  }
+  if (!strcmp(host_path, "/dev/idroid-folder")) {
+    if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
+    return open_bridge(lflags, "folder.sock", 0);
+  }
+  if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
+  if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
@@ -317,8 +827,21 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
-  int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
-  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
+  // Darwin sys/fcntl.h: O_SHLOCK and O_EXLOCK acquire a flock before
+  // truncating. A failed nonblocking open must leave existing data alone.
+  int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
+  LockedOpen reservation(lock != 0);
+  if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
+  mode_t create_mode = narrow ? (want | 0600) : want;
+  int fd = lock ? locked_open(th, host_path, lflags, create_mode, lock, creating)
+                : checked_write_open(host_path, lflags, create_mode, creating);
+  if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
+    if (int error = download::lock_writer(fd, host_path)) {
+      close(fd);
+      return Sys::fail(d::err(error));
+    }
+  }
+  if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
@@ -381,11 +904,105 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   d::apply_guest_mode(st, host_path, -1, follow);
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
+  if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+                         d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
+    gp<d::stat64_>(out)->birthtime = {sec, nsec};
   if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
   return Sys::ok();
 }
 
 int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
+
+// A Linux file mapping pins the description that owns flock, even after the
+// last close. XNU releases the open lock at last close (abi/openlock). Ask
+// the kernel about the actual description, including dup and fork aliases.
+enum class MappingLock { None, Held, Unknown };
+
+MappingLock mapped_flock(int fd) {
+  char path[64];
+  path::format_proc_self_fdinfo(path, sizeof path, fd);
+  int info = open(path, O_RDONLY | O_CLOEXEC);
+  if (info < 0) return MappingLock::Unknown;
+  char buf[1024];
+  size_t keep = 0;
+  MappingLock found = MappingLock::Unknown;
+  for (;;) {
+    ssize_t n = read(info, buf + keep, sizeof buf - keep);
+    if (n < 0 && errno == EINTR) continue;
+    if (!n) found = MappingLock::None;
+    if (n <= 0) break;
+    size_t len = keep + n;
+    if (std::string_view(buf, len).find(" FLOCK ") != std::string_view::npos) {
+      found = MappingLock::Held;
+      break;
+    }
+    keep = len < 6 ? len : 6;
+    memmove(buf, buf + len - keep, keep);
+  }
+  close(info);
+  return found;
+}
+
+struct MapRequest {
+  void* addr;
+  size_t len;
+  int prot, flags, mode, source;
+  bool probe;
+  off_t offset;
+  char path[64];
+};
+
+// Share the mapping but not the file table. Closing a temporary reopen
+// in the caller would silently drop its POSIX locks. The parent is parked
+// until this child exits, and the clone uses only host syscalls.
+int map_reopened(void* arg) {
+  const auto& r = *static_cast<MapRequest*>(arg);
+  // Only the clone's private table is affected. Provide a scratch slot
+  // even if every descriptor in the parent is occupied.
+  close(r.source == 0 ? 1 : 0);
+  if (r.probe && mapped_flock(r.source) == MappingLock::None)
+    return mmap(r.addr, r.len, r.prot, r.flags, r.source, r.offset) == MAP_FAILED ? errno : 0;
+  int fd = open(r.path, r.mode | O_NONBLOCK);
+  // An existing descriptor may retain access that a new open cannot get
+  // (e.g. restrictive umask). Never reduce a shared mapping's maximum
+  // protection or change inode permissions. Keep the original mapping
+  // semantics, including Linux's retained flock, if reopening is denied.
+  if (fd < 0 && errno == EACCES) fd = r.source;
+  if (fd < 0) return errno;
+  return mmap(r.addr, r.len, r.prot, r.flags, fd, r.offset) == MAP_FAILED ? errno : 0;
+}
+
+Lock& fd_slot(int fd);
+
+void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+  if (fd < 0) return mmap(addr, len, prot, flags, fd, off);
+  // Keep the probe, access check and clone on the same description.
+  Hold slot(fd_slot(fd));
+  MappingLock ownership;
+  {
+    // Protect the probe slot from guest close/dup2 and fork from allocation
+    // through release. Never keep this guard across mmap or clone.
+    Hold guard(g_open_lock);
+    ownership = mapped_flock(fd);
+  }
+  if (ownership == MappingLock::None) return mmap(addr, len, prot, flags, fd, off);
+  int status = fcntl(fd, F_GETFL);
+  if (status < 0) return MAP_FAILED;
+  int mode = status & O_ACCMODE;
+  if (mode == O_WRONLY || (status & O_PATH)) return mmap(addr, len, prot, flags, fd, off);
+  if (flags & MAP_PRIVATE) mode = O_RDONLY;
+  MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
+  path::format_proc_self_fd(request.path, sizeof request.path, fd);
+  alignas(16) char stack[16384];
+  int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+  if (pid < 0) return MAP_FAILED;
+  int result;
+  do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  if (result < 0) return MAP_FAILED;
+  if (WIFEXITED(status) && !WEXITSTATUS(status)) return addr;  // always MAP_FIXED
+  errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+  return MAP_FAILED;
+}
 
 Sys do_mmap(const uint64_t* a) {
   uint64_t addr = a[0], len = vm::round_up(a[1]);
@@ -421,8 +1038,8 @@ Sys do_mmap(const uint64_t* a) {
   // Sasquatch: SIGSEGV at 0x860). Mapped writable for the rewrite, which copies only the pages it
   // changes, then given the asked protection; only the file's own bytes are scanned.
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
-  void* r = mmap(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
-                 anon ? -1 : fd, anon ? 0 : off);
+  void* r = map_file(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
+                     anon ? -1 : fd, anon ? 0 : off);
   if (r == MAP_FAILED) {
     int e = errno;
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
@@ -470,17 +1087,75 @@ int fcntl_flags_from_linux(int l) {
 
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
-    kevent::socket_duplicated(from, to);
+    kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
   }
   return host(to);
 }
+
+// All three read-modify-write paths (F_SETFL, F_SETNOSIGPIPE and FIONBIO)
+// share this lock across fork and descriptor passing. Never hold it over a write.
+shm::Lock* g_status_lock;
+
+// F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
+// is no file access time to maintain, so a Linux flag hidden from Darwin keeps
+// the bit across dup, fork and descriptor passing, and drops it on last close.
+bool anonymous_pipe(int fd) {
+  struct statfs fs;
+  return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
+}
+
+// A broken pipe still reports EPIPE. Block SIGPIPE only for this writer and
+// consume only a newly pending signal before restoring the thread's mask.
+template <typename Write, typename ShortWrite>
+ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) return op();
+  sigset_t set, old, pending;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  int error = pthread_sigmask(SIG_BLOCK, &set, &old);
+  if (error) {
+    errno = error;
+    return -1;
+  }
+  bool had = sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE);
+  ssize_t result = op();
+  int saved = errno;
+  // Linux can signal after copying some bytes when the reader closes during
+  // a blocking write. In that case the syscall returns progress, not EPIPE.
+  // A full write cannot generate SIGPIPE: leave any external signal pending.
+  if (!had && ((result < 0 && saved == EPIPE) ||
+               (result > 0 && !sigpending(&pending) && sigismember(&pending, SIGPIPE) &&
+                short_write(static_cast<size_t>(result))))) {
+    timespec zero{};
+    while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
+  }
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  errno = saved;
+  return result;
+}
+
+// Keep validation and hole punching on one description. Closing even a
+// private dup would discard POSIX record locks held by the guest process.
+// Stripe by destination so unrelated close/dup calls can proceed.
+Lock fd_slots[256];
+Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd_slots)]; }
 
 Sys do_fcntl(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
+    case 73:  // F_SETNOSIGPIPE (Darwin sys/fcntl.h)
+    case 74: {  // F_GETNOSIGPIPE
+      shm::Hold hold(*g_status_lock);
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return host(flags);
+      if (!anonymous_pipe(fd)) return Sys::fail(d::EINVAL_);
+      if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
+      return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
+    }
     case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
     case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
     case 1: {
@@ -497,9 +1172,11 @@ Sys do_fcntl(const uint64_t* a) {
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
     case 4: {
+      shm::Hold hold(*g_status_lock);
       int cur = fcntl(fd, F_GETFL);
       if (cur < 0) return host(cur);
       int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
+      next |= cur & O_NOATIME;  // Keep the pipe's F_SETNOSIGPIPE bit.
       // Preserve Linux's O_DIRECT packet-mode flag on pipes (e.g. /dev/idroid-torch one-way opens).
       if (cur & O_DIRECT) {
         struct stat st;
@@ -511,10 +1188,45 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      size_t len = strnlen(guest, 1023);
+      // XNU reports the last path of an open, unlinked temporary file. Linux
+      // appends a marker in /proc/self/fd. Only trim one, and only for an
+      // unlinked regular file: a live filename can end in the same text.
+      constexpr char marker[] = " (deleted)";
+      constexpr size_t suffix = sizeof(marker) - 1;
+      size_t len = strlen(guest);
+      auto marked = [&] { return len >= suffix && !strcmp(guest + len - suffix, marker); };
+      if (marked()) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0) {
+          // Unlink may have raced the first read of a literal suffix. Only
+          // remove the marker from a path sampled after seeing zero links.
+          if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
+          len = strlen(guest);
+          if (marked()) len -= suffix;
+        }
+      }
+      if (len > 1023) len = 1023;
       memcpy(gp<char>(arg), guest, len);
       gp<char>(arg)[len] = '\0';
       return Sys::ok();
+    }
+    case 99: {  // F_PUNCHHOLE, fpunchhole_t from Darwin sys/fcntl.h
+      struct Range { uint32_t flags, reserved; int64_t offset, length; } range;
+      Hold guard(fd_slot(fd));
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return Sys::fail(d::err(errno));
+      if (!copy_in(&range, arg, sizeof range)) return Sys::fail(d::EFAULT_);
+      if ((flags & O_ACCMODE) == O_RDONLY || range.flags || is_log_file(fd)) return Sys::fail(d::EPERM_);
+      if (d::is_macos_sealed_fd(fd)) return Sys::fail(d::EROFS_);
+      struct stat st;
+      if (fstat(fd, &st)) return Sys::fail(d::err(errno));
+      // Use the guest volume's block size (fill_statfs), independent of
+      // the host page size. Linux would silently zero a partial block.
+      if (!S_ISREG(st.st_mode) || fd_is_disk(fd, &st) || range.reserved || range.offset < 0 || range.length < 0 ||
+          range.offset > INT64_MAX - range.length || (range.offset | range.length) % 4096)
+        return Sys::fail(d::EINVAL_);
+      if (!range.length || range.offset >= st.st_size) return Sys::ok();
+      return host(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, range.offset, range.length));
     }
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
@@ -702,16 +1414,24 @@ Sys do_getdirentries64(const uint64_t* a) {
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
     const uint8_t* block = gp<const uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
-    size_t at = 0;
-    bsd_fd::Listed e;
-    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
-      // "." and ".." are the folder itself and its parent, not entries of it: a path built
-      // from one names a folder other than the one the id is kept under.
-      if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
-      char g[path::kMax];
-      int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
-                       e.name);
-      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+    char g[path::kMax];
+    const size_t dlen = (dir[0] == '/' && dir[1] == '\0') ? 0 : strlen(dir);
+    if (dlen + 2 < sizeof g) {
+      if (dlen) memcpy(g, dir, dlen);
+      g[dlen] = '/';
+      const size_t base_len = dlen + 1;
+      size_t at = 0;
+      bsd_fd::Listed e;
+      while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+        // "." and ".." are the folder itself and its parent, not entries of it: a path built
+        // from one names a folder other than the one the id is kept under.
+        if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+        if (base_len + e.namlen < sizeof g) {
+          memcpy(g + base_len, e.name, e.namlen);
+          g[base_len + e.namlen] = '\0';
+          note_inode_path(fsid, e.ino, g);
+        }
+      }
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));
@@ -883,12 +1603,10 @@ struct RwQueue {
 constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
-std::atomic<int> g_rw_lock{0};
+Lock g_rw_lock;
 
-void rw_table_lock() {
-  while (g_rw_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void rw_table_unlock() { g_rw_lock.store(0, std::memory_order_release); }
+void rw_table_lock() { g_rw_lock.lock(); }
+void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
@@ -1105,21 +1823,129 @@ struct UlockWaiters {
 };
 constexpr int kUlockSlots = 512;
 UlockWaiters g_ulock_waiters[kUlockSlots];
-std::atomic<int> g_ulock_waiters_lock{0};
+Lock g_ulock_waiters_lock;
 
 }  // namespace
+
+// SETEXEC can otherwise replace a descriptor under an outstanding flock
+// and unmap the waiting thread's stack before the syscall returns.
+bool begin_open_exec() {
+  Hold hold(g_open_lock);
+  if (g_opening || g_execing) return false;
+  g_execing = true;
+  return true;
+}
+void end_open_exec() {
+  Hold hold(g_open_lock);
+  g_execing = false;
+}
+void open_before_fork() { g_open_lock.lock(); }
+void open_after_fork(bool child) {
+  if (child) {
+    for (int fd : g_pending_opens) close(fd);
+    g_pending_opens.clear();
+    g_opening = 0;
+    g_execing = false;
+  }
+  g_open_lock.unlock();
+}
+
+int spawn_open(const char* name, int flags, unsigned mode) {
+  bool created = false;
+  return checked_write_open(name, flags, mode, created);
+}
+
+Sys checked_truncate(const char* name, int64_t length) {
+  const auto& cr = proc::cred();
+  if (!cr.euid) return host(truncate(name, length));
+  Hold hold(g_open_lock);
+  struct Request {
+    const char* path;
+    int64_t length;
+    uid_t uid;
+    gid_t gid;
+    bool private_table;
+  } request{name, length, cr.euid, cr.egid, false};
+  auto run = [](void* arg) -> int {
+    auto& r = *static_cast<Request*>(arg);
+    if (r.private_table) {
+      close(0);
+      shm::clear_tid_cache();
+    }
+    int path = open(r.path, O_PATH | O_CLOEXEC);
+    if (path < 0) return errno;
+    char link[64];
+    path::format_proc_self_fd(link, sizeof link, path);
+    shm::Hold mode_guard(*g_open_mode_lock);
+    int error = write_denied(link, -1, r.uid, r.gid);
+    if (!error && truncate(link, r.length)) error = errno;
+    close(path);
+    return error;
+  };
+  int error = run(&request);
+  if (error == EMFILE) {
+    // Pathname truncation needs no free caller slot. Borrow one in
+    // a private file table without dropping the caller's record locks.
+    request.private_table = true;
+    alignas(16) char stack[16384];
+    int pid = clone(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    shm::clear_tid_cache();
+    if (pid < 0) return host(-1);
+    int status, result;
+    do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+    if (result < 0) return host(-1);
+    error = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+  }
+  return error ? Sys::fail(d::err(error)) : Sys::ok();
+}
+
+bool is_open_receiver(int fd) {
+  if (fd < fileport::kPrivate) return false;
+  Hold hold(g_open_lock);
+  for (int pending : g_pending_opens)
+    if (pending == fd) return true;
+  return false;
+}
+
+bool synthetic_device(const char* host_path) {
+  bool raw;
+  uint32_t rdev;
+  return !strcmp(host_path, torch::kDevice) || disk_node(host_path, &raw, &rdev, nullptr);
+}
+
+bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
+
+void init_status_lock() {
+  g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+}
 
 void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
+  vm::reset_reclaim_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
-  g_rw_lock.store(0);
+  new (&g_rw_lock) Lock();
+}
+
+void reset_fd_slots_after_fork() {
+  for (auto& slot : fd_slots) new (&slot) Lock();
+}
+
+int close_guest_slot(int fd) {
+  Hold guard(fd_slot(fd));
+  return change_fd(fd, [&] { return close(fd); });
+}
+
+int replace_guest_slot(int from, int to, int flags) {
+  Hold guard(fd_slot(to));
+  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
 }
 
 namespace {
@@ -1145,36 +1971,28 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
-
 void ulock_waiter_enter(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int free_slot = -1;
   for (int i = 0; i < kUlockSlots; ++i) {
     if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
       ++g_ulock_waiters[i].n;
-      ulock_waiters_unlock();
       return;
     }
     if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
   }
   if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
-  ulock_waiters_unlock();
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int left = 0;
   for (auto& w : g_ulock_waiters)
     if (w.n > 0 && w.addr == addr) {
       left = --w.n;
       break;
     }
-  ulock_waiters_unlock();
   return left;
 }
 
@@ -1316,7 +2134,31 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
   return result;
 }
 
+// Only interpret argument zero as a descriptor on descriptor operations.
+static bool takes_fd(int n) {
+  switch (n) {
+    case B_read: case B_read_nocancel: case B_readv: case B_readv_nocancel:
+    case B_write: case B_write_nocancel: case B_writev: case B_writev_nocancel:
+    case B_recvmsg: case B_recvmsg_nocancel: case B_recvmsg_x:
+    case B_recvfrom: case B_recvfrom_nocancel: case B_shutdown:
+    case B_sendmsg: case B_sendmsg_nocancel: case B_sendmsg_x:
+    case B_sendto: case B_sendto_nocancel: case B_sendfile:
+    case B_ioctl: case B_fcntl: case B_fcntl_nocancel:
+    case B_dup: case B_dup2: case B_dup3: case B_fileport_makeport:
+    case B_getsockname: case B_getpeername: case B_getsockopt: case B_setsockopt:
+    case B_bind: case B_listen: case B_connect: case B_connect_nocancel:
+    case B_accept: case B_accept_nocancel: case B_flock:
+    case B_fstat: case B_fstat64: case B_fstat_extended: case B_fstat64_extended:
+    case B_close: case B_close_nocancel: case B_guarded_close_np:
+    case B_guarded_write_np: case B_guarded_writev_np:
+      return true;
+    default: return false;
+  }
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
+  if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) && is_open_receiver(a[0]))
+    return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
@@ -1351,7 +2193,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = write(fd, buf, len);
+      long r = pipe_write(fd, [&] { return write(fd, buf, len); },
+                          [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
@@ -1422,7 +2265,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
-      return transfer(fd, true, host(writev(fd, v, count)));
+      auto short_write = [&](size_t written) {
+        // Only consulted on a pending SIGPIPE. The guest may have unmapped the
+        // vector by now. Do not fault or consume a signal on an unreadable one.
+        for (int i = 0; i < count; ++i) {
+          iovec part;
+          if (!copy_in(&part, args[0] + i * sizeof part, sizeof part)) return false;
+          if (part.iov_len > written) return true;
+          written -= part.iov_len;
+        }
+        return false;
+      };
+      return transfer(fd, true, host(pipe_write(fd, [&] { return writev(fd, v, count); }, short_write)));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
@@ -1433,11 +2287,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
-      Sys r = host(close(fd));
+      Sys r = host(close_guest_slot(fd));
       net_lo_closed(lo);
       return r;
     }
-    case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
+    case B_lseek: {
+      // Darwin unistd.h assigns SEEK_HOLE and SEEK_DATA in the opposite order to Linux.
+      int whence = static_cast<int>(a[2]);
+      if (whence == 3) whence = SEEK_HOLE;
+      else if (whence == 4) whence = SEEK_DATA;
+      return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), whence));
+    }
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
     // misuse of the fd fatal, so they are plain descriptors here.
     case B_change_fdguard_np: {
@@ -1457,30 +2317,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[5]) *gp<int>(a[5]) = old_flags;
       return Sys::ok();
     }
-    case B_guarded_open_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
-    case B_guarded_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
-    case B_open: case B_open_nocancel: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
+    case B_guarded_open_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
+    case B_guarded_open_dprotected_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
+    case B_open: case B_open_nocancel: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
     // (path, flags, class, dpflags, mode) / (fd, path, flags, class, dpflags, mode): data
     // protection classes do not exist here; the file is opened as usual.
-    case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
-    case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
+    case B_open_dprotected_np: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
+    case B_openat_dprotected_np: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     // open_extended(path, flags, uid, gid, mode, xsecurity): the owner a new file is to get
     // and an ACL it is to carry. Ownership here is the guest's own record, kept beside the file
     // (an extended attribute, darwin::set_owner), and a new file takes its creator's
     // credentials there, so an explicit uid and gid are not acted on: the file is the caller's.
     // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
-    case B_open_extended: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
-    case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
+    case B_open_extended: return do_open(c.th, d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
+    case B_openat: case B_openat_nocancel: return do_open(c.th, static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
+      kevent::FdReplacement reserve(replacing ? to : -1);
+      if (replacing) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup2(from, to));
+      Sys r = duplicated(from, replace_guest_slot(from, to, 0));
       net_lo_closed(lo);
       return r;
     }
@@ -1489,12 +2351,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to)) return Sys::fail(d::EBADF_);
-      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+      bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
+      kevent::FdReplacement reserve(replacing ? to : -1);
+      if (replacing) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
         lo = net_lo_closing(to);
       }
-      Sys r = duplicated(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
+      Sys r = duplicated(from, replace_guest_slot(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
                          flags & d::O_CLOFORK_);
       net_lo_closed(lo);
       return r;
@@ -1509,7 +2373,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const char* hp = nullptr;
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
         char proc[64];
-        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        path::format_proc_self_fd(proc, sizeof proc, fd);
         ssize_t n = readlink(proc, hp_buf, sizeof hp_buf - 1);
         if (n > 0) { hp_buf[n] = 0; hp = hp_buf; }
       }
@@ -1524,7 +2388,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       d::apply_guest_mode(st, hp, fd);
       d::stat_from_linux(st, gp<d::stat64_>(a[1]));
       gp<d::stat64_>(a[1])->flags = d::get_guest_flags(hp, fd);
+      // Only regular files and directories keep a creation time (darwin.h set_guest_crtime):
+      // nothing is looked up for a pipe's, a socket's or a terminal's.
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+        if (int64_t sec, nsec; d::get_guest_crtime(hp, fd, true, &sec, &nsec))
+          gp<d::stat64_>(a[1])->birthtime = {sec, nsec};
         int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
         if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
       }
@@ -1693,6 +2561,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
+          shm::Hold hold(*g_status_lock);
           int fl = fcntl(fd, F_GETFL);
           if (fl < 0) return Sys::fail(d::err(errno));
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
@@ -1864,7 +2733,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_geteuid: return Sys::ok(proc::cred().euid);
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
-    case B_issetugid: return Sys::ok(0);
+    case B_issetugid: return Sys::ok(proc::cred().sugid ? 1 : 0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
     case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
     case B_getitimer:
@@ -2109,6 +2978,54 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        if (call == 182) {
+          // Process responsibility query (libquarantine responsibility_get_*).
+          // macOS tccd calls this on every request to resolve the responsible audit token
+          // and executable path when building attribution chains (e.g. Dock's
+          // kTCCServiceScreenCapture check for minimized window thumbnails). Without it,
+          // ENOATTR fails every attribution lookup.
+          // Arg layout (10 x uint64_t):
+          //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
+          //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
+          //   [5] uint64_t* flags/id (optional),
+          //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+          uint64_t args[10] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          int32_t pid = static_cast<int32_t>(args[0]);
+          proc::Cred cr{};
+          if (!proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
+          if (args[2]) {
+            auto audit = trap::audit_identity_of_pid(pid);
+            int32_t tok[8] = {audit.auid, static_cast<int32_t>(cr.euid),
+                              static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                              static_cast<int32_t>(cr.rgid), pid, audit.asid, 1};
+            if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[3] && args[4]) {
+            uint64_t cap = 0;
+            if (!copy_in(&cap, args[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+            char path[path::kMax] = {};
+            if (proc::path_of(pid, path, sizeof path)) {
+              size_t len = strlen(path) + 1;
+              if (cap < len) return Sys::fail(d::ERANGE_);
+              if (!copy_out(args[4], path, len)) return Sys::fail(d::EFAULT_);
+              uint64_t out_len = len;
+              if (!copy_out(args[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+            } else {
+              uint64_t zero = 0;
+              if (!copy_out(args[3], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
+            }
+          }
+          // Secondary attribute buffers are not populated; report 0 length so callers do
+          // not interpret the input capacity as written bytes.
+          uint64_t zero = 0;
+          if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
+            return Sys::fail(d::EFAULT_);
+          if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+            return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         // macOS xpcproxy sets up process responsibility here. Like call 87 this
         // is a setter, not a query for an existing quarantine attribute.
         if (call == 181) return Sys::ok();
@@ -2123,6 +3040,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       threads::g_reg.thread_start = a[0];
       threads::g_reg.wqthread = a[1];
       threads::g_reg.pthread_size = a[2];
+      threads::g_reg.dispatchqueue_offset = a[5];
+      if (a[3] && a[4] >= 16 && vm::range_in_guest(a[3], 16)) {
+        memcpy(&threads::g_reg.dispatchqueue_offset, gp<uint8_t>(a[3]) + 8, 8);
+      }
+      set_dispatchqueue_offset(threads::g_reg.dispatchqueue_offset);
       if (a[3] && a[4] >= 56) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
@@ -2152,7 +3074,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_terminate: return threads::bsdthread_terminate(c, a);
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
-    case B_bsdthread_ctl: return Sys::ok();
+    case B_bsdthread_ctl: {
+      // (cmd, arg1, arg2, arg3): handle BSDTHREAD_CTL_QOS_MAX_PARALLELISM (0x800) so
+      // pthread_qos_max_parallelism / pthread_time_constraint_max_parallelism and
+      // os_workgroup_max_parallel_threads receive non-zero core counts matching XNU.
+      if (a[0] == 0x800 /*BSDTHREAD_CTL_QOS_MAX_PARALLELISM*/) {
+        if (a[3] != 0) return Sys::fail(d::EINVAL_);
+        int n = cpu_topo::qos_max_parallelism(cpu_topo::info(), a[1], a[2]);
+        if (n == -2) return Sys::fail(d::ENOTSUP_);
+        return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
+      }
+      return Sys::ok();
+    }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.
@@ -2250,19 +3183,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // O_EVTONLY opens a descriptor to be told of changes to; only its number is used
       // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
       dflags &= ~d::O_EVTONLY_;
-      char guest[path::kMax], host[path::kMax];
-      if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
-          !find_inode_path(fsid, ino, guest, sizeof guest)) {
-        ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
-        return Sys::fail(d::ENOENT_);
-      }
-      if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
       // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
-      int lflags = d::open_flags_to_linux(dflags);
-      if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-          d::is_macos_sealed_host_path(host)) {
-        return Sys::fail(d::EROFS_);
-      }
+      const int lflags = d::open_flags_to_linux(dflags);
       // The descriptor is the call's result, and it is answered only if it is the file that was
       // named: the volume it is on and its number in it. A cached path that has since been
       // replaced (the same name, another file) would otherwise hand back the wrong one.
@@ -2273,19 +3195,70 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // here in any case - an object number is a file that already exists - so it is dropped
       // and the truncation is the descriptor's own, once the descriptor is known to be right.
       const int destructive = lflags & (O_TRUNC | O_APPEND);
-      int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
-      if (fd < 0) return Sys::fail(d::err(errno));
-      // The number must be the file's, and the volume the one asked for. A volume this kernel
-      // does not mount is not answered: XNU's vnode_getfromid, given an id whose mount it
-      // cannot resolve, fails too (bsd/vfs/vfs_syscalls.c), and every id a caller can have
-      // come from a call that answers with one of this kernel's own (stat's st_dev,
-      // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
-      struct stat got;
-      if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
-          volume_dev(host) != fsid) {
-        close(fd);
-        return Sys::fail(d::ENOENT_);
+      auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
+        *stale_out = false;
+        char host[path::kMax];
+        if (int e = path::resolve(guest, true, host)) {
+          *err_out = e;
+          *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
+          return -1;
+        }
+        auto path_stale = [&]() {
+          struct stat st;
+          int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
+          if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
+          return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
+        };
+        if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+            d::is_macos_sealed_host_path(host)) {
+          *err_out = d::EROFS_;
+          *stale_out = path_stale();
+          return -1;
+        }
+        bool created = false;
+        int fd = checked_write_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
+        if (fd < 0) {
+          const int e = errno;
+          *err_out = d::err(e);
+          *stale_out = (e == ENOENT || e == ENOTDIR) || path_stale();
+          return -1;
+        }
+        // The number must be the file's, and the volume the one asked for. A volume this kernel
+        // does not mount is not answered: XNU's vnode_getfromid, given an id whose mount it
+        // cannot resolve, fails too (bsd/vfs/vfs_syscalls.c), and every id a caller can have
+        // come from a call that answers with one of this kernel's own (stat's st_dev,
+        // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
+        struct stat got;
+        if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
+            volume_dev(host) != fsid) {
+          close(fd);
+          *err_out = d::ENOENT_;
+          *stale_out = true;
+          return -1;
+        }
+        return fd;
+      };
+      char guest[path::kMax], local[path::kMax];
+      int fd = -1;
+      int err = d::ENOENT_;
+      bool stale = true;
+      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
+      if (cached) {
+        fd = try_open(guest, &err, &stale);
+        if (fd < 0 && stale && lookup_local_inode_path(fsid, ino, local, sizeof local) &&
+            strcmp(local, guest) != 0) {
+          fd = try_open(local, &err, &stale);
+        }
       }
+      if (fd < 0 && stale) {
+        if (find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr)) {
+          fd = try_open(guest, &err, &stale);
+        } else {
+          ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
+          err = d::ENOENT_;
+        }
+      }
+      if (fd < 0) return Sys::fail(err);
       if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
         const int e2 = errno;
         close(fd);
@@ -2299,15 +3272,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
-      char cached[path::kMax];
-      const char* known = loader::known_path(fsid[0], a[3]);
-      if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached)) {
+      const int32_t dev = static_cast<int32_t>(fsid[0]);
+      auto matches_live = [&](const char* candidate) {
         char hp[path::kMax];
         struct stat st;
-        if (path::resolve(cached, false, hp) == 0 && lstat(hp, &st) == 0 &&
-            volume_dev(hp) == static_cast<int32_t>(fsid[0]) &&
-            static_cast<uint64_t>(st.st_ino) == a[3]) {
+        return path::resolve(candidate, false, hp) == 0 && lstat(hp, &st) == 0 &&
+               volume_dev(hp) == dev && static_cast<uint64_t>(st.st_ino) == a[3];
+      };
+      char cached[path::kMax], local[path::kMax];
+      const char* known = loader::known_path(fsid[0], a[3]);
+      if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
+        if (matches_live(cached)) {
           known = cached;
+        } else if (lookup_local_inode_path(dev, a[3], local, sizeof local) &&
+                   strcmp(local, cached) != 0 && matches_live(local)) {
+          known = local;
         }
       }
       // A file the cache has not seen: the volume's own tree is walked for the inode, once,
@@ -2370,6 +3349,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           [](int dsig) {
             int lsig = proc::darwin_signal_to_linux(dsig);
             if (lsig <= 0) return;
+            proc::post_signal(proc::self_pid(), dsig);
             if (!guest_signal_is_caught(dsig)) {
               ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
               return;
