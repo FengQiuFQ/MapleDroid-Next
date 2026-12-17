@@ -796,7 +796,16 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
   pthread_setname_np(pthread_self(), "audio-link");
-  setpriority(PRIO_PROCESS, 0, -8);
+  errno = 0;
+  const int inherited_priority = getpriority(PRIO_PROCESS, 0);
+  const bool priority_known = errno == 0;
+  int applied_priority = inherited_priority;
+  auto input_priority = [&](bool private_peer) {
+    if (!priority_known) return;
+    const int wanted = private_peer ? -8 : inherited_priority;
+    if (wanted != applied_priority && setpriority(PRIO_PROCESS, 0, wanted) == 0)
+      applied_priority = wanted;
+  };
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
   if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
@@ -811,11 +820,14 @@ void* audio_main(void* arg) {
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
+  bool client_unix = false;
   std::vector<uint8_t> out;     // what the client's socket has not taken yet
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
     if (client >= 0) close(client);
     client = -1;
+    if (client_unix) input_priority(false);
+    client_unix = false;
     out.clear();
   };
   // Queue the header as soon as both sides are ready. accept and a short
@@ -866,6 +878,8 @@ void* audio_main(void* arg) {
       int fd = accept_link(fds[i].fd, i == 1);
       if (fd >= 0) {  // the newcomer is the client
         drop_client();
+        client_unix = i == 1;
+        input_priority(client_unix);
         client = fd;
         queue_format();
       }

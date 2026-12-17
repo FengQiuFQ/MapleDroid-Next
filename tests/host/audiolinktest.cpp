@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -16,6 +17,20 @@
 #include <string>
 
 #include "../../kernel/hostlink.h"
+
+static int priorities[8];
+static int priority_count;
+
+extern "C" int __wrap_getpriority(__priority_which_t which, id_t who) {
+  if (which != PRIO_PROCESS || who != 0) std::abort();
+  return 0;
+}
+
+extern "C" int __wrap_setpriority(__priority_which_t which, id_t who, int priority) {
+  if (which != PRIO_PROCESS || who != 0 || priority_count >= 8) std::abort();
+  priorities[priority_count++] = priority;
+  return 0;
+}
 
 namespace idroid {
 void logf(const char*, ...) {}
@@ -99,11 +114,13 @@ int main() {
   int local = socket(AF_UNIX, SOCK_STREAM, 0);
   check(local >= 0 && connect(local, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0, "private connect");
   check_format(local);
+  check(priority_count == 1 && priorities[0] == -8, "private client gets relay priority");
   check_record(speaker, local, 1);
   usleep(600000);  // Keep the old port occupied through one more attempt.
   check_record(speaker, local, 2);
   close(local);
   close_speaker(speaker);
+  check(priority_count == 2 && priorities[1] == 0, "private client restores inherited priority");
   g_audio_socket = nullptr;
   check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
 
@@ -123,9 +140,11 @@ int main() {
     }
     check(client >= 0, "speaker did not recover after the old listener closed");
     check_format(client);
+    check(priority_count == 2, "TCP client keeps inherited priority");
     check_record(speaker, client, round + 3);
     close(client);
   }
   close_speaker(speaker);
+  check(priority_count == 2, "TCP reconnect never raises relay priority");
   puts("speaker handoff and reconnect: ok");
 }
