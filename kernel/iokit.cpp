@@ -3856,35 +3856,45 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const char* exe_base = strrchr(g_exe_path, '/');
         // Unknown extensions may carry events. Never scan an arbitrary out-of-line body.
         constexpr size_t kTransferSize = 0x1b0;
-        if (scalars.size() > 16 || (selector == 1 && inband.size() > kTransferSize) ||
-            (strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0 &&
-             !gpu::kept_from_here() && gpu::has_host())) {
+        auto refused = [&](const char* reason, size_t field) {
           out.ret = kIOReturnUnsupported;
+          // Metadata only: do not dump the request, media bytes or arbitrary scalar values.
+          ILOG(kMissing, "scaler: gate pid %d selector %u scalars %zu bytes %zu reason %s field %zu -> %#x",
+               getpid(), selector, scalars.size(), inband.size(), reason, field,
+               static_cast<uint32_t>(out.ret));
+        };
+        if (scalars.size() > 16 || (selector == 1 && inband.size() > kTransferSize)) {
+          refused("request-layout", 0);
           return true;
         }
-        bool has_event_port = false;
-        for (uint64_t s : scalars) {
+        if (strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0 &&
+            !gpu::kept_from_here() && gpu::has_host()) {
+          refused("backboardd-metal", 0);
+          return true;
+        }
+        for (size_t i = 0; i < scalars.size(); ++i) {
+          const uint64_t s = scalars[i];
           if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {
-            has_event_port = true;
-            break;
+            refused("scalar-event", i);
+            return true;
           }
         }
-        if (!has_event_port && selector == 1 && inband.size() == kTransferSize) {
+        if (selector == 1 && inband.size() == kTransferSize) {
           for (size_t o = 0x70; o + 4 <= inband.size(); o += 4) {
             uint32_t w = 0;
             memcpy(&w, inband.data() + o, 4);
             if (w && swap_event_name(w)) {
-              has_event_port = true;
-              break;
+              refused("inband-event", o);
+              return true;
             }
           }
         }
-        if (has_event_port) {
-          out.ret = kIOReturnUnsupported;
+        out.ret = scaler::method(selector, inband);
+        if (out.ret) {
+          ILOG(kMissing, "scaler: method pid %d selector %u scalars %zu bytes %zu -> %#x", getpid(), selector,
+               scalars.size(), inband.size(), static_cast<uint32_t>(out.ret));
           return true;
         }
-        out.ret = scaler::method(selector, inband);
-        if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
         // Notification registrations (surface events for this client): accepted, never
         // fired.

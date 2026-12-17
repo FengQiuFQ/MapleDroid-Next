@@ -47,6 +47,12 @@ extern "C" ssize_t recv(int fd, void* buffer, size_t size, int flags) {
   if (relay_receives) ++*relay_receives;
   return recvfrom(fd, buffer, size, flags, nullptr, nullptr);
 }
+// glibc can route fixed-size header receives through its checked entry point.
+// Preserve that bounds check and count the same production read exactly once.
+extern "C" ssize_t __recv_chk(int fd, void* buffer, size_t size, size_t room, int flags) {
+  if (size > room) abort();
+  return recv(fd, buffer, size, flags);
+}
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
@@ -370,7 +376,13 @@ static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
-  rq.data = reinterpret_cast<const uint8_t*>(data.data());
+  // Missing-call diagnostics inspect the same body/header fields as a parsed MIG request.
+  std::string body(8, 0);  // NDR before the inline method arguments.
+  body[4] = 1;  // little endian
+  body += data;
+  rq.body = reinterpret_cast<const uint8_t*>(body.data());
+  rq.size = 24 + static_cast<uint32_t>(body.size());
+  rq.data = rq.body + 8;
   rq.data_size = static_cast<uint32_t>(data.size());
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
@@ -569,15 +581,39 @@ static uint64_t service_node(const char* name) {
   return ask_port(2809, mig::Kobj::kIoMain, 0, path);
 }
 
-static void test_method_fallbacks() {
+static void test_method_fallbacks(const char* directory) {
   constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  // Use the fixture's writable directory: tmpfile() may select O_TMPFILE, which the
+  // ARM64 host runner does not provide. Unlink the opened capture immediately.
+  const std::string trace_path = std::string(directory) + "/scaler-trace";
+  FILE* trace = fopen(trace_path.c_str(), "w+b");
+  if (trace) unlink(trace_path.c_str());
+  if (!trace) {
+    expect("open scaler diagnostics capture", 0, 1);
+    return;
+  }
+  const int old_log = dup(kLogFd);
+  if (dup2(fileno(trace), kLogFd) < 0) {
+    if (old_log >= 0) close(old_log);
+    fclose(trace);
+    expect("redirect scaler diagnostics", 0, 1);
+    return;
+  }
+  const uint32_t old_mask = g_log_mask;
+  g_log_mask = static_cast<uint32_t>(Log::kMissing);
   auto open = [](const char* name) {
     return ask_port(2862, mig::Kobj::kIoObject, service_node(name), std::string(4, 0));
   };
   const auto driver = open("AppleM2ScalerCSCDriver");
   const auto store = open("AppleKeyStore");
   expect("open scaler and key store", driver != ~0ull && store != ~0ull, 1);
-  if (driver == ~0ull || store == ~0ull) return;
+  if (driver == ~0ull || store == ~0ull) {
+    g_log_mask = old_mask;
+    if (old_log >= 0) { dup2(old_log, kLogFd); close(old_log); }
+    else close(kLogFd);
+    fclose(trace);
+    return;
+  }
   auto call = [](uint32_t conn, uint32_t selector, uint64_t scalar, const std::string& bytes,
                  std::string* reply = nullptr, uint32_t count = 1) {
     std::string req;
@@ -615,6 +651,17 @@ static void test_method_fallbacks() {
   memcpy(transfer.data() + 0x1ac, &ipc::kTestEvent, 4);
   expect("last in-band GPU event", call(driver, 1, 0, transfer), unsupported);
   expect("unsupported transfers never reached CPU scaler", scaler::transfers, 5);
+  g_log_mask = old_mask;
+  if (old_log >= 0) { dup2(old_log, kLogFd); close(old_log); }
+  else close(kLogFd);
+  rewind(trace);
+  char logged[8192]{};
+  const size_t logged_size = fread(logged, 1, sizeof logged - 1, trace);
+  fclose(trace);
+  const std::string diagnostics(logged, logged_size);
+  for (const char* reason : {"backboardd-metal field 0", "request-layout field 0", "scalar-event field 15",
+                             "inband-event field 428"})
+    expect((std::string("scaler gate reports ") + reason).c_str(), diagnostics.find(reason) != std::string::npos, 1);
   gpu::hosted = false;
   gpu::available = false;
   g_exe_path[0] = 0;
@@ -1196,7 +1243,7 @@ int main() {
   gpu_replies();
   fairplay_replies();
   fairplay_relay(root);
-  test_method_fallbacks();
+  test_method_fallbacks(root);
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).

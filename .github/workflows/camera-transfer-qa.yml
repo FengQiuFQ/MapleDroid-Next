@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Camera pixel transfer QA
+on:
+  pull_request:
+    paths:
+      - 'kernel/scaler.cpp'
+      - 'kernel/scaler.h'
+      - 'kernel/iokit.cpp'
+      - 'tests/host/scalertransfertest.cpp'
+      - 'tests/host/iokittest.cpp'
+      - '.github/workflows/camera-transfer-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: camera-transfer-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exercise real scaler dispatch, pixels and rejection ownership
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/camera-transfer-qa
+          mkdir -p "$out"
+          c++ -std=c++20 -O1 -g -pthread -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            tests/host/scalertransfertest.cpp kernel/scaler.cpp -o "$out/transfer"
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+            "$out/transfer" 2>&1 | tee "$out/transfer.log"
+          c++ -std=c++20 -O2 -pthread tests/host/scalertest.cpp kernel/scaler.cpp kernel/log.cpp \
+            -o "$out/pixels"
+          "$out/pixels" 2>&1 | tee "$out/pixels.log"
+          git rev-parse HEAD > "$out/SOURCE_SHA"
+      - name: Exercise the real IOKit gate with the freeze protection intact
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/camera-transfer-qa
+          flags=(-std=c++20 -O1 -g -pthread -ffunction-sections -fdata-sections -I kernel
+                 -fsanitize=undefined -fno-omit-frame-pointer)
+          for unit in iokit fairplay path darwin shm counter log; do
+            c++ "${flags[@]}" -c "kernel/$unit.cpp" -o "$out/$unit.o"
+          done
+          c++ "${flags[@]}" tests/host/iokittest.cpp "$out/"*.o -Wl,--gc-sections -o "$out/gate"
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            "$out/gate" 2>&1 | tee "$out/gate.log"
+      - name: Silent gate and geometry regressions must fail at the tested seam
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/camera-transfer-qa
+          python3 - <<'PY'
+          from pathlib import Path
+          s = Path('kernel/scaler.cpp').read_text()
+          token = 'reason source-rect'
+          assert s.count(token) == 1
+          Path('build/camera-transfer-qa/silent-geometry.cpp').write_text(s.replace(token, 'reason omitted'))
+          s = Path('kernel/iokit.cpp').read_text()
+          token = 'refused("scalar-event", i);'
+          assert s.count(token) == 1
+          Path('build/camera-transfer-qa/silent-gate.cpp').write_text(
+              s.replace(token, 'refused("omitted", i);'))
+          PY
+          c++ -std=c++20 -O2 -pthread -I kernel \
+            tests/host/scalertransfertest.cpp "$out/silent-geometry.cpp" -o "$out/silent-geometry"
+          if "$out/silent-geometry" > "$out/silent-geometry.log" 2>&1; then
+            cat "$out/silent-geometry.log"; echo 'missing geometry reason unexpectedly passed'; exit 1
+          fi
+          grep -F 'FAIL first refusal has a specific metadata-only reason' "$out/silent-geometry.log"
+          flags=(-std=c++20 -O1 -g -pthread -ffunction-sections -fdata-sections -I kernel
+                 -fsanitize=undefined -fno-omit-frame-pointer)
+          c++ "${flags[@]}" -c "$out/silent-gate.cpp" -o "$out/silent-gate.o"
+          c++ "${flags[@]}" tests/host/iokittest.cpp \
+            "$out/"{silent-gate,fairplay,path,darwin,shm,counter,log}.o \
+            -Wl,--gc-sections -o "$out/silent-gate"
+          if "$out/silent-gate" > "$out/silent-gate.log" 2>&1; then
+            cat "$out/silent-gate.log"; echo 'missing event reason unexpectedly passed'; exit 1
+          fi
+          grep -F 'FAIL scaler gate reports scalar-event field 15' "$out/silent-gate.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: camera-pixel-transfer-${{ github.sha }}
+          path: |
+            build/camera-transfer-qa/SOURCE_SHA
+            build/camera-transfer-qa/*.log
+          if-no-files-found: error
