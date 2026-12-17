@@ -128,6 +128,8 @@ public final class BackgroundService extends Service {
         final int boot = Kernel.generation();
         AudioFocusRequest focus;
         boolean registered, transientLoss;
+        Runnable removeModeListener;
+        final Runnable modeCheck = this::checkMode;
 
         Playback(AudioLink link) { this.link = link; }
 
@@ -145,6 +147,24 @@ public final class BackgroundService extends Service {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(this, filter, RECEIVER_NOT_EXPORTED);
             else registerReceiver(this, filter);
             registered = true;
+            if (Build.VERSION.SDK_INT >= 31) {
+                AudioManager.OnModeChangedListener listener = this::modeChanged;
+                audio.addOnModeChangedListener(command -> main.post(command), listener);
+                removeModeListener = () -> audio.removeOnModeChangedListener(listener);
+            }
+        }
+
+        void modeChanged(int mode) {
+            // A call can start while the same transient focus loss is already
+            // active, without Android delivering another focus callback.
+            if (playback == this && focus != null && transientLoss && mode != AudioManager.MODE_NORMAL)
+                interrupt();
+        }
+
+        void checkMode() {
+            if (playback != this || !transientLoss) return;
+            modeChanged(audio.getMode());
+            if (playback == this && transientLoss) main.postDelayed(modeCheck, 100);
         }
 
         void begin() {
@@ -189,6 +209,9 @@ public final class BackgroundService extends Service {
                     || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
                 if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
                 else {
+                    // Older Android versions have no mode listener. Poll only
+                    // for the retained transient session, not on every PCM write.
+                    if (!transientLoss && Build.VERSION.SDK_INT < 31) main.postDelayed(modeCheck, 100);
                     transientLoss = true;
                     link.setFocusVolume(change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
                             ? AudioLink.DUCK_VOLUME : 0f);
@@ -199,6 +222,7 @@ public final class BackgroundService extends Service {
                 if (audio.getMode() != AudioManager.MODE_NORMAL) interrupt();
                 else {
                     transientLoss = false;
+                    main.removeCallbacks(modeCheck);
                     link.setFocusVolume(1f);
                 }
             } else if (change < 0) {
@@ -246,6 +270,11 @@ public final class BackgroundService extends Service {
 
         void detach() {
             playback = null;
+            main.removeCallbacks(modeCheck);
+            if (removeModeListener != null) {
+                removeModeListener.run();
+                removeModeListener = null;
+            }
             if (registered) unregisterReceiver(this);
             if (!stopping) {
                 try {
