@@ -263,6 +263,11 @@ final class Kernel {
         }
     }
 
+    /** A custom guest program can boot without the system compositor. */
+    static boolean customProgram(File home) {
+        return !lines(new File(home, "ikernel.run")).isEmpty();
+    }
+
     /** Use the same argument boundaries as a normal boot, including decoder flags. */
     static boolean externalGpu(File home) {
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));

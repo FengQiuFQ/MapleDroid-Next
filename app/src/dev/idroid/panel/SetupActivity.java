@@ -208,7 +208,8 @@ public final class SetupActivity extends Activity {
         // firmware's step (Settings, after a system is deleted) has the GPU answer first,
         // and comes back here where it can draw.
         if (step == Step.FIRMWARE && !shownCleaning && !DownloadService.running() && !Kernel.hasFirmware(this)
-                && !cpuAllowed() && !Boolean.FALSE.equals(cpuRendering()) && !Kernel.externalGpu(Kernel.home(this))) {
+                && !cpuAllowed() && !Boolean.FALSE.equals(cpuRendering())
+                && !Kernel.customProgram(Kernel.home(this)) && !Kernel.externalGpu(Kernel.home(this))) {
             step = Step.GPU;
             firmwareNext = true;
         }
@@ -484,9 +485,10 @@ public final class SetupActivity extends Activity {
 
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
-        if (Kernel.externalGpu(Kernel.home(this))) {
+        boolean custom = Kernel.customProgram(Kernel.home(this));
+        if (custom || Kernel.externalGpu(Kernel.home(this))) {
             if (firmwareNext) go(Step.FIRMWARE);
-            else text(body, getString(R.string.gpu_external), 16, WHITE);
+            else text(body, getString(custom ? R.string.gpu_custom_program : R.string.gpu_external), 16, WHITE);
             return;
         }
         text(body, getString(R.string.gpu_body), 16, WHITE);

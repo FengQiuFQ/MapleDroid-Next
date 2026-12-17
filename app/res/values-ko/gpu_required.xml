@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="gpu_custom_program">ikernel.run에 사용자 지정 게스트 프로그램이 설정되어 있습니다.</string>
     <string name="gpu_external">ikernel.args에 외부 GPU 호스트가 설정되어 있습니다.</string>
     <string name="gpu_required">iOS에는 화면을 그릴 수 있는 GPU가 필요하지만, 이 기기의 GPU로는 그릴 수 없습니다. 설치된 내용은 유지됩니다.</string>
     <string name="gpu_unsupported">GPU가 iOS를 그릴 수 없습니다. 이 기기는 지원되지 않습니다.</string>
