@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell route serializer host registration
+on:
+  push:
+    branches: [qa/russell-route-host-1217]
+permissions:
+  contents: read
+jobs:
+  regression:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify portable Python and native ARM64 coverage
+        run: |
+          set -euo pipefail
+          head=56f18ca61481ad6e89a8b0f3668250413e6eae60
+          old=61849016ad536093e58705acefb745c9af362831
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-route-host.yml
+          python3 scripts/check-pr-hygiene.py --base 2ab86195aef763ba3857a4fb9de28423821d7c7b --head "$head"
+          git diff --check "$old" "$head"
+          sh -n scripts/test-host.sh
+          python3 -m unittest discover -s tests/host -p test_network_transport.py -v
+          if [ "$(uname -m)" = aarch64 ]; then
+            build() { c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread tests/host/netiftest.cpp kernel/bsd_if.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/netiftest"; }
+            git show "$old:kernel/bsd_if.cpp" > kernel/bsd_if.cpp
+            build
+            set +e
+            "$RUNNER_TEMP/netiftest" > "$RUNNER_TEMP/old.log" 2>&1
+            rc=$?
+            set -e
+            test "$rc" -eq 1
+            grep -Fx 'NET_RT_DUMP published nondefault omitted: FAILED' "$RUNNER_TEMP/old.log"
+            git show "$head:kernel/bsd_if.cpp" > kernel/bsd_if.cpp
+            build
+            "$RUNNER_TEMP/netiftest"
+          fi
