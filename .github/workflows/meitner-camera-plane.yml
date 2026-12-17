@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner camera plane validity
+on:
+  push:
+    branches: ['qa/meitner-camera-plane']
+permissions:
+  contents: read
+jobs:
+  plane:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: --cfg m2v_cpu_icd
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      METAL2VULKAN_TEST_UNVALIDATED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Replay exact installed Daily 84-item runtime
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor 91bbdf2f409aed8a0dbd2cbe0a67a2e28f14b7de HEAD
+          scripts/test-gpu-patches.sh series
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime)" = ced8f506b2d1fb52c6b33a946c1ff78c9b0e277e
+          git apply "$GITHUB_WORKSPACE/qa-camera-plane/tests.diff"
+          rustup toolchain install
+          cargo fmt --all
+          mkdir -p "$RUNNER_TEMP/camera-proof"
+          git diff --binary > "$RUNNER_TEMP/camera-proof/tests.diff"
+      - name: Install CPU Vulkan and authored fixture assembler
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-camera.gpg > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-camera.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm-camera.list
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-21
+          echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
+          driver=$(find /usr/share/vulkan/icd.d -name '*lvp*.json' -print -quit)
+          test -n "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$driver" vulkaninfo --summary
+      - name: Daily NV12 lifetime and exact packed failure have separate outcomes
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          timeout 300 cargo test -p metal2vulkan-runtime --lib camera_planes_keep -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/camera-proof/daily.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/camera-proof/daily.txt"
+          test "$(grep -c '^camera plane lease:' "$RUNNER_TEMP/camera-proof/daily.txt")" -eq 4
+          ! grep -F 'SKIPPED:' "$RUNNER_TEMP/camera-proof/daily.txt"
+      - name: Disabling only pooled view sharing must preserve the same pixels
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          cp crates/metal2vulkan-runtime/src/texture.rs "$RUNNER_TEMP/camera-proof/texture-daily.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('crates/metal2vulkan-runtime/src/texture.rs')
+          s=p.read_text()
+          old='let (sampled, storage) = if matches!(bind, Bind::Pooled)'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'let (sampled, storage) = if false && matches!(bind, Bind::Pooled)'))
+          PY
+          timeout 180 cargo test -p metal2vulkan-runtime --lib camera_planes_keep -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/camera-proof/separate-views.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/camera-proof/separate-views.txt"
+          cp "$RUNNER_TEMP/camera-proof/texture-daily.rs" crates/metal2vulkan-runtime/src/texture.rs
+      - name: Missing second-plane descriptor is a real failing control
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('crates/metal2vulkan-runtime/src/texture.rs')
+          s=p.read_text()
+          old='let two_plane = index.is_some() && plane.is_some();'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'let plane = if answered.is_some() { None } else { plane };\n        '+old))
+          PY
+          set +e
+          timeout 180 cargo test -p metal2vulkan-runtime --lib camera_planes_keep -- --test-threads=1 --nocapture > "$RUNNER_TEMP/camera-proof/missing-plane.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/camera-proof/missing-plane.txt"
+          test "$code" -eq 101
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$RUNNER_TEMP/camera-proof/missing-plane.txt"
+          cp "$RUNNER_TEMP/camera-proof/texture-daily.rs" crates/metal2vulkan-runtime/src/texture.rs
+      - name: Source-only proof and no consumer artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: camera-plane-proof
+          path: ${{ runner.temp }}/camera-proof
+          if-no-files-found: ignore
+          retention-days: 7
