@@ -15,18 +15,36 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Check allocation before any snapshot-hole reads
+      - name: Reproduce the old allocation and check sparse/fallback snapshots
         shell: bash
         run: |
           set -euo pipefail
           flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread
                  -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          base=9182ddd42829f71754066cc8a6e10b59675e08a7
+          git fetch --no-tags --depth=1 origin "$base"
+          git show "$base:kernel/memobj.cpp" > "$RUNNER_TEMP/memobj-sparse-base.cpp"
+          c++ "${flags[@]}" -DMEMOBJ_SPARSE_SOURCE="\"$RUNNER_TEMP/memobj-sparse-base.cpp\"" \
+            tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp \
+            -o "$RUNNER_TEMP/memobj-sparse-base"
           c++ "${flags[@]}" tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp \
             -o "$RUNNER_TEMP/memobj-sparse"
-          timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-sparse" 2>&1 | tee "$RUNNER_TEMP/sparse.log"
+          set +e
+          timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-sparse-base" --baseline > "$RUNNER_TEMP/sparse-base.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/sparse-base.log"
+          test "$status" = 1
+          printf '%s\n' 'FAIL VM_COPY keeps untouched anonymous holes sparse' \
+            'FAIL vm_copy keeps untouched anonymous holes sparse' > "$RUNNER_TEMP/expected-failures"
+          grep '^FAIL ' "$RUNNER_TEMP/sparse-base.log" > "$RUNNER_TEMP/actual-failures"
+          diff -u "$RUNNER_TEMP/expected-failures" "$RUNNER_TEMP/actual-failures"
+          for pass in 1 2 3; do
+            timeout 90 stdbuf -oL -eL "$RUNNER_TEMP/memobj-sparse" 2>&1 | tee "$RUNNER_TEMP/sparse-$pass.log"
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: sparse-first-snapshots
-          path: ${{ runner.temp }}/sparse.log
+          path: ${{ runner.temp }}/sparse*.log
           retention-days: 7
