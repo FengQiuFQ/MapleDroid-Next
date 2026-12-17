@@ -32,7 +32,7 @@ PREBUILT_TESTS="
   waittest
 "
 
-HOST_TESTS="
+HOST_TESTS="displayeventstest 
   machotest
   pathtest
   credtest
