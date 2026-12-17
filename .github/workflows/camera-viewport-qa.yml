@@ -9,8 +9,13 @@ on:
       - 'scripts/gpu-sources.sh'
       - 'scripts/build-gpu.sh'
       - 'gpu/env.sh'
-      - '.github/workflows/camera-viewport-qa.yml'
+    # Workflow-only maintenance uses a targeted manual run instead of rebuilding the Mac bundle.
   workflow_dispatch:
+    inputs:
+      alpha_compare_only:
+        description: Run only the existing enabled-alpha comparison on Linux
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -18,6 +23,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   bundle:
+    if: ${{ !inputs.alpha_compare_only }}
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -170,6 +176,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/build/gpu-patches/target-reims-vgpu
       CARGO_PROFILE_TEST_DEBUG: '0'
       RUSTFLAGS: --cfg m2v_cpu_icd
+      METAL2VULKAN_LLVM_AS: /usr/bin/llvm-as-20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -189,17 +196,24 @@ jobs:
         run: |
           set -euo pipefail
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' \
+            | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends llvm mesa-vulkan-drivers vulkan-tools vulkan-validationlayers libvulkan1 \
+          sudo apt-get install -y --no-install-recommends llvm-20 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers libvulkan1 \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
             libwayland-dev libwayland-bin libdecor-0-dev libegl-dev libgl-dev libdrm-dev libgbm-dev
-          command -v llvm-as
+          "$METAL2VULKAN_LLVM_AS" --version
+          "$METAL2VULKAN_LLVM_AS" work/src/metal2vulkan/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll \
+            -o /dev/null
           driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
           test -f "$driver"
           echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
           mkdir -p build/camera-viewport-pixels
           git rev-parse HEAD > build/camera-viewport-pixels/SOURCE_SHA
       - name: Real normal and inset viewport pixels and the unsupported host boundary
+        if: ${{ !inputs.alpha_compare_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -215,6 +229,7 @@ jobs:
           grep -E '^test result: ok\. 1 passed; 0 failed;' \
             ../../../build/camera-viewport-pixels/pixels.log
       - name: Decode the raw alpha reference and reject every truncated body
+        if: ${{ !inputs.alpha_compare_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -224,6 +239,7 @@ jobs:
             -- --exact --test-threads=1 --nocapture 2>&1 | tee ../../../build/camera-viewport-pixels/alpha-decode.log
           grep -E '^test result: ok\. 1 passed; 0 failed;' ../../../build/camera-viewport-pixels/alpha-decode.log
       - name: A dynamic reference must not enable testing on a normal pipeline
+        if: ${{ !inputs.alpha_compare_only }}
         shell: bash
         run: |
           set -euo pipefail
