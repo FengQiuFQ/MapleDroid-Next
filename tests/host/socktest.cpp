@@ -1185,9 +1185,7 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags)
 }
 
 extern "C" ssize_t __real_recv(int, void*, size_t, int);
-extern "C" ssize_t __real___recv_chk(int, void*, size_t, int, size_t);
-static ssize_t resolver_recv(int fd, void* data, size_t size, int flags, size_t object_size,
-                             bool checked) {
+extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
   // The resolver is the only receive path while resolve4 is active. Keep the
   // injected fault independent of the host descriptor number: dup2 may give
   // the test socket a different number on another runner.
@@ -1206,15 +1204,12 @@ static ssize_t resolver_recv(int fd, void* data, size_t size, int flags, size_t 
       size = std::min<size_t>(size, 2);
     }
   }
-  return checked ? __real___recv_chk(fd, data, size, flags, object_size)
-                 : __real_recv(fd, data, size, flags);
+  return __real_recv(fd, data, size, flags);
 }
-extern "C" ssize_t __wrap_recv(int fd, void* data, size_t size, int flags) {
-  return resolver_recv(fd, data, size, flags, size, false);
-}
-extern "C" ssize_t __wrap___recv_chk(int fd, void* data, size_t size, int flags,
-                                      size_t object_size) {
-  return resolver_recv(fd, data, size, flags, object_size, true);
+extern "C" ssize_t __wrap___recv_chk(int fd, void* data, size_t size, size_t object_size,
+                                      int flags) {
+  if (size > object_size) abort();
+  return __wrap_recv(fd, data, size, flags);
 }
 
 static void dns_answers() {
