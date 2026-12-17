@@ -197,6 +197,7 @@ final class GuestFiles {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
+                AppleServicesEnabler.ensureEnabled(root, false);
                 return false;
             }
             ProcessBuilder job = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath());
@@ -212,6 +213,7 @@ final class GuestFiles {
             return migrated;
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
+            AppleServicesEnabler.ensureEnabled(root, false); // start failed: no child can still write
         }
         return false;
     }

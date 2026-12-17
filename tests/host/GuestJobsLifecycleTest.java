@@ -163,6 +163,54 @@ public final class GuestJobsLifecycleTest {
         check(starts == (mode.equals("missing-helper") ? 0 : 1), "spawned or stopped an unrelated process");
     }
 
+    private static void staleCleanup(String mode, Child child) throws Exception {
+        Path files = Files.createTempDirectory(output, mode + "-");
+        Path root = files.resolve("root");
+        Path xpc = root.resolve("System/Library/xpc");
+        Files.createDirectories(xpc);
+        Path lib = files.resolve("native");
+        Files.createDirectories(lib);
+        boolean missing = mode.equals("missing-helper-stale");
+        boolean live = mode.equals("live-child-stale");
+        if (!missing) Files.write(lib.resolve("libfwprep.so"), new byte[]{0});
+        Map<String, Object> doc = document(false);
+        @SuppressWarnings("unchecked") Map<String, Object> jobs = (Map<String, Object>) doc.get("LaunchDaemons");
+        Map<String, Object> sapd = new LinkedHashMap<>();
+        sapd.put("Label", "org.idroid.sapd");
+        sapd.put("RunAtLoad", Boolean.TRUE);
+        sapd.put("KeepAlive", Boolean.TRUE);
+        jobs.put("/System/Library/LaunchDaemons/org.idroid.sapd.plist", sapd);
+        Path cache = xpc.resolve("launchd.plist");
+        Files.write(cache, AppleServicesEnabler.Bplist.write(doc));
+        Path original = xpc.resolve("launchd.plist.orig");
+        Files.write(original, AppleServicesEnabler.Bplist.write(document(true)));
+        Path disabled = root.resolve("private/var/db/com.apple.xpc.launchd/disabled.plist");
+        Files.createDirectories(disabled.getParent());
+        Files.write(disabled, AppleServicesEnabler.Bplist.write(
+                java.util.Collections.singletonMap("com.apple.amsengagementd", Boolean.TRUE)));
+        Path stamp = xpc.resolve(".appleservices.enabled");
+        Files.write(stamp, new byte[]{1, 2, 3});
+        Path[] protectedFiles = {original, disabled, stamp};
+        byte[][] before = new byte[protectedFiles.length][];
+        for (int i = 0; i < before.length; i++) before[i] = Files.readAllBytes(protectedFiles[i]);
+        byte[] previous = Files.readAllBytes(cache);
+        next = child;
+        starts = 0;
+        startFailure = mode.equals("start-failure-stale");
+        child.neverStops = live;
+        child.interruptWait = live;
+        GuestFiles.install(new Context(lib.toString()), root.toFile(), false);
+        check(Thread.interrupted() == live, "no-child cleanup changed interruption");
+        if (live) check(Arrays.equals(previous, Files.readAllBytes(cache)), "cleanup ran while started child is alive");
+        else check(Arrays.equals(AppleServicesEnabler.Bplist.write(document(false)), Files.readAllBytes(cache)),
+                "stale sapd job survived without a child");
+        for (int i = 0; i < before.length; i++)
+            check(Arrays.equals(before[i], Files.readAllBytes(protectedFiles[i])), "cleanup advanced native/user state");
+        check(starts == (missing ? 0 : 1), "unexpected process start");
+        check(child.forces == (live ? 1 : 0), "signaled a child that never started");
+        check(child.alive, "unconfirmed child fixture unexpectedly exited");
+    }
+
     private static void test(String name) throws Exception {
         Log.messages.clear();
         check(!Thread.interrupted(), "previous test leaked an interrupt");
@@ -184,6 +232,9 @@ public final class GuestJobsLifecycleTest {
             case "pre-interrupted": install(child, name); break;
             case "missing-helper":
             case "start-failure": install(child, name); check(child.forces == 0, "killed a child not started"); break;
+            case "missing-helper-stale":
+            case "start-failure-stale":
+            case "live-child-stale": staleCleanup(name, child); break;
             case "unkillable":
                 child.interruptWait = true;
                 child.neverStops = true;
@@ -234,7 +285,8 @@ public final class GuestJobsLifecycleTest {
         Files.createDirectories(output);
         String[] names = {"silent-normal", "exit-failure", "interrupted-install", "pre-interrupted",
                 "missing-helper", "start-failure", "unkillable", "already-exited", "timeout-delayed",
-                "timeout-immediate", "cleanup-interrupted", "deadline", "interrupt-deadline"};
+                "timeout-immediate", "cleanup-interrupted", "deadline", "interrupt-deadline",
+                "missing-helper-stale", "start-failure-stale", "live-child-stale"};
         if (args.length > 1) test(args[1]);
         else for (String name : names) test(name);
         System.out.println(passed + " child lifecycle cases passed");
