@@ -62,7 +62,11 @@ jobs:
           )
           calls = ''.join('    ' + name + '();\n' for name in selected)
           assert all('void ' + name + '(' in source[:main] for name in selected)
-          p.write_text(source[:main] + 'int main() {\n  @autoreleasepool {\n' + calls +
+          # Retain the original references so omitted anonymous-namespace
+          # tests still compile under the bundle's -Werror/-Wunused-function.
+          source = source[:main] + source[main:].replace(
+              'int main(', '[[maybe_unused]] int rgfxAllShellTestsMain(', 1)
+          p.write_text(source + '\nint main() {\n  @autoreleasepool {\n' + calls +
               '  }\n  std::printf("video attachment routing: OK (%d checks)\\n", g_checks.load());\n'
               '  return 0;\n}\n')
           PY
