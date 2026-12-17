@@ -117,6 +117,7 @@ class Handler {
     static BlockingQueue<Runnable> delayed = new LinkedBlockingQueue<>();
     void post(Runnable r) { queue.add(r); }
     void postDelayed(Runnable r,long ms) { if(ms<=0 || ms>500)throw new AssertionError(); delayed.add(r); }
+    void removeCallbacks(Runnable r) { queue.removeIf(x->x==r); delayed.removeIf(x->x==r); }
 }
 class Log { static void d(String t,String m,Throwable e) {} static void w(String t,String m,Throwable e) {} }
 class Build { static class VERSION { static int SDK_INT=37; } }
@@ -144,6 +145,21 @@ class AudioManager {
     static final int AUDIOFOCUS_GAIN=1, AUDIOFOCUS_REQUEST_GRANTED=1;
     static final int AUDIOFOCUS_LOSS=-1, AUDIOFOCUS_LOSS_TRANSIENT=-2, AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK=-3;
     static final int MODE_NORMAL=0, MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3;
+    interface OnModeChangedListener { void onModeChanged(int mode); }
+    OnModeChangedListener modeListener;
+    Executor modeExecutor;
+    void addOnModeChangedListener(Executor executor,OnModeChangedListener listener){
+        Test.check(Build.VERSION.SDK_INT>=31 && modeListener==null);
+        modeExecutor=executor;modeListener=listener;
+    }
+    void removeOnModeChangedListener(OnModeChangedListener listener){
+        Test.check(listener==modeListener);modeListener=null;modeExecutor=null;
+    }
+    void changeMode(int value){
+        mode=value;
+        OnModeChangedListener listener=modeListener;
+        if(listener!=null)modeExecutor.execute(()->listener.onModeChanged(value));
+    }
     volatile int mode;
     int requests;
     boolean pauseModeRead;
@@ -162,7 +178,7 @@ class AudioManager {
     static final String ACTION_AUDIO_BECOMING_NOISY="noisy";
     AudioFocusRequest held; boolean deny;
     int requestAudioFocus(AudioFocusRequest r) {
-        Test.check(Test.s.type==3); // Promote the media-playback FGS before requesting focus.
+        Test.check(Test.s.type==Test.serviceType(true)); // Promote the media FGS before focus.
         requests++; if (deny) return 0; held=r; return 1;
     }
     void abandonAudioFocusRequest(AudioFocusRequest r) { if (held != r) throw new AssertionError(); held=null; }
@@ -298,6 +314,9 @@ class Test {
     static final MainActivity a=new MainActivity();
     static final BackgroundService s=new BackgroundService();
     static void check(boolean ok){if(!ok)throw new AssertionError();}
+    static int serviceType(boolean media){
+        return Build.VERSION.SDK_INT<29?0:(Build.VERSION.SDK_INT>=34?1:0)|(media?2:0);
+    }
     static HostSocket music(int count)throws Exception{
         return music(count,false);
     }
@@ -313,14 +332,14 @@ class Test {
         Runnable r=Handler.queue.poll(3,TimeUnit.SECONDS);check(r!=null);return r;
     }
     static void confirm(HostSocket socket)throws Exception {
-        check(!socket.closed && s.type==1 && s.audio.held==null && s.receiver!=null);
+        check(!socket.closed && s.type==serviceType(false) && s.audio.held==null && s.receiver!=null);
         int before=AudioTrack.current.frames;
         socket.chunks.add(2);
         Runnable request=event();
         check(AudioTrack.current.frames==before);
         request.run();
         socket.waitForRead();
-        check(!socket.closed && s.type==3 && s.audio.held!=null && AudioTrack.current.frames>before);
+        check(!socket.closed && s.type==serviceType(true) && s.audio.held!=null && AudioTrack.current.frames>before);
     }
     static void stopped(HostSocket socket) {
         check(socket.closed && s.audio.held==null && s.receiver==null);
@@ -434,6 +453,49 @@ class Test {
         }
         a.effects=null;
         System.out.println("Screen exit passed: no late focus, PCM, socket or guest restart in either mixer mode");
+    }
+    static void notificationModes()throws Exception{
+        for(int api:new int[]{37,31,30,26}){
+            Build.VERSION.SDK_INT=api;s.startTest();
+            for(int loss:new int[]{AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK}){
+                for(int mode:new int[]{AudioManager.MODE_IN_CALL,AudioManager.MODE_IN_COMMUNICATION}){
+                    HostSocket socket=music(10);a.hide();confirm(socket);
+                    AudioFocusRequest focus=s.audio.held;
+                    focus.listener.accept(loss);
+                    AudioManager.OnModeChangedListener observer=s.audio.modeListener;
+                    s.audio.changeMode(mode); // No repeated focus loss is delivered.
+                    Runnable change=(api>=31?Handler.queue:Handler.delayed).poll(100,TimeUnit.MILLISECONDS);
+                    if(change!=null)change.run();
+                    if(!socket.closed)throw new AssertionError(
+                            "communication during notification did not retire locked output: API "+api+", mode "+mode);
+                    stopped(socket);
+                    check(s.audio.modeListener==null && Handler.delayed.isEmpty());
+                    s.audio.changeMode(AudioManager.MODE_NORMAL);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(socket.closed && s.audio.held==null);
+                    Kernel.boot++;
+                    // A queued observer from the retired handoff cannot stop a replacement.
+                    HostSocket next=music(10);a.hide();confirm(next);
+                    if(observer!=null)observer.onModeChanged(mode);
+                    next.write(4,2);check(!next.closed && AudioTrack.current.volume==1);
+                    s.onTaskRemoved(new Intent(MainActivity.class));stopped(next);Kernel.boot++;
+                }
+                HostSocket normal=music(10);a.hide();confirm(normal);
+                AudioFocusRequest focus=s.audio.held;
+                focus.listener.accept(loss);
+                if(api<31){
+                    Runnable poll=Handler.delayed.poll();check(poll!=null);poll.run();
+                    check(!normal.closed && !Handler.delayed.isEmpty());
+                }
+                focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                normal.write(4,2);check(AudioTrack.current.volume==1 && Handler.delayed.isEmpty());
+                s.onTaskRemoved(new Intent(MainActivity.class));stopped(normal);
+                check(s.audio.modeListener==null);Kernel.boot++;
+            }
+            check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
+        }
+        System.out.println("Notification mode passed: API 26/30/31/37, transient/duck then call without repeated focus, normal gain, stale observers and cleanup");
     }
     static void notification()throws Exception{
         s.startTest();
@@ -851,6 +913,10 @@ class Test {
         System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, terminal idle, write failure recovery, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
+        if(args.length>0 && args[0].equals("notification-mode")){
+            notificationModes();
+            return;
+        }
         if(args.length>0 && args[0].equals("notification")){
             notification();
             return;
@@ -909,6 +975,7 @@ def main():
         import fcntl
         def run(*args):
             subprocess.run(["java", "-cp", tmp, "Test", *args], check=True, timeout=30, cwd=tmp)
+        run("notification-mode")
         run("notification")
         gate = Path(tmp) / "guest/root/private/var/mobile/Media/iDroidInbox/.installer-lock"
         gate.parent.mkdir(parents=True)
