@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Known-file host-wrapper regression
+on:
+  push:
+    branches: [qa/knownfile-wrapper-1217]
+permissions:
+  contents: read
+jobs:
+  wrapper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact contribution and host wrapper
+        run: |
+          set -euo pipefail
+          port=ab29552b832666ffdbe00dbfc91c9a68822e423b
+          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git diff --name-only "$port" HEAD)" = .github/workflows/knownfile-wrapper-qa.yml
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v
