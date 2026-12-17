@@ -145,7 +145,7 @@ void held_slot_reuse() {
   constexpr uint64_t id = 0x7710;
   uint64_t owner = kOther;
   Event changes[] = {
-      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
+      {id, -17, 1, 0x400, 0, 0x81, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
       {id + 1, -8, 1, 0x400, 0, 0, 0, 0, {}}};
   if (sem_init(&held_snapshot, 0, 0) || sem_init(&held_resume, 0, 0)) std::abort();
   on_peek = [] {
