@@ -142,6 +142,7 @@ class AudioFocusRequest {
 }
 class AudioManager {
     static final int AUDIOFOCUS_GAIN=1, AUDIOFOCUS_REQUEST_GRANTED=1;
+    static final int AUDIOFOCUS_LOSS=-1, AUDIOFOCUS_LOSS_TRANSIENT=-2, AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK=-3;
     static final int MODE_NORMAL=0, MODE_IN_CALL=2;
     volatile int mode;
     int requests;
@@ -182,7 +183,8 @@ class AudioTrack {
     static final int MODE_STREAM=1, PERFORMANCE_MODE_LOW_LATENCY=1, SUCCESS=0;
     static final int PLAYSTATE_PLAYING=3;
     static AudioTrack current;
-    int frames, state, lastSample;
+    int frames, state, lastSample, audibleFrames, plays;
+    float volume=1;
     boolean stall,failWrite,lowLatency;
     final CountDownLatch released=new CountDownLatch(1);
     AudioTrack(){current=this;}
@@ -191,8 +193,14 @@ class AudioTrack {
     int getBufferSizeInFrames(){return 2880;} void setStartThresholdInFrames(int t){Test.check(t==1200);}
     int getPlaybackHeadPosition(){return stall?0:frames;} int setPlaybackRate(int r){return SUCCESS;}
     boolean getTimestamp(AudioTimestamp t){return false;}
-    int write(byte[] b,int o,int n){if(failWrite)return -1;frames+=n/4;lastSample=b[o];return n;}
-    void play(){state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){released.countDown();}
+    int write(byte[] b,int o,int n){
+        if(failWrite)return -1;
+        frames+=n/4;lastSample=b[o];
+        if(volume>0 && b[o]!=0)audibleFrames+=n/4;
+        return n;
+    }
+    int setVolume(float value){Test.check(released.getCount()!=0);volume=value;return SUCCESS;}
+    void play(){plays++;state=PLAYSTATE_PLAYING;} void stop(){state=1;} void release(){released.countDown();}
     void pause(){state=2;} void flush(){if(state!=2)throw new AssertionError();frames=0;}
     static class Builder {
         Builder setAudioAttributes(AudioAttributes a){return this;} Builder setAudioFormat(AudioFormat f){return this;}
@@ -423,6 +431,45 @@ class Test {
         }
         a.effects=null;
         System.out.println("Screen exit passed: no late focus, PCM, socket or guest restart in either mixer mode");
+    }
+    static void notification()throws Exception{
+        s.startTest();
+        for(boolean effects:new boolean[]{false,true}){
+            a.effects=effects;
+            for(boolean waking:new boolean[]{false,true}){
+                for(int loss:new int[]{AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK}){
+                    HostSocket socket=music(10);
+                    AudioLink original=a.sound;
+                    AudioTrack track=AudioTrack.current;
+                    check(s.audio.held==null); // Foreground notification control owns no focus request.
+                    socket.write(2,2);check(track.volume==1 && track.lastSample==2);
+                    a.hide();confirm(socket);
+                    AudioFocusRequest focus=s.audio.held;
+                    int connections=HostSocket.connections, requests=s.audio.requests, plays=track.plays;
+                    focus.listener.accept(loss);
+                    if(socket.closed || s.audio.held!=focus)
+                        throw new AssertionError("notification permanently retired the locked speaker: "+loss);
+                    check(track.volume==0);
+                    int audible=track.audibleFrames;
+                    socket.write(3,30);
+                    check(track.audibleFrames==audible && track.lastSample==3);
+                    s.power.interactive=waking; // GAIN must also work on the secure lock screen.
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    socket.write(4,2);
+                    check(track.volume==1 && track.audibleFrames>audible && track.lastSample==4);
+                    check(AudioTrack.current==track && HostSocket.connections==connections
+                            && s.audio.requests==requests && track.plays==plays && Kernel.stops==0);
+                    s.onTaskRemoved(new Intent(MainActivity.class));stopped(socket);
+                    focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
+                    check(socket.closed && HostSocket.connections==connections);
+                    s.power.interactive=false;
+                    Kernel.boot++;
+                }
+            }
+        }
+        check(Handler.queue.isEmpty() && Handler.delayed.isEmpty());
+        System.out.println("Notification audio passed: transient/duck/gain, locked/waking, both mixer modes, no replay after exit");
     }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
@@ -722,6 +769,10 @@ class Test {
         System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, terminal idle, write failure recovery, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
+        if(args.length>0 && args[0].equals("notification")){
+            notification();
+            return;
+        }
         if(args.length>0){
             s.startTest();s.optIn=true;
             s.onTaskRemoved(new Intent(MainActivity.class));Installer.tasks.remove().run();
@@ -776,6 +827,7 @@ def main():
         import fcntl
         def run(*args):
             subprocess.run(["java", "-cp", tmp, "Test", *args], check=True, timeout=30, cwd=tmp)
+        run("notification")
         gate = Path(tmp) / "guest/root/private/var/mobile/Media/iDroidInbox/.installer-lock"
         gate.parent.mkdir(parents=True)
         run("legacy installer")
