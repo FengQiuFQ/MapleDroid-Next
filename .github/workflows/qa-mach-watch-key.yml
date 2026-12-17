@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Mach watch receiver identity
+on:
+  push:
+    branches: [qa/mach-watch-receiver-key-1217]
+permissions:
+  contents: read
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Check exact candidate and run affected ARM64 host fixtures
+        env:
+          PORT_HEAD: dc03769511bc155ea279b24b00600869da1e8f4c
+          PORT_BASE: 2ab86195aef763ba3857a4fb9de28423821d7c7b
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse "$PORT_HEAD^")" = "$PORT_BASE"
+          test "$(git diff --name-only "$PORT_HEAD" HEAD)" = .github/workflows/qa-mach-watch-key.yml
+          git diff --check "$PORT_BASE" "$PORT_HEAD"
+          python3 scripts/check-pr-hygiene.py --base "$PORT_BASE" --head "$PORT_HEAD"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections)
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/msgtest"
+          TMPDIR=/dev/shm timeout 120 "$RUNNER_TEMP/msgtest" > "$RUNNER_TEMP/msgtest.log"
+          tail -20 "$RUNNER_TEMP/msgtest.log"
+          echo "message checks: $(grep -c '^ok ' "$RUNNER_TEMP/msgtest.log")"
+          c++ "${flags[@]}" tests/host/keventservicetest.cpp kernel/kevent.cpp -o "$RUNNER_TEMP/service"
+          timeout 30 "$RUNNER_TEMP/service"
+          c++ "${flags[@]}" tests/host/keventdeletetest.cpp -o "$RUNNER_TEMP/delete"
+          timeout 30 "$RUNNER_TEMP/delete"
+          for name in keventidletest signalkevtest; do
+            c++ "${flags[@]}" "tests/host/$name.cpp" kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp -o "$RUNNER_TEMP/$name"
+            timeout 30 "$RUNNER_TEMP/$name"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/ipc.cpp')
+          s=p.read_text()
+          gate='if (!e || (key && (e->port == kDead || port_key(e->port) != key))) {'
+          assert s.count(gate)==1
+          p.write_text(s.replace(gate,'if (!e) {'))
+          PY
+          c++ "${flags[@]}" tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/negative"
+          set +e
+          TMPDIR=/dev/shm timeout 120 "$RUNNER_TEMP/negative" > "$RUNNER_TEMP/negative.log" 2>&1
+          status=$?
+          set -e
+          test "$status" = 1
+          grep -F 'FAIL: identity: stale generation cannot inspect or consume a queued message' "$RUNNER_TEMP/negative.log"
+          echo "Removing only the IPC identity check is rejected by the new fixture."
