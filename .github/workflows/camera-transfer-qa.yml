@@ -43,12 +43,14 @@ jobs:
         run: |
           set -euo pipefail
           out=build/camera-transfer-qa
-          flags=(-std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel)
+          flags=(-std=c++20 -O1 -g -pthread -ffunction-sections -fdata-sections -I kernel
+                 -fsanitize=address,undefined -fno-omit-frame-pointer)
           for unit in iokit fairplay path darwin shm counter log; do
             c++ "${flags[@]}" -c "kernel/$unit.cpp" -o "$out/$unit.o"
           done
           c++ "${flags[@]}" tests/host/iokittest.cpp "$out/"*.o -Wl,--gc-sections -o "$out/gate"
-          "$out/gate" 2>&1 | tee "$out/gate.log"
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            "$out/gate" 2>&1 | tee "$out/gate.log"
       - name: Silent gate and geometry regressions must fail at the tested seam
         shell: bash
         run: |
@@ -72,7 +74,8 @@ jobs:
             cat "$out/silent-geometry.log"; echo 'missing geometry reason unexpectedly passed'; exit 1
           fi
           grep -F 'FAIL first refusal has a specific metadata-only reason' "$out/silent-geometry.log"
-          flags=(-std=c++20 -O2 -pthread -ffunction-sections -fdata-sections -I kernel)
+          flags=(-std=c++20 -O1 -g -pthread -ffunction-sections -fdata-sections -I kernel
+                 -fsanitize=address,undefined -fno-omit-frame-pointer)
           c++ "${flags[@]}" -c "$out/silent-gate.cpp" -o "$out/silent-gate.o"
           c++ "${flags[@]}" tests/host/iokittest.cpp \
             "$out/"{silent-gate,fairplay,path,darwin,shm,counter,log}.o \
