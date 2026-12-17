@@ -83,6 +83,37 @@ jobs:
       - name: Check the exact candidate (strict)
         if: '!cancelled()'
         run: python3 -B tests/host/test_apple_services.py --suite lifecycle --output build/apple-services-qa/candidate
+      - name: Reproduce all eight sapd findings on the pinned pre-fix source
+        run: |
+          BASE=1bca7d9415ab7d622315813edbf1dd3266d05f30
+          git cat-file -e "$BASE" || git fetch --no-tags origin "$BASE"
+          git show "$BASE:app/src/dev/idroid/panel/AppleServicesEnabler.java" > build/apple-services-qa/before-sapd.java
+          python3 -B tests/host/test_apple_services.py --source build/apple-services-qa/before-sapd.java \
+            --regression-control --case stale_sapd_missing_original --case stale_sapd_bad_original \
+            --case stale_sapd_unreadable_original --case sapd_removed_during_write --case sapd_added_during_write \
+            --case sapd_home_file --case sapd_home_symlink --case sapd_home_parent_file \
+            --output build/apple-services-qa/sapd-control
+      - name: Repeated case selections execute once in first-selection order
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          base = [sys.executable, '-B', 'tests/host/test_apple_services.py']
+          for name, cases, failed in [('single', ['malformed_reference', 'malformed_reference'], ['malformed_reference']),
+                                      ('mixed', ['repeat', 'restore', 'repeat'], [])]:
+              out = Path('build/apple-services-qa/duplicates') / name
+              command = [*base, '--report-only', '--output', str(out)]
+              for case in cases:
+                  command += ['--case', case]
+              proc = subprocess.run(command, check=True, text=True, capture_output=True)
+              print(proc.stdout)
+              result = json.loads((out / 'result.json').read_text())
+              selected = list(dict.fromkeys(cases))
+              assert [row['case'] for row in result['results']] == selected, result
+              assert result['failed'] == failed, result
+              assert f'{len(selected) - len(failed)}/{len(selected)} runtime checks passed' in proc.stdout
+          print('PASS duplicate single/mixed selections run once, with accurate counts and preserved order')
+          PY
       - name: Production fwprep job followed by Java on repeated boots
         if: '!cancelled() && steps.fwprep.outcome == ''success'''
         run: |
@@ -118,7 +149,7 @@ jobs:
           from pathlib import Path
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
               out.write('File/JVM regression only: no guest service, provider, credentials or device was used.\n\n')
-              for name in ['upstream', 'candidate', 'boot', 'reused', 'observations']:
+              for name in ['upstream', 'candidate', 'sapd-control', 'boot', 'reused', 'observations']:
                   file = Path('build/apple-services-qa') / name / 'result.json'
                   if not file.exists():
                       out.write(f'{name}: no complete report\n\n')

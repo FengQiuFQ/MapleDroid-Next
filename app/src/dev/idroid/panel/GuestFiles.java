@@ -206,22 +206,26 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            return awaitDaemonJob(p, 30, 2000);
+            boolean migrated = awaitDaemonJob(p, 30, 2000);
+            // A confirmed failure may only remove our stale sapd job, not restore native jobs.
+            if (!migrated && !p.isAlive()) AppleServicesEnabler.ensureEnabled(root, false);
+            return migrated;
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         }
         return false;
     }
 
-    // A confirmed exit, not success: a failed job still has its diagnostics and
-    // can leave a usable cache. Java must never edit that cache beside a writer.
+    // fwprep owns override migration. A failed or canceled job must remain
+    // retryable: Java must not add live jobs before their legacy denies migrate.
     static boolean awaitDaemonJob(Process p, int seconds, int stopMillis) {
         boolean interrupted = false;
         try {
             try {
                 if (BootWait.exited(p, seconds)) {
-                    if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
-                    return true;
+                    if (p.exitValue() == 0) return true;
+                    Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+                    return false;
                 }
                 Log.w(TAG, "fwprep job timed out (files/fwprep-job.log)");
             } catch (InterruptedException e) {
@@ -242,7 +246,7 @@ final class GuestFiles {
                 }
             }
             if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
-            return true;
+            return false;
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }

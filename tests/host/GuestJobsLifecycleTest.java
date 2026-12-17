@@ -146,7 +146,8 @@ public final class GuestJobsLifecycleTest {
         Path stamp = xpc.resolve(".appleservices.enabled");
         // This assertion fails against 50757dbc's interrupt path before any new helper is needed.
         check(!Files.exists(stamp) || !child.alive, "cache stamped while fwprep still alive");
-        boolean skip = child.neverStops || startFailure || mode.equals("missing-helper");
+        boolean skip = child.neverStops || startFailure || mode.equals("missing-helper")
+                || child.status != 0 || mode.contains("interrupted");
         check(Files.exists(stamp) != skip, "wrong cache recovery gate: " + mode);
         if (skip) check(Arrays.equals(previous, Files.readAllBytes(cache)), "unsafe recovery touched the cache");
         else {
@@ -194,17 +195,18 @@ public final class GuestJobsLifecycleTest {
                 check(await(child, 0, 0) && child.forces == 0, "already-exited child was signaled");
                 break;
             case "timeout-delayed":
-                check(await(child, 0, 500) && child.forces == 1 && child.stopWaits == 3,
-                        "timeout returned before exit");
+                check(!await(child, 0, 500) && !child.alive && child.forces == 1 && child.stopWaits == 3,
+                        "canceled job was accepted or returned before exit");
                 check(Log.messages.toString().contains("timed out"), "timeout hidden");
                 break;
             case "timeout-immediate":
                 child.stopExitAt = 0;
-                check(await(child, 0, 0) && child.forces == 1 && child.stopWaits == 0, "immediate termination");
+                check(!await(child, 0, 0) && !child.alive && child.forces == 1 && child.stopWaits == 0,
+                        "immediate termination must still skip recovery");
                 break;
             case "cleanup-interrupted":
                 child.cleanupInterrupts = 2;
-                check(await(child, 0, 500) && child.stopWaits == 3 && Thread.interrupted(),
+                check(!await(child, 0, 500) && !child.alive && child.stopWaits == 3 && Thread.interrupted(),
                         "cleanup did not finish with the real interrupt preserved");
                 break;
             case "deadline":
@@ -223,6 +225,11 @@ public final class GuestJobsLifecycleTest {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args[0].equals("install")) {
+            GuestFiles.install(new Context(args[1]), new File(args[2]), false);
+            for (String line : Log.messages) System.out.println(line);
+            return;
+        }
         output = new File(args[0]).toPath();
         Files.createDirectories(output);
         String[] names = {"silent-normal", "exit-failure", "interrupted-install", "pre-interrupted",

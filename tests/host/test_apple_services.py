@@ -21,18 +21,21 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "76165dcfaa5b2867b44ef09297a07b14756f237b"
 LABEL = "com.apple.amsengagementd"
 JAVA = ROOT / "tests/host/AppleServicesEnablerTest.java"
+REGRESSIONS = ("stale_sapd_missing_original", "stale_sapd_bad_original", "stale_sapd_unreadable_original",
+               "sapd_removed_during_write", "sapd_added_during_write",
+               "sapd_home_file", "sapd_home_symlink", "sapd_home_parent_file")
 TESTS = (
     "codec", "truncation", "restore", "old_stamp", "missing_original",
     "missing_cache", "bad_original", "bad_cache", "repeat", "post_stamp_disable",
     "reprune_after_stamp", "missing_sapd", "removed_sapd", "present_sapd",
     "explicit_binary", "explicit_xml", "unowned_override",
     "malformed_reference", "malformed_offset", "malformed_count",
-)
+) + REGRESSIONS
 KNOWN_GAPS = {"codec", "unowned_override",
     "reprune_after_stamp", "missing_sapd", "removed_sapd",
     "explicit_binary", "explicit_xml", "malformed_reference",
     "malformed_offset", "malformed_count",
-}
+} | set(REGRESSIONS)
 OBSERVATIONS = {"malformed_reference", "malformed_offset", "malformed_count"}
 BOOT_TESTS = ("boot_twice", "boot_user_after", "boot_deny_binary", "boot_deny_xml",
               "boot_missing_original", "boot_missing_live", "boot_fresh", "boot_watch")
@@ -83,12 +86,25 @@ def fixture(root, test):
     for case, file in (("bad_original", "launchd.plist.orig"), ("bad_cache", "launchd.plist")):
         if test == case:
             (xpc / file).write_bytes(b"bplist00" + bytes(40))
-    if test in ("present_sapd", "removed_sapd"):
+    if test in ("present_sapd", "removed_sapd", "sapd_removed_during_write") \
+            or test.startswith(("stale_sapd_", "sapd_home_")):
         executable = root / "usr/libexec/sapd-ios"
         executable.parent.mkdir(parents=True, exist_ok=True)
         # Existence-only sentinel, never launched and not a provider implementation.
         executable.write_bytes(b"synthetic, not an executable or a service provider\n")
         executable.chmod(0o700)
+    if test.startswith("sapd_home_"):
+        home = root / "private/var/tmp/sapd-home"
+        if test == "sapd_home_parent_file":
+            home.parent.write_bytes(b"existing user file, not a directory")
+        else:
+            home.parent.mkdir(parents=True)
+            if test == "sapd_home_symlink":
+                target = root / "separate-home"
+                target.mkdir()
+                home.symlink_to(target, target_is_directory=True)
+            else:
+                home.write_bytes(b"existing user file, not a directory")
     codec = {
         "text": "synthetic \u8bbe\u7f6e \U0001f343", "empty": "", "bools": [True, False],
         "ints": [0, 255, 256, 65535, 65536, 2**32, 2**63 - 1, 2**63, 2**64 - 1, -1, -(2**63)],
@@ -207,12 +223,16 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT / "app/src/dev/idroid/panel/AppleServicesEnabler.java")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--upstream-control", action="store_true")
+    parser.add_argument("--regression-control", action="store_true",
+                        help="require the selected new sapd cases to fail on the pinned pre-fix source")
     parser.add_argument("--suite", choices=("all", "lifecycle", "observations", "boot"), default="all")
     parser.add_argument("--case", choices=TESTS + BOOT_TESTS, action="append")
     parser.add_argument("--fwprep", type=Path, help="built production fwprep CLI for --suite boot")
     parser.add_argument("--report-only", action="store_true",
                         help="record diagnostic probes without asserting product policy")
     args = parser.parse_args()
+    if args.regression_control and (args.upstream_control or not args.case or not set(args.case) <= set(REGRESSIONS)):
+        parser.error("regression-control requires only explicit sapd regression cases")
     source = args.source.resolve()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -228,17 +248,22 @@ def main():
     chmod.parent.mkdir(parents=True, exist_ok=True)
     chmod.write_text("package dev.idroid.panel; final class GuestFiles { "
                      "static void chmod(java.io.File f,int m){} }\n", encoding="utf-8")
+    # Keep javac's auxiliaryclass lint strict even when --source has a control filename.
+    staged_source = stage / "source/AppleServicesEnabler.java"
+    staged_source.parent.mkdir()
+    staged_source.write_bytes(source.read_bytes())
     classes = stage / "classes"
     classes.mkdir(exist_ok=True)
     subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-Werror",
-                    "-d", str(classes), str(source), str(JAVA), str(log), str(chmod)], check=True)
+                    "-d", str(classes), str(staged_source), str(JAVA), str(log), str(chmod)], check=True)
     results = []
     selected = list(BOOT_TESTS) if args.suite == "boot" else [t for t in TESTS if args.suite == "all" or (t in OBSERVATIONS) == (args.suite == "observations")]
     if args.case:
-        selected = args.case
+        selected = list(dict.fromkeys(args.case))
     if any(t in BOOT_TESTS for t in selected) and not args.fwprep:
         parser.error("boot cases require --fwprep pointing at the built production CLI")
-    java = ["java", "-Xmx128m", "-cp", str(classes), "dev.idroid.panel.AppleServicesEnablerTest"]
+    java = ["java", "-Djava.security.manager=allow", "-Xmx128m", "-cp", str(classes),
+            "dev.idroid.panel.AppleServicesEnablerTest"]
     for test in selected:
         root = stage / "fixtures" / test / "root"
         fixture(root, test)
@@ -267,11 +292,19 @@ def main():
     report = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
               "suite": args.suite, "staging": str(stage),
               "mode": "diagnostic-observation" if args.report_only else (
-                  "known-broken-upstream-control" if args.upstream_control else "strict-candidate"),
+                  "known-broken-regression-control" if args.regression_control else (
+                  "known-broken-upstream-control" if args.upstream_control else "strict-candidate")),
               "expected_upstream_ref": UPSTREAM, "results": results, "failed": sorted(failed)}
     (out / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if args.report_only:
         print("Diagnostic observations only: assertions are not approved product policy.")
+    elif args.regression_control:
+        symptoms = {case: ("stamp resampled sapd after the cache decision" if "during_write" in case
+                          else "missing sapd-ios still has a launchd job (KeepAlive loop)") for case in selected}
+        if failed != set(selected) or any("AssertionError: " + symptoms[row["case"]] not in row["detail"]
+                                          for row in results):
+            print("Unexpected regression failure set:", sorted(failed ^ set(selected)))
+            return 1
     elif args.upstream_control:
         print("Upstream control records failures; it is not service acceptance.")
         expected = expected_control_gaps(selected)
