@@ -1,41 +1,43 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: DeliveryGPU same-roster reporter regression
+name: DeliveryGPU present waits and GCC13 payload accounting
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  frame-reporter:
+  scoped:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: present-waiters
+            head: fb8077836e3f8ae9a074e018b3d235bc5f7d0742
+          - kind: reply-allocator
+            head: de27a14bb3a870efed688fb1edf4b4730271ec54
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: b47e961c57820138c7498209347b7b8898d3131d
+          ref: ${{ matrix.head }}
           fetch-depth: 1
-      - name: Carried frame policy and refusal fixture
+      - name: Exact head and focused regressions only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = b47e961c57820138c7498209347b7b8898d3131d
-          mkdir -p build/gpu-host-qa
-          c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/framehint
-          build/gpu-host-qa/framehint
-      - name: Original source symptom negative control
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('gpu/host/frame_hint.hpp');s=p.read_text();a='    if (all == all_) {';assert s.count(a)==1;s=s.replace(a, '    if (all == all_) return;\n'+a, 1);p.write_text(s)
-          PY
-          c++ -std=c++17 -O1 -g -UNDEBUG -pthread -Wall -Wextra -Werror tests/host/framehinttest.cpp -ldl -o build/gpu-host-qa/before
-          if build/gpu-host-qa/before > build/gpu-host-qa/before.log 2>&1; then
-            echo 'negative control unexpectedly passed' >&2; exit 1
+          test "$(git rev-parse HEAD)" = '${{ matrix.head }}'
+          ulimit -c 0
+          if [ '${{ matrix.kind }}' = present-waiters ]; then
+            python3 -B tests/host/test_gpu_present_waiters.py
+          else
+            g++-13 --version
+            CXX=g++-13 python3 -B tests/host/test_gpu_control_reply_storage.py
+            CXX=g++-13 CONTROL_REPLY_SANITIZERS=1 python3 -B tests/host/test_gpu_control_reply_storage.py
           fi
-          grep -F 'FAIL a different reporter joins the capped set' build/gpu-host-qa/before.log
-          git checkout -- gpu/host/frame_hint.hpp
-      - name: Android ARM64 real Host object
+      - name: Actual Android ARM64 Host object for changed present code
+        if: matrix.kind == 'present-waiters'
         run: |
           set -euo pipefail
+          mkdir -p build/gpu-host-qa
           scripts/gpu-sources.sh reims-vgpu
           NDK="$ANDROID_HOME/ndk/29.0.14206865"
           [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865' >/dev/null
