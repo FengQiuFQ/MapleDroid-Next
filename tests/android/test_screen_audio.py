@@ -161,7 +161,10 @@ class AudioManager {
     }
     static final String ACTION_AUDIO_BECOMING_NOISY="noisy";
     AudioFocusRequest held; boolean deny;
-    int requestAudioFocus(AudioFocusRequest r) { requests++; if (deny) return 0; held=r; return 1; }
+    int requestAudioFocus(AudioFocusRequest r) {
+        Test.check(Test.s.type==3); // Promote the media-playback FGS before requesting focus.
+        requests++; if (deny) return 0; held=r; return 1;
+    }
     void abandonAudioFocusRequest(AudioFocusRequest r) { if (held != r) throw new AssertionError(); held=null; }
 }
 class AudioAttributes {
@@ -455,7 +458,7 @@ class Test {
                     AudioFocusRequest focus=s.audio.held;
                     int connections=HostSocket.connections, requests=s.audio.requests, plays=track.plays;
                     focus.listener.accept(loss);
-                    if(socket.closed || s.audio.held!=focus)
+                    if(socket.closed || s.audio.held!=focus || s.type!=3)
                         throw new AssertionError("notification permanently retired the locked speaker: "+loss);
                     check(track.volume==(loss==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
                             ? 0.2f : 0f));
@@ -470,10 +473,10 @@ class Test {
                     socket.write(4,2);
                     check(track.volume==1 && track.audibleFrames>audible && track.lastSample==4);
                     check(AudioTrack.current==track && HostSocket.connections==connections
-                            && s.audio.requests==requests && track.plays==plays && Kernel.stops==0);
+                            && s.audio.requests==requests && track.plays==plays && Kernel.stops==0 && s.type==3);
                     s.onTaskRemoved(new Intent(MainActivity.class));stopped(socket);
                     focus.listener.accept(AudioManager.AUDIOFOCUS_GAIN);
-                    check(socket.closed && HostSocket.connections==connections);
+                    check(socket.closed && HostSocket.connections==connections && s.type==1);
                     s.power.interactive=false;
                     Kernel.boot++;
                 }
