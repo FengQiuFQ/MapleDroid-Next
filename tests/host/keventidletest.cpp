@@ -33,13 +33,14 @@ namespace idroid {
 ThreadHost* current_thread() { return nullptr; }
 
 static std::atomic<int> created_helpers{0}, failed_helpers{0};
+static thread_local int failed_on_thread = 0;
 static std::atomic<bool> fail_helpers{false}, fail_every_helper{false};
 static std::atomic<bool> stall_failed_helper{false}, stalled_helper{false}, release_failed_helper{false};
 using HostStart = void* (*)(void*);
 static std::atomic<HostStart> failed_start{nullptr};
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   if (fail_helpers.load()) {
-    if (fail_every_helper.load()) { ++failed_helpers; return EAGAIN; }
+    if (fail_every_helper.load()) { ++failed_helpers; ++failed_on_thread; return EAGAIN; }
     HostStart expected = nullptr;
     failed_start.compare_exchange_strong(expected, main);
     if (failed_start.load() == main) {
@@ -48,6 +49,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
         while (!release_failed_helper.load(std::memory_order_acquire)) usleep(1000);
       }
       ++failed_helpers;
+      ++failed_on_thread;
       return EAGAIN;
     }
   }
@@ -77,12 +79,12 @@ static std::atomic<uint32_t> test_signals{0};
 uint32_t signal_posts(int32_t, int) { return test_signals.load(); }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) {
-  if (count_failure_batch) signal_batch_attempts = failed_helpers.load();
+  if (count_failure_batch) signal_batch_attempts = failed_on_thread;
   return test_signals.load();
 }
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
   if (pid < 101 || pid > 118) return false;
-  if (count_failure_batch && pid == 118) proc_batch_attempts = failed_helpers.load();
+  if (count_failure_batch && pid == 118) proc_batch_attempts = failed_on_thread;
   *execs = g_execs.load();
   *forks = 0;
   *exited = false;
@@ -300,7 +302,7 @@ void early_watcher_demand(bool republish) {
     fail_helpers.store(true);
     fail_every_helper.store(republish);
     kevent::watch_processes();
-    if (failed_helpers.load() != (republish ? 2 : 1) || created_helpers.load() != (republish ? 0 : 1)) _exit(1);
+    if (failed_on_thread != (republish ? 2 : 1) || created_helpers.load() != (republish ? 0 : 1)) _exit(1);
     fail_helpers.store(false);
     fail_every_helper.store(false);
     if (republish) {
@@ -341,7 +343,10 @@ void early_subscription_batch(bool prior_publication = false, bool overlap = fal
     }
     if (prior_publication) {
       kevent::watch_processes();
-      if (failed_helpers.load() != 1 || created_helpers.load() != 1) _exit(6);
+      // Deliberately permit a legitimate timer retry before registration.
+      // Only this caller's failures measure synchronous coalescing.
+      for (int i = 0; i < 2000 && failed_helpers.load() < 2; ++i) sleep_ms(1);
+      if (failed_helpers.load() < 2 || failed_on_thread != 1 || created_helpers.load() != 1) _exit(6);
     }
     proc::count_failure_batch = true;
     KeventQos watches[20]{};
