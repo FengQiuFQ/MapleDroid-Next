@@ -10,6 +10,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -49,18 +51,38 @@ final class AppleServicesEnabler {
         File stampFile = new File(xpcDir, ".appleservices.enabled");
         if (!cacheFile.exists() || !origFile.exists()) return;
         try {
-            if (stampFile.exists() && STAMP_VERSION.equals(readString(stampFile))) {
-                return;
-            }
+            // fwprep may have rebuilt the live cache since the last successful run.
+            String state = stampFor(cacheFile);
+            if (stampFile.exists() && state.equals(readString(stampFile))) return;
             int restored = restoreLaunchdPlist(origFile, cacheFile);
             int cleared = clearDisabledPlist(new File(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"));
-            writeAtomic(stampFile, STAMP_VERSION.getBytes(StandardCharsets.UTF_8));
+            writeAtomic(stampFile, stampFor(cacheFile).getBytes(StandardCharsets.UTF_8));
             Log.i(TAG, "Apple Services enabled: restored=" + restored + " clearedDisabled=" + cleared);
             appendJobLog(root, "apple-services: restored " + restored + " daemons in launchd.plist, cleared " + cleared + " in disabled.plist\n");
         } catch (Throwable t) {
             Log.w(TAG, "Failed to enable Apple Services daemons", t);
             appendJobLog(root, "apple-services: error: " + t + "\n");
         }
+    }
+
+    private static File sapdFile(File cacheFile) {
+        return new File(cacheFile.getParentFile(), "../../../usr/libexec/sapd-ios");
+    }
+
+    private static String stampFor(File cacheFile) throws IOException {
+        File sapd = sapdFile(cacheFile);
+        StringBuilder state = new StringBuilder(STAMP_VERSION);
+        state.append(sapd.isFile() && sapd.canExecute() ? "sapd\n" : "no-sapd\n");
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(readBytes(cacheFile));
+            for (byte b : digest) {
+                state.append(Character.forDigit((b >>> 4) & 15, 16));
+                state.append(Character.forDigit(b & 15, 16));
+            }
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 unavailable", e);
+        }
+        return state.append('\n').toString();
     }
 
     private static void appendJobLog(File root, String msg) {
@@ -118,11 +140,18 @@ final class AppleServicesEnabler {
         sapdJob.put("ThrottleInterval", Long.valueOf(15));
         sapdJob.put("StandardOutPath", "/private/var/tmp/sapd.log");
         sapdJob.put("StandardErrorPath", "/private/var/tmp/sapd.log");
-        curLds.put("/System/Library/LaunchDaemons/org.idroid.sapd.plist", sapdJob);
-        restored++;
+        File sapd = sapdFile(cacheFile);
+        String sapdKey = "/System/Library/LaunchDaemons/org.idroid.sapd.plist";
+        if (sapd.isFile() && sapd.canExecute()) {
+            curLds.put(sapdKey, sapdJob);
+            restored++;
+        } else {
+            // An old stamp may survive removal of the separately supplied file.
+            curLds.remove(sapdKey);
+        }
 
-        if (restored > 0) {
-            byte[] encoded = Bplist.write(curDoc);
+        byte[] encoded = Bplist.write(curDoc);
+        if (!Arrays.equals(encoded, readBytes(cacheFile))) {
             writeAtomic(cacheFile, encoded);
         }
         return restored;

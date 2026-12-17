@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Apple Services Java QA
+
+on:
+  pull_request:
+    paths:
+      - app/src/dev/idroid/panel/AppleServicesEnabler.java
+      - tests/host/AppleServicesEnablerTest.java
+      - tests/host/test_apple_services.py
+      - .github/workflows/apple-services-qa.yml
+  workflow_dispatch:
+    inputs:
+      upstream_control:
+        description: Re-run the already recorded known-broken upstream control
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-services-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  java:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/checkout@v7
+        if: github.event_name == 'workflow_dispatch' && inputs.upstream_control
+        with:
+          repository: tiann/iDroid
+          ref: 76165dcfaa5b2867b44ef09297a07b14756f237b
+          path: build/apple-services-upstream
+          persist-credentials: false
+          sparse-checkout: app/src/dev/idroid/panel/AppleServicesEnabler.java
+          sparse-checkout-cone-mode: false
+      - name: Pin the original control and candidate
+        run: |
+          mkdir -p build/apple-services-qa
+          git rev-parse HEAD | tee build/apple-services-qa/CANDIDATE_SHA
+          sha256sum app/src/dev/idroid/panel/AppleServicesEnabler.java \
+            > build/apple-services-qa/SOURCE_SHA256SUMS
+      - name: Reproduce the original regression set
+        if: github.event_name == 'workflow_dispatch' && inputs.upstream_control
+        run: |
+          test "$(git -C build/apple-services-upstream rev-parse HEAD)" = 76165dcfaa5b2867b44ef09297a07b14756f237b
+          python3 -B tests/host/test_apple_services.py \
+            --source build/apple-services-upstream/app/src/dev/idroid/panel/AppleServicesEnabler.java \
+            --output build/apple-services-qa/upstream --upstream-control
+      - name: Check the exact candidate (strict)
+        if: '!cancelled()'
+        run: python3 -B tests/host/test_apple_services.py --suite lifecycle --output build/apple-services-qa/candidate
+      - name: Record unresolved policy and malformed-input probes (not acceptance)
+        if: '!cancelled()'
+        run: python3 -B tests/host/test_apple_services.py --suite observations --report-only --output build/apple-services-qa/observations
+      - name: Publish independent results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('File/JVM regression only: no guest service, provider, credentials or device was used.\n\n')
+              for name in ['upstream', 'candidate', 'observations']:
+                  file = Path('build/apple-services-qa') / name / 'result.json'
+                  if not file.exists():
+                      out.write(f'{name}: no complete report\n\n')
+                      continue
+                  result = json.loads(file.read_text())
+                  out.write(f"{name}: {result['mode']}; {len(result['failed'])} failures\n\n")
+                  for row in result['results']:
+                      out.write(f"- {'PASS' if row['passed'] else 'FAIL'} {row['case']}\n")
+                  out.write('\n')
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: apple-services-java-qa
+          path: |
+            build/apple-services-qa/*.txt
+            build/apple-services-qa/CANDIDATE_SHA
+            build/apple-services-qa/SOURCE_SHA256SUMS
+            build/apple-services-qa/**/*.json
+            build/apple-services-qa/**/*.log
+          if-no-files-found: error
