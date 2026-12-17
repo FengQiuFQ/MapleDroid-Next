@@ -58,3 +58,18 @@ behalf. With a consenting test root and no personal repositories or plugins:
 
 No device, package installation, personal data access, Android root request or
 manual APK dispatch was performed while developing this integration.
+
+## Review boundary follow-ups
+
+Package activation has a distinct `fwprep sileo enable ROOT` preflight after
+system/Apple-services migration and extraction. It requires both the real
+package cache and current daemon filters; failure keeps this opt-in boot
+retryable before ikernel starts. Ordinary disabled roots keep their existing
+independent migration behavior.
+
+The container-app spawn exception authorizes an executable rootless script
+and its declared executable interpreter, preserving the caller credentials.
+Its admission path includes the child's CHDIR actions; ordinary fork is still
+denied. Managed injection is selected from the resolved final image, not a
+relative spelling. These contracts require Actions and the later explicit
+plugin window; source implementation is not a real loaded-plugin claim.

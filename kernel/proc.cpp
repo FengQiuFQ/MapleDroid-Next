@@ -631,6 +631,11 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
         resolved_interp = "/var/jb/usr/bin/env";
       }
     }
+    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, X_OK) != 0) {
+      logf("ikernel: script interpreter is not executable: %s", resolved_interp);
+      on_exit(127 << 8);
+      _exit(127);
+    }
     std::vector<std::string> expanded;
     expanded.emplace_back(resolved_interp);
     if (opt) expanded.emplace_back(opt);
@@ -643,6 +648,12 @@ void exec_image(const char* path_in, const char* const* argv, const char* const*
     argv = script_argv.data();
     argc = static_cast<int>(script_args.size());
     snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
+  }
+
+  if (g_sileo_enabled) {
+    char image_host[path::kMax], image_path[path::kMax];
+    if (!path::resolve(path_buf, true, image_host, image_path))
+      snprintf(path_buf, sizeof path_buf, "%s", image_path);
   }
 
   if (append) {
@@ -1261,6 +1272,34 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   bool resolved = false;
+  char child_cwd[path::kMax];
+  const char* lookup_cwd = nullptr;
+  // Resolve the admission check against the same effective CHDIR actions the
+  // child will apply. This never changes the parent's process/thread cwd.
+  if (a[2] && gpath[0] != '/') {
+    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
+    const uint64_t actions = desc[3];
+    if (actions) {
+      snprintf(child_cwd, sizeof child_cwd, "%s", path::cwd());
+      int count = 0;
+      memcpy(&count, reinterpret_cast<const uint8_t*>(actions) + 4, 4);
+      for (int i = 0; i < count && i < 256; ++i) {
+        const uint8_t* action = reinterpret_cast<const uint8_t*>(actions) + 8 + i * 1040;
+        int type = 0;
+        memcpy(&type, action, 4);
+        if (type != 5) continue;
+        char host_dir[path::kMax], guest_dir[path::kMax];
+        if (int e = path::resolve(reinterpret_cast<const char*>(action + 8), true,
+                                  host_dir, guest_dir, child_cwd)) return trap::Sys::fail(e);
+        struct stat st;
+        if (stat(host_dir, &st)) return trap::Sys::fail(d::err(errno));
+        if (!S_ISDIR(st.st_mode)) return trap::Sys::fail(d::ENOTDIR_);
+        if (access(host_dir, X_OK)) return trap::Sys::fail(d::err(errno));
+        snprintf(child_cwd, sizeof child_cwd, "%s", guest_dir);
+        lookup_cwd = child_cwd;
+      }
+    }
+  }
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
     // (psa_flags, as below) no process is made.
@@ -1272,9 +1311,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // posix_spawn a jailbreak binary under /var/jb (NewTerm's shell lives
       // there, and without this it surfaces as "Exec format error").
       // fork() itself stays denied for container apps, as apps probe for
-      // that failure.
+      // that failure. For an executable script this authorizes the script
+      // and its declared executable interpreter, without changing credentials.
       bool jb_spawn = false;
-      if (g_sileo_enabled && path::resolve(gpath, true, hpath, canonical) == 0) {
+      if (g_sileo_enabled && path::resolve(gpath, true, hpath, canonical, lookup_cwd) == 0) {
         resolved = true;
         jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
                    !strncmp(canonical, "/private/var/jb/", 16);
@@ -1283,7 +1323,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (!resolved) {
-    if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+    if (int e = path::resolve(gpath, true, hpath, canonical, lookup_cwd)) return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 

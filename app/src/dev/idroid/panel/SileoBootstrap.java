@@ -95,6 +95,24 @@ final class SileoBootstrap {
         }
     }
 
+    static void enablePackageJobs(File fwprep, File root) throws IOException {
+        Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "enable", root.getPath())
+                .redirectErrorStream(true)
+                .redirectOutput(new File(root.getParentFile(), "fwprep-rootless-on.log")).start();
+        try {
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
+                throw new IOException("rootless activation timed out");
+            }
+            if (p.exitValue() != 0) throw new IOException("rootless jobs or filters are not current; see fwprep-rootless-on.log");
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw new IOException("rootless activation interrupted", e);
+        }
+    }
+
     static void installOrRefresh(Archive archive, File root, boolean enabled) throws IOException {
         installOrRefresh(archive, root, enabled, SileoBootstrap::setPosixMode);
     }
