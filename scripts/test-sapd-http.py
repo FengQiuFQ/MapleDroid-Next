@@ -38,12 +38,13 @@ def main():
             raise RuntimeError("original surface did not reproduce the expected incomplete-body failure")
     kit.run("cargo", "build", "--locked", "--manifest-path", work / "Cargo.toml", "--bin", "sapd-lifecycle")
     probe = work / "target/debug/sapd-lifecycle"
-    for case in ("idle", "missing-assets"):
+    for case, failure in (("idle", "idle service entered the signer"),
+                          ("missing-assets", "signer entered before POST /sign")):
         observed = subprocess.run([str(probe), case], text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=12)
         (work / f"lifecycle-before-{case}.log").write_text(observed.stdout)
         print(observed.stdout)
-        if observed.returncode != 101 or "signer" not in observed.stdout:
+        if observed.returncode != 101 or failure not in observed.stdout:
             raise RuntimeError("original service did not reproduce unsolicited signer initialisation")
     kit.run("patch", "--batch", "--fuzz=0", "-d", work / "upstream", "-p1", "-i", kit.HTTP_PATCH)
     current = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
