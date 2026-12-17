@@ -85,6 +85,8 @@
 //   known), f32 horizontal accuracy (m), f32 vertical accuracy, f32 speed (m/s),
 //   f32 course (degrees; each of the last three < 0: not known), i64 when Android made
 //   the fix (ns of CLOCK_BOOTTIME, Location.getElapsedRealtimeNanos).
+// Phone only: u32 'IDPS', i64 active-line check (CLOCK_BOOTTIME ms), u32 watch
+// generation (zero withdraws), u16 PS registration, u16 RAT (kernel/cellular.h).
 // An ikernel that does not know a record's magic ends the connection; the app connects again.
 //
 // The camera LED torch uses a second Unix socket in the Android app's private directory

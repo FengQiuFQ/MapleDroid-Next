@@ -76,9 +76,139 @@ pending result means there is no same-phone end-to-end pass in this run.
 | P1 · Battery and brightness | Overlay exposes battery and window brightness. OneiOS [light sensor][light] can drive automatic brightness. | [BatteryLink](../../app/src/dev/idroid/panel/BatteryLink.java) and [window policy](../../app/src/dev/idroid/panel/WindowBrightness.java) with an optional foreground ambient light listener. No global setting changes. | Pending. Compare charging state, manual brightness, ambient response and background restoration. |
 | P1 · Camera, torch and motion | [OneiOS camera][camera] reports preview issues. Android app access requires camera permission and available hardware. | [Camera2 provider](../../guest/camera/README.md), [torch](../../app/src/dev/idroid/panel/TorchLink.java) and [motion](../../app/src/dev/idroid/panel/MotionSensors.java). | User confirmed recording, preview and Photos playback. [CPU zoom](README.md#camera-scaling) improved in isolation. Recording lag, sensor axes and camera release still need validation. |
 | P2 · Pen, keyboard and buttons | OneiOS [pen path][pen] requires a pressure-sensitive digitizer. [Input][input] also handles keys. | Upstream [#1359](https://github.com/tiann/iDroid/pull/1359) supplies the default Pencil HID path. The [iPad compatibility switch](../../app/src/dev/idroid/panel/PenContact.java) keeps pressure on ordinary touches instead. Neither pairs a Pencil. | Pending. Test the onscreen keyboard and volume keys. Mark absent hardware separately. |
-| P0 · Cellular data and native indicators | [OneiOS cellular][cell] separates Android uplink sharing from the device-specific native modem in takeover mode. | Report real service state through native iOS UI only. Test the status bar, Control Center and Settings independently on loss and recovery. Host labels and custom controls are excluded. | [Android registration and signal callbacks](README.md#cellular-service-boundary) verified; guest DNS and HTTPS passed. PS/WWAN changes refresh NECP in offline tests only. No CoreTelephony service provider in the prepared launch cache. All three native surfaces remain open. |
+| P0 · Cellular data and native indicators | [OneiOS cellular][cell] separates Android uplink sharing from the device-specific native modem in takeover mode. | Report real service state through native iOS UI only. Test the status bar, Control Center and Settings independently on loss and recovery. Host labels and custom controls are excluded. | [Android registration and signal callbacks](README.md#cellular-service-boundary) verified; guest DNS and HTTPS passed. PS/WWAN changes refresh NECP in offline tests only. Native descriptor/context owner is independently opt-in; the installed-firmware regression executes actual CoreTelephonyClient descriptor and context-scoped RAT reads, including withdrawal and recovery. This is not native system-UI acceptance. All three native surfaces remain open. |
 | P2 · Calls, SMS and hotspot | [OneiOS cellular][cell] is experimental, board and firmware specific. [Hotspot][hotspot] is incomplete. | Android-provided connectivity is distinct from direct modem control. | Pending. Verify voice, messaging and tethering independently. |
 | P1 · Return to Android | [OneiOS recovery][return] restores services after takeover. | Next runs within an Android app. Exercise background, resume and clean shutdown. | Returned to the launcher between test builds. Check audio focus, screen brightness and a subsequent boot. |
+
+### Cellular provider boundary (offline tests only)
+
+Both the phone's [route watcher](../../app/src/dev/idroid/panel/PacketRegistration.java)
+and the opt-in reader follow Android's [active data subscription](https://developer.android.com/reference/android/telephony/SubscriptionManager#getActiveDataSubscriptionId()).
+A temporary switch may leave the preferred SIM and IP route unchanged.
+On Android 13 only a foreground phone with a cellular IPv4 default watches
+the line, for the route hint alone. On 14+ the foreground phone also watches
+under Wi-Fi, VPN and without IPv4, independently of routing. It rechecks
+ownership every two seconds on the main looper. On 14+ it checks the active
+line before and after reading the pinned manager, then checks lease expiry.
+A mismatch withdraws even under Wi-Fi. A stable binding keeps its
+listener; no new permission, radio query or route write on a stable positive.
+An unreadable binding or permission denial invalidates the old watch. A new
+watch needs its own callback. This is not a deadline during a looper stall;
+silent callback loss with readable, unchanged IDs and switches entirely
+between observations can still go undetected.
+
+On 14+ one PS/WWAN entry supplies the raw registration predicate and, if
+registered, LTE or NR when known. No display override, signal estimate or
+subscription identifier. IDPS shares the same-UID battery stream. The
+[kernel](../../kernel/cellular.h) expires ownership after five seconds of
+boot time or on disconnect. The lease dates an ownership check, not a radio
+measurement. A new callback is needed after expiration.
+On Android 14+, the five-second limit starts when the app receives the
+callback. It includes time in the main queue and the ownership check.
+A timeout retires the listener even before the first lease. Delays inside
+Android before delivery to the app remain outside this check.
+
+The [Next guest service](../../guest/cellular/idroid-cellular.c) starts on
+demand, independently of DNS and Apple services. Only its entitled phone
+binary reads net.idroid.cellular. The [native subscriber](../../guest/cellular/subscribe.c)
+and provider require each other's Next-only entitlement. The provider dates a
+full snapshot each second while watched. Watch v3 includes the host lease's
+remaining duration in the 16-byte snapshot. Update kernel, provider and
+subscriber together. The subscriber uses the earlier of host expiry and
+the three-second transport deadline. Late snapshots withdraw. Queued CT
+reads check the deadline before and after the lookup. A fresh sample after
+expiry restarts observation even if the line looks unchanged.
+The serial callback carries the connection and first sample time of the
+continuous registration. Silent renewals refresh the deadline without
+restarting CT. A lease gap retires the old observation first, even if the
+same line returns on the same connection before the expiry timer runs.
+An all-zero snapshot withdraws, not "no SIM". On interruption, malformed
+data or three seconds of silence, discard the session and resubscribe. Queued
+callbacks from the retired session are ignored. This is not a lossless event log.
+
+Build both programs with scripts/build-cellular.sh. In the matching phone
+bootstrap domain, explicitly start /usr/libexec/idroid-ctwatch --follow.
+There is no client launch job. Only a registered observation arms the
+[read-only CT observer](../../guest/cellular/idroid-ctwatch.m). Check for
+feed=withdrawn on ambiguity, feed=not-registered for an explicit negative
+and feed=lost on transport failure. Reconnect must deliver a fresh snapshot.
+CT callbacks invalidate reads; no service key is logged. ct=entry-unmapped
+means only that CT returned an entry for its own active key. It does not
+bind an Android subscription. No CommCenter publisher, Apple entitlement
+change or native UI result is claimed. Run test_network_link.py, sensorstest
+and TestCellularJob. Actual entitled service-graph admission and native UI still need a full guest boot; anonymous NSXPC/CoreTelephonyClient execution is recorded separately.
+
+The draft supplies two independently reversible endpoints: the existing
+raw request receiver (`-ct-status`), and the native descriptor/context publisher
+(`-ct-native`). The latter maps the real source lifetime to a local opaque CT
+routing identity, uses native model conversion, and publishes lifecycle
+invalidations. It does not claim a SIM, operator, signal or data attachment.
+See [the production path and Actions/device boundary](native-cellular-ingress.md).
+Native status bar, Control Center and Settings remain unverified; neither raw
+reads nor anonymous client tests count as those three device results.
+
+The older [publication contract](../../guest/cellular/publication.h) remains
+an offline Next-side ordering experiment in sensorstest, not the deployed
+Apple ABI. The production native receiver now owns its own opaque routing
+identity for each authenticated source lifetime. It does not need a hardware
+UUID from Android. Queued pre-withdrawal replies can still be in transit;
+actual system consumer invalidation and three-surface behavior need the
+unified device acceptance window.
+
+On the same phone guest, leave Wi-Fi intact. First check both [bootstrap
+lookups](README.md#cellular-service-boundary) and follow a real same-RAT
+switch, loss and recovery without Root. A send right alone is not a reply.
+Only if access is limited and separately authorized on an already rooted
+host, compare the prepared guest's service owner counts, disabled flags,
+baseband node presence and process liveness read-only. Record counts and
+booleans only. Host visibility neither supplies a guest provider nor proves
+line ownership. Verify the status bar, Control Center and Settings separately.
+
+The separate [test reader](../../guest/cellular/packet_service.h) samples Android's
+[PS/WWAN registration predicate](https://developer.android.com/reference/android/telephony/NetworkRegistrationInfo#isNetworkRegistered())
+once per open, not the default IP route. Only the entitled `/usr/local/bin/psreader`
+test may read it. No SIM, subscription identifier, carrier or location crosses
+the socket. Only a foreground phone on API 34+ with the test program starts a
+listener. Recheck the file at activation, request and delivery, not by polling:
+idle removal is noticed on the next activation or request. The one-second
+deadline also applies when the main looper stalls. No callback until a
+request, no new permission, and no persistent registration to withdraw.
+
+Run `python3 -B tests/host/test_packet_service.py` on Linux for callback and
+packet replay. For later hardware verification, stage the ad-hoc test from
+`scripts/build-guest.sh` before bringing the matching phone APK to the foreground.
+Run the reader separately for loss, recovery, active-data switch and a Wi-Fi
+default. Exit 0/1 means observed registered/not registered, not internet access.
+Exit 2 means unknown (including airplane mode, radio power off, permission
+failure, ambiguous PS records, a binding mismatch or callback timeout);
+3 means no usable transport or response. An explicit radio power-off event
+also withdraws the route's PS evidence without changing its transport.
+Reopen after each transition. A snapshot is not a persistent session, and
+switches entirely between observations are not detected.
+
+There is still no verified way to bind that observation to a CommCenter
+subscription and deliver withdrawals. The [CoreTelephony getter](../../tests/guest/ctgetter.m)
+is a separate downstream check. Neither reader proves a service reply or a
+change on any of the three native surfaces.
+
+In a booted guest with a bootstrap port, run `/usr/local/bin/ctgetter active`
+from the matching guest test build. This mode reads public CoreTelephony
+properties only. It reads the active key before and after one RAT dictionary
+lookup. It reports the result code, never keys, counts, carrier or RAT values.
+Exit 0 means both keys were nonempty and equal and the lookup yielded a
+nonempty value, not that an Android subscription was bound. Exit 10 means no
+usable bootstrap, 22 failed initialization, 24/26 a nil/empty dictionary,
+25 an exception, 29 a changed key, 30 no active key, 31 no usable matching
+entry, and 124 a timeout. Repeat after each real
+switch, loss and recovery. This one-shot check cannot detect an intervening
+switch back or distinguish two stable keys across separate runs.
+
+Use `ctgetter observe-active` to follow a real switch, loss or recovery
+within a two-second window. A data-service delegate callback or RAT notification
+triggers a fresh active-key lookup at the end of the window. The exit status
+describes only the fresh read. A quiet window returns 27, an incomplete
+observer 28 and invalidation during the refresh 29. The delegate ignores
+the supplied identifier. Neither signal establishes Android line ownership.
 
 [android]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/README.md#L237-L254
 [service]: https://github.com/alpersamur3/asoft-ios-android/blob/5099467d6034643e5f3ea22b377a6361ac0d8241/app/src/main/java/com/asoft/ios/HostedService.java#L443-L482

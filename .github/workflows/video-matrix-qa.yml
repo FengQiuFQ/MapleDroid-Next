@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Video surface matrix QA
+on:
+  pull_request:
+    paths:
+      - 'gpu/patches/reims-vgpu/**'
+      - 'gpu/sources.lock'
+      - 'scripts/gpu-sources.sh'
+      - 'gpu/env.sh'
+      - '.github/workflows/video-matrix-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: video-matrix-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  series-export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify and preserve the canonical patch export
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/video-matrix-export
+          git rev-parse HEAD > build/video-matrix-export/SOURCE_SHA
+          if ! scripts/gpu-sources.sh reims-vgpu; then
+            scripts/gpu-sources.sh save reims-vgpu
+            git add -N -- gpu/patches/reims-vgpu
+            git diff -- gpu/patches/reims-vgpu > build/video-matrix-export/series-roundtrip.diff
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: video-matrix-export-${{ github.sha }}
+          path: build/video-matrix-export/
+  matrix:
+    needs: series-export
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare the production bundle series
+        run: |
+          mkdir -p build/video-matrix-qa
+          git rev-parse HEAD > build/video-matrix-qa/SOURCE_SHA
+          scripts/gpu-sources.sh reims-vgpu
+      - name: Select real IOSurface plane and texture wire tests
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/tests/shell_tests.mm')
+          source = p.read_text()
+          main = source.rindex('int main(')
+          selected = ('test_iosurface_planes', 'test_surface_textures_as_an_apple_gpu')
+          assert all('void ' + name + '(' in source[:main] for name in selected)
+          source = source[:main] + source[main:].replace(
+              'int main(', '[[maybe_unused]] int rgfxAllShellTestsMain(', 1)
+          calls = ''.join('    ' + name + '();\n' for name in selected)
+          p.write_text(source + '\nint main(int argc, char **argv) {\n'
+              '  if (argc > 1) return rgfxAllShellTestsMain(argc, argv);\n'
+              '  g_self = argv[0];\n  @autoreleasepool {\n' + calls +
+              '  }\n  std::printf("video surface matrix: OK (%d checks)\\n", g_checks.load());\n'
+              '  return 0;\n}\n')
+          PY
+      - name: Run actual wrappers and wire messages without a GPU device
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-matrix"
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          "$out/shell_tests" 2>&1 | tee build/video-matrix-qa/current.log
+      - name: Reject the old matrix mapping with the same test binary sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/video-matrix"
+          cp "$bundle/src/RgfxIOSurface.mm" "$RUNNER_TEMP/video-matrix.good.mm"
+          trap 'cp "$RUNNER_TEMP/video-matrix.good.mm" "$bundle/src/RgfxIOSurface.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('work/src/reims-vgpu/guest/bundle/src/RgfxIOSurface.mm')
+          source = p.read_text()
+          mapping = '{CFSTR("YCbCrMatrix#5"), RGFX_YCBCR_MATRIX_ITU_R_601_4},'
+          assert source.count(mapping) == 1
+          p.write_text(source.replace(mapping, ''))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" > build/video-matrix-qa/old-mapping.log 2>&1; then
+            cat build/video-matrix-qa/old-mapping.log
+            echo 'the old unknown-matrix mapping unexpectedly passed'; exit 1
+          fi
+          grep -F 'third.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_ITU_R_601_4' \
+            build/video-matrix-qa/old-mapping.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: video-matrix-qa-${{ github.sha }}
+          path: build/video-matrix-qa/

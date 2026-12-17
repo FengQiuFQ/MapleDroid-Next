@@ -11,7 +11,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
-    ctgetter) extra="-framework CoreTelephony" ;;
+    ctgetter|ctnative|ctpublish|ctwatch) extra="-framework CoreTelephony" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot|displaycaps) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
@@ -34,6 +34,7 @@ done
 # location's reader: the same program, entitled to the host's fix (tests/guest/location.c).
 cp build/guest/location build/guest/location-reader
 codesign -f -s - --entitlements tests/guest/location-reader.entitlements build/guest/location-reader
+codesign -f -s - --entitlements tests/guest/psreader.entitlements build/guest/psreader
 # The ABI tests (tests/abi), each built twice from the one source: for iOS, as abi-NAME beside
 # the others, to run under ikernel; and for this Mac itself (build/abi/xnu), whose XNU says
 # what they have to record (scripts/test-abi.sh).

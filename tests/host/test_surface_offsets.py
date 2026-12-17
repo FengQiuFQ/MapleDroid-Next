@@ -260,7 +260,48 @@ void work_bound() {
   fflush(stdout);
   assert(CountedOffset::reads <= 256 && "ordinary drops must not scan live surfaces");
 }
-int main(int argc, char**) { if (argc > 1) work_bound(); else { lifecycle(); work_bound(); } }
+void preview_slots() {
+  Host h;
+  for (uint32_t frame = 0; frame < 24; ++frame) {
+    const uint32_t surface = 100 + frame % 3;
+    const auto camera = acquire(h, A, surface);
+    const auto consumer = acquire(h, B, surface);
+    auto* live = &h.surfaces_.at(surface);
+    const uint64_t write = frame * 2 + 1;
+    assert(camera.map_offset == consumer.map_offset && camera.out[2] == consumer.out[2]);
+    assert(h.surface_writes_.report(*live, A.id, camera.map_offset, 91, write));
+    assert(drop(h, B, consumer.map_offset) == kIOReturnSuccess);
+    // The producer's final drop can fail while the device still owns a view.
+    h.next_result = frame % 2 ? kIOReturnAborted : kIOReturnSuccess;
+    h.next_status = RGFX_STATUS_REFUSED;
+    assert(drop(h, A, camera.map_offset) == kIOReturnSuccess);
+    assert(h.surfaces_by_offset_.at(camera.map_offset) == live && !live->releasing);
+    assert(live->holds.empty() && live->written && live->writes.size() == 1);
+    const auto retry = acquire(h, B, surface);
+    assert(retry.out[2] == camera.out[2] && !retry.out[3]);
+    h.surface_writes_.retire(91, write);
+    assert(live->writes.empty() && live->written && "completion retirement must preserve dirty pixels");
+    assert(h.surface_writes_.report(*live, B.id, retry.map_offset, 92, write + 1));
+    h.surface_writes_.retire(91, UINT64_MAX);
+    assert(live->writes.size() == 1 && "old producer retirement must not erase the new consumer write");
+    h.surface_writes_.retire(92, write + 1);
+    assert(drop(h, A, retry.map_offset) == kIOReturnBadArgument);
+    assert(drop(h, B, retry.map_offset) == kIOReturnSuccess);
+    assert(h.surfaces_.empty() && h.surfaces_by_offset_.empty());
+    // Both the slot ID and allocation offset can recur. Old completion records
+    // must not keep a pointer to the erased block or retire the new write.
+    const auto next = acquire(h, Stranger, surface);
+    assert(next.map_offset == retry.map_offset && next.out[2] > retry.out[2]);
+    auto& fresh = h.surfaces_.at(surface);
+    assert(h.surface_writes_.report(fresh, Stranger.id, next.map_offset, 93, write + 2));
+    h.surface_writes_.retire(91, UINT64_MAX); h.surface_writes_.retire(92, UINT64_MAX);
+    assert(fresh.writes.size() == 1 && "old slot completions must not retire a reused slot's write");
+    h.surface_writes_.retire(93, write + 2);
+    assert(drop(h, Stranger, next.map_offset) == kIOReturnSuccess);
+  }
+  puts("preview slots: 24 rotations, refused/aborted release retry, dirty retirement and ID/offset reuse passed");
+}
+int main(int argc, char**) { if (argc > 1) work_bound(); else { lifecycle(); preview_slots(); work_bound(); } }
 '''
 
 
