@@ -36,6 +36,16 @@ jobs:
           grep 'local .*FAILED' "$RUNNER_TEMP/local-before.log"
           grep -q 'local stream receive timeout survives dup: FAILED' "$RUNNER_TEMP/local-before.log"
           grep -q 'local stream SO_NREAD before read: FAILED' "$RUNNER_TEMP/local-before.log"
+          git fetch --no-tags --depth=1 origin bf496ca7f0078704c313d77d7f5948f360686e47
+          git show bf496ca7f0078704c313d77d7f5948f360686e47:kernel/bsd_net.cpp > kernel/bsd_net.cpp
+          build
+          if timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/local-timeval-before.log" 2>&1; then
+            echo 'Old timeval conversion unexpectedly accepted all prefixes'
+            exit 1
+          fi
+          grep 'local .*FAILED' "$RUNNER_TEMP/local-timeval-before.log"
+          grep -q 'local stream timeout get prefix: FAILED' "$RUNNER_TEMP/local-timeval-before.log"
+          grep -q 'local stream timeout set ignores trailing bytes: FAILED' "$RUNNER_TEMP/local-timeval-before.log"
           cp "$RUNNER_TEMP/bsd-net-candidate.cpp" kernel/bsd_net.cpp
           build
           timeout 90 "$RUNNER_TEMP/socktest"

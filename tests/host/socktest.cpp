@@ -658,9 +658,20 @@ static void local_options() {
              value.usec == 500000 && value.pad == 0 && gmem[kData + 16] == 0xa5);
       report("timeout set rejects short timeval",
              call(B_setsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), 15}).err == darwin::EINVAL_);
-      *P<uint32_t>(kLen) = 15;
-      report("timeout get rejects short timeval",
-             call(B_getsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), G(kLen)}).err == darwin::EINVAL_);
+      for (uint32_t len : {0u, 1u, 7u, 8u, 12u, 15u, 16u, 17u, 20u}) {
+        const DarwinTimeval expected{1, 500000, 0};
+        const uint32_t used = std::min<uint32_t>(len, sizeof expected);
+        memset(gmem + kData, 0xa5, sizeof expected + 1);
+        *P<uint32_t>(kLen) = len;
+        auto prefix = call(B_getsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), G(kLen)});
+        report("timeout get prefix", !prefix.err && *P<uint32_t>(kLen) == used &&
+               !memcmp(gmem + kData, &expected, used) && gmem[kData + used] == 0xa5);
+      }
+      for (uint32_t len : {17u, 20u}) {
+        *P<DarwinTimeval>(kData) = {1, 500000, 0};
+        report("timeout set ignores trailing bytes",
+               !call(B_setsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), G(kData), len}).err);
+      }
       report("timeout set rejects invalid guest pointer",
              call(B_setsockopt, {uint64_t(alias), 0xffff, uint64_t(opt), 0, 16}).err == darwin::EFAULT_);
       *P<DarwinTimeval>(kData) = {0, 0, 0};

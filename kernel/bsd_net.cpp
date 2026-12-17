@@ -1829,24 +1829,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   static_assert(sizeof(DarwinTimeval) == 16);
   if (is_timeval) {
     if (!get) {
-      if (a[4] != sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
+      if (a[4] < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
       if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
       DarwinTimeval dtv;
       memcpy(&dtv, gp<void>(a[3]), sizeof dtv);
       timeval ltv{dtv.sec, dtv.usec};
       return host(setsockopt(fd, level, opt, &ltv, sizeof ltv));
     }
-    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
-    auto* len = gp<socklen_t>(a[4]);
-    if (*len < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
-    if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
     timeval ltv{};
     socklen_t llen = sizeof ltv;
     if (getsockopt(fd, level, opt, &ltv, &llen) < 0) return Sys::fail(d::err(errno));
     DarwinTimeval dtv{ltv.tv_sec, static_cast<int32_t>(ltv.tv_usec), 0};
-    memcpy(gp<void>(a[3]), &dtv, sizeof dtv);
-    *len = sizeof dtv;
-    return Sys::ok();
+    return option_result(a, dtv);
   }
   if (!get) {
     if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);

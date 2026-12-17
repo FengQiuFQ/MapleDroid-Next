@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
@@ -14,6 +15,25 @@ static void timeout(int s[2], int option, const char *key) {
   close(alias);
 }
 
+static void timeout_sizes(int fd) {
+  struct timeval limit = {2, 250000}, got = {0};
+  unsigned char extended[sizeof limit + 1], bytes[24];
+  memcpy(extended, &limit, sizeof limit);
+  extended[sizeof limit] = 0xa5;
+  int set = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, extended, sizeof extended);
+  socklen_t size = sizeof got;
+  int get = getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &got, &size);
+  REC("extended timeout", "set %d get %d len %u sec %lld usec %d", set, get, size,
+      (long long)got.tv_sec, got.tv_usec);
+  memset(bytes, 0xa5, sizeof bytes);
+  size = 15;
+  get = getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, bytes, &size);
+  REC("short timeout", "get %d len %u tail %d", get, size, bytes[15] == 0xa5);
+  size = 0;
+  get = getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, bytes, &size);
+  REC("empty timeout", "get %d len %u tail %d", get, size, bytes[15] == 0xa5);
+}
+
 static void pending(int fd, const char *key) {
   int bytes = -1;
   socklen_t size = sizeof bytes;
@@ -27,6 +47,7 @@ int main(void) {
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, s)) return 1;
   timeout(s, SO_RCVTIMEO, "receive timeout");
   timeout(s, SO_SNDTIMEO, "send timeout");
+  timeout_sizes(s[0]);
   if (write(s[1], "hello", 5) != 5) return 1;
   pending(s[0], "before read");
   if (read(s[0], buf, 2) != 2) return 1;
