@@ -3568,8 +3568,10 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
     // A timer whose receive right another task put into this one's space (mach_port_insert_right)
     // is not in this process's list yet.
     if (g->ports[e->port].recv_task == g_task) {
-      bool listed = g_ntimers == kRebuildTimers;
-      for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
+      bool listed = g_ntimers == kRebuildTimers &&
+                    (g_timer_bits[e->port / 64] & (1ull << (e->port % 64)));
+      if (g_ntimers != kRebuildTimers)
+        for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
       if (!listed) track_timer(e->port);
     }
     g->ports[e->port].deadline = deadline;
