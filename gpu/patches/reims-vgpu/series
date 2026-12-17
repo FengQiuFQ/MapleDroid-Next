@@ -41,3 +41,4 @@ bundle-seed-packed-texture-upload-stages-at-creation.patch
 kext-skip-the-free-suffix-of-deferred-pipeline-answe.patch
 bundle-use-a-built-in-surface-turn-library-when-avai.patch
 Collect-deferred-pipeline-answers-in-a-single-table-.patch
+copied-compare-clean-chunks-before-taking-a-snapshot.patch
