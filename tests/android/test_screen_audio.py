@@ -12,12 +12,56 @@ import java.net.SocketTimeoutException;
 import java.nio.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 class Context {
     static final int RECEIVER_NOT_EXPORTED = 4;
+    static final int MODE_PRIVATE = 0;
+    Boolean optIn;
+    Context getApplicationContext(){return this;}
+    Context getSharedPreferences(String name,int mode){Test.check("panel".equals(name));return this;}
+    boolean getBoolean(String key,boolean fallback){
+        Test.check("stopPhoneOnTaskRemoval".equals(key) && !fallback);
+        return optIn == null ? fallback : optIn;
+    }
+    final ActivityManager tasks=new ActivityManager();
     final AudioManager audio = new AudioManager();
     final PowerManager power = new PowerManager();
-    <T> T getSystemService(Class<T> cls) { return cls.cast(cls == PowerManager.class ? power : audio); }
+    <T> T getSystemService(Class<T> cls) {
+        if(cls==ActivityManager.class)return cls.cast(tasks);
+        return cls.cast(cls == PowerManager.class ? power : audio);
+    }
+}
+class ActivityManager {
+    static class AppTask {
+        Intent baseIntent;
+        AppTask(Intent i){baseIntent=i;}
+        AppTask getTaskInfo(){return this;}
+    }
+    final java.util.List<AppTask> list=new java.util.ArrayList<>();
+    boolean fail;
+    Runnable afterSnapshot;
+    java.util.List<AppTask> getAppTasks(){
+        if(fail)throw new SecurityException();
+        java.util.List<AppTask> snapshot=new java.util.ArrayList<>(list);
+        Runnable hook=afterSnapshot;afterSnapshot=null;
+        if(hook!=null)hook.run();
+        return snapshot;
+    }
+}
+enum Device {
+    PHONE, OTHER;
+    static Device selected=PHONE;
+    static Device current(Context c){return selected;}
+    File home(Context c){return new File("guest");}
+}
+class DownloadService {static boolean active; static boolean running(){return active;}}
+class Installer {
+    static boolean pending;
+    static boolean busy(){return pending;}
+    static final BlockingQueue<Runnable> tasks=new LinkedBlockingQueue<>();
+    static final Executor worker=tasks::add;
+    AFTER_PENDING
 }
 class Service extends Context {
     int type;
@@ -142,6 +186,16 @@ class AudioTrack {
 }
 class Kernel {
     static int boot;
+    static Object stats=new Object();
+    static boolean answers;
+    static int stops;
+    static boolean panelAnswers(Context c){return answers;}
+    static Runnable beforeClaim;
+    static void restart(Context c,java.util.function.BooleanSupplier claim){
+        Test.check(Thread.holdsLock(Kernel.class));
+        if(beforeClaim!=null)beforeClaim.run();
+        if(claim.getAsBoolean()){stops++;boot++;}
+    }
     static int generation(){return boot;}
     static File home(Context c){return new File("guest");}
 }
@@ -233,6 +287,69 @@ class Test {
     static void stopped(HostSocket socket) {
         check(socket.closed && s.audio.held==null && s.receiver==null);
     }
+    static void swipe()throws Exception{
+        Intent main=new Intent(MainActivity.class);
+        s.onTaskRemoved(main);
+        check(Installer.tasks.isEmpty() && Kernel.stops==0);
+        s.optIn=true;
+        s.onTaskRemoved(null);s.onTaskRemoved(new Intent(Context.class));
+        Device.selected=Device.OTHER;s.onTaskRemoved(main);Device.selected=Device.PHONE;
+        Installer.pending=true;s.onTaskRemoved(main);Installer.pending=false;
+        DownloadService.active=true;s.onTaskRemoved(main);DownloadService.active=false;
+        check(Installer.tasks.isEmpty());
+        HostSocket screen=music(10);
+        a.hide();confirm(screen);
+        check(!screen.closed && Installer.tasks.isEmpty());
+        s.onTaskRemoved(main);stopped(screen);check(s.audio.held==null);
+        s.optIn=false;Installer.tasks.remove().run();s.optIn=true;
+        s.onTaskRemoved(main);Kernel.boot++;Installer.tasks.remove().run();
+        s.onTaskRemoved(main);Installer.pending=true;Installer.tasks.remove().run();Installer.pending=false;
+        s.onTaskRemoved(main);DownloadService.active=true;Installer.tasks.remove().run();DownloadService.active=false;
+        s.tasks.fail=true;s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.fail=false;
+        s.tasks.list.add(new ActivityManager.AppTask(main));
+        s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.list.clear();
+        // Reopen after the task snapshot, before the new boot can take Kernel.class.
+        s.tasks.afterSnapshot=()->{check(Thread.holdsLock(Kernel.class));a.enter();};
+        s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.afterSnapshot=null;
+        check(a.sound!=null && Kernel.stops==0);a.hide();
+        // A launcher task exists but has not entered onStart by the time restart gets the boot lock.
+        Kernel.beforeClaim=()->s.tasks.list.add(new ActivityManager.AppTask(main));
+        s.onTaskRemoved(main);Installer.tasks.remove().run();s.tasks.list.clear();
+        check(Kernel.stops==0);
+        // A panel already starting while the worker is waiting for that lock cancels the claim.
+        Kernel.beforeClaim=a::enter;
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(a.sound!=null && Kernel.stops==0);a.hide();
+        // Disabling and re-enabling in Settings does not reauthorize a pending swipe.
+        Kernel.beforeClaim=()->{BackgroundService.cancelRemoval();s.optIn=false;s.optIn=true;};
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(Kernel.stops==0);
+        // A disable during the last task query also vetoes the stop.
+        Kernel.beforeClaim=()->s.tasks.afterSnapshot=()->s.optIn=false;
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(!s.optIn && Kernel.stops==0);s.optIn=true;
+        // A new opt-in during the last query cannot revive the withdrawn permission.
+        Kernel.beforeClaim=()->s.tasks.afterSnapshot=()->{
+            BackgroundService.cancelRemoval();s.optIn=false;s.optIn=true;
+        };
+        s.onTaskRemoved(main);Installer.tasks.remove().run();Kernel.beforeClaim=null;
+        check(s.optIn && Kernel.stops==0);
+        File home=Device.PHONE.home(s);
+        InstallJobs jobs=new InstallJobs(home);
+        File source=new File(jobs.inbox,InstallJobs.newId());
+        check(source.mkdirs());
+        s.onTaskRemoved(main);Installer.tasks.remove().run();
+        File claim=new File(home,"root/private/var/mobile/Library/iDroidInstallTransactions/"+source.getName());
+        check(claim.mkdirs() && source.renameTo(new File(claim,"input")));
+        s.onTaskRemoved(main);Installer.tasks.remove().run();
+        InstallJobs.deletePart(claim);
+        Kernel.stats=null;s.onTaskRemoved(main);Installer.tasks.remove().run();
+        check(Kernel.stops==0);
+        Kernel.answers=true;s.onTaskRemoved(main);Installer.tasks.remove().run();check(Kernel.stops==1);
+        Kernel.stats=new Object();s.onTaskRemoved(main);Installer.tasks.remove().run();check(Kernel.stops==2);
+        s.optIn=null;
+        System.out.println("Swipe passed: opt-in, screen off, release, busy, inbox, transaction, reopen, boot, reattach");
+    }
     static void tests()throws Exception{
         // Two provisional checks can be inherited before either resolves.
         // Idle terminates the chain in either publishing order. A normal
@@ -250,6 +367,7 @@ class Test {
         }
         HostSocket off=music(120); a.hide();stopped(off); // no running service
         s.startTest();
+        swipe();
         for(int i=0;i<7;i++){
             s.power.interactive=i==0; s.power.saver=i==1; s.power.idle=i==2;
             a.finish=i==3; a.changing=i==4; a.mac=i==5; a.watch=i==6;
@@ -512,6 +630,13 @@ class Test {
         System.out.println("ScreenOffAudio passed: 10ms start/tail, 60ms/30s silent PCM, partial frames, repeated reopen, call idle, boot change, reader retirement (call, normal, later call), inherited idle, independent loss with/without idle, pause/resume, queued focus loss, drain before/after reclaim, late loss after end, terminal idle, write failure recovery, boot reconnect, lock/unlock, power, exit");
     }
     public static void main(String[] args)throws Exception{
+        if(args.length>0){
+            s.startTest();s.optIn=true;
+            s.onTaskRemoved(new Intent(MainActivity.class));Installer.tasks.remove().run();
+            check(Kernel.stops==0);
+            System.out.println("Swipe kept session: "+args[0]);
+            return;
+        }
         Thread t=new Thread(() -> {
             try{tests();}catch(Throwable e){e.printStackTrace();System.exit(1);}
         });
@@ -522,6 +647,9 @@ class Test {
 
 
 def main():
+    settings = (PANEL / "SettingsActivity.java").read_text(encoding="utf-8")
+    cancel = settings.index("if (!checked) BackgroundService.cancelRemoval();")
+    assert cancel < settings.index("prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked)")
     activity = (PANEL / "MainActivity.java").read_text(encoding="utf-8")
     begin = activity.index("final AudioLink startSound")
     start = activity[begin:activity.index("sound = startSound;", begin) + len("sound = startSound;")]
@@ -538,10 +666,28 @@ def main():
                + "}")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "Test.java"
-        src.write_text(HARNESS.replace("START_SOUND", start).replace("STOP_SOUND", stop)
+        installer = (PANEL / "Installer.java").read_text(encoding="utf-8")
+        begin = installer.index("    static void afterPending(")
+        after_pending = installer[begin:installer.index("\n    }", begin) + 6]
+        jobs = Path(tmp) / "InstallJobs.java"
+        jobs.write_text((PANEL / "InstallJobs.java").read_text(encoding="utf-8")
+                        .replace("package dev.idroid.panel;", ""), encoding="utf-8")
+        src.write_text(HARNESS.replace("AFTER_PENDING", after_pending).replace("START_SOUND", start).replace("STOP_SOUND", stop)
                        + audio + service, encoding="utf-8")
-        subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src)], check=True)
-        subprocess.run(["java", "-cp", tmp, "Test"], check=True, timeout=30)
+        subprocess.run(["javac", "--release", "8", "-Xlint:-options", str(src), str(jobs)], check=True)
+        # A separate process owns the daemon's POSIX locks (kernel/bsd_lock.cpp).
+        import fcntl
+        def run(*args):
+            subprocess.run(["java", "-cp", tmp, "Test", *args], check=True, timeout=30, cwd=tmp)
+        gate = Path(tmp) / "guest/root/private/var/mobile/Media/iDroidInbox/.installer-lock"
+        gate.parent.mkdir(parents=True)
+        run("legacy installer")
+        with gate.open("wb") as daemon:
+            run("stale marker")
+            fcntl.lockf(daemon, fcntl.LOCK_EX, 2, 0)
+            run("daemon owns bundle mutation")
+            fcntl.lockf(daemon, fcntl.LOCK_UN, 1, 0)
+            run()  # Live daemon, no active mutation.
 
 
 if __name__ == "__main__":

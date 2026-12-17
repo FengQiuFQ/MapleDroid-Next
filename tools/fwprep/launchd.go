@@ -18,7 +18,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v22\n"
+const launchdPruneVersion = "p1-2-v23\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -189,7 +189,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-	"com.apple.rapportd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
@@ -209,7 +208,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
@@ -312,13 +310,16 @@ var accountServiceLabels = []string{
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
-//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
-//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
-//	Both start on demand only.
+//	com.apple.rapportd: homed looks up com.apple.CompanionLink.
+//	com.apple.biomed and com.apple.searchd: assetsd looks up biomed and
+//	com.apple.spotlight.IndexAgent. The latter is served by searchd on
+//	24B156. The similarly named IndexAgent job serves spotlight.userfs.
 var phoneDemandLabels = []string{
 	"com.apple.biomed",
+	"com.apple.searchd",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
+	"com.apple.rapportd",
 }
 
 var launchdReenabledLabels = slices.Concat(phoneDemandLabels, []string{

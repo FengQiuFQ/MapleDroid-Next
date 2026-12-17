@@ -11,14 +11,23 @@ namespace idroid {
 
 // Snapshot a validated record before publishing the consumer offset. A copy
 // notice only needs its header. Padding can be shorter than that header.
-template <class Header>
+// For a plain completion leave bytes empty until its owner is known.
+template <class Header, class Complete>
 bool snapshot_control_reply(Header& h, const uint8_t* record, uint32_t pad, uint32_t notice,
-                            std::vector<uint8_t>& bytes) {
+                           uint32_t completion, Complete& plain, std::vector<uint8_t>& bytes) {
   bytes.clear();
   if (h.type == pad || h.size < sizeof h) return true;
   if (h.type == notice) {
     std::memcpy(&h.seqno, record + offsetof(Header, seqno), sizeof h.seqno);
     return true;
+  }
+  if (h.type == completion && h.size == sizeof plain) {
+    std::memcpy(&plain, record, sizeof plain);
+    h = plain.header;
+    if (h.size != sizeof plain) return false;
+    if (h.type == completion) return true;
+    // If the type changed, route the private snapshot through the usual batch.
+    record = reinterpret_cast<const uint8_t*>(&plain);
   }
   // Route by the private reply, not a separate read of the shared slot.
   // Its length must still agree with the validated extent before advancing.

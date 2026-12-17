@@ -898,7 +898,11 @@ void epoll_arm(int i) {
 
 void timer_set(Knote& k) {
   uint32_t f = k.kev.fflags;
-  int64_t v = k.kev.data;
+  // A nonpositive delay or a date before the epoch is already due.
+  // Converting a negative value to unsigned first could defer it for years.
+  int64_t v = k.kev.data > 0 ? k.kev.data : 0;
+  k.kev.flags |= EV_CLEAR;
+  if (f & 0x8) k.kev.flags |= EV_ONESHOT;  // NOTE_ABSOLUTE has no interval
   uint64_t ticks;
   if (f & 0x100) ticks = static_cast<uint64_t>(v);                         // NOTE_MACHTIME
   else if (f & 0x4) ticks = ns_to_abs(static_cast<uint64_t>(v));           // NOTE_NSECONDS
@@ -921,6 +925,7 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
+  k.active = false;  // Discard an uncollected expiry of the previous timer.
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
     const uint64_t now_mono = mono_now_ns();
@@ -1036,6 +1041,12 @@ int apply(int kq, const Kev& c, bool retain_proc_on_failure = false) {
     }
     drop(i);
     return 0;
+  }
+  if (c.filter == EVFILT_TIMER && (c.flags & EV_ADD)) {
+    // Darwin sys/event.h: seconds, microseconds, nanoseconds and Mach
+    // ticks are mutually exclusive. Validate before changing a live timer.
+    uint32_t units = c.fflags & (0x1 | 0x2 | 0x4 | 0x100);
+    if (units & (units - 1)) return d::EINVAL_;
   }
   if (i < 0) {
     if (!(c.flags & EV_ADD)) return d::ENOENT_;
@@ -2309,7 +2320,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   if (which == 375) flags = static_cast<uint32_t>(a[7]);
   if (which == 375) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
-    int out = 0, first_err = 0;
+    int out = 0;
     KevHold h;
     const auto epoch = g_queue_epoch;
     int wkq = find_workloop(a[0], true);
@@ -2328,22 +2339,16 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
           store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
           ++out;
-        } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
+        } else {
           return trap::Sys::fail(err);
-        } else if (!first_err) {
-          first_err = err;
         }
       }
-    }
-    if (first_err && !out) {
-      ILOG(kMissing, "kevent_id %#llx flags %#x: errno %d", (unsigned long long)a[0], flags, first_err);
-      return trap::Sys::fail(first_err);
     }
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
   int kq;
   int out = 0;
-  bool watch_failed = false;
+  int change_error = 0;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2367,21 +2372,19 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       if (epoch != g_queue_epoch) return trap::Sys::fail(d::EBADF_);
       if ((err || (ch.flags & EV_RECEIPT)) && out < nevents) {
         Kev e = ch;
-        e.flags = EV_ERROR;
+        e.flags |= EV_ERROR;
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
-      } else if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC) {
-        // apply detached the watch. With no event slot, report the failure
-        // after releasing this call's active reference.
-        watch_failed = true;
-        break;
       } else if (err) {
-        ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
+        // Earlier receipts may have consumed the last slot. Release the
+        // active queue reference before reporting the registration error.
+        change_error = err;
+        break;
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
-    done_now = watch_failed || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
+    done_now = change_error || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
       --g_kqs[kq].active_refs;
       try_reclaim_closed_kq(kq);
@@ -2389,7 +2392,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   if (done_now) {
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
-    if (watch_failed) return trap::Sys::fail(d::EAGAIN_);
+    if (change_error) return trap::Sys::fail(change_error);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
 
@@ -2508,7 +2511,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
       *data_left = data_size;
       return 0;
     }
-    if (err == d::EAGAIN_ && ch.filter == EVFILT_PROC && nerr < 16) {
+    if (err && nerr < 16) {
       ch.flags |= EV_ERROR;
       ch.data = err;
       evs[nerr++] = ch;
