@@ -149,6 +149,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     @Override public void onAvailable(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
+            if (!network.equals(defaultNetwork)) capabilities.remove(network);
             defaultNetwork = network;
             refreshAll();
         }

@@ -122,7 +122,8 @@ public class TransportReplay {
         cm.caps.put(a,wifi); wifi.metered=true; cm.primary.onCapabilitiesChanged(a,wifi); expect(0x0767);
         wifi.metered=false; cm.primary.onCapabilitiesChanged(a,wifi); expect(0x0727);
         cm.caps.put(a,null); cm.primary.onCapabilitiesChanged(a,null); expect(0x0701);
-        cm.caps.put(a,wifi); p.iface="hidden"; cm.primary.onLinkPropertiesChanged(a,p); expect(0x27);
+        cm.caps.put(a,wifi); cm.primary.onCapabilitiesChanged(a,wifi);
+        p.iface="hidden"; cm.primary.onLinkPropertiesChanged(a,p); expect(0x27);
         p.iface="7"; cm.primary.onLinkPropertiesChanged(a,p); expect(0x0727);
         Network v=new Network(); LinkProperties vp=link("8","198.51.100.1","198.51.100.53");
         cm.links.put(v,vp); NetworkCapabilities vpn=new NetworkCapabilities(1<<4); vpn.vpn=true;
@@ -137,6 +138,7 @@ public class TransportReplay {
         cm.caps.put(a,cell); cm.primary.onCapabilitiesChanged(a,cell); expect(0x0927);
         cm.deny=true; cm.primary.onCapabilitiesChanged(next,null); expect(0x0901);
         cm.deny=false; cm.primary.onCapabilitiesChanged(next,wifi); expect(0x0927);
+        cm.active=a; cm.caps.put(a,wifi); cm.primary.onAvailable(a); expect(0x0727);
         System.out.println("transport replay: "+count+" file-backed cases ok");
     }
 }
