@@ -18,11 +18,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Discovery and shutdown regression
+      - name: Haptic admission and macOS regression
         run: |
-          git show 3ca14c4e2d66037fe53dc56e81a7c453ab68ca85:app/src/dev/idroid/panel/HapticLink.java > "$RUNNER_TEMP/HapticLink-before.java"
+          git show 3edc72c0460689ca2a109f0a8e7afeee31f232c1:app/src/dev/idroid/panel/HapticLink.java > "$RUNNER_TEMP/HapticLink-before.java"
           if python3 tests/android/test_haptic_startup.py "$RUNNER_TEMP/HapticLink-before.java" > "$RUNNER_TEMP/haptic-before.log" 2>&1; then
-            echo "Previous head unexpectedly passed the discovery boundary test"
+            echo "Baseline unexpectedly skipped the macOS actuator listener"
             exit 1
           fi
           cat "$RUNNER_TEMP/haptic-before.log"

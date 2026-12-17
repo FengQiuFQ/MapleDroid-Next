@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the actual HapticLink lifecycle with deterministic Android I/O doubles."""
+"""Check the retained haptic admission, first record and macOS skip in Actions."""
 from pathlib import Path
 import re
 import subprocess
@@ -25,6 +25,7 @@ enum Device {
     static Device current(Context c) { return c.mac ? MAC : PHONE; }
     File home(Context c) { return c.home; }
 }
+class Kernel { static File home(Context c) { return c.home; } }
 class ProcessIdentity { static int myUid() { return 1; } }
 class HomeReady { static boolean isSince(Context c, int ms) { return true; } }
 class Haptics {
@@ -130,7 +131,13 @@ class LocalServerSocket implements AutoCloseable {
         bound=Os.sockets.get(fd); live=this; Test.listening.countDown();
     }
     FileDescriptor getFileDescriptor() { return bound.fd; }
+    boolean first = true;
     LocalSocket accept() throws IOException {
+        if (first && Test.queueBeforeAccept) {
+            Test.await(Test.allowAccept);
+            Test.check(!pending.isEmpty());
+        }
+        first = false;
         Test.accepting.countDown();
         try {
             LocalSocket s=pending.take();
@@ -141,6 +148,8 @@ class LocalServerSocket implements AutoCloseable {
     public void close() throws IOException { bound.close(); Test.stopped.countDown(); }
 }
 class Test {
+    static boolean queueBeforeAccept;
+    static final CountDownLatch allowAccept = new CountDownLatch(1);
     static final AtomicInteger binds=new AtomicInteger(), records=new AtomicInteger();
     static final CountDownLatch listening=new CountDownLatch(1), accepting=new CountDownLatch(1),
         stopped=new CountDownLatch(1), fed=new CountDownLatch(1), closed=new CountDownLatch(1);
@@ -153,30 +162,22 @@ class Test {
         Context c=new Context(new File(args[1]));
         String mode=args[0];
         c.mac=mode.equals("mac");
-        c.fail=mode.equals("failure");
+        queueBeforeAccept=mode.equals("queued");
+        c.release.countDown();
         HapticLink link=HapticLink.open(c,()->0);
         if (c.mac) { check(link==null && binds.get()==0 && c.probing.getCount()==1); return; }
-        check(link!=null);
+        check(link!=null && binds.get()==1);
         await(c.probing);
-        // The old head listens here, before the hardware probe can return.
-        check(binds.get()==0);
+        await(listening);
         if (mode.equals("close")) {
             link.close();
-            await(closed);
-            c.release.countDown();
-            check(binds.get()==0);
-        } else if (mode.equals("failure")) {
-            c.release.countDown();
-            await(closed);
-            link.close();
-            check(binds.get()==0);
+            await(stopped);
         } else {
-            c.release.countDown();
-            await(listening);
             if (mode.equals("idle")) await(accepting);
             LocalSocket peer=new LocalSocket(5);
             peer.send();
             LocalServerSocket.live.pending.offer(peer);
+            allowAccept.countDown();
             await(fed);
             check(records.get()==1);
             link.close();
@@ -198,7 +199,7 @@ def main():
         (root / "HapticLink.java").write_text(source, encoding="utf-8")
         (root / "Test.java").write_text(HARNESS, encoding="utf-8")
         subprocess.run(["javac", "-d", tmp, str(root / "HapticLink.java"), str(root / "Test.java")], check=True)
-        for scenario in ("close", "failure", "idle", "queued", "mac"):
+        for scenario in ("close", "idle", "queued", "mac"):
             subprocess.run(["java", "-cp", tmp, "Test", scenario, tmp], check=True, timeout=12)
 
 

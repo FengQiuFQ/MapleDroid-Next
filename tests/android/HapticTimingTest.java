@@ -27,30 +27,9 @@ public final class HapticTimingTest implements HapticDetector.Sink {
     }
 
     public static void main(String[] args) throws InterruptedException {
-        CountDownLatch probing = new CountDownLatch(1), ready = new CountDownLatch(1);
-        HapticTimingTest abandoned = new HapticTimingTest();
-        Thread caller = Thread.currentThread();
-        HapticLink.DelayedSink startup = new HapticLink.DelayedSink(() -> {
-            if (Thread.currentThread() == caller) throw new AssertionError("probe on caller");
-            probing.countDown();
-            try { ready.await(2, TimeUnit.SECONDS); } catch (InterruptedException e) { throw new AssertionError(e); }
-            return abandoned;
-        }, () -> { throw new AssertionError("queued during probe"); });
-        if (!probing.await(2, TimeUnit.SECONDS)) throw new AssertionError("probe not started");
-        startup.tap(1f, 150f);
-        startup.sustain(1f, 150f);
-        startup.sustainEnd();
-        startup.close();
-        ready.countDown();
-        if (abandoned.ended.await(100, TimeUnit.MILLISECONDS) || abandoned.updates != 0)
-            throw new AssertionError("played after close");
-
         AtomicInteger delay = new AtomicInteger(150);
         HapticTimingTest recording = new HapticTimingTest();
-        try (HapticLink.DelayedSink sink = new HapticLink.DelayedSink(() -> recording, delay::get)) {
-            long timeout = SystemClock.uptimeMillis() + 2000;
-            while (!sink.ready() && SystemClock.uptimeMillis() < timeout) Thread.sleep(1);
-            if (!sink.ready()) throw new AssertionError("probe not ready");
+        try (HapticLink.DelayedSink sink = new HapticLink.DelayedSink(recording, delay::get)) {
             sink.sustain(1f, 150f);
             Thread.sleep(40);
             delay.set(0);
