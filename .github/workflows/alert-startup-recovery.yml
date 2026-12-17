@@ -24,7 +24,7 @@ jobs:
           git fetch --no-tags --depth=1 origin 8efe2642accb27d15649e5213f62a1029a90a75a
           git worktree add --detach "$RUNNER_TEMP/unfixed" 8efe2642accb27d15649e5213f62a1029a90a75a
           cp tools/fwprep/alert_recovery_test.go tools/fwprep/launchd_recovery_test.go "$RUNNER_TEMP/unfixed/tools/fwprep/"
-          if (cd "$RUNNER_TEMP/unfixed/tools/fwprep" && ./with-apfs.sh test -count=1 -run '^TestAlertStartupLegacy' .) > "$RUNNER_TEMP/alert-before.log" 2>&1; then
+          if (cd "$RUNNER_TEMP/unfixed/tools/fwprep" && ./with-apfs.sh test -count=1 -run '^TestAlertStartup' .) > "$RUNNER_TEMP/alert-before.log" 2>&1; then
             cat "$RUNNER_TEMP/alert-before.log"
             echo 'The unfixed migration unexpectedly preserved every obligation'
             exit 1
@@ -33,6 +33,8 @@ jobs:
           grep -q -- 'FAIL: TestAlertStartupLegacyOwnOnlyRegistration' "$RUNNER_TEMP/alert-before.log"
           grep -q -- 'FAIL: TestAlertStartupLegacyCacheMaintenance' "$RUNNER_TEMP/alert-before.log"
           grep -q -- 'FAIL: TestAlertStartupLegacyDeferredOverlay' "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupWatchBackupMustHaveJobs' "$RUNNER_TEMP/alert-before.log"
+          grep -q -- 'FAIL: TestAlertStartupRetiresOldStampBeforeCacheWrite' "$RUNNER_TEMP/alert-before.log"
       - name: Prepared roots retain independent repairs without publishing a new policy
         shell: bash
         run: |

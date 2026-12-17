@@ -640,7 +640,9 @@ func pruneLaunchdCache(root string) error {
 			}
 		}
 	}
-	if !watch && (!ok || !hasNativeJobs(lds)) {
+	// Do not replace a released watch table with an empty separate
+	// backup just because an unrelated phone policy changed.
+	if (!watch || (maintainable && source == origPath)) && (!ok || !hasNativeJobs(lds)) {
 		if maintainable && source == cachePath && format == plist.BinaryFormat {
 			canReconcile = lds != nil
 		}
@@ -671,6 +673,11 @@ func pruneLaunchdCache(root string) error {
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
+	}
+	// An older binary must not trust its old stamp if interrupted after
+	// the cache replacement but before the new policy stamp is published.
+	if err := os.Remove(stampPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear previous launchd stamp: %w", err)
 	}
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
