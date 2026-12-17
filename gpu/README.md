@@ -107,10 +107,21 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with (and an optional
-third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
-capability refusal), tried first at the next boot while the package and the system are the
-same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+`files/gpu-driver` keeps which driver the last host took a device with. An optional
+third line records `adapt` or `small` only after preceding attempts reported that their
+devices were below the runtime's capability floor. On the same APK installation,
+system build, guest and driver policy, that successful attempt goes first on the next
+boot. A timeout, crash, loader error or allocation failure does not justify saving a
+reduced mode; the next boot retries the normal floor. A failed remembered attempt
+drops the record and falls through to the original attempts.
+
+Changing the installation, system, guest, driver preference, Turnip mode or
+`gpu-apps-only` invalidates the record. Unknown identity, explicit driver selection,
+`gpu-host.args`, or an early device-lost report prevents mode promotion. Services-only
+CPU composition is never promoted ahead of app-capable attempts, and CPU permission
+is still required. The saved result proves device creation and a listening host;
+guest rendering and visible frame pacing still need device verification.
+The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).
@@ -145,7 +156,7 @@ scripts/build-gpu.sh lib bundle host shim
 
 For a phone, setup and boot try each driver at the normal floor first (unless
 `files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app retries the system driver with
+and graphics configuration). If none qualifies, the app retries the system driver with
 `M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
 The CPU compositor needs the same standard-gamut PNG snapshots in this mode
 as in services-only mode.

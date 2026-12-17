@@ -104,6 +104,103 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static void checkAttemptIdentity() {
+        String current = Gpu.attemptStamp("install", "system", Device.PHONE,
+                Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false);
+        List<String> changed = Arrays.asList(
+                Gpu.attemptStamp("replacement", "system", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "OTA", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", Device.PAD,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", Device.PHONE,
+                        Gpu.DriverMode.SYSTEM, Gpu.TurnipMode.SAFE, false),
+                Gpu.attemptStamp("install", "system", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.UBWC, false),
+                Gpu.attemptStamp("install", "system", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, true));
+        for (String stamp : changed) {
+            List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
+                    Arrays.asList(Gpu.Driver.SYSTEM), true, false);
+            Gpu.promoteRemembered(order, Arrays.asList("system", current, "adapt"), stamp);
+            checkAttempt(order.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        }
+        if (!Gpu.attemptStamp(null, "system", Device.PHONE,
+                Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty()
+                || !Gpu.attemptStamp("install", "unknown", Device.PHONE,
+                        Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, false).isEmpty())
+            throw new AssertionError("unknown identity accepted");
+        for (List<String> record : Arrays.asList(
+                Arrays.asList("system", current),
+                Arrays.asList("system", current, "unknown"),
+                Arrays.asList("system", current, "adapt", "extra"),
+                Arrays.asList("panvk", current, "small"),
+                Arrays.asList("system", "", "adapt"))) {
+            List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
+                    Arrays.asList(Gpu.Driver.SYSTEM), true, false);
+            List<Gpu.Attempt> before = new java.util.ArrayList<>(order);
+            Gpu.promoteRemembered(order, record, current);
+            if (!order.equals(before)) throw new AssertionError("invalid record changed fallback");
+        }
+        List<Gpu.Attempt> order = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.SYSTEM), true, false);
+        List<Gpu.Attempt> before = new java.util.ArrayList<>(order);
+        Gpu.promoteRemembered(order, Arrays.asList("system", current, "small"), current);
+        if (!order.equals(before)) throw new AssertionError("services-only mode bypassed app-capable attempts");
+        if (!Gpu.formatRecord(order.get(order.size() - 1), current, true).equals("system\n" + current + "\n"))
+            throw new AssertionError("CPU-only mode persisted");
+        Gpu.promoteRemembered(order, Arrays.asList("system", "", "adapt"), "");
+        if (!order.equals(before)) throw new AssertionError("empty identity reused");
+    }
+
+    private static final class Child extends Process {
+        final boolean alive;
+        final int code;
+        Child(boolean alive, int code) { this.alive = alive; this.code = code; }
+        public java.io.InputStream getInputStream() { return null; }
+        public java.io.InputStream getErrorStream() { return null; }
+        public java.io.OutputStream getOutputStream() { return null; }
+        public int waitFor() { return exitValue(); }
+        public int exitValue() {
+            if (alive) throw new IllegalThreadStateException("still running");
+            return code;
+        }
+        public boolean isAlive() { return alive; }
+        public void destroy() { throw new AssertionError("classification killed child"); }
+    }
+
+    private static void checkCapabilityRefusal(File home) throws Exception {
+        File log = new File(home, "refusal");
+        String floor = "reims-vgpu: Test GPU: the device is below the runtime's floor: it lacks feature\n"
+                + "gpu-host: no graphics device (status 1)\n";
+        try {
+            Files.write(log.toPath(), floor.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (!Gpu.capabilityRefused(new Child(false, 1), log, 0))
+                throw new AssertionError("reported capability refusal not recognized");
+            for (Process p : Arrays.asList(new Child(true, 1), new Child(false, 0),
+                    new Child(false, 139), new Child(false, 143)))
+                if (Gpu.capabilityRefused(p, log, 0))
+                    throw new AssertionError("timeout or crash persisted a reduced mode");
+            long from = log.length();
+            Files.write(log.toPath(), "loader failed\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.APPEND);
+            if (Gpu.capabilityRefused(new Child(false, 1), log, from))
+                throw new AssertionError("previous attempt's log used");
+            for (String reason : Arrays.asList("allocation failed", "driver refused", "cannot listen",
+                    "log: " + floor, floor + "gpu-host: listening on @test\n")) {
+                Files.write(log.toPath(), reason.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if (Gpu.capabilityRefused(new Child(false, 1), log, 0))
+                    throw new AssertionError("transient startup failure persisted a reduced mode");
+            }
+            Files.delete(log.toPath());
+            if (Gpu.capabilityRefused(new Child(false, 1), log, 0))
+                throw new AssertionError("missing log accepted");
+        } finally {
+            Files.deleteIfExists(log.toPath());
+        }
+    }
+
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         Files.write(marker.toPath(), Arrays.asList("old"));
@@ -142,6 +239,7 @@ public class GpuDriverTest {
                 || Gpu.RefreshMode.HZ120.cap(0) != 0 || Gpu.RefreshMode.HZ60.cap(120) != 60
                 || Gpu.RefreshMode.HZ30.cap(60) != 30) throw new AssertionError("guest refresh cap");
         checkAttempts();
+        checkAttemptIdentity();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
@@ -152,6 +250,7 @@ public class GpuDriverTest {
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
             checkCacheReset(home);
+            checkCapabilityRefusal(home);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
