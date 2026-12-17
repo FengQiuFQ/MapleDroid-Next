@@ -5,10 +5,9 @@ Subject: [PATCH] Collect deferred pipeline answers in a single table scan
 
 Order answered slots once, up to the number of headers that fit. Keep the Next high-water mark from #194 and trim the suffix once after freeing the copied slots. Partial reads still stop at the first non-fitting answer.
 
-Upstream-Status: Pending
-
 Adapted from tiann/iDroid #2584 (128ef5cdce3d49be6ebacb5fa5330c2e496015a9).
 
+Upstream-Status: Pending
 Signed-off-by: khang <pk.duykhang@gmail.com>
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
