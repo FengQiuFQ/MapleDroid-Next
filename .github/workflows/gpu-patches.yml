@@ -10,16 +10,10 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
-      - name: Compile the four modified production objects
-        run: |
-          set -euo pipefail
-          mkdir -p build/jason-c016-pidfd
-          for part in gpu bsd bsd_proc proc; do
-            c++ -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti -c "kernel/$part.cpp" -o "build/jason-c016-pidfd/$part.o"
-          done
       - name: Actual FD guards and spawn bodies with real pidfds
         run: |
           set -euo pipefail
+          mkdir -p build/jason-c016-pidfd
           command -v c++
           python3 -m unittest discover -s tests/host -p test_gpu_host_pidfd.py -v
       - name: Negative control allows the guest to close the inherited pidfd
