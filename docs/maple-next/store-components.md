@@ -36,9 +36,9 @@ python3 scripts/build-store-components.py \
 
 The runner needs Xcode's iPhoneOS SDK, CMake, Ninja, patch, Rust/Cargo and codesign.
 The builder rejects modified source, a different revision, a bad archive digest,
-an existing output directory, an incorrect output architecture or an invalid
+an existing output directory, an incorrect per-component output architecture or an invalid
 signature. Only a completely built and verified output directory is published.
-The manifest records the real executable/dylib SHA-256, CodeDirectory hash, arm64 ABI
+The manifest records the real executable/dylib SHA-256, CodeDirectory hash, component ABI (arm64 service / arm64e companion)
 and intended `/usr/libexec` deployment paths. No hash is synthesized.
 
 This workflow never executes `sapd serve`, `sapd assets fetch`, account operations
@@ -50,7 +50,7 @@ The final APK remains a release-owner action after the remaining dependencies.
 | Component | Public source / mode | Current Next integration boundary |
 | --- | --- | --- |
 | `sapd-ios` | OneiOS `tools/sapd/`; arm64 Rust + static Unicorn | Built and signed by this recipe; HTTP `127.0.0.1:8099`, `POST /sign`, `GET /healthz`, `GET /readyz`. Not a FairPlay socket server. |
-| `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Built and signed from the real pinned source; not installed or enabled. Its manifest explicitly marks Next Unix compatibility false. |
+| `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Built as arm64e and signed from the real pinned source; not installed or enabled. Its manifest explicitly marks Next Unix compatibility false. |
 | `liboneios-location.dylib` | `tools/sapd/compat/OneiOSLocation.mm`, BSD-2-Clause-Patent | Deliberate locationd signer-init failure behavior, not a catalogue consumer. Not part of this Store kit. |
 | `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent | Account-related shim, not an anonymous catalogue prerequisite established by device evidence. Not built or deployed here. |
 | `liboneios-activation.dylib` | `tools/sapd/compat/OneiOSActivation.mm`, BSD-2-Clause-Patent | Changes activation/fuse answers. Outside the normal-access scope and repository contribution rules; not built or deployed. |

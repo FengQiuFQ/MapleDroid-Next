@@ -55,6 +55,14 @@ class SourceKitTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "thin arm64"):
                     kit.signed_record(binary)
 
+    def test_companion_requires_its_native_arm64e_slice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "fixture.dylib"
+            binary.write_bytes(b"synthetic file")
+            with patch.object(kit, "run", return_value="arm64"):
+                with self.assertRaisesRegex(ValueError, "thin arm64e"):
+                    kit.signed_record(binary, "arm64e")
+
     def test_invalid_signature_stops_manifest(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "fixture"

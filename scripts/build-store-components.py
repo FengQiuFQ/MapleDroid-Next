@@ -30,11 +30,11 @@ def source_check(source, archive):
         raise ValueError("Unicorn 2.1.4 source archive digest mismatch")
 
 
-def signed_record(binary):
+def signed_record(binary, architecture="arm64"):
     if binary.is_symlink() or not binary.is_file():
         raise ValueError("missing regular component output")
-    if run("xcrun", "lipo", "-archs", binary) != "arm64":
-        raise ValueError("component must be a thin arm64 iOS image")
+    if run("xcrun", "lipo", "-archs", binary) != architecture:
+        raise ValueError(f"component must be a thin {architecture} iOS image")
     run("codesign", "--verify", "--strict", binary)
     info = subprocess.run(["codesign", "-d", "--verbose=4", str(binary)],
                           check=True, text=True, capture_output=True)
@@ -42,7 +42,7 @@ def signed_record(binary):
     if not cdhash:
         raise ValueError("verified output has no CodeDirectory hash")
     return {"file": binary.name, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "cdhash": cdhash.group(1).lower(), "architecture": "arm64",
+            "cdhash": cdhash.group(1).lower(), "architecture": architecture,
             "intended_guest_path": "/usr/libexec/" + binary.name}
 
 
@@ -81,14 +81,14 @@ def build(source, archive, output):
             "--entitlements", source / "tools/sapd/sapd-ent.plist", binary)
         records = [dict(signed_record(binary), transport="sap-http-8099")]
         companion = kit / "liboneios-fairplay.dylib"
-        run("xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64",
+        run("xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64e",
             "-miphoneos-version-min=16.5", "-O2", "-fblocks", "-dynamiclib",
             "-framework", "CoreFoundation", "-framework", "IOKit",
             source / "tools/sapd/fairplay_serve.c", "-install_name",
             "/usr/libexec/liboneios-fairplay.dylib", "-o", companion)
         run("codesign", "--force", "--sign", "-", "--identifier",
             "org.mapledroid.fairplay-companion", companion)
-        records.append(dict(signed_record(companion), transport="oneios-iokit-relay",
+        records.append(dict(signed_record(companion, "arm64e"), transport="oneios-iokit-relay",
                             next_unix_relay_compatible=False, selector_handler="not-implemented"))
         # The statically linked Unicorn has GPL-2.0 obligations. Keep the exact
         # public source, patches, locked Rust dependencies and build recipe.

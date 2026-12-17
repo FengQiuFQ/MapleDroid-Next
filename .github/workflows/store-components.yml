@@ -55,6 +55,7 @@ jobs:
             --oneios build/store-source/oneios \
             --unicorn-archive build/store-source/unicorn-2.1.4.tar.gz \
             --output build/store-source-kit
+          cat build/store-source-kit/manifest.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: store-public-source-kit
