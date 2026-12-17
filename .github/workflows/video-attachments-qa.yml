@@ -14,12 +14,16 @@ concurrency:
   cancel-in-progress: true
 jobs:
   attachments:
-    runs-on: macos-15
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Use the production bundle SDK
+        run: xcrun --sdk macosx --show-sdk-version
       - name: Prepare the exact source series
         shell: bash
         run: |
