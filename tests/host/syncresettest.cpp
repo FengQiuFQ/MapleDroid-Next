@@ -204,6 +204,17 @@ int main() {
   };
   register_paths();
   idroid::ThreadHost self{}, peer{};
+  // No published port can wake a new suspended thread outside the full table.
+  for (auto& slot : idroid::g_live) slot.store(&self);
+  idroid::live_add(&peer);
+  assert(idroid::thread_registered(&self) && !idroid::thread_registered(&peer));
+  idroid::g_live[idroid::kMaxLive - 1] = nullptr;
+  idroid::live_add(&peer);
+  assert(idroid::thread_registered(&peer));
+  idroid::live_remove(&peer);
+  assert(!idroid::thread_registered(&peer));
+  for (auto& slot : idroid::g_live) slot.store(nullptr);
+  puts("suspended start registration: full table, last slot and retirement ok");
   idroid::g_tls_th = &self;
   idroid::g_live[1] = &self;
   protect_tables(PROT_READ);
