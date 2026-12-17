@@ -43,7 +43,12 @@ bool idroid::vm::write_code(uint64_t addr, const void* bytes, size_t n) {
 }
 void idroid::fatal(const char*, ...) { std::abort(); }
 uint32_t idroid::g_log_mask;
-void idroid::logf(const char*, ...) {}
+static std::atomic<bool> block_log{false}, in_log{false}, finish_log{false};
+void idroid::logf(const char*, ...) {
+  if (!block_log) return;
+  in_log = true;
+  while (!finish_log) std::this_thread::yield();
+}
 
 static void check_macho_header() {
   using namespace idroid::loader;
@@ -211,6 +216,27 @@ static void check_call_snapshot() {
   assert(count == 68 && regs[0] == 12 && regs[2] == 34 && peer.suspend_count == 1);
   count = 132;
   assert(!thread_get_state_port(44, 17, regs, &count) && count == 132 && regs[0] == 56);
+
+  // A rejected query's synchronous diagnostic must not hold thread control.
+  block_log = true;
+  std::thread invalid([&] {
+    uint32_t invalid_count = 131, invalid_regs[132] = {};
+    assert(thread_get_state_port(44, 17, invalid_regs, &invalid_count) == 4 && invalid_count == 131);
+  });
+  while (!in_log) std::this_thread::yield();
+  std::atomic<bool> resumed{false};
+  std::thread resumer([&] {
+    assert(!thread_resume_port(44));
+    resumed = true;
+  });
+  for (int i = 0; i < 1000 && !resumed; ++i) usleep(1000);
+  const bool resumed_before_log = resumed;
+  finish_log = true;
+  invalid.join();
+  resumer.join();
+  block_log = false;
+  assert(resumed_before_log && !thread_suspend_port(44));
+  puts("thread snapshot: rejected query logging does not hold suspend/resume lock");
 
   // Stop the writer after closing publication, while a reader still owns
   // the entry frame, then pause it between the two result stores.

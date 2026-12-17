@@ -69,17 +69,19 @@ static void call(ucontext_t* uc) {
     return;
   }
   if (num == 0x80000000ull) {  // platform call
-    begin_call_writeback(c.th);
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
+        begin_call_writeback(c.th);
         if (c.th) c.th->tsd = x[0];
         x[18] = x[0];
         break;
       case 3:
+        begin_call_writeback(c.th);
         x[0] = c.th ? c.th->tsd : x[18];
         break;
       default:
         ILOG(kMissing, "platform call %llu", (unsigned long long)x[3]);
+        begin_call_writeback(c.th);
         break;
     }
     return;
@@ -119,6 +121,7 @@ static void call(ucontext_t* uc) {
     begin_call_writeback(c.th);
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
+      if (c.th) stop_if_suspended(c.th, uc);
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
            (unsigned long long)a[0], (unsigned long long)a[1],
            (unsigned long long)uc->uc_mcontext.pc);

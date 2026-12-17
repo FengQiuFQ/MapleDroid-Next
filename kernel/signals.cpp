@@ -597,12 +597,6 @@ static int copy_thread_state(ThreadHost* th, ucontext_t* uc, uint32_t flavor, ui
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
-  if (flavor == 17 ? *count < kNeonWords
-      : flavor == 7 ? *count < kExcWords
-                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
-    logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
-    return 4;
-  }
   if (flavor == 7) {
     memset(out, 0, kExcWords * sizeof(uint32_t));
     *count = kExcWords;
@@ -626,7 +620,7 @@ static int copy_thread_state(ThreadHost* th, ucontext_t* uc, uint32_t flavor, ui
       out[129] = fp->fpcr;
     }
     out[130] = out[131] = 0;
-    *count = 132;
+    *count = kNeonWords;
     return 0;
   }
   // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags (NO_PTRAUTH: plain pointers)
@@ -648,6 +642,12 @@ static int copy_thread_state(ThreadHost* th, ucontext_t* uc, uint32_t flavor, ui
 }
 
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
+  uint32_t words = flavor == 17 ? 132 : flavor == 7 ? 4 : flavor == 1 ? 70 : 68;
+  if ((flavor != 1 && flavor != 6 && flavor != 7 && flavor != 17) || *count < words) {
+    // The diagnostic can block; never emit it while holding the reader lock.
+    logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+    return 4;
+  }
   ThreadHost* expected = nullptr;
   for (;;) {
     int32_t* stopped;
