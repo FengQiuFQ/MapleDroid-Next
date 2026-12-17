@@ -41,8 +41,19 @@ signature. Only a completely built and verified output directory is published.
 Compilation and corresponding-source packaging use the same private export of
 the pinned OneiOS commit and the same copied, digest-verified Unicorn archive;
 later checkout or input-archive edits do not change either snapshot.
-The manifest records the real executable/dylib SHA-256, CodeDirectory hash, component ABI (arm64 service / arm64e companion)
+The manifest records the real executable/dylib SHA-256, CodeDirectory hash, component ABI (arm64 service / arm64e companions)
 and intended `/usr/libexec` deployment paths. No hash is synthesized.
+
+The kit also compiles the pinned `OneiOSAppleID.mm` with its original
+`OneiOSAppleID.h`, `OneiOSCompatLogic.h` and `AbsintheBag.h` into the actual
+`liboneios-appleid.dylib`. Foundation, CoreFoundation, Security and zlib are
+linked; the build checks its load constructor, store-signing entry point,
+architecture and signature. The complete original source and its
+BSD-2-Clause-Patent / MIT attribution are in the corresponding-source archive.
+Its SAP consumer uses HTTP `/sign`; it does not become a Next Unix selector
+provider. Its account/keychain and optional download hooks are unchanged from
+the pinned source. Building it does not establish guest compatibility or
+enable it in any process.
 
 This workflow never executes `sapd serve`, `sapd assets fetch`, account operations
 or external service requests. There is no APK dispatch or device operation.
@@ -72,7 +83,7 @@ account login has worked, and does not map the missing Unix selector provider.
 | `sapd-ios` | OneiOS `tools/sapd/`; arm64 Rust + static Unicorn | Built and signed by this recipe; HTTP `127.0.0.1:8099`, `POST /sign`, `GET /healthz`, `GET /readyz`. Not a FairPlay socket server. |
 | `liboneios-fairplay.dylib` | `tools/sapd/fairplay_serve.c`, MIT | MIG failure companion and OneiOS IOKit relay; its unknown request handler still returns `kIOReturnNotReady`. Does not implement Next's Unix framing. Built as arm64e and signed from the real pinned source; not installed or enabled. Its manifest explicitly marks Next Unix compatibility false. |
 | `liboneios-location.dylib` | `tools/sapd/compat/OneiOSLocation.mm`, BSD-2-Clause-Patent | Deliberate locationd signer-init failure behavior, not a catalogue consumer. Not part of this Store kit. |
-| `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent | Account-related shim, not an anonymous catalogue prerequisite established by device evidence. Not built or deployed here. |
+| `liboneios-appleid.dylib` | `tools/sapd/compat/OneiOSAppleID.mm`, BSD-2-Clause-Patent, with attributed MIT store hooks | Actual arm64e compatibility consumer, built and signed with its constructor. Uses SAP HTTP for supported store processes; it is not a Next Unix selector provider. Not deployed or enabled here; account login and catalogue results remain unverified. |
 | `liboneios-activation.dylib` | `tools/sapd/compat/OneiOSActivation.mm`, BSD-2-Clause-Patent | Changes activation/fuse answers. Outside the normal-access scope and repository contribution rules; not built or deployed. |
 | `libhakios-mescal.dylib`, `libhakios-store.dylib` | HakiOS injection source plus ASoftware patches | Resolve the README/NOTICE license discrepancy and isolate the catalogue-only consumer before porting; do not silently enable account-filter or acquisition behavior. No binary substitution. |
 
@@ -104,8 +115,9 @@ license data. Transport-only tests would not establish native semantics.
 ## Remaining delivery gates
 
 1. Build the genuine source kit and inspect its signature/source artifact.
-2. Resolve the catalogue consumer's source license and preserve its real error
-   propagation, asynchronous completion and public-request-only scope.
+2. Verify the built consumer on the guest, preserving its real error
+   propagation and asynchronous completion. Account and acquisition paths
+   require their own acceptance; the build does not imply they succeed.
 3. Add request-triggered bounded startup/teardown; do not ship the current
    background warm-up loop as a default AlwaysOn service. ASoftware issue 976 is
    an author report of idle CPU load, not a measurement on V2505A.
