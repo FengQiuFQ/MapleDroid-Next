@@ -84,12 +84,26 @@ int main(void) {
     assert(pthread_create(&th, NULL, replace_fd, &r) == 0);
     atomic_store_explicit(&r.go, 1, memory_order_release);
     for (int i = 0; i < 4; ++i) {
-      EV_SET(&change, r.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-      int result = kevent(tq, &change, 1, NULL, 0, NULL);
-      assert(result == 0 || (result == -1 && errno == EBADF));
+      EV_SET(&change, r.fd, EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, NULL);
+      assert(kevent(tq, &change, 1, &event, 1, &quiet) == 1);
+      assert((event.flags & EV_ERROR) && event.ident == (uintptr_t)r.fd &&
+             event.filter == EVFILT_READ && (event.data == 0 || event.data == EBADF));
     }
     pthread_join(th, NULL);
     (void)write(old_sp[1], "w", 1);
+    assert(kevent(tq, NULL, 0, &event, 1, &quiet) == 0);
+
+    // A quiet old peer is insufficient: prove the replacement can be watched and read.
+    EV_SET(&change, r.fd, EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, NULL);
+    assert(kevent(tq, &change, 1, &event, 1, &quiet) == 1);
+    assert((event.flags & EV_ERROR) && event.ident == (uintptr_t)r.fd &&
+           event.filter == EVFILT_READ && event.data == 0);
+    assert(write(new_sp[1], "n", 1) == 1);
+    assert(kevent(tq, NULL, 0, &event, 1, &wait) == 1);
+    assert(!(event.flags & EV_ERROR) && event.ident == (uintptr_t)r.fd &&
+           event.filter == EVFILT_READ);
+    char byte;
+    assert(read(r.fd, &byte, 1) == 1 && byte == 'n');
     assert(kevent(tq, NULL, 0, &event, 1, &quiet) == 0);
 
     // Replacing the descriptor again drops every watch on it: nothing is left to delete.
