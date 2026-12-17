@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Hypatia camera review regression
+on:
+  push:
+    branches: ['qa/hypatia-p012-review-*']
+permissions:
+  contents: read
+jobs:
+  viewport:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exact source and native arm64 wrapper regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/hypatia-camera
+          git rev-parse HEAD > build/hypatia-camera/QA_SHA
+          scripts/gpu-sources.sh reims-vgpu
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-review"
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          "$out/shell_tests" --viewport-transform 2>&1 | tee build/hypatia-camera/viewport.log
+          cp "$bundle/src/RgfxCommandObjects.mm" "$RUNNER_TEMP/camera-good.mm"
+      - name: Scheduled publication must fail independently when restored
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=work/src/reims-vgpu/guest/bundle
+          out="$RUNNER_TEMP/camera-review"
+          trap 'cp "$RUNNER_TEMP/camera-good.mm" "$bundle/src/RgfxCommandObjects.mm"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('work/src/reims-vgpu/guest/bundle/src/RgfxCommandObjects.mm')
+          s=p.read_text()
+          mark='\t\t_scheduledSignals.clear(); // rgfxReachScheduled must publish none of this unposted work'
+          assert s.count(mark)==1
+          p.write_text(s.replace(mark,''))
+          PY
+          make -C "$bundle" -j3 ARCH=arm64 BUILD="$out" "$out/shell_tests"
+          ulimit -c 0
+          if "$out/shell_tests" --viewport-transform > build/hypatia-camera/scheduled-negative.log 2>&1; then exit 1; fi
+          grep -F 'scheduledEvent.signaledValue == 0' build/hypatia-camera/scheduled-negative.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hypatia-p012-review
+          path: build/hypatia-camera/
