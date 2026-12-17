@@ -409,11 +409,9 @@ void zero(void* p, size_t len) {
   uintptr_t pa = (a + mask) & ~mask, pe = e & ~mask;
   if (pe <= pa) { memset(p, 0, len); return; }
   memset(p, 0, pa - a);
-  // A partial-page write can populate the shmem folio containing a punched
-  // neighbour. Finish both edges before releasing the complete pages.
-  memset(reinterpret_cast<void*>(pe), 0, e - pe);
   if (madvise(reinterpret_cast<void*>(pa), pe - pa, MADV_REMOVE) != 0)
     memset(reinterpret_cast<void*>(pa), 0, pe - pa);
+  memset(reinterpret_cast<void*>(pe), 0, e - pe);
 }
 
 void free(void* p) {

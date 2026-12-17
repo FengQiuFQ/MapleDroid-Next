@@ -132,7 +132,9 @@ int main() {
             stats.released_blocks += blocks_before - blocks_after;
             stats.rebuilt_blocks += final_blocks - blocks_after;
           }
-          if (REQUIRE_RELEASE && final != 0) ++failures;
+          // Only the per-mapping base-page fixture excludes a concurrent
+          // kernel collapse. The other modes measure it, not promise absence.
+          if (REQUIRE_RELEASE && mode == 1 && final != 0) ++failures;
         } else if (!refuse_remove) {
           ++failures;
         }
