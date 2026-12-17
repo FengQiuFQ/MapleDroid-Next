@@ -38,15 +38,17 @@ public final class RootlessRestartTest {
                 "accepted request remains durable until its boot ends");
         need(first.equals(RootlessRestart.claim(dir)), "app observer restart recovers the durable claim");
         CountDownLatch waiting = new CountDownLatch(1), releaseWorker = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Throwable> delayedFailure = new java.util.concurrent.atomic.AtomicReference<>();
         Thread delayed = new Thread(() -> {
             waiting.countDown();
             try { releaseWorker.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
             need(!Kernel.restartPhone(context, first), "old delayed request cannot stop a replacement guest");
         });
-        delayed.setUncaughtExceptionHandler((thread, error) -> { error.printStackTrace(); System.exit(1); });
+        delayed.setUncaughtExceptionHandler((thread, error) -> delayedFailure.set(error));
         delayed.start(); waiting.await();
         RootlessRestart.newBoot(dir);
         releaseWorker.countDown(); delayed.join();
+        if (delayedFailure.get() != null) throw new AssertionError(delayedFailure.get().getMessage(), delayedFailure.get());
         need(Kernel.restarts == 0, "stale request never reaches process shutdown");
         request(dir, first);
         need(RootlessRestart.claim(dir) == null, "stale published token is not a new session request");
