@@ -174,6 +174,23 @@ void busy_with_other_work() {
   check(!kevent::workq_pending(true), "manager isolation");
 }
 
+// A full batch (128) of ports that are found empty delivers nothing; the event behind it,
+// whose wakeup is spent, is still delivered by the same collection.
+void batch() {
+  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // head-inserted: last scanned
+  Event ports[130]{};
+  for (unsigned i = 0; i < 130; ++i) ports[i] = {300 + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  Event events[16]{};
+  uint64_t left;
+  int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, nullptr);
+  check(n == 1 && events[0].id == 200, "event behind a batch of empty ports");
+  for (auto& port : ports) port.flags = 2;
+  kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  check(!kevent::workq_pending(false), "batch drained");
+}
+
 void workq() {
   Event changes[] = {{51, -8, 1, 0x400, 0, 0, 0, 0, {}},
                      {53, -10, 0x11, kManager, 0, 0x01000000, 0, 0, {}}};
@@ -399,6 +416,7 @@ int main(int argc, char** argv) {
   foreign_request();
   recycled_request();
   workq();
+  batch();
   if (failures) return 1;
   puts("kevent: workloop ownership and workqueue rescan passed");
 }
