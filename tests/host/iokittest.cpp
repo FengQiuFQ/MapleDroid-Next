@@ -681,7 +681,7 @@ static void fairplay_replies() {
   expect("FairPlay inline and OOL bytes agree", identity.size() == fairplay::kIdentitySize &&
          !memcmp(output.data(), identity.data(), identity.size()), 1);
   expect("FairPlay does not overwrite OOL tail", output[fairplay::kIdentitySize], 0xa5);
-  expect("FairPlay short OOL capacity", call(22, 0, addr, fairplay::kIdentitySize - 1, &reply),
+  expect("FairPlay short OOL capacity", call(22, 0, addr, fairplay::kStatusWordSize - 1, &reply),
          static_cast<int32_t>(fairplay::kIOReturnNoSpace));
   expect("FairPlay invalid OOL destination", call(22, 0, 1, output.size(), &reply),
          static_cast<int32_t>(fairplay::kIOReturnBadArgument));
