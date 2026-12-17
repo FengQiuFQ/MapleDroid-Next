@@ -49,6 +49,8 @@ final class AudioLink {
     static final int HANDOFF_MS = 250;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
+    /** Notification attenuation for this track, without changing Android's stream volume. */
+    static final float DUCK_VOLUME = 0.2f;
     static final String AUDIO_EFFECTS = "audio-effects";
 
     private volatile boolean running = true;
@@ -60,6 +62,8 @@ final class AudioLink {
     private volatile int latencyMs;
     private int boot;
     private AudioTrack active;
+    private AudioTrack output;
+    private float focusVolume = 1f;
     private long lastSound, lastWrite;
     private Runnable onData, onEnd;
     private Interruption interrupted;
@@ -120,6 +124,23 @@ final class AudioLink {
     // lost focus. Discard it through the next idle boundary, including on calls.
     synchronized void skipInterruptedBurst(Interruption interruption) {
         interrupted = interruption;
+    }
+
+    // Keep consuming the guest's live mix during a transient interruption.
+    // Gain changes only this track's volume; it never starts or reconnects it.
+    synchronized void setFocusVolume(float volume) {
+        focusVolume = volume;
+        if (output != null) output.setVolume(volume);
+    }
+
+    // Input idle or EOF can leave a muted track draining its queued tail.
+    // Restore only the live reader's output, under the same lock as retirement.
+    synchronized boolean restoreFocusVolume() {
+        if (!running || output == null || active != output || returnLoss != null
+                || boot != Kernel.generation()) return false;
+        focusVolume = 1f;
+        output.setVolume(1f);
+        return true;
     }
 
     synchronized boolean hold(Runnable data, Runnable ended) {
@@ -317,6 +338,10 @@ final class AudioLink {
                 if (phoneSettings == null || !phoneSettings.getBoolean(AUDIO_EFFECTS, false))
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 track = builder.build();
+                synchronized (this) {
+                    output = track;
+                    track.setVolume(focusVolume);
+                }
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the
@@ -578,6 +603,7 @@ final class AudioLink {
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
+                    if (output == track) output = null;
                 }
                 if (track != null) track.release();
             }
