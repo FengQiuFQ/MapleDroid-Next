@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Upstream P132 targeted port
+on:
+  push:
+    branches: [qa/port-p132-1217]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact port and run targeted regression
+        run: |
+          set -euo pipefail
+          base=2ab86195aef763ba3857a4fb9de28423821d7c7b
+          port=0f2a0f3060ec1bc1b70277c0043cffb0bc79935e
+          test "$(git rev-parse HEAD^)" = "$port"
+          test "$(git rev-parse "$port^")" = "$base"
+          test "$(git diff --name-only "$port" HEAD)" = .github/workflows/port-p132.yml
+          git diff --check "$base" "$port"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$port"
+          mkdir -p "$RUNNER_TEMP/classes"
+          javac --release 8 -d "$RUNNER_TEMP/classes" app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java
+          java -cp "$RUNNER_TEMP/classes" dev.idroid.panel.BundleAssetsTest
