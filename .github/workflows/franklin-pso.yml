@@ -13,9 +13,24 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: 727ab5e7e6603cd1099018fe0923f12e5b5bbf78
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
           ref: 3a14b2f2f637040c2042a055178f74245bc18480
           fetch-depth: 2
+          path: topic
           persist-credentials: false
+      - name: Preserve the live display period and service-loop snapshots
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git -C topic diff HEAD^ HEAD --binary > "$RUNNER_TEMP/receipt.patch"
+          git apply --index "$RUNNER_TEMP/receipt.patch"
+          git diff --cached --check
+          grep -F 'display_out_->display_period_ns()' gpu/host/gpu-host.cpp
+          git rev-parse :gpu/host/gpu-host.cpp
+          git write-tree
       - name: Compare the actual old and new control completion loops
         run: |
           set -euo pipefail
@@ -25,7 +40,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           from subprocess import check_output
-          for rev,name in [('HEAD^','Before'),('HEAD','After')]:
+          for rev,name in [('HEAD','Before'),('','After')]:
               def read(p):return check_output(['git','show',rev+':gpu/host/'+p],text=True)
               header=read("control_message.hpp").replace("namespace idroid","namespace "+name)
               Path('/tmp/'+name+'.hpp').write_text(header)
