@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Meitner pool lifetime
+on:
+  push:
+    branches: ['qa/meitner-pool-725436f4']
+permissions:
+  contents: read
+jobs:
+  pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 725436f451ee51ee95e80e9090ceb21ddf649f6b
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: tools
+          persist-credentials: false
+          sparse-checkout: qa-pool
+      - name: Parser fixtures
+        run: python3 -m unittest discover -v tools/qa-pool
+      - name: Replay and verify the exact runtime tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 725436f451ee51ee95e80e9090ceb21ddf649f6b
+          scripts/test-gpu-patches.sh series
+          git -C build/gpu-patches/reims-vgpu rev-parse HEAD:crates/reims-vgpu-vulkan/src/rt_platform.rs | grep -Fx 0a1e7641b3a10908a6f814edd77d388bb1c6df6d
+          cd build/gpu-patches/metal2vulkan
+          test "$(git rev-parse 'HEAD^{tree}')" = 1e99d9a4f1541b9caafe64df2f59092a52dd3c02
+          test "$(git rev-parse HEAD:crates/metal2vulkan-runtime/src/memory.rs)" = c2a9abd08da3aa3ccd3f278e7dfe30e7583b98f7
+          rustup toolchain install
+      - name: Exercise the unmodified candidate then compare pressure and quiet passes
+        working-directory: build/gpu-patches/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          test_runtime() { cargo test -p metal2vulkan-runtime --lib -- --exact "$@"; }
+          test_runtime \
+            memory::private_pool_trace_follows_idle_periods \
+            memory::idle_selection_preserves_stamp_ties_and_reserve \
+            memory::whole_takes_need_enough_idle_bytes_in_their_class \
+            places::whole_ranges_need_no_heap_slots \
+            memory::texture_take_rechecks_before_a_foreground_make \
+            memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks \
+            places::racing_places_return_unused_units \
+            places::a_failed_take_still_fails_after_a_concurrent_placement \
+            memory::whole_takes_skip_partial_units \
+            memory::idle_long_bound_tracks_reuse_and_retirement \
+            tests::memory::the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed \
+            tests::memory::a_block_starts_at_its_length_rounded_to_a_power_of_two_up_to_2_mib \
+            tests::memory::a_block_is_the_length_rounded_up_to_the_granule_within_the_device \
+            tests::memory::a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them \
+            tests::places::ranges_take_the_first_aligned_room_and_join_as_places_are_freed \
+            tests::places::ranges_under_load_never_overlap_and_end_whole | tee "$RUNNER_TEMP/tests.txt"
+          grep -F '16 passed; 0 failed' "$RUNNER_TEMP/tests.txt"
+          exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          test -x "$exe"
+          for i in {1..100}; do
+            timeout 15 "$exe" --exact memory::texture_take_rechecks_before_a_foreground_make memory::texture_take_rechecks_stock_and_rejects_unavailable_blocks > "$RUNNER_TEMP/race.txt"
+            grep -q '2 passed; 0 failed' "$RUNNER_TEMP/race.txt"
+          done
+          echo '100/100 texture return and reserve tests passed'
+          git diff --exit-code HEAD
+          # one_path reads the working tree at run time; compare the same binary on both sources.
+          one_path() {
+            "$exe" --exact tests::one_path::the_product_sources_take_one_path_for_every_device > "$RUNNER_TEMP/$1.out" 2>&1 && return 0
+            grep -q 'test result: FAILED. 0 passed; 1 failed' "$RUNNER_TEMP/$1.out"
+            sed -n '/^    Finding {/,/^    },/p' "$RUNNER_TEMP/$1.out" > "$RUNNER_TEMP/$1.diff"
+            test -s "$RUNNER_TEMP/$1.diff"
+          }
+          one_path new
+          git diff --name-only -z HEAD^ HEAD | xargs -0 git restore --source=HEAD^ --worktree --
+          one_path prior
+          git restore --worktree -- crates/metal2vulkan-runtime/src
+          if test -f "$RUNNER_TEMP/new.diff"; then
+            diff -u "$RUNNER_TEMP/prior.diff" "$RUNNER_TEMP/new.diff"
+            echo 'one_path identical findings in parent and candidate'
+            grep 'file: ' "$RUNNER_TEMP/new.diff" | sort | uniq -c
+          fi
+          git diff --exit-code HEAD
