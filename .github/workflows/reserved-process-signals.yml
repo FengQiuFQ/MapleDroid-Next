@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Reserved process signals
+on:
+  pull_request:
+    paths:
+      - 'kernel/proc.cpp'
+      - 'tests/host/procsignaltest.cpp'
+      - '.github/workflows/reserved-process-signals.yml'
+permissions:
+  contents: read
+jobs:
+  reservation:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Unpublished process slots must never target a host process group
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections \
+              -fdata-sections -pthread -Wl,--gc-sections -Wl,--wrap=kill \
+              tests/host/procsignaltest.cpp kernel/shm.cpp kernel/counter.cpp \
+              kernel/darwin.cpp kernel/log.cpp -o "$RUNNER_TEMP/procsignaltest"
+          }
+          cp kernel/proc.cpp "$RUNNER_TEMP/proc-candidate.cpp"
+          git fetch --no-tags --depth=1 origin c4c9d7fd352c97d0e9a78332b5c0cb88d5e2962c
+          git show c4c9d7fd352c97d0e9a78332b5c0cb88d5e2962c:kernel/proc.cpp > kernel/proc.cpp
+          build
+          if timeout 30 "$RUNNER_TEMP/procsignaltest" > "$RUNNER_TEMP/reserved-before.log" 2>&1; then
+            echo 'Unpublished process slot unexpectedly avoided the host group'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/reserved-before.log"
+          grep -q 'reservation:.*target=0' "$RUNNER_TEMP/reserved-before.log"
+          cp "$RUNNER_TEMP/proc-candidate.cpp" kernel/proc.cpp
+          build
+          timeout 30 "$RUNNER_TEMP/procsignaltest"
