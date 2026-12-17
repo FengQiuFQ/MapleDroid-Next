@@ -317,7 +317,8 @@ static void loopback_handoff(bool other_port = false) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 1, uint32_t gateway = 0) {
+static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 1, uint32_t gateway = 0,
+                          bool live = true) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
@@ -326,7 +327,7 @@ static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 
   bool written = !up || write(fd, entry, sizeof entry) == sizeof entry;
   close(fd);
   if (!written) return false;
-  route_addr = up ? htonl(addr) : 0;
+  route_addr = up && live ? htonl(addr) : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
   if (route_source < 0) return true;  // initial publication
   if (!readable(route_source, 1000)) return false;
@@ -480,8 +481,15 @@ static void necp_monitor() {
         after != before && details(first, 5, 0x1401, after));
   check("NECP duplicate withdrawal during grace stays quiet",
         publish_route(false) && !readable(first) && !readable(second));
+  check("NECP panel alone cannot restore PS during grace",
+        publish_route(true, ip, registered, 0, false) && !readable(first) && !readable(second));
   check("NECP same-source PS recovery within grace wakes all clients",
         change(registered, true, 0, &before) && before != after && details(first, 5, 0x1401, before));
+  check("NECP another interface cannot retain PS on the cached route",
+        publish_route(true, ip, registered + 0x100, 0, false) &&
+        consume(first, true, &after) && consume(first, true) && consume(second, true) &&
+        after != before && details(first, 5, 0x1401, after));
+  check("NECP PS source returns after interface mismatch", change(registered, true));
   check("NECP reset observation", change(mobile, true));
   check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
   check("NECP host index alone changes", change(0x082d, true));

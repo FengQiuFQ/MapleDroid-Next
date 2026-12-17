@@ -56,8 +56,8 @@ Sys net_ctl_write(int fd, const void* buf, size_t len);
 
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
-NetworkRoute network_route() {
-  NetworkRoute route{net_ipv4_source()};
+static NetworkRoute route_for_source(uint32_t addr) {
+  NetworkRoute route{addr};
   if (!route.addr) return route;
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
@@ -74,6 +74,10 @@ NetworkRoute network_route() {
     fclose(f);
   }
   return route;
+}
+
+NetworkRoute network_route() {
+  return route_for_source(net_ipv4_source());
 }
 
 uint32_t dns_scope_id(const char* zone) {
@@ -1979,6 +1983,15 @@ void refresh_route() {
     const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
     if (recent) {
+      // Grace keeps the path up, but a withdrawn PS confirmation must
+      // still change the interface generation. Only a live source may
+      // restore it or adopt a different interface's metadata.
+      constexpr uint32_t kPsRegistered = 0x80;
+      if (g_route_last.flags & kPsRegistered) {
+        auto panel = route_for_source(g_route_last.addr);
+        if (!(panel.flags & kPsRegistered) || (panel.flags >> 8) != (g_route_last.flags >> 8))
+          g_route_last.flags &= ~kPsRegistered;
+      }
       route = g_route_last;
     } else {
       g_route_seen_up = false;
