@@ -24,6 +24,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 /**
  * Keeps the app's process, and with it iOS, running while the app is not on the screen: a
  * foreground service with a quiet notification. Without it the system ended the process
@@ -43,7 +45,7 @@ public final class BackgroundService extends Service {
     private Playback playback;
     private AudioLink.Interruption interrupted;
     private volatile boolean stopping;
-    private volatile int panelStarts;  // written only by MainActivity.onStart
+    private final AtomicReference<Object> pendingRemoval = new AtomicReference<>();
 
     static void start(Context c) {
         try {
@@ -83,7 +85,7 @@ public final class BackgroundService extends Service {
     static AudioLink takeSpeaker(Context c) {
         BackgroundService s = running;
         // Invalidate a deferred swipe even if the boot thread is waiting for Kernel.class.
-        if (s != null) ++s.panelStarts;
+        if (s != null) s.pendingRemoval.set(null);
         Playback p = s != null ? s.playback : null;
         if (p != null) {
             if (p.audio.getMode() != AudioManager.MODE_NORMAL) {
@@ -259,7 +261,8 @@ public final class BackgroundService extends Service {
         if (playback != null) playback.stop();
         if (!stopOnRemoval()) return;
         int removed = Kernel.generation();
-        int starts = panelStarts;
+        Object removal = new Object();
+        pendingRemoval.set(removal);
         Context app = getApplicationContext();
         Installer.afterPending(() -> {
             synchronized (Kernel.class) {
@@ -267,9 +270,14 @@ public final class BackgroundService extends Service {
                 // A reattached guest has no BootStats. Verify its live panel under the boot lock.
                 if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
                 new InstallJobs(Device.PHONE.home(app)).whileGuestIdle(() -> {
-                    // Check tasks after the inbox and transaction scans. A new task may
-                    // exist before onStart, or start while the task snapshot is in flight.
-                    if (stopOnRemoval() && panelGone(app, panel) && starts == panelStarts) Kernel.restart(app);
+                    if (!stopOnRemoval() || !panelGone(app, panel)) return;
+                    Kernel.restart(app, () -> {
+                        // Claim this removal against onStart under both boot locks. A
+                        // task created before the claim may still be awaiting onStart,
+                        // so let a fresh system snapshot veto even a successful claim.
+                        return Kernel.generation() == removed && stopOnRemoval()
+                                && pendingRemoval.compareAndSet(removal, null) && panelGone(app, panel);
+                    });
                 });
             }
         });
