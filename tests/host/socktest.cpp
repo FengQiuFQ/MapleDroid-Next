@@ -42,6 +42,7 @@
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
+static int network_close_calls = 0;
 static uint64_t mock_time = 1000;
 
 namespace idroid {
@@ -94,7 +95,7 @@ bool is_writable_fd(int) { return false; }
 namespace wifi {
 bool enabled() { return false; }
 int open_kev_socket() { return -1; }
-void on_fd_closed(int) {}
+void on_fd_closed(int) { ++network_close_calls; }
 }  // namespace wifi
 namespace commpage {
 uint64_t absolute_time() { return mock_time; }
@@ -619,9 +620,16 @@ static void spawn_net_fds() {
     trap::SpawnNetFds network;
     network.snapshot();
     for (int fd = 0; fd < 1024; ++fd)
-      if (network.contains(fd) != (fd == control || fd == alias)) _exit(3);
-    trap::net_fd_closed(control);
-    trap::net_fd_closed(alias);
+      // Current upstream metadata also survives at the original CLOFORK fd.
+      if (network.contains(fd) != (fd == control || fd == original || fd == alias)) _exit(3);
+    const int calls_before = network_close_calls;
+    bool first = true;
+    for (int fd = 0; fd < 1024; ++fd) {
+      if (first || network.contains(fd)) trap::net_fd_closed(fd);
+      first = false;
+    }
+    fprintf(stderr, "spawn network cleanup: %d calls instead of 1024\n", network_close_calls - calls_before);
+    if (network_close_calls - calls_before != 4) _exit(5);
     close(alias);
     network.snapshot();
     for (int fd = 0; fd < 1024; ++fd)
@@ -635,7 +643,7 @@ static void spawn_net_fds() {
   close(gate[0]);
   close(gate[1]);
   int status;
-  check("spawn tracks stale control and NECP alias, not CLOFORK or retired records",
+  check("spawn snapshot keeps control, closed metadata and surviving NECP aliases",
         child > 0 && waitpid(child, &status, 0) == child && status == 0);
 }
 
