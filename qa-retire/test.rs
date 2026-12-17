@@ -153,4 +153,122 @@ mod retirement_recheck {
     fn a_still_quiet_unit_is_freed_and_the_next_take_makes() {
         exercise(true, false);
     }
+
+    fn changed_pressure_selection(pending: bool) {
+        const LONG: u64 = 24_248_320;
+        let instance = crate::Instance::new(&[]).expect("an unvalidated test instance");
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let park = Arc::new(Barrier::new(2));
+            let device = Device::new(
+                physical,
+                DeviceOptions {
+                    maker: MakerTest::Park(Arc::clone(&park)),
+                    ..DeviceOptions::default()
+                },
+            )
+            .expect("a device with its maker parked");
+            park.wait();
+            let unpark = Unpark(&park);
+            let core = device.core();
+            let pool = &core.pool;
+            let counters = device.counters();
+            let target = pool
+                .take(core, MemoryClass::Private, LONG, u64::MAX, Site::TextureBlock)
+                .expect("the first long allocation");
+            let target_id = target.allocation;
+            let retiring = pool
+                .take(core, MemoryClass::Private, LONG, u64::MAX, Site::TextureBlock)
+                .expect("a second, live long allocation");
+            let retiring_id = retiring.allocation;
+            let retiring_memory = retiring.memory;
+            // Keep the second allocation live so the first one remains the selected idle
+            // candidate when the pressure pass begins.
+            pool.give_back(target);
+
+            let before = counters.metrics();
+            let (arrived, at_gate) = mpsc::channel();
+            let (go, gate) = mpsc::channel();
+            pool.gate_window((arrived, gate));
+            core.fail_private.store(1, Ordering::Relaxed);
+            let make = thread::scope(|scope| {
+                let take = scope.spawn(|| {
+                    pool.take(
+                        core,
+                        MemoryClass::Private,
+                        LONG + GRANULE,
+                        u64::MAX,
+                        Site::TextureBlock,
+                    )
+                });
+                at_gate
+                    .recv_timeout(PATIENCE)
+                    .expect("the failed allocation's short-pass wait window");
+                pool.give_back(retiring);
+                // Reproduce a newly returned spilled allocation taking priority without
+                // charging a real Private allocation to spilled/host gauges.
+                {
+                    let mut state = pool.lock();
+                    let allocation = state
+                        .find(MemoryClass::Private, retiring_memory)
+                        .expect("the second allocation");
+                    allocation.retiring = true;
+                    if pending {
+                        // An unfinished wait of the new candidate, unrelated to A's checked wait.
+                        allocation.wait = Wait::Progress(u64::MAX);
+                    }
+                }
+                assert!(matches!(
+                    pool.rule(&pool.lock(), MemoryClass::Private, Pass::Short),
+                    Rule::Free(memory, Cause::Spilled) if memory == retiring_memory
+                ));
+                drop(go);
+                take.join().expect("the pressure take")
+            });
+            let after = counters.metrics();
+            let retries = after.allocation_retries - before.allocation_retries;
+            let made = after.allocation_retries_made - before.allocation_retries_made;
+            let local = make.as_ref().is_ok_and(|block| block.device_local);
+            let target_held = pool.allocations(MemoryClass::Private)
+                .iter()
+                .any(|(id, ..)| *id == target_id);
+            let retiring_held = pool.allocations(MemoryClass::Private)
+                .iter()
+                .any(|(id, ..)| *id == retiring_id);
+            let pending_held = pool.lock()
+                .find(MemoryClass::Private, retiring_memory)
+                .is_some_and(|allocation| matches!(allocation.wait, Wait::Progress(u64::MAX)));
+            println!(
+                "retirement recheck: short changed selection: pending={pending} retries={retries} retry_made={made} \
+                 device_local={local} target_held={target_held} retiring_held={retiring_held} pending_held={pending_held}"
+            );
+            if let Ok(block) = make {
+                pool.give_back(block);
+            }
+            pool.stop();
+            drop(unpark);
+            drop(device);
+            within("all gauges zero after pressure recovery", || {
+                counters.gauges() == Gauges::default()
+            });
+            assert_eq!((retries, made), if pending { (0, 0) } else { (1, 1) });
+            assert_eq!(target_held, pending, "{name}: the original candidate's lifetime");
+            assert_eq!(retiring_held, pending, "{name}: the newly selected candidate's lifetime");
+            assert_eq!(pending_held, pending, "{name}: the new candidate keeps its own wait");
+            if !pending {
+                assert!(local, "{name}: the original Private type retried");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_retiring_candidate_is_rechecked_before_the_pressure_retry() {
+        changed_pressure_selection(false);
+    }
+
+    #[test]
+    fn a_new_retiring_candidate_keeps_its_own_unfinished_wait() {
+        changed_pressure_selection(true);
+    }
 }

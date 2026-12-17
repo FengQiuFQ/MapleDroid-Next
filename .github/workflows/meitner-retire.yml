@@ -46,7 +46,7 @@ jobs:
           test -n "$driver"
           echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
           VK_DRIVER_FILES="$driver" vulkaninfo --summary
-      - name: Old behavior must expose both stale frees and keep both valid-free controls
+      - name: The pre-change baseline reproduces stale frees and bypassed pending selection
         working-directory: build/gpu-patches/metal2vulkan
         run: |
           set -euo pipefail
@@ -59,18 +59,34 @@ jobs:
           set -e
           cat "$RUNNER_TEMP/retire-proof/before.txt"
           test "$code" -eq 101
-          grep -F 'test result: FAILED. 2 passed; 2 failed' "$RUNNER_TEMP/retire-proof/before.txt"
+          grep -F 'test result: FAILED. 3 passed; 3 failed' "$RUNNER_TEMP/retire-proof/before.txt"
           test "$(grep -c 'changed=true freed=true same=false driver_calls=1 reuse_hits=0' "$RUNNER_TEMP/retire-proof/before.txt")" -eq 2
-      - name: Recheck only the current rule before removal
+      - name: The current product patch exposes the inline retry regression
         working-directory: build/gpu-patches/metal2vulkan
         run: |
           set -euo pipefail
           python3 "$GITHUB_WORKSPACE/qa-retire/fix.py"
+          set +e
           timeout 180 cargo test -p metal2vulkan-runtime --lib retirement_recheck -- --test-threads=1 --nocapture \
-            | tee "$RUNNER_TEMP/retire-proof/after.txt"
-          grep -F '4 passed; 0 failed' "$RUNNER_TEMP/retire-proof/after.txt"
-          test "$(grep -c 'changed=true freed=false same=true driver_calls=0 reuse_hits=1' "$RUNNER_TEMP/retire-proof/after.txt")" -eq 2
-          test "$(grep -c 'changed=false freed=true same=false driver_calls=1 reuse_hits=0' "$RUNNER_TEMP/retire-proof/after.txt")" -eq 2
+            > "$RUNNER_TEMP/retire-proof/before-review-fix.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/retire-proof/before-review-fix.txt"
+          test "$code" -eq 101
+          grep -F 'test result: FAILED. 5 passed; 1 failed' "$RUNNER_TEMP/retire-proof/before-review-fix.txt"
+          grep -F 'a_new_retiring_candidate_is_rechecked_before_the_pressure_retry' "$RUNNER_TEMP/retire-proof/before-review-fix.txt"
+      - name: Re-run the changed selection before inline recovery can return
+        working-directory: build/gpu-patches/metal2vulkan
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/qa-retire/review_fix.py"
+          timeout 180 cargo test -p metal2vulkan-runtime --lib retirement_recheck -- --test-threads=1 --nocapture \
+            | tee "$RUNNER_TEMP/retire-proof/after-review-fix.txt"
+          grep -F '6 passed; 0 failed' "$RUNNER_TEMP/retire-proof/after-review-fix.txt"
+          test "$(grep -c 'changed=true freed=false same=true driver_calls=0 reuse_hits=1' "$RUNNER_TEMP/retire-proof/after-review-fix.txt")" -eq 2
+          test "$(grep -c 'changed=false freed=true same=false driver_calls=1 reuse_hits=0' "$RUNNER_TEMP/retire-proof/after-review-fix.txt")" -eq 2
+          grep -F 'short changed selection: pending=false retries=1 retry_made=1 device_local=true target_held=false retiring_held=false pending_held=false' "$RUNNER_TEMP/retire-proof/after-review-fix.txt"
+          grep -F 'short changed selection: pending=true retries=0 retry_made=0' "$RUNNER_TEMP/retire-proof/after-review-fix.txt"
           cp crates/metal2vulkan-runtime/src/memory.rs "$RUNNER_TEMP/retire-proof/memory.rs"
           git diff --check
           git diff --binary > "$RUNNER_TEMP/retire-proof/runtime.diff"
@@ -94,10 +110,13 @@ jobs:
             places::a_failed_take_still_fails_after_a_concurrent_placement \
             | tee "$RUNNER_TEMP/retire-proof/adjacent.txt"
           grep -F '13 passed; 0 failed' "$RUNNER_TEMP/retire-proof/adjacent.txt"
+          timeout 180 cargo test -p metal2vulkan-runtime --lib allocation_retries -- --test-threads=1 --nocapture \
+            | tee "$RUNNER_TEMP/retire-proof/allocation-retries.txt"
+          grep -F '14 passed; 0 failed' "$RUNNER_TEMP/retire-proof/allocation-retries.txt"
           exe=$(cargo test -p metal2vulkan-runtime --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
           for i in {1..10}; do
             timeout 60 "$exe" retirement_recheck --test-threads=1 --nocapture > "$RUNNER_TEMP/retire-proof/round-$i.txt"
-            grep -q '4 passed; 0 failed' "$RUNNER_TEMP/retire-proof/round-$i.txt"
+            grep -q '6 passed; 0 failed' "$RUNNER_TEMP/retire-proof/round-$i.txt"
           done
           echo '10/10 actual Vulkan rounds: changed-rule reuse and still-valid retirement passed'
       - name: Export the small proof bundle
