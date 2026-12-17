@@ -116,6 +116,7 @@ public class TransportReplay {
         NetworkCapabilities wifi=new NetworkCapabilities(1<<1); cm.caps.put(a,wifi);
         NetworkLink.start(c,home.toFile()); expect(0x0727);
         NetworkCapabilities cell=new NetworkCapabilities(1); cell.metered=true; cm.caps.put(a,cell);
+        cm.caps.put(a,wifi); // Deliberately stale synchronous service reply.
         cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
         cell.temporary=true; cm.primary.onCapabilitiesChanged(a,cell); expect(0x072d);
         cm.caps.put(a,wifi); wifi.metered=true; cm.primary.onCapabilitiesChanged(a,wifi); expect(0x0767);
@@ -134,7 +135,7 @@ public class TransportReplay {
         cm.links.put(next,link("9","192.0.2.1","192.0.2.53")); cm.caps.put(next,wifi);
         cm.primary.onAvailable(next); expect(0x0927);
         cm.caps.put(a,cell); cm.primary.onCapabilitiesChanged(a,cell); expect(0x0927);
-        cm.deny=true; cm.primary.onCapabilitiesChanged(next,wifi); expect(0x0901);
+        cm.deny=true; cm.primary.onCapabilitiesChanged(next,null); expect(0x0901);
         cm.deny=false; cm.primary.onCapabilitiesChanged(next,wifi); expect(0x0927);
         System.out.println("transport replay: "+count+" file-backed cases ok");
     }

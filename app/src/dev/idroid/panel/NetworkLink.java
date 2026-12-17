@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 
@@ -46,6 +47,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private FileLock publisherLock;
     private Network defaultNetwork;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
+    private final HashMap<Network, NetworkCapabilities> capabilities = new HashMap<>();
 
     private final ConnectivityManager.NetworkCallback vpnCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
@@ -66,7 +68,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
         @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
             synchronized (NetworkLink.class) {
-                if (current == NetworkLink.this && vpnNetworks.contains(network)) refreshAll();
+                if (current != NetworkLink.this || !vpnNetworks.contains(network)) return;
+                capabilities.put(network, caps);
+                refreshAll();
             }
         }
 
@@ -74,6 +78,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.remove(network);
+                capabilities.remove(network);
                 refreshAll();
             }
         }
@@ -159,7 +164,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
         synchronized (NetworkLink.class) {
-            if (current == this && network.equals(defaultNetwork)) refreshAll();
+            if (current != this || !network.equals(defaultNetwork)) return;
+            capabilities.put(network, caps);
+            refreshAll();
         }
     }
 
@@ -167,6 +174,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         synchronized (NetworkLink.class) {
             if (current != this) return;
             if (network.equals(defaultNetwork)) defaultNetwork = null;
+            capabilities.remove(network);
             refreshAll();
         }
     }
@@ -241,7 +249,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     private LinkSnapshot snapshot(Network network, LinkProperties properties) {
         int value = indexBits(properties.getInterfaceName());
-        try { value |= flags(cm.getNetworkCapabilities(network)); }
+        // The delivered callback is authoritative; a synchronous query inside
+        // that callback can still return the preceding capabilities.
+        try { value |= flags(capabilities.containsKey(network)
+                ? capabilities.get(network) : cm.getNetworkCapabilities(network)); }
         catch (RuntimeException ignored) { }
         return new LinkSnapshot(properties, value);
     }
