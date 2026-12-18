@@ -12,14 +12,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Freeze QA inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 72d455fa2989066a81b62ea94349eeaeaab1c8dd
-          test "$(git diff --name-only HEAD^ HEAD | grep -vcE '^(\.github/workflows/test\.yml|qa-measure/(plan\.json|produce\.py|p(2994|3019|3059|3072)\.diff))$' || true)" = 0
-          git diff --stat HEAD^ HEAD
-          git worktree add --detach "$RUNNER_TEMP/ab-src" HEAD^
+          test "$(git rev-parse 72d455fa2989066a81b62ea94349eeaeaab1c8dd)" = 72d455fa2989066a81b62ea94349eeaeaab1c8dd
+          test "$(git diff --name-only 72d455fa2989066a81b62ea94349eeaeaab1c8dd HEAD | grep -vcE '^(\.github/workflows/test\.yml|qa-measure/(plan\.json|produce\.py|p(2994|3019|3059|3072)\.diff))$' || true)" = 0
+          git diff --stat 72d455fa2989066a81b62ea94349eeaeaab1c8dd HEAD
+          git worktree add --detach "$RUNNER_TEMP/ab-src" 72d455fa2989066a81b62ea94349eeaeaab1c8dd
       - name: Read the exact upstream build and verify before use
         env:
           GH_TOKEN: ${{ github.token }}

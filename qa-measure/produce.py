@@ -49,14 +49,14 @@ for n in ['A',*plan]:
             if info.filename.upper().startswith('META-INF/'): continue
             data=kernel.read_bytes() if info.filename==lib else orig.read(info)
             z.writestr(info,data)
-    do('zipalign','-f','4',tmp/'unsigned.apk',tmp/'aligned.apk')
+    do('zipalign','-P','16','-f','4',tmp/'unsigned.apk',tmp/'aligned.apk')
     target=out/('device-'+n+'.apk')
     do('apksigner','sign','--ks',tmp/'ab.p12','--ks-pass','pass:android','--v4-signing-enabled','false','--out',target,tmp/'aligned.apk')
     signer=run('apksigner','verify','--print-certs',target)
     fp=re.search(r'certificate SHA-256 digest: ([a-f0-9]+)',signer).group(1)
     if cert is None: cert=fp
     assert fp==cert
-    do('zipalign','-c','4',target)
+    do('zipalign','-c','-P','16','4',target)
     got=unsigned_entries(target)
     assert got=={**ref,lib:kh}
     info={'kernel':kh,'apk':sha(target.read_bytes()),'cert':fp,'payloads':len(got),'nonkernel_equal':True}
