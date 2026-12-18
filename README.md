@@ -1,6 +1,11 @@
 <h1 align="center">MapleDroid-Next</h1>
 
-<p align="center"><strong>打开 Next，进入 iOS。切回桌面，还是你的 Android。</strong></p>
+> [!IMPORTANT]
+> **本仓库已正式停止维护，所有优化已全部贡献上游。**
+>
+> 请前往 [tiann/iDroid](https://github.com/tiann/iDroid) 获取[最新版本](https://github.com/tiann/iDroid/releases)和后续更新。各项优化的审阅与合并状态以[上游 PR 记录](https://github.com/tiann/iDroid/pulls?q=is%3Apr+author%3AFengQiuFQ)为准。
+>
+> **MapleDroid-Next is no longer maintained.** We have contributed our optimizations upstream. Follow [tiann/iDroid](https://github.com/tiann/iDroid) for future releases.
 
 <p align="center">
   <b>无需 Root · 无需刷机 · 不替换 Android 系统</b><br>
@@ -8,24 +13,22 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/actions/workflows/next-gate.yml"><img alt="Next checks" src="https://github.com/FengQiuFQ/MapleDroid-Next/actions/workflows/next-gate.yml/badge.svg?branch=Maple-iDroid-Next"></a>
+  <img alt="停止维护" src="https://img.shields.io/badge/maintenance-discontinued-lightgrey">
   <a href="LICENSE"><img alt="GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0%2B-286452"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/releases"><b>Next 发布</b></a> ·
+  <a href="https://github.com/tiann/iDroid/releases"><b>上游发布</b></a> ·
+  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/releases">Next 历史版本</a> ·
   <a href="docs/maple-next/README.md">真机实测</a> ·
-  <a href="docs/maple-next/feature-matrix.md">兼容性</a> ·
-  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/issues/4">开发队列</a> ·
-  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/issues/new/choose">问题反馈</a> ·
-  <a href="https://github.com/FengQiuFQ/MapleDroid-Next/discussions">讨论</a>
+  <a href="docs/maple-next/feature-matrix.md">兼容性记录</a>
 </p>
 
 在兼容的 ARM64 Android 手机上，像打开普通应用一样启动 **MapleDroid-Next**，就能进入 iOS。主屏幕、设置和应用都来自 iOS 本身，在手机上本地运行，无需云端串流。
 
-## Next 的目标：像用 iPhone 一样自然
+## Next 的设计目标：像用 iPhone 一样自然
 
-我们希望你在 Android 手机上也能这样使用 iOS：
+Next 最初设想的使用场景是：
 
 > 在「设置」里连上 Wi-Fi，从 **App Store** 下载一款剪辑应用。用「相机」拍一段视频，剪好后在「照片」里轻点「分享」，通过 **隔空投送（AirDrop）** 发给身边的 iPhone 或 Mac。
 
@@ -33,15 +36,17 @@
 
 **流畅要经得起每一次滑动。** 我们追求的是轻点图标就有响应，松手后列表自然减速，反向滑动时画面立刻跟手。我们在 120 Hz 屏幕上以原画质测试，逐帧检查滚动和应用切换时的停顿与跳步，也测量从轻点图标到内容真正可用的时间。
 
-## 今天能体验什么？
+## 历史功能与测试记录
 
-| 功能 | 当前进度 |
+以下内容记录 Next 开发期间的目标和实测结果，不代表上游当前版本的功能或后续开发计划。
+
+| 功能 | Next 验证情况 |
 | --- | --- |
 | **Wi-Fi** | 已在实测手机上验证 iOS 设置中的真实网络扫描和状态显示。网络连接仍由 Android 管理。 |
-| **相机与照片** | 已验证取景、录像、保存和相册回放。正在降低[录像时的取景延迟](https://github.com/FengQiuFQ/MapleDroid-Next/issues/11)。 |
-| **蜂窝数据** | 关闭 Wi-Fi 后，iOS 已能通过手机流量解析域名、访问 HTTPS 网站。[原生状态栏、控制中心和设置中的蜂窝状态](https://github.com/FengQiuFQ/MapleDroid-Next/issues/9)仍在开发。 |
-| **定位与蓝牙** | 已接入 Android 前台定位，低功耗蓝牙仍在测试。正在验证 iOS 应用能否获得定位、发现和连接外设。 |
-| **App Store 与音乐** | 正在排查[商店内容加载与音乐联网问题](https://github.com/FengQiuFQ/MapleDroid-Next/issues/10)。商店浏览、登录、下载和首次打开应用将逐项验证。 |
+| **相机与照片** | 已验证取景、录像、保存和相册回放。[录像时的取景延迟](https://github.com/FengQiuFQ/MapleDroid-Next/issues/11)仍是已知问题。 |
+| **蜂窝数据** | 关闭 Wi-Fi 后，iOS 已能通过手机流量解析域名、访问 HTTPS 网站。[原生状态栏、控制中心和设置中的蜂窝状态](https://github.com/FengQiuFQ/MapleDroid-Next/issues/9)尚未完成。 |
+| **定位与蓝牙** | 已接入 Android 前台定位，低功耗蓝牙仅完成部分测试，外设连接尚未完整验证。 |
+| **App Store 与音乐** | [商店内容加载与音乐联网](https://github.com/FengQiuFQ/MapleDroid-Next/issues/10)仍有已知问题，未完成从浏览、登录到下载和首次启动的全流程验证。 |
 | **隔空投送与隔空播放** | [路线图](docs/maple-next/feature-matrix.md#sharing-and-hardware)：通过原生分享菜单与 iPhone、Mac 双向传文件，通过 AirPlay 把画面和声音投到电视。两项尚未实现。 |
 
 以上体验以 vivo V2505A 的实测为主，其他机型的表现取决于硬件、驱动和系统版本。查看[设备要求](KNOWN-ISSUES.md)与[完整功能进度](docs/maple-next/feature-matrix.md)。
@@ -70,25 +75,24 @@ iOS 用户态代码直接在手机 CPU 上运行，无需模拟 CPU 指令。`ik
 
 </details>
 
-## 使用与开发
+## 历史版本与构建
 
-1. 获取安装包时认准本仓库的 [Releases](https://github.com/FengQiuFQ/MapleDroid-Next/releases)。尚未发布的代码可按[构建文档](docs/building.md)自行构建。上游的正式版和 beta 与 Next 分开维护。
+1. 新用户请使用 [iDroid 上游版本](https://github.com/tiann/iDroid/releases)。如需复现 Next 的历史测试，可查阅 [Next 历史版本](https://github.com/FengQiuFQ/MapleDroid-Next/releases)和[构建文档](docs/building.md)。
 2. 准备支持 LSE 的 ARM64 Android 设备、建议 8 GB 以上内存、约 50 GB 可用空间。硬件渲染需要 Android 11 或更高版本以及兼容的 Vulkan 驱动。[设备要求与已知问题](KNOWN-ISSUES.md)
 3. 首次启动按向导准备系统。仓库不包含 Apple 固件。使用自己的固件和应用时，请保留原始数据备份。
-4. 遇到问题请提供机型、构建号、复现动作和脱敏证据。性能问题请补充显示分辨率、实际刷新率、GPU 驱动和热状态。
 
 ```sh
 git clone --branch Maple-iDroid-Next https://github.com/FengQiuFQ/MapleDroid-Next.git
 cd MapleDroid-Next
 ```
 
-## 参与维护
+## 上游与致谢
 
-开发和 PR 的目标分支是 **`Maple-iDroid-Next`**。`main` 保持上游镜像。请从[维护队列](https://github.com/FengQiuFQ/MapleDroid-Next/issues/4)认领具体任务，提交可独立回退的改动、回归测试和对照结果。
+MapleDroid-Next 曾是 [tiann/iDroid](https://github.com/tiann/iDroid) 的独立性能优化分支。感谢上游维护者、所有贡献者和参与真机测试的用户。本仓库保留源码、提交历史和测试记录，供查阅与复现。
 
-[维护与审批流程](docs/maple-next/maintenance.md) · [贡献规范](CONTRIBUTING.md) · [架构](docs/architecture.md) · [开发工具](docs/development.md) · [GPU 构建与测试](gpu/README.md)
+如需继续贡献，请先查阅 [iDroid 的贡献规范](https://github.com/tiann/iDroid/blob/main/CONTRIBUTING.md)。反馈上游问题前，请先在上游版本复现。
 
-MapleDroid-Next is an independently maintained fork of [tiann/iDroid](https://github.com/tiann/iDroid). We maintain our own development branch, compatibility tests, performance measurements and release channel. We credit the upstream project and its contributors and send portable improvements upstream.
+[历史维护流程](docs/maple-next/maintenance.md) · [架构](docs/architecture.md) · [开发工具](docs/development.md) · [GPU 构建与测试](gpu/README.md)
 
 ## Legal
 
