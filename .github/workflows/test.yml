@@ -1,57 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Dirac independent 72d455fa cohort
+name: Dirac sampler bounded controls
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  kernels:
+  sampler:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Build control and eight independent ARM64 kernels
-        env:
-          BASE: 72d455fa2989066a81b62ea94349eeaeaab1c8dd
-          NDK_VER: 29.0.14206865
+          fetch-depth: 2
+      - name: Silent and partial-line subprocesses, interruption and unknown data
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$BASE"
-          test "$(git diff --name-only "$BASE" HEAD | grep -vcE '^(qa-dirac/|\.github/workflows/test\.yml$)' || true)" = 0
-          git worktree add --detach "$RUNNER_TEMP/dirac-src" "$BASE"
-          export ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VER"
-          if [ ! -d "$ANDROID_NDK" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER"
-          fi
-          python3 qa-dirac/produce.py
+          test "$(git diff --name-only HEAD^ HEAD | grep -vcE '^(qa-dirac/(sample|analyze|test_sample)\.py|\.github/workflows/test\.yml)$' || true)" = 0
+          cd qa-dirac
+          python3 -m unittest -v test_sample.py 2>&1 | tee sampler-tests.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: dirac-kernels-72d455fa
-          path: dirac-results/
-          if-no-files-found: error
-          retention-days: 14
-  regressions:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Exact-base carried semantic fixtures and changed objects
-        env:
-          BASE: 72d455fa2989066a81b62ea94349eeaeaab1c8dd
-        run: |
-          set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/dirac-tests" "$BASE"
-          python3 qa-dirac/regressions.py
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: dirac-regressions-72d455fa
-          path: dirac-regressions/
-          if-no-files-found: error
+          name: dirac-sampler-checked
+          path: |
+            qa-dirac/sample.py
+            qa-dirac/analyze.py
+            qa-dirac/test_sample.py
+            qa-dirac/sampler-tests.log
           retention-days: 14
