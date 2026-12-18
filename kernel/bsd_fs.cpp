@@ -1253,7 +1253,74 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   return Sys::ok();
 }
 
+// Observed with NSURLQuarantinePropertiesKey and libquarantine on macOS 26B131.
+// Calls 80/81 take a path, 82/83 a descriptor. Reads pass a pointer to the
+// buffer size, writes the size itself. Only the wire form has "q/" and a NUL.
+struct QuarantineFileArgs { uint64_t file, size, data; };
+
+Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
+  char file[32], hp[path::kMax];
+  path::format_proc_self_fd(file, sizeof file, held);
+  ssize_t len = readlink(file, hp, sizeof hp - 1);
+  if (len < 0) return Sys::fail(d::err(errno));
+  hp[len] = 0;
+  size_t root = path::root_len();
+  if (!root || strncmp(hp, path::root(), root) || (hp[root] && hp[root] != '/'))
+    return Sys::fail(d::EBADF_);
+  struct stat st;
+  if (fstat(held, &st) != 0) return Sys::fail(d::err(errno));
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTSUP_);
+  constexpr char name[] = "user.com.apple.quarantine";
+  char buf[384] = "q/";
+  if (write) {
+    if (d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
+    if (a.size <= 3 || a.size > sizeof buf) return Sys::fail(d::EINVAL_);
+    if (!copy_in(buf, a.data, a.size)) return Sys::fail(d::EFAULT_);
+    if (memcmp(buf, "q/", 2) || memchr(buf, 0, a.size) != buf + a.size - 1)
+      return Sys::fail(d::EINVAL_);
+    d::apply_guest_mode(st, file, -1);
+    const auto& cr = proc::cred();
+    if (cr.euid != st.st_uid && !guest_may_write(st, cr)) return Sys::fail(d::EACCES_);
+    return host(setxattr(file, name, buf + 2, a.size - 3, 0));
+  }
+  uint64_t cap;
+  if (!copy_in(&cap, a.size, sizeof cap)) return Sys::fail(d::EFAULT_);
+  ssize_t n = getxattr(file, name, buf + 2, sizeof buf - 3);
+  if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return Sys::fail(d::ENOATTR_);
+  if (n < 0) return Sys::fail(d::err(errno));
+  // Raw setxattr callers can write data that has no wire representation.
+  if (n == 0 || memchr(buf + 2, 0, n)) return Sys::fail(d::EINVAL_);
+  uint64_t used = n + 3;
+  if (cap < used) return Sys::fail(d::ERANGE_);
+  if (!copy_out(a.data, buf, used) || !copy_out(a.size, &used, sizeof used)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
 }  // namespace
+
+Sys quarantine_file(uint32_t call, uint64_t arg) {
+  QuarantineFileArgs args;
+  if (!copy_in(&args, arg, sizeof args)) return Sys::fail(d::EFAULT_);
+  const bool write = (call & 1) != 0;
+  int held;
+  if (call >= 82) {
+    if (args.file > INT32_MAX) return Sys::fail(d::EBADF_);
+    held = hold_file(static_cast<int>(args.file));
+    if (held < 0) return Sys::fail(d::EBADF_);
+  } else {
+    char gpath[kDarwinPathMax], hp[path::kMax];
+    if (int e = copy_in_path(args.file, gpath)) return Sys::fail(e);
+    const size_t len = strlen(gpath);
+    const bool dir_only = len && gpath[len - 1] == '/';
+    if (int e = path::resolve(gpath, true, hp)) return Sys::fail(e);
+    if (sandbox::host_path_denied(hp, write)) return Sys::fail(d::EPERM_);
+    held = open(hp, O_PATH | O_NOFOLLOW | O_CLOEXEC | (dir_only ? O_DIRECTORY : 0));
+    if (held < 0) return Sys::fail(d::err(errno));
+  }
+  Sys r = quarantine_attr(held, write, args);
+  close(held);
+  return r;
+}
 
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
@@ -2525,13 +2592,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
-      std::vector<struct pollfd> fds(gfds, gfds + nfds);
-      for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
+      struct pollfd stack_fds[64];
+      std::vector<struct pollfd> heap_fds;
+      struct pollfd* fds = stack_fds;
+      if (nfds > 64) {
+        heap_fds.resize(nfds);
+        fds = heap_fds.data();
+      }
+      for (uint32_t i = 0; i < nfds; ++i) {
+        fds[i] = gfds[i];
+        fds[i].events = static_cast<short>((fds[i].events & 0x3f) | ((fds[i].events & 0xc0) ? POLLIN : 0));
+      }
       const int timeout = static_cast<int>(a[2]);
       int r;
       {
         threads::BlockingGuard bg(timeout != 0);
-        r = poll(fds.data(), nfds, timeout);
+        r = poll(fds, nfds, timeout);
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
@@ -2553,14 +2629,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool ps = n == B_pselect || n == B_pselect_nocancel;
       uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
                           a[3] ? gp<uint8_t>(a[3]) : nullptr};
-      static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
-      std::vector<struct pollfd> fds;
-      for (int fd = 0; fd < nd; ++fd) {
-        short ev = 0;
-        for (int k = 0; k < 3; ++k)
-          if (sets[k] && (sets[k][fd / 8] >> (fd % 8) & 1)) ev |= kEv[k];
-        if (ev) fds.push_back({fd, ev, 0});
-      }
       int timeout = -1;
       if (a[4]) {
         int64_t sec;
@@ -2568,19 +2636,45 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int64_t sub = 0;
         if (ps) memcpy(&sub, gp<uint8_t>(a[4]) + 8, 8);
         else { int32_t us; memcpy(&us, gp<uint8_t>(a[4]) + 8, 4); sub = int64_t{us} * 1000; }
-        int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
-        timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+        if (sec < 0 || sub < 0 || sub >= 1000000000ll) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (sec > INT32_MAX / 1000) {
+          timeout = INT32_MAX;
+        } else {
+          int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
+          timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+        }
       }
+      static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
+      struct pollfd stack_fds[64];
+      std::vector<struct pollfd> heap_fds;
+      uint32_t nfds = 0;
+      auto push_fd = [&](int fd, short ev) {
+        if (nfds < 64 && heap_fds.empty()) {
+          stack_fds[nfds++] = {fd, ev, 0};
+        } else {
+          if (heap_fds.empty()) heap_fds.assign(stack_fds, stack_fds + nfds);
+          heap_fds.push_back({fd, ev, 0});
+          ++nfds;
+        }
+      };
+      for (int fd = 0; fd < nd; ++fd) {
+        short ev = 0;
+        for (int k = 0; k < 3; ++k)
+          if (sets[k] && (sets[k][fd / 8] >> (fd % 8) & 1)) ev |= kEv[k];
+        if (ev) push_fd(fd, ev);
+      }
+      struct pollfd* fds = heap_fds.empty() ? stack_fds : heap_fds.data();
       int r;
       {
         threads::BlockingGuard bg(timeout != 0);
-        r = poll(fds.data(), fds.size(), timeout);
+        r = poll(fds, nfds, timeout);
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
         if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
       int ready = 0;
-      for (auto& f : fds) {
+      for (uint32_t i = 0; i < nfds; ++i) {
+        auto& f = fds[i];
         if (f.revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
         for (int k = 0; k < 3; ++k) {
           // An error or hangup makes the descriptor readable and writable, as select reports it.

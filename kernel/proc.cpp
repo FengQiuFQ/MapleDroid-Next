@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -183,6 +184,8 @@ struct Proc {
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+  struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
+                                  // across exec, as XNU's p_cru; a new process starts with none)
 };
 
 constexpr int kMaxTweakDaemons = 64;
@@ -1123,6 +1126,13 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
 // of them gets back to its program once exit() has begun.
 static std::atomic<int> g_ending{0};
 
+// The process type of this process's spawn (psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK, 0x0f00):
+// 0x100 an app, 0x200 an app that launched in the background (TAL), 0x300 to 0x700 daemons and
+// drivers. A fork's child and a spawn that names none keep it.
+static uint32_t g_proc_type = 0;
+
+bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
+
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
@@ -1589,11 +1599,21 @@ int copy_spawn_file_actions(uint64_t fa, uint64_t fa_size, std::vector<uint8_t>*
 
 }  // namespace
 
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]) {
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type) {
   constexpr uint64_t kMinAttr = 16;
+  proc_type = 0;
   if (attr_size == 0) return 0;
   if (attr_size < kMinAttr) return d::EINVAL_;
-  if (!attr || !trap::copy_in(out, attr, kMinAttr)) return d::EFAULT_;
+  // XNU bsd/sys/spawn_internal.h: psa_apptype follows psa_binprefs and psa_pcontrol.
+  constexpr size_t kAppType = 36;
+  uint8_t buf[kAppType + sizeof(proc_type)];
+  const bool has_type = attr_size >= sizeof buf;
+  if (!attr || !trap::copy_in(buf, attr, has_type ? sizeof buf : kMinAttr)) return d::EFAULT_;
+  memcpy(out, buf, kMinAttr);
+  if (has_type) {
+    memcpy(&proc_type, buf + kAppType, sizeof proc_type);
+    proc_type &= 0x0f00;  // POSIX_SPAWN_PROC_TYPE_MASK
+  }
   return 0;
 }
 
@@ -1922,6 +1942,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
+  uint32_t spawn_proc_type = 0;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -1930,7 +1951,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     fa = desc[3];
     pa = desc[5];
     uint8_t attr_buf[16] = {};
-    if (int e = read_spawn_attr(attr, attr_size, attr_buf)) return trap::Sys::fail(e);
+    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type)) return trap::Sys::fail(e);
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, attr_buf, 2);
@@ -2263,11 +2284,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     int type, fd;
     memcpy(&type, act, 4);
     memcpy(&fd, act + 4, 4);
-    if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
+    if (type >= 0 && type <= 3 &&
+        (fileport::is_endpoint(fd) || is_image_fd(fd) || gpu::is_host_pidfd(fd))) continue;
     if (type == 2) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
-      if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
+      if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
     } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
@@ -2348,6 +2370,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
+  if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image_impl(gpath, gpath, argv, envp, setexec);
 }
@@ -3071,7 +3094,9 @@ namespace {
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
-trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
+// ru, when given, gets the reaped child's resource usage (wait4's rusage).
+trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
+                     struct rusage* ru = nullptr) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
   constexpr int64_t kPollNs = 50000000;
@@ -3126,7 +3151,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
           }
         }
         do {
-          host = waitpid(p.host_pid, &st, WNOHANG | (options & WUNTRACED));
+          host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);
           if (host < 0 && errno == EINTR && guest_signal_has_pending(thread))
             return trap::Sys::fail(d::EINTR_);
         } while (host < 0 && errno == EINTR);
@@ -3206,6 +3231,31 @@ void reap_auto_reaped_children() {
   }
 }
 
+// A collected child's usage, added to what RUSAGE_CHILDREN answers as XNU's ruadd adds it:
+// times and counts summed, the largest resident size kept.
+void add_children_usage(const struct rusage& ru) {
+  shm::Hold h(g->lock);
+  struct rusage& t = self().children_ru;
+  auto add_tv = [](struct timeval& to, const struct timeval& v) {
+    to.tv_sec += v.tv_sec;
+    to.tv_usec += v.tv_usec;
+    if (to.tv_usec >= 1000000) { to.tv_sec += 1; to.tv_usec -= 1000000; }
+  };
+  add_tv(t.ru_utime, ru.ru_utime);
+  add_tv(t.ru_stime, ru.ru_stime);
+  if (ru.ru_maxrss > t.ru_maxrss) t.ru_maxrss = ru.ru_maxrss;
+  t.ru_ixrss += ru.ru_ixrss; t.ru_idrss += ru.ru_idrss; t.ru_isrss += ru.ru_isrss;
+  t.ru_minflt += ru.ru_minflt; t.ru_majflt += ru.ru_majflt; t.ru_nswap += ru.ru_nswap;
+  t.ru_inblock += ru.ru_inblock; t.ru_oublock += ru.ru_oublock;
+  t.ru_msgsnd += ru.ru_msgsnd; t.ru_msgrcv += ru.ru_msgrcv; t.ru_nsignals += ru.ru_nsignals;
+  t.ru_nvcsw += ru.ru_nvcsw; t.ru_nivcsw += ru.ru_nivcsw;
+}
+
+void children_usage(struct rusage* out) {
+  shm::Hold h(g->lock);
+  *out = self().children_ru;
+}
+
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   const bool autoreap = guest_sigchld_autoreap();
@@ -3214,11 +3264,13 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   for (;;) {
     int st = 0;
-    auto result = wait_child(gpid, options, st, c.th);
+    struct rusage ru{};
+    auto result = wait_child(gpid, options, st, c.th, &ru);
     if (result.err || !result.v0) return result;
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
+    if (WIFEXITED(st) || WIFSIGNALED(st)) add_children_usage(ru);  // whether asked for or not
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &st, 4);
-    if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+    if (a[3]) d::rusage_from_linux(ru, reinterpret_cast<void*>(a[3]));
     return result;
   }
 }
