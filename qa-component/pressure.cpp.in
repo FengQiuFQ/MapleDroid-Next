@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdint>
+#include <latch>
+#include <mutex>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+@MemoryPressure@
+@ShedLevels@
+constexpr int kMaxProcs = 512;
+constexpr int SIGKILL = 9;
+struct Proc { bool used, exited; int host_pid, pid; const char* path; };
+namespace shm { using Hold = std::lock_guard<std::mutex>; }
+struct State {
+  std::mutex lock;
+  std::atomic<MemoryPressure> pressure{MemoryPressure{80,false}};
+  Proc procs[kMaxProcs]{};
+} state;
+auto* g = &state;
+MemoryPressure memory_pressure() { return g->pressure.load(); }
+void mock_log(const char*, ...) {}
+std::vector<int> signals;
+int mock_signal(int host, int sig) {
+  assert(host == 21 && sig == SIGKILL);
+  signals.push_back(host);
+  return 0;
+}
+std::atomic<int> second{10}, calls{0};
+auto fake_now() {
+  return std::chrono::steady_clock::time_point(std::chrono::seconds(second.load()));
+}
+std::latch entered(1), release_first(1);
+FILE* sample_file() {
+  if (++calls == 1) { entered.count_down(); release_first.wait(); }
+  FILE* fp = std::tmpfile();
+  assert(fp);
+  std::fputs("MemTotal: 16000000 kB\n", fp);
+  if (second != 13) std::fprintf(fp, "MemAvailable: %d kB\n", second < 12 ? 12800000 : 800000);
+  std::rewind(fp);
+  return fp;
+}
+@SCAN@
+int main() {
+  std::thread first(shed_under_pressure);
+  entered.wait();
+  second = 11;
+  shed_under_pressure();
+  assert(calls == (CANDIDATE ? 1 : 2));
+  release_first.count_down();
+  first.join();
+  shed_under_pressure(); // a missed try-lock must not consume the second
+  shed_under_pressure();
+  assert(calls == 2 && signals.empty());
+  second = 12;
+  shed_under_pressure(); // pressure, no victims
+  assert(calls == 3 && signals.empty());
+  g->procs[0] = {true,false,21,2,"/A/Widget.appex/test"};
+  g->procs[1] = {true,false,22,3,"/usr/libexec/idroid-dns"};
+  g->procs[2] = {true,false,23,1,"/A/Poster.appex/test"};
+  second = 13;
+  shed_under_pressure();
+  assert(memory_pressure().incomplete && signals.empty());
+  second = 14;
+  shed_under_pressure();
+  assert(!memory_pressure().incomplete && signals.size() == 1);
+  second = 33;
+  shed_under_pressure();
+  assert(signals.size() == 1);
+  second = 34;
+  shed_under_pressure();
+  assert(signals.size() == 2 && calls == 7);
+  std::printf("pressure candidate=%d overlap=%d cadence=ok incomplete=ok selection=ok cooldown=ok\n", CANDIDATE, !CANDIDATE);
+}
