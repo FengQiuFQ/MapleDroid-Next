@@ -1,0 +1,48 @@
+{
+  "pr": 3026,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "13eb1739cb296f64b07bd92a94b76e76654f869a",
+  "original_commits": [
+    {
+      "sha": "13eb1739cb296f64b07bd92a94b76e76654f869a",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:00:01Z"
+      },
+      "message": "aio: avoid redundant table writes and repeated clean resets\n\nKeep current active-span scans and reset their bound, but preserve zero slot pages and skip the next same-process scan without intervening reservations. Only a fork child discards the inherited lock. Carry reset, full-capacity and parent/child controls using the actual implementation in aiotest.\n\nAdapted from MapleDroid-Next #119 c65c617578aa1e5e2a7fb2a7a3a625a1b5272991 and #186 e7ce60f35d1277254a0d3a00ca050c97f89d9015. The dependent changes are submitted together; original author and DCO retained.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/bsd_aio.cpp"
+      ],
+      "before": "1cc9291f0cbd09b1a8ad56ba3374686d399710ce",
+      "after": "89837b075608184c5ac562c6af14e52c893d4d6e",
+      "sha256": "4e28d31306885e76c46aacc51c79e3978e3ca8e65c8c9ed62816f0b5cd203d5e",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/aiotest.cpp"
+      ],
+      "before": "6431e9d2038e796d98485ed2e59944b2b6de8c27",
+      "after": "ba9fbbebf83efd3e221f7e3179e9090fe12fd25c",
+      "sha256": "344f6de605222472aafc8054ab1b8db709ef5d90662bf74dec1c3a075f4a9513",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/bsd_aio.cpp": {
+      "old": "f14821c7be4777a41f7b72e956a2b14129dd37a1",
+      "new": "95fcd3176872558bd529542dbe3c3534917db962"
+    }
+  },
+  "local_builds_or_tests": false
+}

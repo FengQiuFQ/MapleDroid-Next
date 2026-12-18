@@ -1,0 +1,83 @@
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index 10c43dd131387a61cf11c474aac91006bd792c50..524f4215d87fb187b9d84421af7db311d9551b42 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -1676,6 +1676,7 @@ struct RwQueue {
+   uint32_t prepost_count = 0, prepost_lseq = 0, prepost_sseq = kRwsS;
+   int64_t used_at = 0;  // seconds
+ 
++  bool operator==(const RwQueue&) const = default;
+   bool in_use() const { return count[0] || count[1] || prepost_count; }
+   void clear() {
+     next_seq = kRwsS, overlap_guard = false;
+@@ -2005,17 +2006,23 @@ void init_status_lock() {
+   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+ }
+ 
+-void reset_sync_after_fork() {
++void reset_sync_after_fork(bool forked) {
+   bsd_aio::reset();
+   memobj::reset_lock_after_fork();
+   vm::reset_reclaim_lock_after_fork();
+   for (auto& w : g_ulock_waiters) w = {0, 0};
+   new (&g_ulock_waiters_lock) Lock();
++  // Only the fork child is single-threaded. Leave pristine slots alone there:
++  // even a store of the same value copies the parent's page. Check the whole
++  // slot, since a fork can catch another thread partway through an update.
+   for (auto& g : g_mutex_grants) {
++    if (forked && !g.addr.load(std::memory_order_relaxed) && !g.grants.load(std::memory_order_relaxed))
++      continue;
+     g.addr.store(0);
+     g.grants.store(0);
+   }
+-  for (auto& q : g_rw_queues) q = RwQueue{};
++  for (auto& q : g_rw_queues)
++    if (!forked || q != RwQueue{}) q = RwQueue{};
+   new (&g_rw_lock) Lock();
+ }
+ 
+diff --git a/kernel/proc.cpp b/kernel/proc.cpp
+index 0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f..6a1ac0211947b6fbb160a9ed28726c75bcd2de5d 100644
+--- a/kernel/proc.cpp
++++ b/kernel/proc.cpp
+@@ -1942,7 +1942,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
+   gpu::reset_after_fork();
+   iosurface::reset_after_fork();
+   iokit::reset_after_fork();
+-  trap::reset_sync_after_fork();
++  trap::reset_sync_after_fork(false);
+   note_exec();
+   trap::necp_reset(trap::NecpReset::Exec);
+   exec_image(canonical, invoked, argv, envp);
+diff --git a/kernel/signals.cpp b/kernel/signals.cpp
+index 156eaa5124457c27077b91b1b08271d170e23e66..5c8da9b562b51822c293bb7174aa3515c59ccfc1 100644
+--- a/kernel/signals.cpp
++++ b/kernel/signals.cpp
+@@ -983,9 +983,10 @@ void threads_retired_reset() {
+   // After fork: the list's lock may have been held by a thread that is not here. The
+   // blocks listed are threads' of the parent, gone here: the next new threads take them.
+   new (&g_retired_lock) Lock();
+-  // The threads of the parent but this one are not here.
++  // Drop the parent's other threads. Rewriting empty slots would copy
++  // otherwise shared pages of the live table after fork.
+   for (auto& slot : g_live)
+-    if (slot.load() != g_tls_th) slot.store(nullptr);
++    if (auto* th = slot.load(); th && th != g_tls_th) slot.store(nullptr);
+ }
+ 
+ bool thread_registered(const ThreadHost* th) { return live_has(th); }
+diff --git a/kernel/trap.h b/kernel/trap.h
+index 9e43f7d72c965183a44d97c3fac26a6694c5fc1b..1abfd3b3e89a85e9b77b6167d8dc8ec8044f0ef4 100644
+--- a/kernel/trap.h
++++ b/kernel/trap.h
+@@ -45,8 +45,8 @@ Sys bsd(Ctx& c, int num, const uint64_t* a);
+ void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
+ uint64_t mach(Ctx& c, int num, const uint64_t* a);
+ 
+-// In a forked child: forget the parent's psynch mutex handoffs.
+-void reset_sync_after_fork();
++// Forget psynch handoffs after fork; in-place exec keeps unconditional resets.
++void reset_sync_after_fork(bool forked = true);
+ bool synthetic_device(const char* host_path);
+ bool is_anonymous_pipe(int fd);
+ 

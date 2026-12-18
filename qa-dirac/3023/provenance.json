@@ -1,0 +1,81 @@
+{
+  "pr": 3023,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "a951bfac6a5cae6c5d70b1aefc8ee1ab2b12c963",
+  "original_commits": [
+    {
+      "sha": "2881c50f45ab7fc33bf18cbdb8f373e20ab99d46",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-16T05:24:15Z"
+      },
+      "message": "kernel: leave pristine psynch slots untouched in fork children\n\nRead both mutex-grant fields and every rwqueue state field before\nrewriting inherited pristine slots. Continue scanning both fixed tables\nand clearing every nonpristine slot, including partially updated handoffs.\nKeep in-place exec unconditional: its caller passes false, while the two\nfork-child callers use the default. Preserve current AIO, memobj, deferred\nVM reclaim, ulock and futex-lock reset behavior and ordering.\n\nPort the read-only-page and real-fork fixture to upstream's current entry\npoint and Lock type, checking parent isolation, child cleanup, subsequent\nmutex handoff, callback counts and the in-place exec path.\n\nAdapted-from: FengQiuFQ/MapleDroid-Next@1d97ed2db4f7d696dbb3eed2a447b17ea074e4cf\nAdapted-from: FengQiuFQ/MapleDroid-Next@1049db4dd0013e25e62c7fc5a4cddc80349e34e6\nSource-PR: https://github.com/FengQiuFQ/MapleDroid-Next/pull/118\nCo-authored-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "db34caa6d5531943a2e8ea76add65da2900307de",
+      "author": {
+        "name": "枫秋秋秋秋秋",
+        "email": "cnmsgkqing@hotmail.com",
+        "date": "2026-12-16T06:21:40Z"
+      },
+      "message": "kernel: leave empty live-thread slots untouched on reset\n\nSkip null-to-null atomic stores while clearing inherited peers. Preserve\nthe current-thread exception, existing sequentially consistent loads and\nstores, and current upstream retired-lock reconstruction. Do not follow\ninherited pointers or alter registration, query or retirement lifetimes.\n\nExtend the same reset fixture rather than introducing a second copy: test\npristine internal pages, peer removal, repeated reset without a current\nthread, inherited lock cleanup and the unaffected parent's copy.\n\nAdapted-from: FengQiuFQ/MapleDroid-Next@6153bfae57fe1d82294edfcf55cf5fd401cd57c3\nSource-PR: https://github.com/FengQiuFQ/MapleDroid-Next/pull/121\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "a951bfac6a5cae6c5d70b1aefc8ee1ab2b12c963",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:08:13Z"
+      },
+      "message": "tests: preserve the executable host-runner mode\n\nRestore scripts/test-host.sh to the upstream executable mode. The Git\nData port kept its script content but accidentally created its tree entry\nas 100644, preventing test-guest.sh from invoking it in the hygiene\nwrapper fixture. No source or script content changes.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/bsd.cpp",
+        "kernel/proc.cpp",
+        "kernel/signals.cpp",
+        "kernel/trap.h"
+      ],
+      "before": "670f6951b8a1f030d12f5108dd35f74ed9197bf3",
+      "after": "5dbb1d94ae483a96a186bf05baf0ab6051b3e210",
+      "sha256": "9a20a9da2ea5e4c5e823ab45a4c94304f7aab4bdbc6bd407085ba30223551f52",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/syncresettest.cpp"
+      ],
+      "before": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      "after": "4f928b692c79e54344aa6df72b2d90f03925ce25",
+      "sha256": "fab94c6a2068fd11d8049d048763621159e71d10960535ef7d38d344227462c8",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/bsd.cpp": {
+      "old": "10c43dd131387a61cf11c474aac91006bd792c50",
+      "new": "524f4215d87fb187b9d84421af7db311d9551b42"
+    },
+    "kernel/proc.cpp": {
+      "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+      "new": "6a1ac0211947b6fbb160a9ed28726c75bcd2de5d"
+    },
+    "kernel/signals.cpp": {
+      "old": "156eaa5124457c27077b91b1b08271d170e23e66",
+      "new": "5c8da9b562b51822c293bb7174aa3515c59ccfc1"
+    },
+    "kernel/trap.h": {
+      "old": "9e43f7d72c965183a44d97c3fac26a6694c5fc1b",
+      "new": "1abfd3b3e89a85e9b77b6167d8dc8ec8044f0ef4"
+    }
+  },
+  "local_builds_or_tests": false
+}

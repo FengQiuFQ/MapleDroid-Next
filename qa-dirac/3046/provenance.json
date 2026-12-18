@@ -1,0 +1,46 @@
+{
+  "pr": 3046,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "1fcaa5c1e27ad08d85e902656172f4d05dd58cef",
+  "original_commits": [
+    {
+      "sha": "1fcaa5c1e27ad08d85e902656172f4d05dd58cef",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:12:25Z"
+      },
+      "message": "proc: share pressure-scan scratch across pid 1 threads\n\nRetain upstream pressure thresholds, early-appex selection, ordering and cooldowns. Protect the process-private candidate buffer and cooldown records with a nonblocking scan guard; the timestamp remains a fast path. Adapt only the scratch-storage part of Next #159 final 58a22c7e58cf352152212458e2c5ca317579063a.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/proc.cpp"
+      ],
+      "before": "63a4c718dcc1695f8ff22721b1f65ce004c05d91",
+      "after": "42495ca425e5055489c3f21ecd285fb5ca086b5b",
+      "sha256": "6b696a22f15f2d092b99a99a4a160a2141c280d6a01ab0401ec67fe7fe0f8473",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [],
+      "before": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      "after": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/proc.cpp": {
+      "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+      "new": "3f03e62b96dd23215ff0a37e1225b74ccbd2a128"
+    }
+  },
+  "local_builds_or_tests": false
+}

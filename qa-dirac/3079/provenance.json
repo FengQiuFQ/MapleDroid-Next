@@ -1,0 +1,48 @@
+{
+  "pr": 3079,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "0f2a0f3060ec1bc1b70277c0043cffb0bc79935e",
+  "original_commits": [
+    {
+      "sha": "0f2a0f3060ec1bc1b70277c0043cffb0bc79935e",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:16:05Z"
+      },
+      "message": "app: stream bundle comparisons without whole-file buffers\n\nPort the bounded Contents helpers from FengQiuFQ/MapleDroid-Next PR #88.\nKeep current upstream fingerprint stamps, signatures and unique temporary\npublication rather than importing the old staging-slot design. Carry the\noriginal short/zero-read, EOF, mode and late-I/O failure tests.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "app/src/dev/idroid/panel/BundleAssets.java"
+      ],
+      "before": "16ebdc52beb0232ac21844edd5216159bdfa156d",
+      "after": "005f766325ac8bdd73fe2b173bd04f8c82550fdd",
+      "sha256": "9f82fe0ec9dabbf06679f675feed86140c1d649e9fed35a0708f32037a1d8d36",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/BundleAssetsTest.java"
+      ],
+      "before": "cdb8cb7bfd425c974a03085f12cc48baf835c3f6",
+      "after": "2f9cb37c7c92164209d55825bb4541c2a9c8b788",
+      "sha256": "fde96f636c66e52f35e3cc5c3ee493d516181732c4781337ba4cc3e025df0732",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "app/src/dev/idroid/panel/BundleAssets.java": {
+      "old": "55c9a59cfecba32df58ce82ff83c022ef8308b79",
+      "new": "d0f5e4aab782b69e7bc550db548eac8e1b0b8386"
+    }
+  },
+  "local_builds_or_tests": false
+}

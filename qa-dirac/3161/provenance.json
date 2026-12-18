@@ -1,0 +1,67 @@
+{
+  "pr": 3161,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "9e8d0a3b0ad3b027c69d94fb8063af62b2dea471",
+  "original_commits": [
+    {
+      "sha": "c0994d4810119403f59435c3233a063ea650142d",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:30:46Z"
+      },
+      "message": "proc: skip empty network records in spawn close sweep\n\nAdapt FengQiuFQ/MapleDroid-Next PR #141 to current upstream. Include the\nnew socket metadata table in addition to inert, control and NECP records.\nRetain current close_guest_slot calls; this is independent of the child\ndirect-close contribution. Preserve full SETEXEC cleanup and the live\nroute-watch fallback.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "9e8d0a3b0ad3b027c69d94fb8063af62b2dea471",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T17:17:08Z"
+      },
+      "message": "proc: retain network metadata while limiting spawn cleanup\n\nMerge the current upstream workqueue baseline without dropping its\nblocking guards. The existing snapshot correctly includes metadata at\nthe original CLOFORK descriptor; retain and clean that stale record in\nthe fixture instead of expecting it absent. Exercise the actual sparse\ncleanup loop and count its four calls against the 1024-slot sweep.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/bsd_net.cpp",
+        "kernel/proc.cpp",
+        "kernel/trap.h"
+      ],
+      "before": "18bd2d3e6406ce51c15825f14e23895ff18dcf68",
+      "after": "ac532cf1424e9187907421459593caa6e64f09b0",
+      "sha256": "80c0ccc1f387a61b3ba7b009643fb3be0508658705db575a57dc70fe922c8b11",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/socktest.cpp"
+      ],
+      "before": "f050af9d0c031fe6f9151b698069e7681d7bb063",
+      "after": "dbec92dcbabc615dd6a88a139559a5a8f74d1798",
+      "sha256": "a46b08275662aaad001f691e3cb7ca23edc09cfd3f6f9d0be6b7c5e3fb637878",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/bsd_net.cpp": {
+      "old": "bf093fe7c8ae94f2626ce34e2b9418ec8aea198b",
+      "new": "74e31847f1436355976ca8526c1afddf2e3e9f9e"
+    },
+    "kernel/proc.cpp": {
+      "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+      "new": "422763edc6e0bb2c9ead3cc7a0d4d44aa3b24286"
+    },
+    "kernel/trap.h": {
+      "old": "9e43f7d72c965183a44d97c3fac26a6694c5fc1b",
+      "new": "a48ae6dfac95f99e2f7ace345d8869564b0056e2"
+    }
+  },
+  "local_builds_or_tests": false
+}

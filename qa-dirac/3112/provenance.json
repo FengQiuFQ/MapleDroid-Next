@@ -1,0 +1,46 @@
+{
+  "pr": 3112,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "9c4371e570aa6bc0ab04c8482d4cbbc491ccb507",
+  "original_commits": [
+    {
+      "sha": "9c4371e570aa6bc0ab04c8482d4cbbc491ccb507",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:26:18Z"
+      },
+      "message": "proc: close spawn child descriptors without redundant slot queries\n\nAdapt the independent fork-child optimization from FengQiuFQ/MapleDroid-Next@2ab377a6e03c96d0fff29504d2affcd94fbb5e25\n(original PR #123) onto current close_guest_slot/open-after-fork semantics.\nKeep all network cleanup calls and direct closes in order; SETEXEC retains\nits fd-slot guard, pending-open checks and kevent notification.\nOnly the real fork child uses this single-threaded branch.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/proc.cpp"
+      ],
+      "before": "63a4c718dcc1695f8ff22721b1f65ce004c05d91",
+      "after": "533dc65fda3b5f6a108d280269ab8dd43c49c242",
+      "sha256": "3e465b0c1a1bf2f43399a2629f490647a4ca5391b1031982511014e4f8636529",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [],
+      "before": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      "after": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/proc.cpp": {
+      "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+      "new": "2f936941b44bc0ee9333c022ab7ec87eee0ee853"
+    }
+  },
+  "local_builds_or_tests": false
+}

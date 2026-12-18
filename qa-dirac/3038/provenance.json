@@ -1,0 +1,57 @@
+{
+  "pr": 3038,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "990b7b8ed79c69b688734ab3166bb3cfcd88ee25",
+  "original_commits": [
+    {
+      "sha": "21a025ca9ce3c5385f506eefa55f2bf45cce9146",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-16T10:16:43Z"
+      },
+      "message": "loader: write only the changed shared-cache word span\n\nKeep sorted page grouping and one write per guest page, but pass the span\nfrom the first to last changed word to write_code. Preserve intervening\nbytes and the existing guest-page protection/remap fallback.\n\nPort Next #138 without its unrelated inherited-table reset test. Carry\nthe original synthetic byte/span assertions as a registered host test,\nadapted only for upstream write_code's cache-kept argument.\n\nSource: https://github.com/FengQiuFQ/MapleDroid-Next/pull/138\nOriginal: 7ea7351e23672dedf29872d0738f3ff80f7aefc9\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "990b7b8ed79c69b688734ab3166bb3cfcd88ee25",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:17:27Z"
+      },
+      "message": "tests: retain the executable runner and register its new fixture\n\nRestore test-host.sh's original executable mode in the published tree.\nInclude the new loader fixture in the wrapper's expected execution list,\nso its prebuilt stub is available and order checks remain strict.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/loader.cpp"
+      ],
+      "before": "e72b372547eafaad653461f7fdd456dde9b147e2",
+      "after": "cf9cf62efc4d36778206f5fa41785f27d165ff08",
+      "sha256": "2e9f9d918db2b69f35fcd70df1c34207a50c39abf072f6bd7cadfbb00f4d3ab9",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/loaderwordstest.cpp"
+      ],
+      "before": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      "after": "e613829d3a486d6cd4523783e4d3ebd26e638ddf",
+      "sha256": "fc2d23223c3dca4d7c82182697d484e5e81b4d4c43ec57daecc43af1b03be8b1",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/loader.cpp": {
+      "old": "ea670a1767dcb058d26180ac6cc3af7e33876fd7",
+      "new": "e6ec352d64e268eb67dec957d4d984d020f5c202"
+    }
+  },
+  "local_builds_or_tests": false
+}

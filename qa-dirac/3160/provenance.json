@@ -1,0 +1,129 @@
+{
+  "pr": 3160,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "02a6aa0daac449f2c35608e3e29d38a34fda3492",
+  "original_commits": [
+    {
+      "sha": "28a582d437d61dfaa787a5c4aff59998d10d1a06",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-16T06:46:45Z"
+      },
+      "message": "kevent: start the process watcher only after demand\n\nKeep epoll and timer helpers at leaf kqueue startup, but omit the third\nprocess watcher until a child, PROC watch or SIGNAL watch needs it. PID 1\nstill starts its pressure watcher. Retain the current mmap table reset,\nreceive/kevent semantics and the upstream constrained blocking hooks.\n\nAdapt the downstream lazy-start, surviving timer and failed-start retry\nmechanism without introducing a kevent-lock acquisition in the public\nchild-publication path. An atomic start claim prevents duplicate watcher\ncreation; existing subscriptions survive transient failure and the timer\nretries. Keep helpers across same-process exec and clear their claims only\non a detected real fork. No new EAGAIN/receipt behavior is introduced.\n\nExtend the idle fixture with isolated helper counts, PID 1, real fork,\nfirst signal demand, eighteen retained PROC watches during failure/retry\nand same-process reset checks.\n\nAdapted-from: FengQiuFQ/MapleDroid-Next@cbadc8371682e806dcaf89d82d497931e7a78e83\nSource-PR: https://github.com/FengQiuFQ/MapleDroid-Next/pull/117\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "f6967ab5c6cbbc5a818694c1a828afe33f1b287f",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T17:27:00Z"
+      },
+      "message": "test: use the eight syscall argument slots in the signal fixture\n\nCorrect the test-only initializer rejected by the first ARM64 cloud build.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "9500f13bb1bd1054b4a6759f7e837b4e0551d8d7",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T17:27:00Z"
+      },
+      "message": "test: report the failing lazy-watcher child phase\n\nRetain bounded, isolated lifecycle checks and expose their exit status\nwhen one fails on ARM64 CI; no production change.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "32eabea9dbd66e2ff10af02dcc1608ebcc62a182",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T17:29:22Z"
+      },
+      "message": "test: initialize the isolated child with the real fork reset\n\nThe outer fixture fork inherited g_tables_pid from the test driver but\nnever ran the required reset. Its later same-process-reset assertion was\ntherefore exercising the real-fork branch. Use the actual lifecycle from\nthe first child setup, preserving the nested fork and exec controls.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "f4277590a44b19d3d9f1df80de3b302a9e8efb41",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T18:00:20Z"
+      },
+      "message": "kevent: coalesce process-watcher demand during retry backoff\n\nOnly the first demand attempts watcher creation synchronously. If it\nfails, subsequent PROC/SIGNAL subscriptions retain their watches and\nshare the already scheduled timer retry instead of retrying per knote.\nPID 1 initialization claims the same first demand. A request made before\ntimer startup remains visible to the timer's first pass, preserving\nautomatic recovery without another registration or explicit wake.\n\nCount failures within the registration batch under the collector lock,\ncheck 18 PROC plus two SIGNAL registrations still produce one attempt,\nand retain the same NOTE_EXEC and signal delivery controls. Cover demand\nbefore timer initialization and clearing an inherited active claim after\nreal fork. Address discussion_r4966625740 on the existing #3160.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "657534e0ef295e95ee681f5ecae73815b3f680ce",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T18:05:46Z"
+      },
+      "message": "kevent: preserve later-publication recovery before timer startup\n\nCoalesce repeated creation requests only when a watcher is already\nstarting/live or the timer-backed retry service exists. Before any timer\nexists, a later child publication remains a recovery opportunity after\ninitial creation failure. Read timer liveness atomically on this unlocked\npublication path. Keep per-registration backoff with a live timer.\n\nSplit the early-demand fixture into timer-start recovery and later child\npublication without timers; retain the PROC/SIGNAL failure-count batch,\nPID 1 initialization, identical events and fork/reset controls.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "c1c2f6efbaf95532d81ea018cbe9d1f9a60705b7",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T18:13:57Z"
+      },
+      "message": "kevent: separate subscription backoff from early child recovery\n\nSubscription demand always coalesces after first failure. If a workloop\nregisters before kqueue initialization, start a single retry timer so the\nretained watches recover without synchronous per-knote attempts. Child\npublication may still recover a prior failure when no retry timer exists.\nUse an atomic timer-start claim and retain retry after failed helper setup.\n\nAdd a pre-timer kevent_id batch and identical event-delivery control, wait\nfor both helper creation and its first scan, and require fresh demand\nafter inheriting and resetting an active watcher claim. Address the\nthree concrete follow-up findings on existing #3160.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "c361e8bd46f5a65533a60b99df1c83ebb5cc5a98",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T18:25:45Z"
+      },
+      "message": "kevent: arm subscription retry after failed early child demand\n\nAn outstanding child request can precede both helpers. When later\nworkloop subscriptions encounter it, ensure a retry timer without\nrepeating synchronous watcher creation for every registration.\n\nExercise that publication-to-subscription transition and wait for\nthe workloop activation request before collecting the same events.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "5aca988c67fde7dfcb636da3cd03ebc8cb887daa",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T18:31:23Z"
+      },
+      "message": "kevent: provide retry service after overlapping child startup failure\n\nA workloop subscription can observe the in-flight watcher claim before\nthe publishing thread returns creation failure. Give every failed attempt\na retry timer so that no future demand is needed to recover those watches.\nSuccessful child startup still creates no timer solely for publication.\n\nGate the failing host creation in a deterministic two-thread fixture,\nregister the same workloop events during its claim, and verify delivery.\nRetain a separate both-helpers-fail/later-publication recovery control.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "02a6aa0daac449f2c35608e3e29d38a34fda3492",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T18:38:57Z"
+      },
+      "message": "tests: separate watcher caller failures from legitimate timer retries\n\nUse thread-local failure counts for synchronous publication and batch\ncoalescing assertions. Retain aggregate counts only for a controlled\nwait that allows a real retry before the workloop registration begins.\nNo production collector code changes.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/kevent.cpp"
+      ],
+      "before": "c5d5c623316c04011fa1d57b66e65ff8e7491db5",
+      "after": "968dd44572818c2940d29c3c9298e1db088a3fb2",
+      "sha256": "32a21120b43221d214038f56b448cc2de763a3a450996d732584888cfd2d3773",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/keventidletest.cpp"
+      ],
+      "before": "b9e90bb7e32027a77a5195bbe7aeb24d15af5823",
+      "after": "81d267ba4153dcf3a3e8e93f45e0da74330ddc32",
+      "sha256": "f5c91fc80799ff3ea1ef7ab92e459f96dd9f8cf4476cf092889073c63a0ac751",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/kevent.cpp": {
+      "old": "36dbac8cb7dfd66a79730b4ef3699e49d2dc8f27",
+      "new": "00a6e2e5bf8f6f6fb8d2a59fc1a91d90b0d89feb"
+    }
+  },
+  "local_builds_or_tests": false
+}

@@ -1,0 +1,139 @@
+{
+  "3023": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "a951bfac6a5cae6c5d70b1aefc8ee1ab2b12c963",
+    "sources": {
+      "kernel/bsd.cpp": {
+        "old": "10c43dd131387a61cf11c474aac91006bd792c50",
+        "new": "524f4215d87fb187b9d84421af7db311d9551b42"
+      },
+      "kernel/proc.cpp": {
+        "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+        "new": "6a1ac0211947b6fbb160a9ed28726c75bcd2de5d"
+      },
+      "kernel/signals.cpp": {
+        "old": "156eaa5124457c27077b91b1b08271d170e23e66",
+        "new": "5c8da9b562b51822c293bb7174aa3515c59ccfc1"
+      },
+      "kernel/trap.h": {
+        "old": "9e43f7d72c965183a44d97c3fac26a6694c5fc1b",
+        "new": "1abfd3b3e89a85e9b77b6167d8dc8ec8044f0ef4"
+      }
+    },
+    "production_patch": "9a20a9da2ea5e4c5e823ab45a4c94304f7aab4bdbc6bd407085ba30223551f52",
+    "test_patch": "fab94c6a2068fd11d8049d048763621159e71d10960535ef7d38d344227462c8",
+    "kind": "kernel"
+  },
+  "3112": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "9c4371e570aa6bc0ab04c8482d4cbbc491ccb507",
+    "sources": {
+      "kernel/proc.cpp": {
+        "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+        "new": "2f936941b44bc0ee9333c022ab7ec87eee0ee853"
+      }
+    },
+    "production_patch": "3e465b0c1a1bf2f43399a2629f490647a4ca5391b1031982511014e4f8636529",
+    "test_patch": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "kind": "kernel"
+  },
+  "3161": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "9e8d0a3b0ad3b027c69d94fb8063af62b2dea471",
+    "sources": {
+      "kernel/bsd_net.cpp": {
+        "old": "bf093fe7c8ae94f2626ce34e2b9418ec8aea198b",
+        "new": "74e31847f1436355976ca8526c1afddf2e3e9f9e"
+      },
+      "kernel/proc.cpp": {
+        "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+        "new": "422763edc6e0bb2c9ead3cc7a0d4d44aa3b24286"
+      },
+      "kernel/trap.h": {
+        "old": "9e43f7d72c965183a44d97c3fac26a6694c5fc1b",
+        "new": "a48ae6dfac95f99e2f7ace345d8869564b0056e2"
+      }
+    },
+    "production_patch": "80c0ccc1f387a61b3ba7b009643fb3be0508658705db575a57dc70fe922c8b11",
+    "test_patch": "a46b08275662aaad001f691e3cb7ca23edc09cfd3f6f9d0be6b7c5e3fb637878",
+    "kind": "kernel"
+  },
+  "3160": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "02a6aa0daac449f2c35608e3e29d38a34fda3492",
+    "sources": {
+      "kernel/kevent.cpp": {
+        "old": "36dbac8cb7dfd66a79730b4ef3699e49d2dc8f27",
+        "new": "00a6e2e5bf8f6f6fb8d2a59fc1a91d90b0d89feb"
+      }
+    },
+    "production_patch": "32a21120b43221d214038f56b448cc2de763a3a450996d732584888cfd2d3773",
+    "test_patch": "f5c91fc80799ff3ea1ef7ab92e459f96dd9f8cf4476cf092889073c63a0ac751",
+    "kind": "kernel"
+  },
+  "3038": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "990b7b8ed79c69b688734ab3166bb3cfcd88ee25",
+    "sources": {
+      "kernel/loader.cpp": {
+        "old": "ea670a1767dcb058d26180ac6cc3af7e33876fd7",
+        "new": "e6ec352d64e268eb67dec957d4d984d020f5c202"
+      }
+    },
+    "production_patch": "2e9f9d918db2b69f35fcd70df1c34207a50c39abf072f6bd7cadfbb00f4d3ab9",
+    "test_patch": "fc2d23223c3dca4d7c82182697d484e5e81b4d4c43ec57daecc43af1b03be8b1",
+    "kind": "kernel"
+  },
+  "3034": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "0adbf14bb7219d52d32c5cdf9633708debd7f820",
+    "sources": {
+      "kernel/ipc.cpp": {
+        "old": "61ca2de9547e9afce153ccb4303a1360820e2c78",
+        "new": "922080d9524c1bfb06671a7fb787d734c4774145"
+      }
+    },
+    "production_patch": "7203986c2ed52deca08ead9f467f9be99579a132db955e48b54ce019ac53443e",
+    "test_patch": "48e6ad297258da6b99c9a9cce2dc4c111ab69093c7995f408eebebd65a81f908",
+    "kind": "kernel"
+  },
+  "3026": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "13eb1739cb296f64b07bd92a94b76e76654f869a",
+    "sources": {
+      "kernel/bsd_aio.cpp": {
+        "old": "f14821c7be4777a41f7b72e956a2b14129dd37a1",
+        "new": "95fcd3176872558bd529542dbe3c3534917db962"
+      }
+    },
+    "production_patch": "4e28d31306885e76c46aacc51c79e3978e3ca8e65c8c9ed62816f0b5cd203d5e",
+    "test_patch": "344f6de605222472aafc8054ab1b8db709ef5d90662bf74dec1c3a075f4a9513",
+    "kind": "kernel"
+  },
+  "3079": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "0f2a0f3060ec1bc1b70277c0043cffb0bc79935e",
+    "sources": {
+      "app/src/dev/idroid/panel/BundleAssets.java": {
+        "old": "55c9a59cfecba32df58ce82ff83c022ef8308b79",
+        "new": "d0f5e4aab782b69e7bc550db548eac8e1b0b8386"
+      }
+    },
+    "production_patch": "9f82fe0ec9dabbf06679f675feed86140c1d649e9fed35a0708f32037a1d8d36",
+    "test_patch": "fde96f636c66e52f35e3cc5c3ee493d516181732c4781337ba4cc3e025df0732",
+    "kind": "java"
+  },
+  "3046": {
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "head": "1fcaa5c1e27ad08d85e902656172f4d05dd58cef",
+    "sources": {
+      "kernel/proc.cpp": {
+        "old": "0b2ecfbb24101a029fdf1dfecba8182bf91ffe7f",
+        "new": "3f03e62b96dd23215ff0a37e1225b74ccbd2a128"
+      }
+    },
+    "production_patch": "6b696a22f15f2d092b99a99a4a160a2141c280d6a01ab0401ec67fe7fe0f8473",
+    "test_patch": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "kind": "kernel"
+  }
+}

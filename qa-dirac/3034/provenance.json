@@ -1,0 +1,57 @@
+{
+  "pr": 3034,
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "source_head": "0adbf14bb7219d52d32c5cdf9633708debd7f820",
+  "original_commits": [
+    {
+      "sha": "7ad38251d6b00e59079e39059b2ce780723716a4",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:04:47Z"
+      },
+      "message": "ipc: separate notification ring storage from task metadata\n\nRetain the same shared allocation, ring capacity and synchronized publication. Resetting task indices makes old ring bytes unreachable. Carry the cross-process callback and task-slot reuse regression without importing unrelated historical special-port changes.\n\nAdapted from MapleDroid-Next #244, signed source bbf2185ad1cf75f8dd0da97f89e1fbd692a9564b and final source head 513b593f448440490b5ac6f9420f77724c0fc9d9.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    },
+    {
+      "sha": "0adbf14bb7219d52d32c5cdf9633708debd7f820",
+      "author": {
+        "name": "FengQiuFQ",
+        "email": "251616687+FengQiuFQ@users.noreply.github.com",
+        "date": "2026-12-17T15:10:12Z"
+      },
+      "message": "tests: adapt remote watcher registration to upstream void API\n\nThe upstream set_ready_hook returns void. Check allocation separately, invoke the hook registration and then check special_port_set, retaining the bounded delivery assertion. Addresses upstream PR #3034 review 4964266367.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+    }
+  ],
+  "adaptation": "Only current context reconciled. QA invokes carried tests directly; upstream runner registrations excluded.",
+  "exports": [
+    {
+      "kind": "production",
+      "paths": [
+        "kernel/ipc.cpp"
+      ],
+      "before": "12a59c310367610182a418513c18f461ecce50d8",
+      "after": "62291aa05d2debdd1d00612839e98186177f6f9d",
+      "sha256": "7203986c2ed52deca08ead9f467f9be99579a132db955e48b54ce019ac53443e",
+      "forward": true,
+      "reverse": true
+    },
+    {
+      "kind": "tests",
+      "paths": [
+        "tests/host/msgtest.cpp"
+      ],
+      "before": "eaa116e13ca5f83b2e6d469bdc306e8535ab5571",
+      "after": "c153f1cdeb54a7997c0c2d997def12cee58bace5",
+      "sha256": "48e6ad297258da6b99c9a9cce2dc4c111ab69093c7995f408eebebd65a81f908",
+      "forward": true,
+      "reverse": true
+    }
+  ],
+  "blobs": {
+    "kernel/ipc.cpp": {
+      "old": "61ca2de9547e9afce153ccb4303a1360820e2c78",
+      "new": "922080d9524c1bfb06671a7fb787d734c4774145"
+    }
+  },
+  "local_builds_or_tests": false
+}
