@@ -167,9 +167,19 @@ pulse)
     set -- $pair
     if [ "$pair" != "$(cat "$R/old-ready")" ] && [ "$1" -ge "$(cat "$R/request-seconds")" ]; then ready=1; fi
   fi
-  count=0
-  for p in $(pids); do if [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$K" ] && pid_uid "$p"; then count=$((count+1)); fi; done
+  # Match the already exercised Lead/tasks COMM count in one ps/awk pass.
+  # Per-PID executable inventory is performed after the CPU window instead.
+  count=$(ps -n -u "$uid" -o UID,PID,COMM | awk -v u="$uid" '$1==u&&$2~/^[0-9]+$/&&$3=="libikernel.so"{n++} END{print n+0}')
   printf 'READY %s\nKERNELS %s\nE %s\n' "$ready" "$count" "$(stamp)";;
+inventory)
+  count=0; foreign=0
+  for p in $(pids); do
+    exe=$(readlink "/proc/$p/exe" 2>/dev/null || true)
+    case "$exe" in */libikernel.so)
+      if [ "$exe" = "$K" ] && pid_uid "$p"; then count=$((count+1)); else foreign=$((foreign+1)); fi;;
+    esac
+  done
+  printf 'INVENTORY %s %s\n' "$count" "$foreign";;
 coverage)
   # Export only our complete numeric schema. Never export any other log line.
   awk '

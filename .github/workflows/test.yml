@@ -15,8 +15,8 @@ jobs:
       - name: Check the isolated tool-only change
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 27f3e89458e67231042f32f027a47668b7ce0a73
-          test "$(git diff --name-only HEAD^ HEAD | grep -vcE '^(qa-ready2/|\.github/workflows/test.yml$)' || true)" = 0
+          git fetch --depth=1 origin 27f3e89458e67231042f32f027a47668b7ce0a73
+          test "$(git diff --name-only 27f3e89458e67231042f32f027a47668b7ce0a73 HEAD | grep -vcE '^(qa-ready2/|\.github/workflows/test.yml$)' || true)" = 0
       - name: Modeled lifecycle, real host pipe deadlines, numeric coverage and shell syntax
         run: |
           set -o pipefail

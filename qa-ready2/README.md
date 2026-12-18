@@ -58,7 +58,8 @@ ABBA/BAAB。每项以同一个 A 为基线，不把两个补丁堆在一起。IP
 这些数值可在 30–90 秒范围内明确调整，整个对照必须相同。它测量“同一次 launchd 冷进程启动
 加固定窗口”，不是设置导航或特定帧时；不注入额外点按，不读页面内容。
 
-CPU 两端由 ADB shell 域读取精确 app UID 根 cgroup 的累计 usage；捕获已退出子进程 CPU，
+窗口内只做一遍 ps/awk 的 guest COMM 计数，完整逐 PID exe/UID 盘点在 CPU 终点后进行；
+盘点不一致或发现外来内核就拒收。CPU 两端由 ADB shell 域读取精确 app UID 根 cgroup 的累计 usage；捕获已退出子进程 CPU，
 不把 target UID 的 per-call 时钟加进热路径。不把 cutime/cstime 到处求和，也不以全机 CPU 替代。
 计入的是**官方 app UID 的整体 CPU**，含 host/render 与固定频率 run-as 监测开销；不是纯 IPC CPU。
 两端带 boottime 夹读、source/inode、压力信息。缺权限、换 cgroup、倒退计数或缺字段不补零。

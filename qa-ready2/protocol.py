@@ -146,6 +146,8 @@ def workload_signature(record):
         raise Invalid("thermal_changed")
     if any(f["meta"]["focus"] != "app" for f in frames):
         raise Invalid("focus_lost")
+    if record.get("verified_kernel_inventory") != frames[-1]["pulse"]["kernels"]:
+        raise Invalid("unverified_kernel_inventory")
     return (record["base"], record["workload"]["digest"], record["official_apk_sha256"],
             record["host_sha256"], record["relay_sha256"], frames[-1]["pulse"]["kernels"],
             thermals[0], record["command_counts"])

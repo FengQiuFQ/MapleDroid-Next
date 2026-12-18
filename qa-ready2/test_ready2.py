@@ -54,6 +54,7 @@ class Fake:
     def attach(self, arm, index): self.attach_calls += 1
     def pulse(self, arm, index):
         return {"begin_ms": 1, "end_ms": 2, "fresh_home": self.fault != "stale", "kernels": 145}
+    def inventory(self, arm, index): return 146 if self.fault == "foreign" else 145
     def cpu(self):
         if self.fault == "cpu_missing": return {"source": "missing", "memory_psi_full_avg10": 0.2}
         r = cpu_frame(CPU)
@@ -144,7 +145,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(r["accepted"])
             self.assertFalse(r["cpu_used_as_performance_evidence"])
     def test_timeout_focus_stale_marker_and_missing_cpu_abort_and_stop(self):
-        for reason in ("start", "deadline", "focus", "stale", "cpu_missing"):
+        for reason in ("start", "deadline", "focus", "stale", "cpu_missing", "foreign"):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as d:
                 sample, code = self.sample(Path(d), reason)
                 self.assertEqual(code, 2)
@@ -176,6 +177,17 @@ class LifecycleTests(unittest.TestCase):
             row["frames"][-1]["pulse"]["kernels"] = 146
             sampler.dump(paths[3], row)
             self.assertFalse(analyze.analyze_directory(sample.out)["accepted"])
+    def test_abort_after_host_prevents_kernel_and_attachment(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            def host(fake, arm, index):
+                fake.host_calls += 1
+                (root / "run" / "STOP").touch()
+            with patch.object(Fake, "host", host):
+                sample, code = self.sample(root)
+            self.assertEqual(code, 2)
+            self.assertEqual(sample.client.attach_calls, 0)
+            self.assertTrue(sample.cleaned)
 
 
 class TransportTests(unittest.TestCase):

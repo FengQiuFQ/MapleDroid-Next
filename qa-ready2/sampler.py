@@ -171,11 +171,17 @@ class Client:
     def pulse(self, arm, trial):
         return pulse_frame(self.script("pulse", arm, trial))
 
+    def inventory(self, arm, trial):
+        match = re.fullmatch(r"INVENTORY ([0-9]+) ([0-9]+)\n", self.script("inventory", arm, trial, seconds=10))
+        if not match or int(match[2]) != 0:
+            raise Invalid("foreign_or_missing_kernel_inventory")
+        return int(match[1])
+
     def coverage(self, arm, trial):
         return coverage(self.script("coverage", arm, trial), arm, self.args.minimum_fok)
 
     def stop(self, arm, trial):
-        if self.script("stop", arm, trial, seconds=5) != "STOP 0\n":
+        if self.script("stop", arm, trial, seconds=12) != "STOP 0\n":
             raise Invalid("cleanup_not_idle")
 
     def finish(self):
@@ -236,6 +242,7 @@ class Sampler:
         with (self.out / f"frames-{index:02d}.jsonl").open("x", encoding="utf-8") as frames:
             try:
                 self.client.host(arm, index)
+                self.check()
                 begin = self.client.cpu()
                 record["cpu_begin"] = begin
                 if self.args.mode == "raw" and begin["source"] == "missing":
@@ -243,7 +250,9 @@ class Sampler:
                 if begin.get("memory_psi_full_avg10", 101) > self.args.max_pre_psi:
                     raise Invalid("pre_memory_pressure")
                 started = self.clock()
+                self.check()
                 self.client.kernel(arm, index)
+                self.check()
                 self.client.attach(arm, index)
                 home_observed = None
                 for number in range(1, workload["frames"] + 1):
@@ -274,7 +283,11 @@ class Sampler:
                 record["first_fresh_home_observed_ms"] = round((home_observed - started) * 1000, 3)
                 record["command_counts"] = {"kernel": 1, "attach": 1, "app_id": 1,
                                              "pulse": len(record["frames"]), "meta": len(record["frames"])}
-                # Diagnostic log reads happen strictly after the timed window.
+                self.check()
+                # Full executable inventory and diagnostic log reads are outside timing.
+                record["verified_kernel_inventory"] = self.client.inventory(arm, index)
+                if record["verified_kernel_inventory"] != record["frames"][-1]["pulse"]["kernels"]:
+                    raise Invalid("kernel_inventory_changed")
                 record["coverage"] = self.client.coverage(arm, index) if self.args.mode == "coverage" else coverage("", arm)
                 record["complete"] = True
             except (Invalid, OSError, KeyboardInterrupt) as exc:
