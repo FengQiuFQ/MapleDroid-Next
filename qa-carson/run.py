@@ -155,7 +155,9 @@ try:
             sources = ['tests/host/scalertest.cpp', 'kernel/scaler.cpp', 'kernel/log.cpp']
             measured = OUT / (n + '-diagnostic-scaler')
             run('c++', *flags, *sources, '-o', measured)
-            run_logged(n + '-diagnostic-scaler', [measured], env=dict(os.environ, IDROID_QA_CARSON='1'))
+            run_logged(n + '-diagnostic-scaler', [measured], env=dict(os.environ, IDROID_QA_CARSON='1'),
+                       preexec_fn=lambda: os.dup2(2, 1000))
+            assert 'carson schema=1' in (OUT / (n + '-diagnostic-scaler.log')).read_text()
             patch(n, reverse=True, diag=True)
             restore(n)
             results['variants'][n] = rec

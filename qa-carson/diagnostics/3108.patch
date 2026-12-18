@@ -111,7 +111,7 @@
      } else {
 --- /dev/null
 +++ b/gpu/host/carson_probe.hpp
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,90 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +
@@ -193,6 +193,12 @@
 +  Counter counter;
 +  uint64_t began;
 +  explicit Timer(Counter c) : counter(c), began(probe.ready() ? now_ns() : 0) {}
-+  ~Timer() { if (began) add(counter, now_ns() - began); }
++  ~Timer() {
++    if (!began) return;
++    add(counter, now_ns() - began);
++    // A one-shot registry load may finish before the periodic sample is due and
++    // never call this probe again. Publish its final cumulative counts now.
++    if (counter == RegistryLoadNs) probe.emit("sample", now_ns());
++  }
 +};
 +}  // namespace carson
