@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell main merge 3164
+on:
+  push:
+    branches: [qa/russell-merge3164-1218]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate only this contribution against current main
+        run: |
+          set -euo pipefail
+          head=121501c0c518acab95e7c89d6d475ab795005afd
+          base=307f573797daeeeb2cd8ac1aa9ca5286e3f31ca8
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-merge3164.yml
+          test "$(git rev-parse "$head^2")" = "$base"
+          git merge-base --is-ancestor "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          git diff --check "$base" "$head"
+          ! grep -q g_poll_route_reads kernel/bsd_net.cpp
+          build() { c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/socktest"; }
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('kernel/bsd_net.cpp');s=p.read_text();a='    g_retry_route_watch = false;\n    route = network_route();';assert s.count(a)==1;p.write_text(s.replace(a,'    g_retry_route_watch = false;',1))
+          PY
+          build
+          set +e
+          timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/missing-resample.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/missing-resample.log"
+          test "$rc" -eq 1
+          grep -Fx 'NECP retry watch yields to a later probe under pressure: FAILED' "$RUNNER_TEMP/missing-resample.log"
+          git show "$head:kernel/bsd_net.cpp" > kernel/bsd_net.cpp
+          build
+          timeout 90 "$RUNNER_TEMP/socktest" > "$RUNNER_TEMP/candidate.log" 2>&1
+          cat "$RUNNER_TEMP/candidate.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: merge-3164-controls
+          path: ${{ runner.temp }}/*.log
