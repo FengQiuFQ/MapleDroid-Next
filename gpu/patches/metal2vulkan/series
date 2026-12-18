@@ -60,6 +60,7 @@ A-site-calls-the-extended-range-decode-in-a-branch.patch
 Runtime-defer-secondary-render-passes-until-first-dr.patch
 Runtime-reuse-clean-shadow-subresources-across-passe.patch
 Runtime-only-export-SYNC_FD-when-timeline-WAIT_ANY-b.patch
+air-recognize-half3-mad-from-OpenGL-ES-video-shaders.patch
 Avoid-transient-allocations-for-in-place-colour-read.patch
 Runtime-reuse-stack-arrays-for-input-attachment-desc.patch
 A-pass-s-vertex-work-runs-beside-the-fragments-of-th.patch
