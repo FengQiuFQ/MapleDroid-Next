@@ -1,0 +1,67 @@
+{
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "production": {
+    "before": "d91abd43cf41795c4d62acfba373285f1a405a36",
+    "after": "e463859e6b23726fa046b9dc006d26ce0567e169",
+    "sha256": "b6f0234925d48228c15c4525a6d1236e4485be8ec7b182e93976a371647e8a5f",
+    "forward": true,
+    "reverse": true
+  },
+  "tests": {
+    "before": "c953eeba5554ee569e2dd3f7a8ad85b002614130",
+    "after": "1e3c2b8196c914ed58119de63a77ee97e6a386fa",
+    "sha256": "e3b5c7754ef703cc59b62e1dc152829b22fafa10886b68835663ba8c6363e799",
+    "forward": true,
+    "reverse": true
+  },
+  "probe_A": {
+    "before": "d91abd43cf41795c4d62acfba373285f1a405a36",
+    "after": "176de663f9bfaa2b291cda0df18d6343d2747dc7",
+    "sha256": "c3cc20bdbae72e0123e97976692b658d6fb1332f544a131eccb9c88ae2f6e808",
+    "forward": true,
+    "reverse": true
+  },
+  "probe_B": {
+    "before": "e463859e6b23726fa046b9dc006d26ce0567e169",
+    "after": "d3c0f1585b834ff7552257cb7f45fb13c58ae1f7",
+    "sha256": "94f209ac76952bed4fc6fe61f009af94b08a7b6c08c4e9fc4da44c90912c7d3d",
+    "forward": true,
+    "reverse": true
+  },
+  "variants": [
+    {
+      "variant": "A",
+      "source_blob": "b490354bcfbcbc4c8aa3f551775428d0331f6429",
+      "observed_blob": "a458de5bb6b56564d9588b6bad15fbe74b6a6ba9",
+      "probe_header_blob": "c763cb9f281e134451a9e80408f667d872ce845c",
+      "stripped_exact": true,
+      "parser_uninstrumented": true
+    },
+    {
+      "variant": "B",
+      "source_blob": "3f8c500ae648aae505cbc53cf65b1d16d85192f6",
+      "observed_blob": "8f84a0ac1d631c4ec1199a3199a404809fcccad8",
+      "probe_header_blob": "c763cb9f281e134451a9e80408f667d872ce845c",
+      "stripped_exact": true,
+      "parser_uninstrumented": true
+    }
+  ],
+  "header_sha256": "f1622596e34603e89db71d6efa78f40928d5c51cdaefbe10181e9ab9f6caa4a8",
+  "probe_identical": true,
+  "begin_calls": [
+    "CLOCK_MONOTONIC",
+    "CLOCK_THREAD_CPUTIME_ID"
+  ],
+  "end_calls": [
+    "CLOCK_THREAD_CPUTIME_ID",
+    "CLOCK_MONOTONIC"
+  ],
+  "clock_calls_per_first_load": 4,
+  "per_object_calls": 0,
+  "per_read_calls": 0,
+  "new_threads": 0,
+  "default": "off",
+  "enable": "IDROID_QA_REGISTRY=1",
+  "byte_count": "buf.size() once after read/close; actual delivered registry bytes, not disk I/O",
+  "scope": "after winning g_load_lock and second loaded check; before path resolve through all load locals and g_loaded publication, before unlocking; excludes lock acquisition"
+}
