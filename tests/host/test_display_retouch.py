@@ -33,7 +33,7 @@ static pthread_cond_t g_committed=PTHREAD_COND_INITIALIZER;
 static int64_t g_pace_end,g_wait_ns,g_commit_deadline,g_retouch_end;
 static int g_drag,g_matched,g_retouch;
 static uintptr_t g_ticket,g_pending;
-static int64_t now=1000000000, waited_until;
+static int64_t now=1000000000, waited_until, not_before_ns;
 static int wait_calls, queued;
 static int64_t mono_ns(void){return now;}
 static int next_is_frame(int fd){(void)fd;return queued;}
@@ -85,6 +85,12 @@ int main(void){
  pace(8333333,40000000,1);
  check(g_pending==11 && g_commit_deadline==deadline,"drag renewal replaced the live ticket");
  on_commit((void*)(uintptr_t)11,0);check(issue()!=0 && g_pending,"drag did not restore ticket issuance");
+ // A timestamped frame is paced by SurfaceFlinger, without a second commit wait.
+ on_commit((void*)g_pending,0);serial=g_ticket;not_before_ns=now+8333333;
+ check(!issue() && !g_pending && g_ticket==serial,
+       "timestamped frame issued a listener pacing ticket");
+ not_before_ns=0;
+ check(issue()!=0 && g_pending,"untimestamped drag lost ordinary commit pacing");
  // Original cancellation/eligibility coverage remains.
  lift();press(8333333);g_pending=12;press(8333333);check(!g_pending && !g_pace_end,"repeat press");
  lift();press(0);check(!g_pending && !g_pace_end,"disabled press");
