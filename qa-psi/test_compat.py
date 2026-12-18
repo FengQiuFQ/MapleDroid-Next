@@ -103,6 +103,17 @@ class PSITests(unittest.TestCase):
         self.assertEqual(p["status"], "measured")
         self.assertNotIn("discarded", json.dumps(p))
 
+    def test_initial_lost_prefix_is_excluded_mid_window_loss_rejected(self):
+        packets = [value for _, _, value in psi.fields(trace())]
+        def encoded(at):
+            return b"".join(blob(1, value + (integer(42, 1) if i == at else b""))
+                            for i, value in enumerate(packets))
+        p = psi.decode(encoded(0))
+        self.assertEqual(p["discarded_prefix_samples"], 1)
+        self.assertEqual(p["samples"], 11)
+        self.assertEqual(p["actual_elapsed_ms"], 10000)
+        self.assertEqual(psi.observe(encoded(4))["status"], "missing")
+
     def test_only_one_psi_data_source_and_no_other_poller(self):
         self.assertEqual(psi.CONFIG.count(b"name:"), 1)
         self.assertIn(b'"linux.sys_stats"', psi.CONFIG)

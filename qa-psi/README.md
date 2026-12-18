@@ -16,6 +16,7 @@
    `delta_ns = end.total_ns - start.total_ns` 与 `stall_percent = 100 * delta_ns / elapsed_ns`。
    保存真实 `actual_elapsed_ms` 及两端采集跨度。不把主机命令耗时当 PSI 时长；不把增量叫 avg10。
    `avg10` 始终为 null，说明 `not_sampled_by_source`。完整计数相同才报告真实的零增量。
+   丢弃 producer 初始带 lost-prefix 标记的样本，此后重新要求至少 11 个完整样本；已开始的区间再见丢包即缺失。
 4. 空输出、权限/版本不支持、截断、少于 11 个样本、间断、计数倒退、未知时钟和其他数据源，
    均报告 missing/null。默认在启动前停止。显式 `--allow-missing-psi-for-coverage` 只允许继续覆盖观察，
    不豁免身份、焦点、过热、总截止、主样本与清理门槛。有效 PSI 的内存 FULL 区间占比 >=3% 仍停止；

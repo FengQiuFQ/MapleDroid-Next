@@ -98,7 +98,7 @@ def decode(data):
         raise PSIError("empty_trace")
     if len(data) > MAX_BYTES:
         raise PSIError("trace_limit")
-    rows, sequences = [], set()
+    rows, sequences, discarded_prefix = [], set(), 0
     # The service also emits resync/schema/provenance bookkeeping independently
     # of data sources. These contain no sampled process/events in this session.
     # They are discarded, never exported. All event/process/system-info sources fail closed.
@@ -110,11 +110,19 @@ def decode(data):
         if any(k not in numeric | {7, 35, 36, 72, 89, 124} or w != (0 if k in numeric else 2)
                for k, (w, _) in p.items()):
             raise PSIError("unexpected_trace_source")
-        if p.get(42, (0, 0))[1] or p.get(13, (0, 0))[1] & ~1:
+        if p.get(13, (0, 0))[1] & ~1:
             raise PSIError("packet_loss_or_incremental_state")
         if p.get(58, (0, 6))[1] != 6:
             raise PSIError("unsupported_clock")
         if 7 not in p:
+            continue
+        # The service marks the first writer packet as a lost prefix. Exclude
+        # it entirely, then require a fresh complete 10s window. A loss after
+        # any accepted sample invalidates the stream instead of bridging it.
+        if p.get(42, (0, 0))[1]:
+            if rows:
+                raise PSIError("packet_loss_or_incremental_state")
+            discarded_prefix += 1
             continue
         if 8 not in p or not p[8][1]:
             raise PSIError("missing_timestamp")
@@ -142,6 +150,7 @@ def decode(data):
         raise PSIError("impossible_memory_delta")
     return {"status": "measured", "source": "perfetto/linux.sys_stats", "scope": "whole_device",
             "metric": "counter_delta_over_observed_elapsed", "samples": len(rows),
+            "discarded_prefix_samples": discarded_prefix,
             "start_ns": a["timestamp_ns"], "end_ns": b["timestamp_ns"],
             "actual_elapsed_ms": elapsed / 1_000_000, "collection_uncertainty_ms": uncertainty / 1_000_000,
             "delta_ns": delta, "stall_percent": {k: 100 * v / elapsed for k, v in delta.items()},
