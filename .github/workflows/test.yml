@@ -1,53 +1,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Upstream 72d455fa device comparison
+name: iDroid table residency QA
 on: workflow_dispatch
 permissions:
   contents: read
-  actions: read
 jobs:
-  cohort:
+  ranges:
     runs-on: ubuntu-24.04
-    timeout-minutes: 24
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 3
-      - name: Freeze QA inputs
+          fetch-depth: 5
+      - name: Build three same-probe ARM64 kernels from the measured base
+        env:
+          BASE: 72d455fa2989066a81b62ea94349eeaeaab1c8dd
         run: |
           set -euo pipefail
-          test "$(git rev-parse 72d455fa2989066a81b62ea94349eeaeaab1c8dd)" = 72d455fa2989066a81b62ea94349eeaeaab1c8dd
-          test "$(git diff --name-only 72d455fa2989066a81b62ea94349eeaeaab1c8dd HEAD | grep -vcE '^(\.github/workflows/test\.yml|qa-measure/(plan\.json|produce\.py|p(2994|3019|3059|3072)\.diff))$' || true)" = 0
-          git diff --stat 72d455fa2989066a81b62ea94349eeaeaab1c8dd HEAD
-          git worktree add --detach "$RUNNER_TEMP/ab-src" 72d455fa2989066a81b62ea94349eeaeaab1c8dd
-      - name: Read the exact upstream build and verify before use
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          if gh api repos/tiann/iDroid/actions/artifacts/17189389927/zip > official.zip; then
-            echo '7405cbf3769cba47ebf58f0e74c279f26ea5ad725dafdc44c639ada298062113  official.zip' | sha256sum -c
-            unzip -p official.zip iDroid-72d455f.apk > official.apk
-          else
-            gh api repos/tiann/iDroid/releases/assets/899113329 -H 'Accept: application/octet-stream' > official.apk
-          fi
-          echo '0035e4c9396bb48604e0f329a33d8783d2924b83cd2a6f3bd7b74e94de13d449  official.apk' | sha256sum -c
-      - name: Build the control and four independent kernel variants
-        env:
-          NDK_VER: 29.0.14206865
-        run: |
-          set -eu
-          export ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VER"
+          git worktree add --detach "$RUNNER_TEMP/ab-src" "$BASE"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
           if [ ! -d "$ANDROID_NDK" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" >/dev/null
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865'
           fi
-          export PATH="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1):$PATH"
-          keytool -genkeypair -keystore "$RUNNER_TEMP/ab.p12" -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 180 -dname 'CN=Temporary device comparison' >/dev/null
-          python3 qa-measure/produce.py
+          python3 qa-measure/ranges.py
       - uses: actions/upload-artifact@v7
         with:
-          name: device-ab-72d455fa
-          path: device-results/
+          name: ranges-72d455fa
+          path: range-results/
           if-no-files-found: error
           retention-days: 7
