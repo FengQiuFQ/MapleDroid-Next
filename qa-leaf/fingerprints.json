@@ -1,0 +1,92 @@
+{
+  "qa": "bfcb1d08332014663330674f0c1186a6f8d06304",
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "instrumentation": false,
+  "ndk": "29.0.14206865",
+  "variants": {
+    "A": {
+      "symbols": {
+        "_ZN6idroid12_GLOBAL__N_16g_liveE": {
+          "start": "0000000000640e90",
+          "bytes": 8192,
+          "complete_pages": 1
+        },
+        "_ZN6idroid4trap12_GLOBAL__N_114g_mutex_grantsE": {
+          "start": "0000000000662fb0",
+          "bytes": 65536,
+          "complete_pages": 15
+        },
+        "_ZN6idroid7bsd_aio12_GLOBAL__N_19g_entriesE": {
+          "start": "00000000006733d0",
+          "bytes": 14336,
+          "complete_pages": 2
+        }
+      },
+      "kernel_sha256": "dfa19b1381f4dd548729ac9f94c241dd45133f08993417c1b666e11c654fa054",
+      "patch_sha256": null
+    },
+    "3160": {
+      "symbols": {
+        "_ZN6idroid12_GLOBAL__N_16g_liveE": {
+          "start": "0000000000640e90",
+          "bytes": 8192,
+          "complete_pages": 1
+        },
+        "_ZN6idroid4trap12_GLOBAL__N_114g_mutex_grantsE": {
+          "start": "0000000000662fb0",
+          "bytes": 65536,
+          "complete_pages": 15
+        },
+        "_ZN6idroid7bsd_aio12_GLOBAL__N_19g_entriesE": {
+          "start": "00000000006733d0",
+          "bytes": 14336,
+          "complete_pages": 2
+        }
+      },
+      "kernel_sha256": "fdfb103c3efba582f12590e0d6078ba4b4baf503bc2f5f1aeae753981cc031eb",
+      "patch_sha256": "32a21120b43221d214038f56b448cc2de763a3a450996d732584888cfd2d3773"
+    },
+    "3023": {
+      "symbols": {
+        "_ZN6idroid12_GLOBAL__N_16g_liveE": {
+          "start": "0000000000640e90",
+          "bytes": 8192,
+          "complete_pages": 1
+        },
+        "_ZN6idroid4trap12_GLOBAL__N_114g_mutex_grantsE": {
+          "start": "0000000000662fb0",
+          "bytes": 65536,
+          "complete_pages": 15
+        },
+        "_ZN6idroid7bsd_aio12_GLOBAL__N_19g_entriesE": {
+          "start": "00000000006733d0",
+          "bytes": 14336,
+          "complete_pages": 2
+        }
+      },
+      "kernel_sha256": "ebfafda415d2eda3f81dddae1df30dc98d8d3039b0ce17e2cd7829571271f95b",
+      "patch_sha256": "9a20a9da2ea5e4c5e823ab45a4c94304f7aab4bdbc6bd407085ba30223551f52"
+    },
+    "3026": {
+      "symbols": {
+        "_ZN6idroid12_GLOBAL__N_16g_liveE": {
+          "start": "0000000000640e90",
+          "bytes": 8192,
+          "complete_pages": 1
+        },
+        "_ZN6idroid4trap12_GLOBAL__N_114g_mutex_grantsE": {
+          "start": "0000000000662fb0",
+          "bytes": 65536,
+          "complete_pages": 15
+        },
+        "_ZN6idroid7bsd_aio12_GLOBAL__N_19g_entriesE": {
+          "start": "00000000006733d8",
+          "bytes": 14336,
+          "complete_pages": 2
+        }
+      },
+      "kernel_sha256": "50c7e90f00d2a29411353f826566a45ebd3ed5329bd1bb3d462400d65b4db0fc",
+      "patch_sha256": "4e28d31306885e76c46aacc51c79e3978e3ca8e65c8c9ed62816f0b5cd203d5e"
+    }
+  }
+}
