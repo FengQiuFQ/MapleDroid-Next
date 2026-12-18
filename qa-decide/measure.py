@@ -30,6 +30,8 @@ def row(line):
 
 def validate(manifest,receipt,log_bytes):
     if manifest['base']!=BASE or receipt['base']!=BASE:raise ValueError('wrong frozen base')
+    if manifest.get('same_observation') is not True or manifest.get('probe')!='IDROID_QA_WORDSPAN=1':raise ValueError('matching observation required')
+    if receipt.get('host_page_size') not in [4096,16384]:raise ValueError('supported host page size required')
     arm=receipt['variant']
     if arm not in ['A','B'] or arm not in manifest['results']:raise ValueError('wrong arm')
     want=manifest['results'][arm]['kernel']
@@ -49,10 +51,10 @@ def validate(manifest,receipt,log_bytes):
             key=(r['pid'],r['tid'],r['begin_ns'],r['end_ns'])
             if key in seen:raise ValueError('duplicate completed interval')
             seen.add(key)
-            if r['host_page']!=receipt['host_page_size']:raise ValueError('host page mismatch')
+        if r['hit'] and r['host_page']!=receipt['host_page_size']:raise ValueError('host page mismatch')
     hit=[r for r in rows if r['hit']];timed=[r for r in hit if r['cpu_ns']>=0 and r['wall_ns']>=0]
     summary=dict(variant=arm,trial=receipt['trial'],workload=receipt['workload'],kernel_sha256=want,qa=manifest['qa'],input_valid=True,rows=len(rows),hit_rows=len(hit),miss_rows=len(rows)-len(hit),timing_rows=len(timed),thermal_matched=before==after,device_result=True,rows_numeric=rows,geometry_is_not_physical_memory=True)
-    summary['state']='hit_measured' if timed else 'no_hit_observed' if rows else 'coverage_unknown'
+    summary['state']='hit_measured' if timed else 'hit_timing_unknown' if hit else 'no_hit_observed' if rows else 'coverage_unknown'
     for key in ['cpu_ns','wall_ns','minflt','majflt']:
         numbers=[r[key] for r in timed if r[key]>=0]
         summary[key]=dict(samples=len(numbers),sum=sum(numbers) if numbers else None,median=statistics.median(numbers) if numbers else None)

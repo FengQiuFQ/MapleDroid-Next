@@ -45,13 +45,23 @@ if sys.argv[1]=='kernels':
  print(json.dumps(manifest,indent=2),flush=True)
 elif sys.argv[1]=='native':
  assert os.uname().machine=='aarch64'
+ do('sh','-n',QA/'entry.sh')
  flags=['-std=gnu++20','-O2','-UNDEBUG','-fno-exceptions','-fno-rtti','-pthread','-ffunction-sections','-fdata-sections','-Wl,--gc-sections']
  unit=OUT/'probe-unit';do('c++',*flags,'-I'+str(QA),QA/'word_probe_test.cpp','-Wl,--wrap=clock_gettime','-Wl,--wrap=getrusage','-o',unit)
  with (OUT/'probe-unit.log').open('wb') as f:do(unit,stdout=f,stderr=sp.STDOUT)
  for arm in ['A','B']:
   if arm=='B':do('git','apply','--whitespace=error',QA/'production.diff')
   observed(arm);do('git','apply','--whitespace=error',QA/'tests.diff')
-  fixture=SRC/'tests/host/loaderwordstest.cpp';s=fixture.read_text();assert s.count('int main() {')==1;fixture.write_text(s.replace('int main() {','int main() {\n  idroid::log_init();',1))
+  fixture=SRC/'tests/host/loaderwordstest.cpp';s=fixture.read_text()
+  # Link the real logger exactly once; the carried fixture had its own fatal stub.
+  fatal='void idroid::fatal(const char*, ...) { std::abort(); }'
+  assert s.count(fatal)==1;s=s.replace(fatal,'',1)
+  # A deliberately writes complete guest pages; keep B's narrow-span assertions.
+  if arm=='A':
+   for before,after in [('writes[0].first == base + page - 16 && writes[0].second == 16','writes[0].first == base && writes[0].second == page'),('writes[1].first == base + page && writes[1].second == 4','writes[1].first == base + page && writes[1].second == page')]:
+    assert s.count(before)==1;s=s.replace(before,after,1)
+  assert s.count('int main() {')==1;s=s.replace('int main() {','int main() {\n  idroid::log_init();',1)
+  fixture.write_text(s);shutil.copy2(fixture,OUT/(arm+'-loaderwordstest.cpp'))
   exe=OUT/(arm+'-loader-test');do('c++',*flags,fixture,'kernel/log.cpp','-o',exe)
   for enabled in ['0','1']:
    with (OUT/(arm+'-'+enabled+'.log')).open('wb') as f:do(exe,stdout=f,stderr=sp.STDOUT,env=dict(os.environ,IDROID_QA_WORDSPAN=enabled),timeout=30)
