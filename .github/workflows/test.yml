@@ -1,62 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Feynman reuse kernels and independent live CPU cohort
+name: Feynman ready2 sampler synthetic validation only
 on: workflow_dispatch
 permissions:
   contents: read
-  actions: read
 jobs:
-  defaults-and-ipc:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Actual resolver defaults and independent IPC A/B regressions
-        run: python3 -B qa-live/regress.py
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: engfeyn-live-defaults-and-ipc
-          path: live-regressions/
-          if-no-files-found: error
-  kernels:
+  sampler:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Check isolated source-only QA lineage
+      - name: Check the isolated tool-only change
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 72d455fa2989066a81b62ea94349eeaeaab1c8dd
-          test "$(git diff --name-only HEAD^ HEAD | grep -vcE '^(qa-live/|\.github/workflows/test.yml$)' || true)" = 0
-      - name: Verify and download the existing artifact, without rebuilding it
-        env:
-          GH_TOKEN: ${{ github.token }}
+          test "$(git rev-parse HEAD^)" = 27f3e89458e67231042f32f027a47668b7ce0a73
+          test "$(git diff --name-only HEAD^ HEAD | grep -vcE '^(qa-ready2/|\.github/workflows/test.yml$)' || true)" = 0
+      - name: Modeled lifecycle, real host pipe deadlines, numeric coverage and shell syntax
         run: |
-          set -euo pipefail
-          test "$(gh api repos/FengQiuFQ/MapleDroid-Next/actions/runs/50229728217 --jq .head_sha)" = 461d637baea8ce75841780c090a0ba83e623db5a
-          test "$(gh api repos/FengQiuFQ/MapleDroid-Next/actions/runs/50229728217 --jq .conclusion)" = success
-          gh api repos/FengQiuFQ/MapleDroid-Next/actions/artifacts/17196899231/zip > "$RUNNER_TEMP/original-artifact.zip"
-          echo "b17a8cd916adda957deb82d28d5452934585157e21429ff0447b3b0fcef9aba3  $RUNNER_TEMP/original-artifact.zip" | sha256sum -c
-      - name: Reuse four kernels; validate defaults; build only the two independent IPC arms
-        env:
-          NDK_VER: 29.0.14206865
-        run: |
-          set -euo pipefail
-          export ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VER"
-          if [ ! -d "$ANDROID_NDK" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" >/dev/null
-          fi
-          python3 -B qa-live/assemble.py
+          set -o pipefail
+          python3 -B -m unittest discover -s qa-ready2 -p test_ready2.py -v 2>&1 | tee sampler-test.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: engfeyn-live-kernels-72d455fa
-          path: live-kernels/
+          name: engfeyn-ready2-synthetic-checks
+          path: sampler-test.log
           if-no-files-found: error
           retention-days: 14
