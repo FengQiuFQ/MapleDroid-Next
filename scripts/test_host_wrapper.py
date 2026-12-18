@@ -43,6 +43,7 @@ EXPECTED_HOST_ORDER = [
     "signtest",
     "semtest",
     "codesigntest",
+    "vmforktest",
     "knownfiletest",
     "sysctltest",
     "framehinttest",
@@ -79,7 +80,9 @@ EXPECTED_HOST_ORDER = [
     "clipboardrestoretest",
     "coalitionpolicytest",
     "systemeventtest",
+    "mmaptailtest",
     "workqueue_pending",
+    "sandboxtest",
     "workqtest",
     "locktest",
 ]
