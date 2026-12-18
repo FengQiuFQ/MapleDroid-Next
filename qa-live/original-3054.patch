@@ -1,0 +1,51 @@
+From b2eb8c05bdf6ce9ba859bba3ac82cd8184f99188 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:14:54 +0000
+Subject: [PATCH] ipc: skip deferred work setup on worker port key lookups
+
+Adapt the independently authored change and its targeted regression to
+current upstream. Preserve intervening IPC ownership and lifecycle fixes.
+
+Adapted-from: FengQiuFQ/MapleDroid-Next@cc48b809289c942e0bd7dce7d4e72cf4788f40d9
+Source-PR: https://github.com/FengQiuFQ/MapleDroid-Next/pull/94
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ kernel/ipc.cpp         | 4 +++-
+ tests/host/msgtest.cpp | 7 +++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/ipc.cpp b/kernel/ipc.cpp
+index 56198bf75..113aed1e3 100644
+--- a/kernel/ipc.cpp
++++ b/kernel/ipc.cpp
+@@ -2257,7 +2257,9 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
+ }
+ 
+ uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+-  IpcHold h;
++  // Worker returns and restarts only inspect the name here. No rights
++  // change, so there are no deferred wakes or handles to batch.
++  shm::Hold h(g->lock);
+   Entry* e = entry(name);
+   if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 0;
+   const uint32_t id = e->port;
+diff --git a/tests/host/msgtest.cpp b/tests/host/msgtest.cpp
+index fb81360b7..cc7020a55 100644
+--- a/tests/host/msgtest.cpp
++++ b/tests/host/msgtest.cpp
+@@ -536,7 +536,14 @@ int main() {
+     check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
+     check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
+     uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
++    const uint64_t key = ipc::kobject_key(thread, mig::Kobj::kThread);
++    check(key && !ipc::kobject_key(thread, mig::Kobj::kSemaphore), "worker key requires the right kind");
++    ipc::port_deallocate(thread);
++    check(!ipc::kobject_key(thread, mig::Kobj::kThread), "key lookup did not retain a send right");
++    thread = ipc::kobject_copyout_send(key, mig::Kobj::kThread);
++    check(thread && ipc::kobject_key(thread, mig::Kobj::kThread) == key, "reminted worker keeps its key");
+     ipc::kobject_destroy(thread);
++    check(!ipc::kobject_key(thread, mig::Kobj::kThread), "dead worker has no key");
+     check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
+   }
+ 
