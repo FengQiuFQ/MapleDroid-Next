@@ -12,10 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"pr": 3085, "repo": "metal2vulkan", "sha": "8226822a114a4db4ed3aa365c92841a20ef129ca"}, {"pr": 3015, "repo": "reims-vgpu", "sha": "9635b2931ed4f0c33d06caa1cb7f95f10cd61206"}, {"pr": 3020, "repo": "reims-vgpu", "sha": "20724f853b58c8dd2a22e1d69f2d42626571946d"}]
+        include: [{"pr": 3085, "repo": "metal2vulkan", "sha": "eca955f7afc8339fedd6a7e89c17a943a150266e"}]
     env:
       IDROID_GPU_PATCH_REPOS: ${{ matrix.repo }}
-      IDROID_GPU_SRC: ${{ runner.temp }}/sources
       EXPORT_PR: ${{ matrix.pr }}
       EXPORT_SHA: ${{ matrix.sha }}
     steps:
@@ -28,6 +27,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPORT_SHA"
           mkdir -p "$RUNNER_TEMP/export"
+          echo "IDROID_GPU_SRC=$RUNNER_TEMP/sources" >> "$GITHUB_ENV"
           git ls-files -s gpu/sources.lock gpu/patches > "$RUNNER_TEMP/export/source-blobs.txt"
           cp gpu/sources.lock "$RUNNER_TEMP/export/sources.lock"
       - name: Apply complete source series with original project script
