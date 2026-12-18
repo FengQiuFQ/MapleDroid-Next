@@ -1,0 +1,26 @@
+{
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "checked_main": "3f05391b6865b29ad2bf6cd20bf3d652e1563864",
+  "current_path": {
+    "patch_words_same": true,
+    "fastsvc_calls": true,
+    "tsd_calls": true
+  },
+  "production_sha256": "2e9f9d918db2b69f35fcd70df1c34207a50c39abf072f6bd7cadfbb00f4d3ab9",
+  "tests_sha256": "fc2d23223c3dca4d7c82182697d484e5e81b4d4c43ec57daecc43af1b03be8b1",
+  "header_sha256": "bfa651ca1a7c90997aa660b70f5c9fdcb2a3e0632a68d6d3e98f9fa817b08ce1",
+  "plain_sha256": {
+    "A": "3335d5e846d76e6b3fd256c1d2bf125188f5afcf9b61b6adad3c94d9ba73a354",
+    "B": "21cc9afe196b44d9999195684afc5fb1601e7b4b0392f91de32a5280b3fb7d95"
+  },
+  "observed_sha256": {
+    "A": "cf2377fa13e23d6a492965126523c955857d36f84e0166b1d00ae15502a6a87a",
+    "B": "fe9e53dba9f72bc8cef429e693f4e5f9d1e3a461817f24a6ea880dd968949f0f"
+  },
+  "probe": "IDROID_QA_WORDSPAN=1",
+  "per_word_clock_calls": 0,
+  "clock_calls_per_nonempty_batch": 4,
+  "real_device_hit": "unknown; existing startup logs lack load-level coverage",
+  "fault_scope": "RUSAGE_THREAD before and after whole batch; not private resident-page measurement",
+  "geometry": "computed outside timed interval; nominal host pages, not a measurement of write_code fallback or physical memory"
+}
