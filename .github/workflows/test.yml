@@ -5,31 +5,49 @@ permissions:
   contents: read
   actions: read
 jobs:
-  decide:
+  kernels:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
-      - name: Inspect exact TLS loader and build only word-span measurement
+      - name: Reuse completed A and TLS inspection, build only B
         env:
-          BASE: 72d455fa2989066a81b62ea94349eeaeaab1c8dd
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$BASE"
-          git worktree add --detach "$RUNNER_TEMP/decide-src" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/decide-src" 72d455fa2989066a81b62ea94349eeaeaab1c8dd
           export ANDROID_NDK="$ANDROID_HOME/ndk/29.0.14206865"
           if [ ! -d "$ANDROID_NDK" ]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;29.0.14206865'
           fi
-          python3 qa-decide/build.py
+          python3 qa-decide/build.py kernels
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: dirac-decide2-72d455fa
+          name: dirac-decide2-kernels
+          path: decide-results/
+          retention-days: 14
+          if-no-files-found: error
+  native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Actual ARM64 loader with equal observation and parser controls
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/decide-src" 72d455fa2989066a81b62ea94349eeaeaab1c8dd
+          python3 qa-decide/build.py native
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: dirac-decide2-native
           path: decide-results/
           retention-days: 14
           if-no-files-found: error
