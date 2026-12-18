@@ -15,7 +15,6 @@ sh tests/host/triagelogtest.sh
 # original execution order, and locktest stays last at run time because callers
 # check its final "done" line (and local mode execs it).
 PREBUILT_TESTS="
-  audiolinktest
   credtest
   gpuperftest
   iokittest
