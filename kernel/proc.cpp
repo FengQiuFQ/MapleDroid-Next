@@ -43,6 +43,7 @@
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -80,10 +81,14 @@ pid_t fork_guest() {
   trap::codesign_before_fork();
   trap::open_before_fork();
   kevent::before_fork();
+  sandbox::before_fork();
   probes_before_fork();
+  vm::share_before_fork();  // last: nothing fork_guest holds is taken under its lock
   pid_t child = ::fork();
   const int saved_errno = errno;
+  vm::share_after_fork();
   probes_after_fork();
+  sandbox::after_fork(child == 0);
   kevent::after_fork(child == 0);
   trap::open_after_fork(child == 0);
   trap::codesign_after_fork(child == 0);
@@ -137,6 +142,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
                                   // daemon a tweak names (by the name it was started under)
@@ -144,7 +150,9 @@ struct Proc {
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
+  shm::Lock container_lock;       // per-Proc process-shared lock guarding container[]
   char container[512];            // sandbox data container path, if containerized
+  std::atomic<bool> has_container;
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
@@ -816,6 +824,7 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
     if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
+  sandbox::on_exec(resolved);
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -1583,7 +1592,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
+      shm::Hold ch(self().container_lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      self().has_container.store(true, std::memory_order_release);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -1612,8 +1623,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
-    if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
-    else memcpy(p.container, self().container, sizeof p.container);
+    if (spawn_container[0]) {
+      snprintf(p.container, sizeof p.container, "%s", spawn_container);
+    } else {
+      shm::Hold ch(self().container_lock);
+      memcpy(p.container, self().container, sizeof p.container);
+    }
+    p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     if (have_persona) adopt_persona(p, persona);
     self().forks++;
     shm::wake_all(&g->events);
@@ -1847,7 +1863,12 @@ trap::Sys fork() {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
-    memcpy(p.container, self().container, sizeof p.container);
+    p.sandbox_bypass = self().sandbox_bypass;
+    {
+      shm::Hold ch(self().container_lock);
+      memcpy(p.container, self().container, sizeof p.container);
+    }
+    p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
     p.dyld = self().dyld;
@@ -1991,18 +2012,38 @@ bool sandboxed(int32_t pid) {
   return p && p->sandboxed;
 }
 
+void set_sandbox_bypass(bool bypass) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().sandbox_bypass = bypass;
+}
+
+bool sandbox_bypass_of_pid(int32_t pid) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  return p && p->sandbox_bypass;
+}
+
 bool tweak_injected(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p && p->tweak_injected;
 }
 
-void set_container(int32_t pid, const char* path) {
+bool set_container(int32_t pid, const char* path) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid ? pid : self().pid);
-  if (!p) return;
-  if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
-  else p->container[0] = 0;
+  if (!p) return false;
+  shm::Hold ch(p->container_lock);
+  if (path && path[0]) {
+    snprintf(p->container, sizeof p->container, "%s", path);
+    p->has_container.store(true, std::memory_order_release);
+  } else {
+    p->container[0] = 0;
+    p->has_container.store(false, std::memory_order_release);
+  }
+  return true;
 }
 
 void issue_container(int32_t pid, const char* path) {
@@ -2016,14 +2057,36 @@ void consume_container(const char* path) {
   shm::Hold h(g->lock);
   Proc& p = self();
   if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  shm::Hold ch(p.container_lock);
   snprintf(p.container, sizeof p.container, "%s", p.pending_container);
+  p.has_container.store(p.container[0] != '\0', std::memory_order_release);
   p.pending_container[0] = 0;
 }
 
+bool has_container() { return g && self().has_container.load(std::memory_order_acquire); }
+
+bool self_container(char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!g) return false;
+  Proc& p = self();
+  if (!p.has_container.load(std::memory_order_acquire)) return false;
+  shm::Hold ch(p.container_lock);
+  if (!p.container[0]) return false;
+  snprintf(out, cap, "%s", p.container);
+  return true;
+}
+
 bool container_of_pid(int32_t pid, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!g) return false;
+  if (pid == 0 || pid == self().pid) return self_container(out, cap);
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid ? pid : self().pid);
-  if (!p || !p->container[0]) return false;
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  shm::Hold ch(p->container_lock);
+  if (!p->container[0]) return false;
   snprintf(out, cap, "%s", p->container);
   return true;
 }
