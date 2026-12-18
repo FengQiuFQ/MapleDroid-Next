@@ -1,30 +1,37 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: Feynman ready2 sampler synthetic validation only
+name: Feynman shell-T PSI-only synthetic checks
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  sampler:
+  compat:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Check the isolated tool-only change
+          fetch-depth: 2
+      - name: Restrict changes to the compatibility tools
         run: |
           set -euo pipefail
-          git fetch --depth=1 origin 27f3e89458e67231042f32f027a47668b7ce0a73
-          test "$(git diff --name-only 27f3e89458e67231042f32f027a47668b7ce0a73 HEAD | grep -vcE '^(qa-ready2/|\.github/workflows/test.yml$)' || true)" = 0
-      - name: Modeled lifecycle, real host pipe deadlines, numeric coverage and shell syntax
+          git fetch --depth=1 origin f50871a1eec48df771225f039f31a19e8d3a0efc
+          test "$(git diff --name-only f50871a1eec48df771225f039f31a19e8d3a0efc HEAD | grep -vcE '^(qa-psi/|\.github/workflows/test.yml$)' || true)" = 0
+      - name: Existing lifecycle regression
         run: |
           set -o pipefail
-          python3 -B -m unittest discover -s qa-ready2 -p test_ready2.py -v 2>&1 | tee sampler-test.log
+          python3 -B -m unittest discover -s qa-ready2 -p test_ready2.py -v 2>&1 | tee ready2-test.log
+      - name: PSI decoder, shell-T pipes, deadline and coverage gates
+        if: always()
+        run: |
+          set -o pipefail
+          python3 -B -m unittest discover -s qa-psi -p test_compat.py -v 2>&1 | tee compat-test.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: engfeyn-ready2-synthetic-checks
-          path: sampler-test.log
+          name: engfeyn-psi-only-synthetic-checks
+          path: |
+            ready2-test.log
+            compat-test.log
           if-no-files-found: error
           retention-days: 14
