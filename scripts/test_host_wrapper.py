@@ -17,6 +17,7 @@ TEST_HOST_SH = REPO_ROOT / "scripts" / "test-host.sh"
 
 EXPECTED_HOST_ORDER = [
     "machotest",
+    "loaderheadertest",
     "pathtest",
     "credtest",
     "proccredtest",
@@ -36,12 +37,15 @@ EXPECTED_HOST_ORDER = [
     "msgtest",
     "memobjtest",
     "memobjsparsetest",
+    "memobjsnapshotpintest",
+    "memobjsharedsnapshottest",
     "identitytest",
     "iokittest",
     "scalertest",
     "signtest",
     "semtest",
     "codesigntest",
+    "knownfiletest",
     "sysctltest",
     "framehinttest",
     "frametracetest",
@@ -51,6 +55,7 @@ EXPECTED_HOST_ORDER = [
     "keventdeletetest",
     "keventservicetest",
     "vulkanadapttest",
+    "vulkanshimtest",
     "gpuperftest",
     "cputopotest",
     "iosurfacetest",
@@ -63,16 +68,20 @@ EXPECTED_HOST_ORDER = [
     "aiotest",
     "shareabletest",
     "threadinfotest",
+    "tsdtest",
     "pacgatest",
     "shmtest",
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "semopentest",
     "displayrefreshtest",
     "displaygatetest",
+    "displayeventstest",
     "clipboardrestoretest",
     "coalitionpolicytest",
     "systemeventtest",
+    "workqueue_pending",
     "workqtest",
     "locktest",
 ]
@@ -122,7 +131,7 @@ class HostWrapperTest(unittest.TestCase):
 
         return root, log_path
 
-    def run_guest_wrapper(self, root: Path, cxx_host: Path | None = None) -> subprocess.CompletedProcess:
+    def run_guest_wrapper(self, root: Path, *args: str, cxx_host: Path | None = None) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
             "IDROID_TARGET": "local",
@@ -132,13 +141,26 @@ class HostWrapperTest(unittest.TestCase):
         if cxx_host is not None:
             env["CXX_HOST"] = str(cxx_host)
         return subprocess.run(
-            ["/bin/sh", str(root / "scripts" / "test-guest.sh")],
+            ["/bin/sh", str(root / "scripts" / "test-guest.sh"), *args],
             cwd=str(root),
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
         )
+
+    def test_guest_requires_success_and_done(self):
+        root, _ = self.make_workspace()
+        for output in ("done", "not done"):
+            for status in (0, 17):
+                with self.subTest(output=output, status=status):
+                    write_executable(root / "scripts" / "run.sh",
+                                     f"#!/bin/sh\necho '{output}' >&2\nexit {status}\n")
+                    res = self.run_guest_wrapper(root, "--no-host", "foundation")
+                    passed = output == "done" and status == 0
+                    self.assertEqual(res.returncode, 0 if passed else 1, res.stdout)
+                    self.assertEqual(res.stdout.strip(),
+                                     "ok      foundation" if passed else "FAILED  foundation")
 
     def test_host_execution_order_and_success(self):
         root, log_path = self.make_workspace()
@@ -161,7 +183,7 @@ class HostWrapperTest(unittest.TestCase):
                          "[ -n \"${output:-}\" ] || exit 2\n"
                          f"printf '%s' {shlex.quote(program)} > \"$output\"\n"
                          "chmod 755 \"$output\"\n")
-        res = self.run_guest_wrapper(root, compiler)
+        res = self.run_guest_wrapper(root, cxx_host=compiler)
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertIn("ok      locktest (host)", res.stdout)
         self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), EXPECTED_HOST_ORDER)
