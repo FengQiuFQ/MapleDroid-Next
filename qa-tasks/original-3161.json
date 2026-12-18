@@ -1,0 +1,26 @@
+{
+  "pr": 3161,
+  "url": "https://github.com/tiann/iDroid/pull/3161",
+  "head": "9e8d0a3b0ad3b027c69d94fb8063af62b2dea471",
+  "base": "10075dd9d0260b9cb114ad88dde5fe994d5ba7f2",
+  "diff": {
+    "kernel/bsd_net.cpp": {
+      "original_lines": 28,
+      "measured_lines": 28,
+      "same": true,
+      "delta": []
+    },
+    "kernel/proc.cpp": {
+      "original_lines": 7,
+      "measured_lines": 7,
+      "same": true,
+      "delta": []
+    },
+    "kernel/trap.h": {
+      "original_lines": 9,
+      "measured_lines": 9,
+      "same": true,
+      "delta": []
+    }
+  }
+}

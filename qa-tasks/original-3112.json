@@ -1,0 +1,14 @@
+{
+  "pr": 3112,
+  "url": "https://github.com/tiann/iDroid/pull/3112",
+  "head": "9c4371e570aa6bc0ab04c8482d4cbbc491ccb507",
+  "base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+  "diff": {
+    "kernel/proc.cpp": {
+      "original_lines": 10,
+      "measured_lines": 10,
+      "same": true,
+      "delta": []
+    }
+  }
+}
