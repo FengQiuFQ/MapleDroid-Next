@@ -68,6 +68,48 @@ static void check_record(int speaker, int client, uint32_t tag) {
             !memcmp(received, samples, sizeof samples), "PCM");
 }
 
+// The app's private connection must stay usable across TCP retries.
+static void check_private_connection() {
+  using namespace idroid::hostlink;
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  std::string dir = tmp;
+  dir += "/audiolink-XXXXXX";
+  check(mkdtemp(dir.data()) != nullptr, "private directory");
+  const std::string path = dir + "/audio.sock";
+  sockaddr_un un{};
+  un.sun_family = AF_UNIX;
+  check(path.size() < sizeof un.sun_path, "private socket path");
+  strcpy(un.sun_path, path.c_str());
+  // Android can allow shell to create files here but deny pathname sockets.
+  // Probe independently so a failure in the actual listener still fails the test.
+  int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(probe >= 0, "private probe socket");
+  if (bind(probe, reinterpret_cast<sockaddr*>(&un), sizeof un) != 0) {
+    check(errno == EACCES || errno == EPERM, "private probe bind");
+    close(probe);
+    check(rmdir(dir.c_str()) == 0, "probe cleanup");
+    puts("skip private audio: pathname sockets denied in test directory");
+    return;
+  }
+  close(probe);
+  check(unlink(path.c_str()) == 0, "remove probe socket");
+  g_audio_socket = path.c_str();
+  int speaker = open_speaker();
+  int local = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(local >= 0 && connect(local, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0, "private connect");
+  check_format(local);
+  check_record(speaker, local, 1);
+  usleep(600000);  // Keep the old port occupied through one more attempt.
+  check_record(speaker, local, 2);
+  close(local);
+  close_speaker(speaker);
+  g_audio_socket = nullptr;
+  check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
+
+  puts("private audio across TCP retries: ok");
+}
+
 int main() {
   using namespace idroid::hostlink;
   alarm(8);
@@ -84,30 +126,9 @@ int main() {
   close_speaker(open_speaker());
   g_port = ntohs(sa.sin_port) - 1;
   close_speaker(open_speaker());  // EOF during a pending retry must still end the link.
+  check_private_connection();
 
-  // The app's private connection must stay usable across TCP retries.
-  std::string dir = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
-  dir += "/audiolink-XXXXXX";
-  check(mkdtemp(dir.data()) != nullptr, "private directory");
-  const std::string path = dir + "/audio.sock";
-  g_audio_socket = path.c_str();
   int speaker = open_speaker();
-  sockaddr_un un{};
-  un.sun_family = AF_UNIX;
-  check(path.size() < sizeof un.sun_path, "private socket path");
-  strcpy(un.sun_path, path.c_str());
-  int local = socket(AF_UNIX, SOCK_STREAM, 0);
-  check(local >= 0 && connect(local, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0, "private connect");
-  check_format(local);
-  check_record(speaker, local, 1);
-  usleep(600000);  // Keep the old port occupied through one more attempt.
-  check_record(speaker, local, 2);
-  close(local);
-  close_speaker(speaker);
-  g_audio_socket = nullptr;
-  check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
-
-  speaker = open_speaker();
   close(old);
 
   for (int round = 0; round < 2; ++round) {
