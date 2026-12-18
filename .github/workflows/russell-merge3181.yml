@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Russell main merge 3181
+on:
+  push:
+    branches: [qa/russell-merge3181-1218]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate only this contribution against current main
+        run: |
+          set -euo pipefail
+          head=4cf0381ed75d0b11c8c5022f5b6134124605672a
+          base=307f573797daeeeb2cd8ac1aa9ca5286e3f31ca8
+          test "$(git rev-parse HEAD^)" = "$head"
+          test "$(git diff --name-only "$head" HEAD)" = .github/workflows/russell-merge3181.yml
+          test "$(git rev-parse "$head^2")" = "$base"
+          git merge-base --is-ancestor "$base" "$head"
+          python3 scripts/check-pr-hygiene.py --base "$base" --head "$head"
+          git diff --check "$base" "$head"
+          flags=(-std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -Ikernel)
+          c++ "${flags[@]}" tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/sparse"
+          timeout 90 "$RUNNER_TEMP/sparse" | tee "$RUNNER_TEMP/sparse.log"
+          c++ "${flags[@]}" tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp kernel/counter.cpp -o "$RUNNER_TEMP/memobjtest"
+          timeout 90 "$RUNNER_TEMP/memobjtest" | tee "$RUNNER_TEMP/memobj.log"
+          # Exercise the exact upstream route serializer retained at the conflict boundary.
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread tests/host/netiftest.cpp kernel/bsd_if.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/netiftest"
+          timeout 90 "$RUNNER_TEMP/netiftest" | tee "$RUNNER_TEMP/netif.log"
+          sh -n scripts/test-host.sh
+          python3 -m unittest discover -s scripts -p test_host_wrapper.py -v 2>&1 | tee "$RUNNER_TEMP/wrappers.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: merge-3181-controls
+          path: ${{ runner.temp }}/*.log
