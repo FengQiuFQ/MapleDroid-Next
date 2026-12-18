@@ -1,0 +1,127 @@
+diff --git a/kernel/vm.cpp b/kernel/vm.cpp
+--- a/kernel/vm.cpp
++++ b/kernel/vm.cpp
+@@ -62,27 +62,6 @@
+     else hi = mid;
+   }
+   return lo < n && g_ro_ranges[lo].lo < end;
+-}
+-
+-bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
+-  if (hi_addr <= lo_addr) return false;
+-  uint64_t p = (lo_addr - kGuestLo) / kPage;
+-  uint64_t end = (hi_addr - kGuestLo) / kPage;
+-  uint64_t w = p >> 6, w_end = end >> 6;
+-  if (w == w_end) {
+-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
+-    return (g_bits[w] & mask) != 0;
+-  }
+-  if (p & 63) {
+-    if (g_bits[w] & (~0ull << (p & 63))) return true;
+-    ++w;
+-  }
+-  for (; w < w_end; ++w)
+-    if (g_bits[w]) return true;
+-  if (end & 63) {
+-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
+-  }
+-  return false;
+ }
+ 
+ struct Guard {
+@@ -190,6 +169,7 @@
+ 
+ void reset() {
+   memobj::reset_local();
++  Guard bitmap;
+   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+   // (Not memset: untouched pages of the map stay shared with the parent.)
+@@ -197,7 +177,6 @@
+   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+   g_alloc_cur = 0;
+   g_heap_cur = 0;
+-  new (&g_lock) Lock();
+   g_reclaim = {};
+   new (&g_reclaim_lock) Lock();
+   memobj::bump_maps_gen();
+@@ -205,27 +184,25 @@
+ 
+ void reset_keeping(const Range* kept, int nkept) {
+   memobj::reset_local();
++  Guard bitmap;
++  // Preserve each first-hit observation through remapping and bitmap updates.
++  auto reset_gap = [](uint64_t lo, uint64_t hi) {
++    if (lo >= hi) return;
++    const uint64_t first = first_used_in_range((lo - kGuestLo) / kPage, (hi - lo) / kPage);
++    if (first == UINT64_MAX) return;
++    // Replace the entire gap as before. The bitmap scan proved the prefix clear.
++    mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE,
++         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
++    clear_outside_nesting(kGuestLo + first * kPage, hi);
++  };
+   uint64_t cur = kGuestLo;
+   for (int i = 0; i < nkept; ++i) {
+-    if (kept[i].lo > cur) {
+-      if (any_used(cur, kept[i].lo)) {
+-        mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
+-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+-      }
+-      clear_outside_nesting(cur, kept[i].lo);
+-    }
++    reset_gap(cur, kept[i].lo);
+     if (kept[i].hi > cur) cur = kept[i].hi;
+   }
+-  if (cur < g_guest_hi) {
+-    if (any_used(cur, g_guest_hi)) {
+-      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
+-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+-    }
+-    clear_outside_nesting(cur, g_guest_hi);
+-  }
++  reset_gap(cur, g_guest_hi);
+   g_alloc_cur = 0;
+   g_heap_cur = 0;
+-  new (&g_lock) Lock();
+   g_reclaim = {};
+   new (&g_reclaim_lock) Lock();
+   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+diff --git a/tests/host/shareabletest.cpp b/tests/host/shareabletest.cpp
+--- a/tests/host/shareabletest.cpp
++++ b/tests/host/shareabletest.cpp
+@@ -315,6 +315,35 @@
+     vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
+   }
+ 
++  // Limit reset_keeping's MAP_FIXED calls to our own reservation. The first
++  // gap spans several bitmap words and only its last two pages are marked.
++  constexpr uint64_t base = vm::kAllocHint;
++  constexpr uint64_t size = 132 * vm::kPage;
++  void* area = mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++  if (area == reinterpret_cast<void*>(base)) {
++    const vm::Range kept[] = {{vm::kGuestLo, base + vm::kPage},
++                              {base + 129 * vm::kPage, base + 130 * vm::kPage},
++                              {base + size, vm::guest_hi()}};
++    auto* data = static_cast<volatile uint8_t*>(area);
++    for (int i : {0, 1, 129, 130}) data[i * vm::kPage] = 7;
++    vm::mark(base + 127 * vm::kPage, 2 * vm::kPage, true);
++    vm::reset_keeping(kept, 3);
++    check(vm::is_free(base + vm::kPage, 128 * vm::kPage) &&
++              !vm::is_free(base + 129 * vm::kPage, vm::kPage) &&
++              !vm::is_free(vm::kNestingStart, vm::kPage),
++          "exec clears the sparse gap through its last bit and retains kept pages");
++    check(mprotect(area, size, PROT_READ) == 0 && data[0] == 7 && data[vm::kPage] == 0 &&
++              data[129 * vm::kPage] == 7 && data[130 * vm::kPage] == 7,
++          "exec replaces the entire occupied gap but leaves an empty gap alone");
++    check(vm::mapped_bytes() == vm::guest_hi() - vm::kGuestLo -
++              (vm::kNestingEnd - vm::kNestingStart) - 130 * vm::kPage,
++          "exec accounts kept pages once");
++  } else {
++    check(false, "reserve test guest pages for exec reset");
++  }
++  if (area != MAP_FAILED) munmap(area, size);
++
+   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");
+   return g_fails ? 1 : 0;
+ }

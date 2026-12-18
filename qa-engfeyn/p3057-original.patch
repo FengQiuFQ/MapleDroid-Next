@@ -1,0 +1,419 @@
+From 707adbb97a334a3875061654a07975a81c9a0a75 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:15:13 +0000
+Subject: [PATCH 1/3] ulock: scan only active private waiter addresses
+
+Pack active counts, move the last address into removed holes and reset only the prefix. Preserve upstream Hold/Lock, fork-only reset and futex return handling. Carry the existing full-capacity, moved-count and reuse model checks.
+
+Adapted from MapleDroid-Next #80 signed head 823ea8dcf62c93a5f0da5f0e38498cdc1c87ce48; old reset_sync and generation machinery are not imported.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ kernel/bsd.cpp          | 31 +++++---------------------
+ kernel/ulock_waiters.h  | 49 +++++++++++++++++++++++++++++++++++++++++
+ tests/host/locktest.cpp | 25 +++++++++++++++++++++
+ 3 files changed, 79 insertions(+), 26 deletions(-)
+ create mode 100644 kernel/ulock_waiters.h
+
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index 9470c0f0a..f067b6130 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -66,6 +66,7 @@
+ #include "kevent.h"
+ #include "proc.h"
+ #include "trap.h"
++#include "ulock_waiters.h"
+ #include "vm.h"
+ #include "gen/trap_names.inc"
+ 
+@@ -1814,15 +1815,7 @@ Sys psynch_rw_unlock(const uint64_t* a) {
+   return Sys::ok(bits);
+ }
+ 
+-// Waiters per unfair-lock address in this process. XNU returns how many waiters remain
+-// after this one leaves: libplatform keeps the lock's "waiters" bit from it (its unlock
+-// then wakes the next one), and pthread_dependency_wait_np accepts only 0.
+-struct UlockWaiters {
+-  uint64_t addr;
+-  int32_t n;
+-};
+-constexpr int kUlockSlots = 512;
+-UlockWaiters g_ulock_waiters[kUlockSlots];
++UlockWaiters g_ulock_waiters;
+ Lock g_ulock_waiters_lock;
+ 
+ }  // namespace
+@@ -1924,7 +1917,7 @@ void reset_sync_after_fork() {
+   bsd_aio::reset();
+   memobj::reset_lock_after_fork();
+   vm::reset_reclaim_lock_after_fork();
+-  for (auto& w : g_ulock_waiters) w = {0, 0};
++  g_ulock_waiters.clear();
+   new (&g_ulock_waiters_lock) Lock();
+   for (auto& g : g_mutex_grants) {
+     g.addr.store(0);
+@@ -1973,27 +1966,13 @@ Sys psynch_mutexdrop(uint64_t m) {
+ 
+ void ulock_waiter_enter(uint64_t addr) {
+   Hold h(g_ulock_waiters_lock);
+-  int free_slot = -1;
+-  for (int i = 0; i < kUlockSlots; ++i) {
+-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
+-      ++g_ulock_waiters[i].n;
+-      return;
+-    }
+-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
+-  }
+-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
++  g_ulock_waiters.enter(addr);
+ }
+ 
+ // Leaves and returns the waiters that remain.
+ int ulock_waiter_leave(uint64_t addr) {
+   Hold h(g_ulock_waiters_lock);
+-  int left = 0;
+-  for (auto& w : g_ulock_waiters)
+-    if (w.n > 0 && w.addr == addr) {
+-      left = --w.n;
+-      break;
+-    }
+-  return left;
++  return g_ulock_waiters.leave(addr);
+ }
+ 
+ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
+diff --git a/kernel/ulock_waiters.h b/kernel/ulock_waiters.h
+new file mode 100644
+index 000000000..8fdf658dd
+--- /dev/null
++++ b/kernel/ulock_waiters.h
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <cstdint>
++
++namespace idroid::trap {
++
++// Process-private unfair locks, under g_ulock_waiters_lock. XNU returns the
++// remaining count: libplatform uses it to keep the "waiters" bit on unlock,
++// and pthread_dependency_wait_np accepts only 0. Callers retain the address,
++// never a slot, across the futex wait, so the active entries can stay packed.
++class UlockWaiters {
++ public:
++  void enter(uint64_t addr) {
++    for (int i = 0; i < used_; ++i) {
++      if (slots_[i].addr == addr) {
++        ++slots_[i].n;
++        return;
++      }
++    }
++    if (used_ < kCapacity) slots_[used_++] = {addr, 1};
++  }
++
++  int leave(uint64_t addr, bool counted = true) {
++    for (int i = 0; i < used_; ++i) {
++      if (slots_[i].addr != addr) continue;
++      // A pre-exec waiter still needs to pass the wake to current sleepers.
++      if (!counted) return slots_[i].n;
++      int left = --slots_[i].n;
++      if (!left) slots_[i] = slots_[--used_];
++      return left;
++    }
++    return 0;
++  }
++
++  void clear() { used_ = 0; }
++
++ private:
++  static constexpr int kCapacity = 512;
++  struct Slot {
++    uint64_t addr;
++    int32_t n;
++  };
++  Slot slots_[kCapacity];
++  int used_ = 0;
++};
++
++}  // namespace idroid::trap
+diff --git a/tests/host/locktest.cpp b/tests/host/locktest.cpp
+index 638f06a27..50bb06b2b 100644
+--- a/tests/host/locktest.cpp
++++ b/tests/host/locktest.cpp
+@@ -26,6 +26,7 @@
+ #include "../../kernel/lock.h"
+ #include "../../kernel/proc.h"
+ #include "../../kernel/shm.h"
++#include "../../kernel/ulock_waiters.h"
+ #include "../../kernel/vm.h"
+ 
+ static std::atomic<int> g_recoveries{0};
+@@ -337,10 +338,34 @@ static void test_kernel_lock_errno(int& failures) {
+   if (!ok) failures++;
+ }
+ 
++static bool unfair_waiters() {
++  trap::UlockWaiters w;
++  for (int i = 1; i <= 512; ++i) w.enter(4 * i);
++  // A full table still counts another waiter at an existing address.
++  w.enter(2048);
++  w.enter(2052);
++  w.enter(2052);
++  if (w.leave(2052) != 0 || w.leave(4) != 0) return false;
++  // Removing the first entry moved the last. Reuse the space without
++  // losing the moved count or keeping a second copy of the address.
++  w.enter(2052);
++  w.enter(2052);
++  w.enter(2048);
++  if (w.leave(2048) != 2 || w.leave(2052) != 1 || w.leave(2048) != 1) return false;
++  w.enter(8);
++  w.clear();  // after fork
++  w.enter(8);
++  return w.leave(8) == 0 && w.leave(2048) == 0;
++}
++
+ int main() {
+   shm::init();
+   Shared* s = shm::make<Shared>();
+   int failures = 0;
++  if (!unfair_waiters()) {
++    printf("unfair lock waiter counts: FAILED\n");
++    failures++;
++  }
+ 
+   // A bad counter rate stretches both the lock spin window and guest deadlines.
+   timespec before, after;
+
+From 1ef397b5b35ca01e91576e9f26358e8aa2329d47 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:27:46 +0000
+Subject: [PATCH 2/3] bsd: preserve the private waiter lock during same-process
+ exec reset
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ kernel/bsd.cpp                | 14 +++++-
+ scripts/test-host.sh          |  8 ++++
+ scripts/test_host_wrapper.py  |  1 +
+ tests/host/ulockresettest.cpp | 84 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 105 insertions(+), 2 deletions(-)
+ create mode 100644 tests/host/ulockresettest.cpp
+
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index f067b6130..fd3dbdb65 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -1817,6 +1817,7 @@ Sys psynch_rw_unlock(const uint64_t* a) {
+ 
+ UlockWaiters g_ulock_waiters;
+ Lock g_ulock_waiters_lock;
++pid_t g_ulock_waiters_pid = getpid();
+ 
+ }  // namespace
+ 
+@@ -1917,8 +1918,17 @@ void reset_sync_after_fork() {
+   bsd_aio::reset();
+   memobj::reset_lock_after_fork();
+   vm::reset_reclaim_lock_after_fork();
+-  g_ulock_waiters.clear();
+-  new (&g_ulock_waiters_lock) Lock();
++  const pid_t pid = getpid();
++  if (g_ulock_waiters_pid != pid) {
++    // Only a fork child may discard an inherited lock owner. During exec,
++    // old host waiters can still be leaving and must use this same lock.
++    new (&g_ulock_waiters_lock) Lock();
++    g_ulock_waiters_pid = pid;
++  }
++  {
++    Hold hold(g_ulock_waiters_lock);
++    g_ulock_waiters.clear();
++  }
+   for (auto& g : g_mutex_grants) {
+     g.addr.store(0);
+     g.grants.store(0);
+diff --git a/scripts/test-host.sh b/scripts/test-host.sh
+index 58d27412a..274c7940c 100755
+--- a/scripts/test-host.sh
++++ b/scripts/test-host.sh
+@@ -88,6 +88,7 @@ HOST_TESTS="
+   clipboardrestoretest
+   coalitionpolicytest
+   systemeventtest
++  ulockresettest
+ "
+ 
+ have_prebuilt_tests() {
+@@ -218,6 +219,7 @@ if [ -x "$CXX" ]; then
+   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
+   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
+   link_test systemeventtest tests/host/systemeventtest.cpp
++  link_test ulockresettest -Wl,--wrap=syscall tests/host/ulockresettest.cpp
+   wait_pool
+   rm -rf "$OBJ"
+ elif [ "$1" = build ] || [ "$TARGET" != local ]; then
+@@ -435,6 +437,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
+   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+     tests/host/systemeventtest.cpp -o build/host/systemeventtest
+ fi
++# Real same-process versus fork-child private waiter reset.
++if [ "$TARGET" = local ] && [ ! -x build/host/ulockresettest ]; then
++  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
++    -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=syscall \
++    tests/host/ulockresettest.cpp -o build/host/ulockresettest
++fi
+ # Exercise the native Linux workqueue and its guest upcall, with no firmware.
+ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
+   WQOBJ="$OBJ/workq"
+diff --git a/scripts/test_host_wrapper.py b/scripts/test_host_wrapper.py
+index fde049e4a..cb859aec3 100644
+--- a/scripts/test_host_wrapper.py
++++ b/scripts/test_host_wrapper.py
+@@ -70,6 +70,7 @@
+     "clipboardrestoretest",
+     "coalitionpolicytest",
+     "systemeventtest",
++    "ulockresettest",
+     "workqtest",
+     "locktest",
+ ]
+diff --git a/tests/host/ulockresettest.cpp b/tests/host/ulockresettest.cpp
+new file mode 100644
+index 000000000..e17dd6753
+--- /dev/null
++++ b/tests/host/ulockresettest.cpp
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Exercise the real private waiter table and reset entry point. Other reset
++// services are inert here; no guest memory, process or firmware is required.
++#include "../../kernel/bsd.cpp"
++#include <cstdarg>
++#include <cstdlib>
++
++static std::atomic<bool> reset_waiting{false}, reset_finished{false};
++
++namespace idroid {
++void logf(const char*, ...) {}
++namespace bsd_aio { void reset() {} }
++namespace memobj { void reset_lock_after_fork() {} }
++namespace vm { void reset_reclaim_lock_after_fork() {} }
++}  // namespace idroid
++
++extern "C" long __real_syscall(long, ...);
++extern "C" long __wrap_syscall(long n, ...) {
++  if (n != SYS_futex) _exit(90);
++  va_list ap;
++  va_start(ap, n);
++  void* addr = va_arg(ap, void*);
++  int op = va_arg(ap, int);
++  int value = va_arg(ap, int);
++  const timespec* timeout = va_arg(ap, const timespec*);
++  void* addr2 = va_arg(ap, void*);
++  int value3 = va_arg(ap, int);
++  va_end(ap);
++  if (addr == static_cast<void*>(&idroid::trap::g_ulock_waiters_lock) && op == FUTEX_WAIT_PRIVATE)
++    reset_waiting.store(true, std::memory_order_release);
++  return __real_syscall(n, addr, op, value, timeout, addr2, value3);
++}
++
++int main() {
++  using namespace idroid;
++  alarm(8);
++  trap::g_ulock_waiters_lock.lock();
++  trap::g_ulock_waiters.enter(0x1000);
++  trap::g_ulock_waiters.enter(0x1000);
++  pthread_t resetter;
++  if (pthread_create(&resetter, nullptr, [](void*) -> void* {
++        trap::reset_sync_after_fork();
++        reset_finished.store(true, std::memory_order_release);
++        return nullptr;
++      }, nullptr)) return 1;
++  // The syscall wrapper acknowledges the actual contended acquisition. Do
++  // not infer it from a thread-start marker or an arbitrary scheduling sleep.
++  for (int i = 0; i < 2000 && !reset_waiting.load(std::memory_order_acquire) &&
++                          !reset_finished.load(std::memory_order_acquire); ++i) usleep(1000);
++  bool serialized = reset_waiting.load(std::memory_order_acquire) &&
++                    !reset_finished.load(std::memory_order_acquire) &&
++                    trap::g_ulock_waiters.leave(0x1000) == 1;
++  trap::g_ulock_waiters_lock.unlock();
++  if (pthread_join(resetter, nullptr)) return 1;
++  bool cleared = reset_finished.load(std::memory_order_acquire) &&
++                 trap::ulock_waiter_leave(0x1000) == 0;
++  trap::ulock_waiter_enter(0x2000);
++  trap::ulock_waiter_enter(0x2000);
++  cleared = cleared && trap::ulock_waiter_leave(0x2000) == 1 &&
++                       trap::ulock_waiter_leave(0x2000) == 0;
++
++  // A real fork must reconstruct the inherited held lock, without waiting
++  // for its vanished owner, and must not clear the parent's private table.
++  trap::g_ulock_waiters_lock.lock();
++  trap::g_ulock_waiters.enter(0x3000);
++  pid_t child = fork();
++  if (!child) {
++    alarm(3);
++    trap::reset_sync_after_fork();
++    if (trap::ulock_waiter_leave(0x3000) != 0) _exit(2);
++    trap::ulock_waiter_enter(0x4000);
++    _exit(trap::ulock_waiter_leave(0x4000) == 0 ? 0 : 3);
++  }
++  int status = 0;
++  bool forked = child > 0 && waitpid(child, &status, 0) == child &&
++                WIFEXITED(status) && WEXITSTATUS(status) == 0;
++  forked = forked && trap::g_ulock_waiters.leave(0x3000) == 0;
++  trap::g_ulock_waiters_lock.unlock();
++  printf("%s same-process reset serializes with active waiter removal\n", serialized ? "ok" : "FAIL");
++  printf("%s reset clears and reuses packed waiter counts\n", cleared ? "ok" : "FAIL");
++  printf("%s fork-child reset replaces only its inherited held lock\n", forked ? "ok" : "FAIL");
++  return serialized && cleared && forked ? 0 : 1;
++}
+
+From ba3f654bb41c597a2aa74e54442f0c32c5c6a8ae Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:33:54 +0000
+Subject: [PATCH 3/3] tests: distinguish cleared private waiter entries from
+ final-count removal
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ tests/host/ulockresettest.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/tests/host/ulockresettest.cpp b/tests/host/ulockresettest.cpp
+index e17dd6753..e4d04dc3b 100644
+--- a/tests/host/ulockresettest.cpp
++++ b/tests/host/ulockresettest.cpp
+@@ -53,6 +53,9 @@ int main() {
+                     trap::g_ulock_waiters.leave(0x1000) == 1;
+   trap::g_ulock_waiters_lock.unlock();
+   if (pthread_join(resetter, nullptr)) return 1;
++  // leave() returns zero for both absence and a final waiter. Add a probe
++  // first: an uncleared old waiter would now leave a nonzero count.
++  trap::ulock_waiter_enter(0x1000);
+   bool cleared = reset_finished.load(std::memory_order_acquire) &&
+                  trap::ulock_waiter_leave(0x1000) == 0;
+   trap::ulock_waiter_enter(0x2000);
+@@ -64,10 +67,12 @@ int main() {
+   // for its vanished owner, and must not clear the parent's private table.
+   trap::g_ulock_waiters_lock.lock();
+   trap::g_ulock_waiters.enter(0x3000);
++  trap::g_ulock_waiters.enter(0x3000);
+   pid_t child = fork();
+   if (!child) {
+     alarm(3);
+     trap::reset_sync_after_fork();
++    trap::ulock_waiter_enter(0x3000);
+     if (trap::ulock_waiter_leave(0x3000) != 0) _exit(2);
+     trap::ulock_waiter_enter(0x4000);
+     _exit(trap::ulock_waiter_leave(0x4000) == 0 ? 0 : 3);
+@@ -75,7 +80,8 @@ int main() {
+   int status = 0;
+   bool forked = child > 0 && waitpid(child, &status, 0) == child &&
+                 WIFEXITED(status) && WEXITSTATUS(status) == 0;
+-  forked = forked && trap::g_ulock_waiters.leave(0x3000) == 0;
++  forked = forked && trap::g_ulock_waiters.leave(0x3000) == 1 &&
++                     trap::g_ulock_waiters.leave(0x3000) == 0;
+   trap::g_ulock_waiters_lock.unlock();
+   printf("%s same-process reset serializes with active waiter removal\n", serialized ? "ok" : "FAIL");
+   printf("%s reset clears and reuses packed waiter counts\n", cleared ? "ok" : "FAIL");

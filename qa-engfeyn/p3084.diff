@@ -1,0 +1,303 @@
+diff --git a/kernel/ipc.cpp b/kernel/ipc.cpp
+--- a/kernel/ipc.cpp
++++ b/kernel/ipc.cpp
+@@ -191,6 +191,7 @@
+   uint32_t ring_head, ring_tail;
+   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
+   bool fileports_pending;       // another task released a fileport we hold
++  bool timers_changed;          // another process inserted a timer receive right
+   uint32_t owned;               // ports with owner_task == this task
+   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
+   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
+@@ -355,6 +356,8 @@
+     if (new_task >= 0 && new_task < kMaxTasks)
+       g->tasks[new_task].recv_ports++;
+   }
++  if (p.kind == Kind::kTimer && new_task >= 0 && new_task < kMaxTasks && new_task != g_task)
++    g->tasks[new_task].timers_changed = true;
+   p.recv_task = new_task;
+ }
+ 
+@@ -1051,21 +1054,29 @@
+ // This process's timer ports, by id: the timer thread looks at these and not at the whole
+ // port table, which it would walk with the lock held at every arming (a run loop arms
+ // its timer at every turn; the table is megabytes). Under g->lock. A port that ended, or
+-// that is another's by now, leaves the list when the thread next meets it. On overflow
+-// the next scan walks the table and rebuilds the list if the live timers fit again.
++// that is another's by now, leaves the list when the thread next meets it. Overflow
++// scans only candidates and compacts when they fit again. A foreign insertion
++// invalidates this private cache through the shared task; its next scan resyncs once.
+ constexpr uint32_t kTimerList = 256;
+ constexpr uint32_t kRebuildTimers = kTimerList + 1;
+ uint32_t g_timers[kTimerList];
+ uint32_t g_ntimers = 0;
+ bool g_timers_by_id = false;
++uint64_t g_timer_bits[(kMaxPorts + 63) / 64];  // Candidate ids, used only while rebuilding.
+ 
+ void track_timer(uint32_t id) {
+-  // After overflow, retain the table order for simultaneous expiries. Rebuild
+-  // rather than append when a recycled or transferred ID arrives out of order.
+-  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id))
++  // Preserve table order after compaction, including recycled/transferred lower ids.
++  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id)) {
+     g_timers[g_ntimers++] = id;
+-  else
++    return;
++  }
++  auto mark = [](uint32_t p) { g_timer_bits[p / 64] |= 1ull << (p % 64); };
++  if (g_ntimers != kRebuildTimers) {
++    memset(g_timer_bits, 0, sizeof g_timer_bits);
++    for (uint32_t k = 0; k < g_ntimers; ++k) mark(g_timers[k]);
+     g_ntimers = kRebuildTimers;
++  }
++  mark(id);
+ }
+ 
+ // Inserts a right to port `id` into task t; returns the name.
+@@ -1816,15 +1827,37 @@
+     {
+       IpcHold h;
+       uint64_t now = commpage::absolute_time();
++      if (g_ntimers == kRebuildTimers && g->tasks[g_task].timers_changed) {
++        g->tasks[g_task].timers_changed = false;
++        g_ntimers = 0;
++        g_timers_by_id = true;
++        for (uint32_t id = 1; id < g->port_hi; ++id) {
++          const Port& p = g->ports[id];
++          if (p.used && p.kind == Kind::kTimer && p.recv_task == g_task) track_timer(id);
++        }
++      }
+       const bool rebuild = g_ntimers == kRebuildTimers;
+       if (rebuild) g_timers_by_id = true;
+-      const uint32_t count = rebuild ? g->port_hi - 1 : g_ntimers;
+       uint32_t kept = 0;
+-      for (uint32_t k = 0; k < count; ++k) {
+-        const uint32_t id = rebuild ? k + 1 : g_timers[k];
+-        if (!timer_look(id, now, &next)) continue;
+-        if (kept < kTimerList) g_timers[kept] = id;
+-        ++kept;
++      if (rebuild) {
++        for (uint32_t word = 0; word < (g->port_hi + 63) / 64; ++word) {
++          for (uint64_t bits = g_timer_bits[word]; bits; bits &= bits - 1) {
++            const uint32_t bit = __builtin_ctzll(bits);
++            const uint32_t id = 64 * word + bit;
++            if (!timer_look(id, now, &next)) {
++              g_timer_bits[word] &= ~(1ull << bit);
++              continue;
++            }
++            if (kept < kTimerList) g_timers[kept] = id;
++            ++kept;
++          }
++        }
++      } else {
++        for (uint32_t k = 0; k < g_ntimers; ++k) {
++          const uint32_t id = g_timers[k];
++          if (!timer_look(id, now, &next)) continue;
++          g_timers[kept++] = id;
++        }
+       }
+       g_ntimers = kept > kTimerList ? kRebuildTimers : kept;
+       g_timer_next_deadline = next;
+@@ -1838,7 +1871,7 @@
+     }
+     struct timespec ts, *tp = nullptr;
+     if (has_next) {
+-      // The scan above (the whole port table on overflow) or preemption may have taken
++      // The candidate scan or preemption may have taken
+       // time: sleep only for what is left now, and look again at once if nothing is.
+       uint64_t now = commpage::absolute_time();
+       if (next <= now) continue;
+@@ -3088,8 +3121,8 @@
+ // XNU destroys it: KERN_RIGHT_EXISTS when the port has another name there, KERN_NAME_EXISTS
+ // when the name is another's, KERN_NO_SPACE past the table. A name this table cannot hold at
+ // all (not of the form index << 8 | 3, or a fixed one) is refused before anything is taken.
+-// An mk_timer's receive right goes into the other task's space but not into its process's
+-// timer list (g_timers is that process's): it is listed there when that task arms it.
++// An mk_timer's receive right invalidates the receiver's private timer candidates
++// through shared task state; its next scan discovers even an already-armed timer.
+ int port_insert_right_into(int t, uint32_t name, uint32_t poly, uint32_t disposition) {
+   if (!name || name == kDead) return 18;                // KERN_INVALID_VALUE
+   if (disposition < 16 || disposition > 21) return 17;  // KERN_INVALID_RIGHT, as XNU answers
+@@ -3653,8 +3686,10 @@
+     // A timer whose receive right another task put into this one's space (mach_port_insert_right)
+     // is not in this process's list yet.
+     if (g->ports[e->port].recv_task == g_task) {
+-      bool listed = g_ntimers == kRebuildTimers;
+-      for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
++      bool listed = g_ntimers == kRebuildTimers &&
++                    (g_timer_bits[e->port / 64] & (1ull << (e->port % 64)));
++      if (g_ntimers != kRebuildTimers)
++        for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
+       if (!listed) track_timer(e->port);
+     }
+     g->ports[e->port].deadline = deadline;
+diff --git a/tests/host/msgtest.cpp b/tests/host/msgtest.cpp
+--- a/tests/host/msgtest.cpp
++++ b/tests/host/msgtest.cpp
+@@ -706,6 +706,117 @@
+         "xtrip: the child's blocked receiver returns MACH_RCV_PORT_CHANGED after the round trip");
+   ipc::port_deallocate(tp);
+   cleanup(pid);
++}
++
++// A real second process owns the overflowing list, so the sender cannot update
++// its private bitmap. The local expiry is the barrier for its next complete scan.
++static bool transferred_timer_overflow() {
++  pid_t coordinator = fork();
++  if (coordinator < 0) return false;
++  if (!coordinator) {
++    alarm(10);
++    shm::init();
++    ipc::init(static_cast<int32_t>(getpid()));
++    constexpr uint64_t now = 24000000;
++    constexpr uint32_t inserted = 0xff0003;
++    const int receiver = ipc::task_create_for_spawn(7722, ipc::current_task());
++    const uint32_t task = ipc::task_port_name(receiver);
++    int ready[2], go[2];
++    if (receiver < 0 || !task || pipe(ready) || pipe(go)) _exit(2);
++    pid_t child = fork();
++    if (child < 0) _exit(3);
++    if (!child) {
++      alarm(8);
++      ipc::become_task(receiver);
++      g_test_abs_time.store(now);
++      uint32_t timers[257];
++      for (auto& timer : timers) timer = ipc::mk_timer_create();
++      auto receive = [](uint32_t port) {
++        uint8_t bytes[128]{};
++        trap::Ctx ctx{};
++        ipc::MsgArgs a{};
++        a.options = 2 | 0x100;
++        a.buf = reinterpret_cast<uint64_t>(bytes);
++        a.rcv_size = sizeof bytes;
++        a.rcv_name = port;
++        a.timeout_ms = 1000;
++        return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
++      };
++      if (ipc::mk_timer_arm(timers[256], now) || !receive(timers[256]) ||
++          write(ready[1], "r", 1) != 1) _exit(4);
++      char byte;
++      if (read(go[0], &byte, 1) != 1) _exit(5);
++      g_test_abs_time.store(2 * now);
++      if (ipc::mk_timer_arm(timers[256], 2 * now) || !receive(timers[256])) _exit(6);
++      const bool delivered = receive(inserted) && !ipc::peek(inserted, nullptr);
++      _exit(delivered ? 0 : 7);
++    }
++    char byte;
++    if (read(ready[0], &byte, 1) != 1) _exit(8);
++    g_test_abs_time.store(now);
++    const uint32_t timer = ipc::mk_timer_create();
++    if (ipc::mk_timer_arm(timer, 2 * now) ||
++        ipc::port_insert_right_task(task, inserted, timer, 16 /*MOVE_RECEIVE*/) ||
++        write(go[1], "g", 1) != 1) _exit(9);
++    int status = 0;
++    const bool ok = waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
++    _exit(ok ? 0 : 10);
++  }
++  int status = 0;
++  return waitpid(coordinator, &status, 0) == coordinator && WIFEXITED(status) && !WEXITSTATUS(status);
++}
++
++// Before overflow, preserve local registration order even when an incoming
++// timer's internal ID is lower. Observe actual expiry enqueue order via the
++// real watcher, rather than the independent port-set member scan order.
++static bool transferred_timer_order() {
++  pid_t coordinator = fork();
++  if (coordinator < 0) return false;
++  if (!coordinator) {
++    alarm(10);
++    shm::init();
++    ipc::init(static_cast<int32_t>(getpid()));
++    const uint32_t remote = ipc::mk_timer_create();
++    const int receiver = ipc::task_create_for_spawn(7723, ipc::current_task());
++    const uint32_t task = ipc::task_port_name(receiver);
++    constexpr uint32_t imported = 0xfe0003;
++    int ready[2], go[2];
++    if (!remote || receiver < 0 || !task || pipe(ready) || pipe(go)) _exit(2);
++    pid_t child = fork();
++    if (child < 0) _exit(3);
++    if (!child) {
++      alarm(8);
++      ipc::become_task(receiver);
++      const uint32_t local = ipc::mk_timer_create(), trigger = ipc::mk_timer_create();
++      static std::atomic<int> count{0};
++      static uint64_t order[2];
++      ipc::set_ready_batch_hook([](const uint64_t* cookies, int n) {
++        for (int i = 0; i < n; ++i) {
++          const int k = count.load();
++          if (k < 2) order[k] = cookies[i];
++          count.store(k + 1, std::memory_order_release);
++        }
++      });
++      ipc::set_ready_hook(local, [](uint64_t) {}, 1);
++      if (write(ready[1], "r", 1) != 1) _exit(4);
++      char byte;
++      if (read(go[0], &byte, 1) != 1) _exit(5);
++      ipc::set_ready_hook(imported, [](uint64_t) {}, 2);
++      constexpr uint64_t deadline = 24000000ull * 1000;
++      if (ipc::mk_timer_arm(local, deadline) || ipc::mk_timer_arm(imported, deadline)) _exit(6);
++      g_test_abs_time.store(deadline);
++      if (ipc::mk_timer_arm(trigger, deadline)) _exit(7);
++      for (int i = 0; i < 500 && count.load(std::memory_order_acquire) < 2; ++i) usleep(2000);
++      _exit(count.load(std::memory_order_acquire) == 2 && order[0] == 1 && order[1] == 2 ? 0 : 8);
++    }
++    char byte;
++    if (read(ready[0], &byte, 1) != 1 ||
++        ipc::port_insert_right_task(task, imported, remote, 16) || write(go[1], "g", 1) != 1) _exit(9);
++    int status = 0;
++    _exit(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 10);
++  }
++  int status = 0;
++  return waitpid(coordinator, &status, 0) == coordinator && WIFEXITED(status) && !WEXITSTATUS(status);
+ }
+ 
+ // Keep the old bootstrap slot occupied across every lifecycle operation.
+@@ -871,6 +982,16 @@
+     return failures ? 1 : 0;
+   }
+   check(stale_notification_ticket(), "a retired ring ticket cannot notify the replacement hook");
++  if (argc == 2 && !strcmp(argv[1], "--transferred-timer-order-only")) {
++    check(transferred_timer_order(), "remote timer insertion preserves pre-overflow expiry order");
++    return failures ? 1 : 0;
++  }
++  check(transferred_timer_order(), "remote timer insertion preserves pre-overflow expiry order");
++  if (argc == 2 && !strcmp(argv[1], "--transferred-timer-only")) {
++    check(transferred_timer_overflow(), "armed cross-task timer fires after overflow without rearming");
++    return failures ? 1 : 0;
++  }
++  check(transferred_timer_overflow(), "armed cross-task timer fires after overflow without rearming");
+   shm::init();
+   ipc::init(static_cast<int32_t>(getpid()));
+   blocked_receiver_wakes();
+@@ -2966,6 +3087,31 @@
+     ipc::port_destruct(a.local, 0, 0);
+   }
+ 
++  // Fill the small timer list twice. An unarmed survivor must still be
++  // delivered after the overflow scan compacts back to the small list.
++  {
++    auto fire = [](uint32_t name) {
++      if (ipc::mk_timer_arm(name, commpage::absolute_time())) return false;
++      uint32_t size = 0;
++      for (int i = 0; i < 100 && !ipc::peek(name, &size); ++i) usleep(5000);
++      uint8_t buf[128];
++      return !ipc::receive_into(name, 2, reinterpret_cast<uint64_t>(buf), sizeof buf, &size) &&
++             !ipc::peek(name, &size);
++    };
++    uint32_t first = ipc::mk_timer_create();
++    for (int round = 0; round < 2; ++round) {
++      uint32_t burst[256];
++      for (auto& t : burst) t = ipc::mk_timer_create();
++      check(fire(burst[255]), "timer beyond short list fires once");
++      check(fire(first), "first timer survives overflow");
++      for (int i = 0; i < 255; ++i) ipc::mk_timer_destroy(burst[i]);
++      check(fire(burst[255]), "last timer survives compaction");
++      check(fire(first), "unarmed survivor can be rearmed");
++      ipc::mk_timer_destroy(burst[255]);
++    }
++    ipc::mk_timer_destroy(first);
++  }
++
+   if (failures) {
+     fprintf(stderr, "msgtest: %d failed\n", failures);
+     return 1;

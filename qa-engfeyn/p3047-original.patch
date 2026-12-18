@@ -1,0 +1,99 @@
+From 4893bf81914af57ed02b19d0d162dc40f94fd638 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:12:14 +0000
+Subject: [PATCH] kernel: reuse resolved final metadata for F_OK
+
+Port the original independent Next PR #127 change and regressions onto current upstream.
+Preserve the original syscall ordering, validation and failure behavior.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ kernel/bsd.cpp            | 18 +++++++++++++++---
+ tests/guest/setattrlist.c | 16 +++++++++++++++-
+ 2 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+index 9470c0f0a5..f59bf3f7e8 100644
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -2430,16 +2430,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
+     }
+     case B_access: case B_faccessat: {
+       char hp[path::kMax];
+-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
+-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
++      const uint64_t mode = n == B_access ? a[1] : a[2];
++      struct stat st;
++      bool have_st = false;
++      int e;
++      if (n == B_access) {
++        if (!a[0]) return Sys::fail(d::EFAULT_);
++        e = mode == F_OK ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
++                         : path::resolve(gstr(a[0]), true, hp);
++      } else {
++        e = at_path(static_cast<int64_t>(a[0]), a[1], true, hp,
++                    mode == F_OK ? &st : nullptr, mode == F_OK ? &have_st : nullptr);
++      }
+       if (e) return Sys::fail(e);
+       bool raw;
+       uint32_t rdev;
+       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
+-      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
++      int amode = static_cast<int>(mode) & 7;
+       if (!strcmp(hp, torch::kDevice)) {
+         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
+       }
++      // Resolution alone can succeed for a missing path. Only a final stat proves existence.
++      if (mode == F_OK && have_st) return Sys::ok();
+       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
+       int r = access_guest(hp, amode, use_eff);
+diff --git a/tests/guest/setattrlist.c b/tests/guest/setattrlist.c
+index fe778a8812..30efda5ab6 100644
+--- a/tests/guest/setattrlist.c
++++ b/tests/guest/setattrlist.c
+@@ -12,6 +12,7 @@
+ #include <string.h>
+ #include <sys/attr.h>
+ #include <sys/stat.h>
++#include <sys/syscall.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ 
+@@ -36,6 +37,8 @@ static int set_at(const char* name, attrgroup_t common, void* buf, size_t size,
+ // What a user who owns nothing here is refused, and the one thing it is not.
+ static void as_another_user(void) {
+   CHECK(setgid(501) == 0 && setuid(501) == 0);
++  CHECK(faccessat(g_dir, "link", F_OK, 0) == 0);
++  CHECK(faccessat(g_dir, "link", W_OK, AT_EACCESS) == -1 && errno == EACCES);
+   struct timespec ts[2] = {{1700001000, 0}, {1700001100, 0}};
+   uint32_t word = 0600;
+   // Times of its choosing are the owner's to set; the current time whoever may write.
+@@ -95,6 +98,16 @@ int main(void) {
+   CHECK(fd >= 0);
+   CHECK(futimens(fd, ts) == 0);
+   CHECK(symlinkat("roots", g_dir, "link") == 0);
++  // A relative lookup needs its dirfd. An absolute name ignores it.
++  CHECK(access(dir, F_OK) == 0);
++  CHECK(faccessat(g_dir, "roots", F_OK, 0) == 0);
++  CHECK(faccessat(-1, dir, F_OK, 0) == 0);
++  CHECK(faccessat(-1, "roots", F_OK, 0) == -1 && errno == EBADF);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++  CHECK(syscall(SYS_access, NULL, F_OK) == -1 && errno == EFAULT);
++  CHECK(syscall(SYS_faccessat, -1, NULL, F_OK, 0) == -1 && errno == EFAULT);
++#pragma clang diagnostic pop
+   struct timespec lts[2] = {{1700000300, 1}, {1700000400, 2}};
+   CHECK(utimensat(g_dir, "link", lts, AT_SYMLINK_NOFOLLOW) == 0);
+   CHECK(fstatat(g_dir, "link", &st, AT_SYMLINK_NOFOLLOW) == 0);
+@@ -163,8 +176,9 @@ int main(void) {
+   unlinkat(g_dir, "mine", 0);
+   unlinkat(g_dir, "theirs", 0);
+   unlinkat(g_dir, "writable", 0);
++  CHECK(unlinkat(g_dir, "roots", 0) == 0);
++  CHECK(faccessat(g_dir, "link", F_OK, 0) == -1 && errno == ENOENT);
+   unlinkat(g_dir, "link", 0);
+-  unlinkat(g_dir, "roots", 0);
+   unlinkat(g_dir, "made", AT_REMOVEDIR);
+   close(g_dir);
+   rmdir(dir);

@@ -1,0 +1,107 @@
+diff --git a/kernel/bsd.cpp b/kernel/bsd.cpp
+--- a/kernel/bsd.cpp
++++ b/kernel/bsd.cpp
+@@ -68,6 +68,7 @@
+ #include "proc.h"
+ #include "trap.h"
+ #include "vm.h"
++#include "engfeyn_fok.h"
+ #include "gen/trap_names.inc"
+ 
+ namespace idroid { extern char g_exe_path[1024]; }
+@@ -2526,20 +2527,37 @@
+     }
+     case B_access: case B_faccessat: {
+       char hp[path::kMax];
+-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
+-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
++      const uint64_t mode = n == B_access ? a[1] : a[2];
++      EngFokProbe probe(mode == F_OK);
++      struct stat st;
++      bool have_st = false;
++      int e;
++      if (n == B_access) {
++        if (!a[0]) return Sys::fail(d::EFAULT_);
++        e = mode == F_OK ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
++                         : path::resolve(gstr(a[0]), true, hp);
++      } else {
++        e = at_path(static_cast<int64_t>(a[0]), a[1], true, hp,
++                    mode == F_OK ? &st : nullptr, mode == F_OK ? &have_st : nullptr);
++      }
++      probe.resolved(have_st);
+       if (e) return Sys::fail(e);
+       bool raw;
+       uint32_t rdev;
+       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
+-      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
++      int amode = static_cast<int>(mode) & 7;
+       if (!strcmp(hp, torch::kDevice)) {
+         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
+       }
+       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+       if (sandbox::host_path_denied(hp, (amode & W_OK) != 0)) return Sys::fail(d::EPERM_);
++      // Resolution alone can succeed for a missing path. Only a final stat proves existence.
++      probe.eligible = mode == F_OK && have_st;
++      if (probe.eligible) { probe.shortcut = true; return Sys::ok(); }
+       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
++      const uint64_t query = probe.query_begin();
+       int r = access_guest(hp, amode, use_eff);
++      probe.query_end(query);
+       return r ? Sys::fail(r) : Sys::ok();
+     }
+     case B_access_extended: {
+diff --git a/kernel/engfeyn_fok.h b/kernel/engfeyn_fok.h
+new file mode 100644
+--- /dev/null
++++ b/kernel/engfeyn_fok.h
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <cerrno>
++#include <cstdint>
++#include <ctime>
++#include "log.h"
++
++namespace idroid::trap {
++// QA only. One TLS increment on ordinary calls; clocks and one numeric log
++// record on one in 64 calls. Use uninstrumented A/B for end-to-end timing.
++struct EngFokProbe {
++  bool sample, fok, metadata = false, eligible = false, shortcut = false, fallback = false;
++  uint64_t seq, cpu = 0, wall = 0, resolve_cpu = 0, resolve_wall = 0, query_cpu = 0;
++  static uint64_t now(clockid_t clock) {
++    timespec t{};
++    clock_gettime(clock, &t);
++    return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + t.tv_nsec;
++  }
++  explicit EngFokProbe(bool mode) : fok(mode) {
++    static thread_local uint64_t calls;
++    seq = ++calls;
++    sample = (seq & 63) == 1;
++    if (sample) { cpu = now(CLOCK_THREAD_CPUTIME_ID); wall = now(CLOCK_MONOTONIC); }
++  }
++  void resolved(bool have) {
++    metadata = have;
++    if (sample) {
++      resolve_cpu = now(CLOCK_THREAD_CPUTIME_ID) - cpu;
++      resolve_wall = now(CLOCK_MONOTONIC) - wall;
++    }
++  }
++  uint64_t query_begin() const { return sample ? now(CLOCK_THREAD_CPUTIME_ID) : 0; }
++  void query_end(uint64_t start) {
++    fallback = true;
++    if (sample) query_cpu = now(CLOCK_THREAD_CPUTIME_ID) - start;
++  }
++  ~EngFokProbe() {
++    if (!sample) return;
++    const int saved = errno;
++    const uint64_t elapsed_cpu = now(CLOCK_THREAD_CPUTIME_ID) - cpu;
++    const uint64_t elapsed_wall = now(CLOCK_MONOTONIC) - wall;
++    logf("engfeyn.fok v=1 seq=%llu fok=%u metadata=%u eligible=%u shortcut=%u fallback=%u cpu_ns=%llu wall_ns=%llu resolve_cpu_ns=%llu resolve_wall_ns=%llu query_cpu_ns=%llu",
++         static_cast<unsigned long long>(seq), fok, metadata, eligible, shortcut, fallback,
++         static_cast<unsigned long long>(elapsed_cpu), static_cast<unsigned long long>(elapsed_wall),
++         static_cast<unsigned long long>(resolve_cpu), static_cast<unsigned long long>(resolve_wall),
++         static_cast<unsigned long long>(query_cpu));
++    errno = saved;
++  }
++};
++}  // namespace idroid::trap

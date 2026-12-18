@@ -1,0 +1,394 @@
+From 5301ae02d482e0499885cba098c932b5f8427152 Mon Sep 17 00:00:00 2001
+From: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:29:23 +0000
+Subject: [PATCH 1/3] kevent: reuse a stable drained workqueue snapshot
+
+Adapt the drained-batch optimization from Next #69 (18ec4083), retaining
+the newer upstream multi-batch progress collector and existing workloop
+ownership behavior. Reuse its deterministic Mach/arrival boundary cases.
+
+Signed-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ kernel/kevent.cpp                | 16 +++++++--
+ tests/host/keventservicetest.cpp | 57 ++++++++++++++++++++++++++++++--
+ 2 files changed, 68 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/kevent.cpp b/kernel/kevent.cpp
+index a7eb71814..f5fe8574b 100644
+--- a/kernel/kevent.cpp
++++ b/kernel/kevent.cpp
+@@ -199,6 +199,8 @@ auto& g_wl_hash = g_t->wl_hash;
+ int g_wl_tombstones;
+ Lock g_lock;
+ int g_workq_kq = -1;
++// Under g_lock: invalidate a drained snapshot across unlocked Mach lookups.
++uint64_t g_workq_revision;
+ 
+ // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
+ // threads don't immediately contend on g_lock.
+@@ -385,6 +387,7 @@ void activate(int i) {
+   Knote& k = g_knotes[i];
+   if (!k.used) return;
+   k.active = true;
++  if (k.kq == g_workq_kq) ++g_workq_revision;
+   k.activations++;
+   if (!k.enabled) return;
+   Kq& q = g_kqs[k.kq];
+@@ -1047,6 +1050,7 @@ void record(char what, int kq, const Kev& k, int err = 0) {
+ 
+ // Applies one change; returns 0 or a Darwin errno.
+ int apply(int kq, const Kev& c) {
++  if (kq == g_workq_kq) ++g_workq_revision;
+   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
+        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
+        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
+@@ -1495,7 +1499,8 @@ void try_reclaim_closed_kq(int kq) {
+ }
+ 
+ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
+-            int manager = -1) {
++            int manager = -1, bool* drained = nullptr) {
++  const uint64_t revision = g_workq_revision;
+   int cands[128];
+   int nc = 0;
+   int n = 0;
+@@ -1528,6 +1533,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
+       // must not be delivered twice or deleted under it.
+       k.busy = true;
+       bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
++      if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
+       g_knotes[i].busy = false;
+       if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
+       else if (!g_knotes[i].used || g_knotes[i].dying || !g_knotes[i].enabled || !g_knotes[i].active)
+@@ -1543,6 +1549,9 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
+     }
+     again = n == 0 && nc == 128 && progress > 0;
+   } while (again);
++  // Retain the upstream multi-batch progress loop. Only a complete, stable
++  // final batch can prove there is no remaining deliverable work.
++  if (drained) *drained = kq == g_workq_kq && nc <= max && nc < 128 && revision == g_workq_revision;
+   return n;
+ }
+ 
+@@ -2496,8 +2505,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
+   }
+   uint64_t top = data_buf + data_size;
+   Kev evs[16];
+-  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
+-  if (pending) *pending = workq_pending_locked(manager);
++  bool drained;
++  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0, &drained);
++  if (pending) *pending = !drained && workq_pending_locked(manager);
+   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
+   for (int i = 0; i < n; ++i)
+     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
+diff --git a/tests/host/keventservicetest.cpp b/tests/host/keventservicetest.cpp
+index 5bc8af66e..5a74f6672 100644
+--- a/tests/host/keventservicetest.cpp
++++ b/tests/host/keventservicetest.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <cstring>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <ctime>
+@@ -43,6 +44,7 @@ ipc::ReadyHook ready;
+ uint64_t token;
+ void (*on_peek)();
+ bool message;
++bool fake_receive, another_message;
+ 
+ void check(bool ok, const char* what) {
+   if (!ok) {
+@@ -151,11 +153,50 @@ void workq() {
+   check(drain(false) == 0, "clear level readiness");
+   check(!kevent::workq_pending(false), "queue drained");
+ 
++  // This arrival does not reactivate the busy knote. The original candidate
++  // list cannot tell the worker about the new registration.
++  ready(token);
++  on_peek = [] {
++    Event other{54, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
++    kevent::workq_apply(reinterpret_cast<uint64_t>(&other), 1);
++  };
++  check(drain(false) == 0 && !on_peek && kevent::workq_pending(false), "new work during Mach lookup");
++  check(drain(false) == 1 && events[0].id == 54, "deliver later arrival once");
++
++  // Unlike an EV_CLEAR event, a level stays deliverable after its busy
++  // producer finishes even without a second activation.
++  Event level{55, -10, 1, 0x400, 0, 0x01000000, 0, 0, {}};
++  kevent::workq_apply(reinterpret_cast<uint64_t>(&level), 1);
++  check(drain(false) == 1 && kevent::workq_pending(false), "level remains ready");
++  level.flags = 2;
++  kevent::workq_apply(reinterpret_cast<uint64_t>(&level), 1);
++  check(drain(false) == 0 && !kevent::workq_pending(false), "level deleted");
++
+   Event burst[17]{};
+   for (unsigned i = 0; i < 17; ++i) burst[i] = {100 + i, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+   kevent::workq_apply(reinterpret_cast<uint64_t>(burst), 17);
+   check(drain(false) == 16 && kevent::workq_pending(false), "full batch with work remaining");
+   check(drain(false) == 1 && !kevent::workq_pending(false), "last worker drains remainder");
++
++  Event large[129]{};
++  for (unsigned i = 0; i < 129; ++i) large[i] = {200 + i, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
++  kevent::workq_apply(reinterpret_cast<uint64_t>(large), 129);
++  for (int i = 0; i < 8; ++i) check(drain(false) == 16, "candidate list rollover");
++  check(drain(false) == 1 && !kevent::workq_pending(false), "rollover drains exactly once");
++  kevent::workq_apply(reinterpret_cast<uint64_t>(burst), 16);
++  check(drain(false) == 16 && !kevent::workq_pending(false), "exact batch exhausts the queue");
++
++  uint32_t buffer[32]{};
++  Event port{5000, -8, 1, 0x400, 0, 2, 0, 0, {reinterpret_cast<uint64_t>(buffer), sizeof buffer}};
++  fake_receive = another_message = true;
++  kevent::workq_apply(reinterpret_cast<uint64_t>(&port), 1);
++  check(drain(false) == 1 && events[0].ext[1] == 24 && buffer[2] == port.id && kevent::workq_pending(false),
++        "Mach receive reports another message without an activation");
++  check(drain(false) == 1 && !kevent::workq_pending(false), "final Mach receive drains the queue");
++  ready(token);
++  on_peek = busy_with_other_work;
++  check(drain(false) == 1 && !on_peek && kevent::workq_pending(false), "activation during Mach receive");
++  check(drain(false) == 2 && !kevent::workq_pending(false), "new work and reactivation both delivered");
+ }
+ // A full batch (128) of ports that are found empty delivers nothing; the event behind it,
+ // whose wakeup is spent, is still delivered by the same collection.
+@@ -290,8 +331,20 @@ bool peek(uint32_t, uint32_t*, uint32_t*) {
+   }
+   return message;
+ }
+-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+-  std::abort();
++uint64_t receive_into(uint32_t name, uint64_t, uint64_t buf, uint32_t cap,
++                      uint32_t* got, uint32_t* member, bool* more) {
++  if (!fake_receive || cap < 24) std::abort();
++  uint32_t header[6]{20, 24, name, 0, 0, 0};
++  std::memcpy(reinterpret_cast<void*>(buf), header, sizeof header);
++  *member = name;
++  *got = sizeof header;
++  *more = another_message;
++  another_message = false;
++  if (auto run = on_peek) {
++    on_peek = nullptr;
++    run();
++  }
++  return 0;
+ }
+ }  // namespace ipc
+ }  // namespace idroid
+
+From 84c46969ac85d8fb2a0637a6d917a45b2fe1c4a8 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:10:20 +0000
+Subject: [PATCH 2/3] kevent: defer foreign workloop requests without restoring
+ reused slots
+
+The inherited disable/restore-by-index loop can enable a different knote
+if a Mach lookup releases the lock and the held request is withdrawn and
+its slot reused. This also invalidates the drained snapshot's proof.
+
+Filter foreign workloop requests during candidate selection and checking,
+rather than mutating enabled bits across unlocked work. Preserve the
+ownership decision and collect other events from the same workloop.
+
+Add a deterministic two-collector interleaving with semaphores, plus an
+explicit pending result assertion for the existing empty-port multi-batch
+case. Address the slot-reuse finding on #3105.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ kernel/kevent.cpp                | 22 ++++------
+ tests/host/keventservicetest.cpp | 72 ++++++++++++++++++++++++++++++--
+ 2 files changed, 77 insertions(+), 17 deletions(-)
+
+diff --git a/kernel/kevent.cpp b/kernel/kevent.cpp
+index f5fe8574b..31325e356 100644
+--- a/kernel/kevent.cpp
++++ b/kernel/kevent.cpp
+@@ -1499,7 +1499,7 @@ void try_reclaim_closed_kq(int kq) {
+ }
+ 
+ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
+-            int manager = -1, bool* drained = nullptr) {
++            int manager = -1, bool* drained = nullptr, bool defer_workloop = false) {
+   const uint64_t revision = g_workq_revision;
+   int cands[128];
+   int nc = 0;
+@@ -1520,6 +1520,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
+       int i = cur - 1;
+       Knote& k = g_knotes[i];
+       if (!k.enabled || !k.active || k.busy) continue;
++      if (defer_workloop && k.kev.filter == EVFILT_WORKLOOP) continue;
+       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+       cands[nc++] = i;
+     }
+@@ -1528,6 +1529,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
+       int i = cands[ci];
+       Knote& k = g_knotes[i];
+       if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
++      if (defer_workloop && k.kev.filter == EVFILT_WORKLOOP) continue;
+       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+       // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+       // must not be delivered twice or deleted under it.
+@@ -1929,19 +1931,11 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
+   q.servicer = thread;
+   // Owned by another thread: its thread request waits for the owner (XNU binds no
+   // servicer then); other events still go to this thread.
+-  int held[64], nheld = 0;
+-  if (q.owner && q.owner != thread) {
+-    for (uint16_t cur = q.knote_head; cur && nheld < 64; cur = g_knotes[cur - 1].kq_next) {
+-      int j = cur - 1;
+-      Knote& k = g_knotes[j];
+-      if (k.enabled && k.kev.filter == EVFILT_WORKLOOP) {
+-        k.enabled = false;
+-        held[nheld++] = j;
+-      }
+-    }
+-  }
+-  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
+-  for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
++  // Filter these requests during collection instead of disabling slots and
++  // restoring by index after a Mach lookup may have let that slot be reused.
++  const bool defer_workloop = q.owner && q.owner != thread;
++  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true,
++                         -1, nullptr, defer_workloop);
+   q.servicing = n > 0;
+   q.servicer = n > 0 ? thread : 0;
+   if (q.servicing) arm_wl_watchdog();
+diff --git a/tests/host/keventservicetest.cpp b/tests/host/keventservicetest.cpp
+index 5a74f6672..34375a383 100644
+--- a/tests/host/keventservicetest.cpp
++++ b/tests/host/keventservicetest.cpp
+@@ -2,6 +2,8 @@
+ // Link the real event collector with a synchronous IPC double. Run the competing
+ // collector exactly where a Mach lookup releases the event lock, without sleeps.
+ #include <pthread.h>
++#include <semaphore.h>
++#include <cerrno>
+ #include <sys/socket.h>
+ #include <unistd.h>
+ 
+@@ -126,6 +128,62 @@ void busy_with_other_work() {
+   check(!kevent::workq_pending(true), "manager isolation");
+ }
+ 
++// Replace a foreign workloop request while its collector is in a Mach lookup.
++// Let a second collector take its snapshot before the first one returns. A
++// stale restore by index would enable the disabled replacement behind it.
++sem_t held_snapshot, held_resume;
++pthread_t held_worker;
++int held_count;
++bool held_pending;
++
++void held_wait(sem_t& sem) {
++  while (sem_wait(&sem))
++    if (errno != EINTR) std::abort();
++}
++
++void held_slot_reuse() {
++  constexpr uint64_t id = 0x7710;
++  uint64_t owner = kOther;
++  Event changes[] = {
++      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
++      {id + 1, -8, 1, 0x400, 0, 0, 0, 0, {}}};
++  if (sem_init(&held_snapshot, 0, 0) || sem_init(&held_resume, 0, 0)) std::abort();
++  on_peek = [] {
++    Batch ignored{};
++    Event remove{0x7710, -17, 2, 0, 0, 1, 0, 0, {}};
++    check(serve(0x7710, kOther, &remove, 1, ignored) == 0, "withdraw held request during lookup");
++    Event replacement[] = {
++        {0x7712, -10, 9, 0x400, 0, 0x01000000, 0, 0, {}}, // ADD | DISABLE, triggered
++        {0x7713, -8, 1, 0x400, 0, 0, 0, 0, {}}};
++    kevent::workq_apply(reinterpret_cast<uint64_t>(replacement), 2);
++    on_peek = [] {
++      sem_post(&held_snapshot);
++      held_wait(held_resume);
++    };
++    if (pthread_create(&held_worker, nullptr, [](void*) -> void* {
++          Event events[16]{};
++          uint64_t left;
++          held_count = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events),
++              0, 0, &left, false, &held_pending);
++          return nullptr;
++        }, nullptr)) std::abort();
++    held_wait(held_snapshot);
++  };
++  Batch out{};
++  check(serve(id, kSelf, changes, 2, out) == 0, "foreign request stays deferred");
++  sem_post(&held_resume);
++  pthread_join(held_worker, nullptr);
++  check(held_count == 0 && !held_pending && !kevent::workq_pending(false),
++        "held workloop slot reuse cannot enable a disabled workqueue registration");
++  Event cleanup[] = {{0x7712, -10, 2, 0, 0, 0, 0, 0, {}},
++                     {0x7713, -8, 2, 0, 0, 0, 0, 0, {}}};
++  kevent::workq_apply(reinterpret_cast<uint64_t>(cleanup), 2);
++  changes[1].flags = 2;
++  check(serve(id, kSelf, changes + 1, 1, out) == 0, "withdraw held-slot port");
++  sem_destroy(&held_snapshot);
++  sem_destroy(&held_resume);
++}
++
+ void workq() {
+   Event changes[] = {{51, -8, 1, 0x400, 0, 0, 0, 0, {}},
+                      {53, -10, 0x11, kManager, 0, 0x01000000, 0, 0, {}}};
+@@ -208,8 +266,10 @@ void batch() {
+   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+   Event events[16]{};
+   uint64_t left;
+-  int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, nullptr);
+-  check(n == 1 && events[0].id == 200, "event behind a batch of empty ports");
++  bool pending = true;
++  int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, &pending);
++  check(n == 1 && events[0].id == 200 && !pending && !kevent::workq_pending(false),
++        "event behind a batch of empty ports leaves no pending work");
+   for (auto& port : ports) port.flags = 2;
+   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+   check(!kevent::workq_pending(false), "batch drained");
+@@ -349,7 +409,13 @@ uint64_t receive_into(uint32_t name, uint64_t, uint64_t buf, uint32_t cap,
+ }  // namespace ipc
+ }  // namespace idroid
+ 
+-int main() {
++int main(int argc, char** argv) {
++  alarm(20);
++  if (argc == 2 && !strcmp(argv[1], "--held-slot-only")) {
++    held_slot_reuse();
++    return failures ? 1 : 0;
++  }
++  held_slot_reuse();
+   ownership(kSelf, false, true);
+   ownership(kSelf, true, true);
+   ownership(kOther, true, false);
+
+From 6e73c1a7b402da929e6475c3263b7c50c3d7e468 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:12:48 +0000
+Subject: [PATCH 3/3] test: explicitly discover the foreign workloop owner
+
+The first cloud run passed the fixed service suite but its negative
+control did not fail: NOTE_WL_THREAD_REQUEST alone populated drain-state
+memory without setting q.owner, so it never entered the reviewed held
+slot path. Include NOTE_WL_DISCOVER_OWNER in that deterministic fixture.
+
+Retain the production fix and require that the same corrected interleaving
+rejects the pre-fix restore-by-index implementation. No local execution.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ tests/host/keventservicetest.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tests/host/keventservicetest.cpp b/tests/host/keventservicetest.cpp
+index 34375a383..fd471c1ed 100644
+--- a/tests/host/keventservicetest.cpp
++++ b/tests/host/keventservicetest.cpp
+@@ -145,7 +145,7 @@ void held_slot_reuse() {
+   constexpr uint64_t id = 0x7710;
+   uint64_t owner = kOther;
+   Event changes[] = {
+-      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
++      {id, -17, 1, 0x400, 0, 0x81, 0, 0, {0, reinterpret_cast<uint64_t>(&owner), 0, 0}},
+       {id + 1, -8, 1, 0x400, 0, 0, 0, 0, {}}};
+   if (sem_init(&held_snapshot, 0, 0) || sem_init(&held_resume, 0, 0)) std::abort();
+   on_peek = [] {

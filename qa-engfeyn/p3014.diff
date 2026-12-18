@@ -1,0 +1,63 @@
+diff --git a/kernel/vm.cpp b/kernel/vm.cpp
+--- a/kernel/vm.cpp
++++ b/kernel/vm.cpp
+@@ -160,6 +160,22 @@
+ }
+ 
+ void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
++
++// The allocator has proved [p, p+n) free under Guard. Only the boundary
++// words may have other occupants. Every page in this span is new.
++void claim_free_range(uint64_t p, uint64_t n) {
++  uint64_t w = p >> 6;
++  const uint64_t bit = p & 63;
++  if (n <= 64 - bit) {
++    g_bits[w] |= (~0ull >> (64 - n)) << bit;
++  } else {
++    const uint64_t end = p + n, w_end = end >> 6;
++    if (bit) g_bits[w++] |= ~0ull << bit;
++    if (w < w_end) memset(g_bits + w, 0xff, (w_end - w) * sizeof(*g_bits));
++    if (end & 63) g_bits[w_end] |= (1ull << (end & 63)) - 1;
++  }
++  g_used_pages.fetch_add(n, std::memory_order_relaxed);
++}
+ 
+ // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
+ // keeping the nesting range's bitmap pages untouched and shared across forks.
+@@ -306,7 +322,7 @@
+       }
+       uint64_t hit = first_used_in_range(p, n);
+       if (hit == UINT64_MAX) {
+-        set_range(p, n, true);
++        claim_free_range(p, n);
+         return kGuestLo + p * kPage;
+       }
+       uint64_t next_p = hit + 1;
+diff --git a/tests/host/shareabletest.cpp b/tests/host/shareabletest.cpp
+--- a/tests/host/shareabletest.cpp
++++ b/tests/host/shareabletest.cpp
+@@ -239,6 +239,24 @@
+     check(hi_hint != 0, "allocate handles hint=UINT64_MAX without wrap");
+     if (hi_hint) vm::mark(hi_hint, vm::kPage, false);
+ 
++    // mapped_bytes excludes the nesting range normally marked by reserve_all.
++    vm::mark(vm::kNestingStart, vm::kNestingEnd - vm::kNestingStart, true);
++    constexpr uint64_t hole = vm::kGuestLo + 62 * vm::kPage;
++    const uint64_t before = vm::mapped_bytes();
++    for (uint64_t pages : {1, 2, 65, 130}) {
++      const uint64_t len = pages * vm::kPage;
++      vm::mark(hole - vm::kPage, vm::kPage, true);
++      vm::mark(hole + len, vm::kPage, true);
++      const uint64_t got = vm::allocate(len, hole, vm::kPage);
++      check(got == hole && vm::mapped_bytes() == before + len + 2 * vm::kPage,
++            "allocate counts an exact fit once across bitmap boundaries");
++      if (got) vm::mark(got, len, false);
++      check(vm::is_free(hole, len) && !vm::is_free(hole - vm::kPage, vm::kPage) &&
++                !vm::is_free(hole + len, vm::kPage) && vm::mapped_bytes() == before + 2 * vm::kPage,
++            "freeing an exact fit preserves both neighbors");
++      vm::mark(hole - vm::kPage, len + 2 * vm::kPage, false);
++    }
++
+     // Trigger MAP_FAILED deterministically via RLIMIT_AS in a forked child without leaving leaks.
+     bool mmap_rollback_ok = false;
+     pid_t pid = fork();

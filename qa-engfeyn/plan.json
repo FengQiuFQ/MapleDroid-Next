@@ -1,0 +1,178 @@
+{
+  "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+  "selected": 3047,
+  "variants": {
+    "A": {
+      "patch": null,
+      "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "instrumented": false
+    },
+    "3047": {
+      "patch": "device-3047.diff",
+      "patch_sha256": "cc9c0257c826f71e309ba217d8d613e30ca9670d9b62e91d2cfc2ee737e864e3",
+      "instrumented": false
+    },
+    "A-observe": {
+      "patch": "device-A-observe.diff",
+      "patch_sha256": "2b797d8f7dd6499bcd4dc0e19d61dd07bc5890d5ea101565a3a56ac090fd1408",
+      "instrumented": true
+    },
+    "3047-observe": {
+      "patch": "device-3047-observe.diff",
+      "patch_sha256": "0109814170f5a05bd380064369052900807fb3e0e0c314db1b178f9165e46026",
+      "instrumented": true
+    }
+  },
+  "source_provenance": {
+    "3057": {
+      "head": "ba3f654bb41c597a2aa74e54442f0c32c5c6a8ae",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "b8f37ce355ab9ab188727ec92a1be45641c2e1c4609d567f3f7f1e927e3a39d3",
+      "paths": [
+        "kernel/bsd.cpp",
+        "kernel/ulock_waiters.h",
+        "scripts/test-host.sh",
+        "scripts/test_host_wrapper.py",
+        "tests/host/locktest.cpp",
+        "tests/host/ulockresettest.cpp"
+      ]
+    },
+    "3105": {
+      "head": "6e73c1a7b402da929e6475c3263b7c50c3d7e468",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "bywanfeng <242951496+bywanfeng@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "bywanfeng <242951496+bywanfeng@users.noreply.github.com>"
+      ],
+      "patch_sha256": "462c1d9d6c992a97e215c341966c6b3b46a438136f19e0f280f69791c567315e",
+      "paths": [
+        "kernel/kevent.cpp",
+        "tests/host/keventservicetest.cpp"
+      ]
+    },
+    "3054": {
+      "head": "b2eb8c05bdf6ce9ba859bba3ac82cd8184f99188",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "477f72f4cf8e3a77d0ef8fee98cb8e9ecbb9e4b5f331e1d2db9fbd71708f8115",
+      "paths": [
+        "kernel/ipc.cpp",
+        "tests/host/msgtest.cpp"
+      ]
+    },
+    "3055": {
+      "head": "be1aacf33ba0057646e561b4ae7398bef4534f49",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "7bac9e39c790bdf0700a8706a69961377709386b71ce16a496cb86fc506febd3",
+      "paths": [
+        "kernel/ipc.cpp",
+        "tests/host/msgtest.cpp"
+      ]
+    },
+    "3014": {
+      "head": "479feb4a91b81865fadbe31c82d92b6d3a10d5d8",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "dd0d831177a8a75809f92d673158a6528af13186ba601367ad66bca4a39f71f9",
+      "paths": [
+        "kernel/vm.cpp",
+        "tests/host/shareabletest.cpp"
+      ]
+    },
+    "3031": {
+      "head": "8073bc7cda13bc31ef6aa3aaed1cfcc720ae5610",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "83b969c04931b67455e99600232540f7441caae6bcae1bfdb1cda25f31ddfaed",
+      "paths": [
+        "kernel/vm.cpp",
+        "tests/host/shareabletest.cpp"
+      ]
+    },
+    "3047": {
+      "head": "4893bf81914af57ed02b19d0d162dc40f94fd638",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "9f1aa653b16ca6e57a55ae94961f0b0f3da288709eabf6ded645d0e996f289c9",
+      "paths": [
+        "kernel/bsd.cpp",
+        "tests/guest/setattrlist.c"
+      ]
+    },
+    "3051": {
+      "head": "24c65fc55ac05bd5f50734116cc4db5e07ee3cbf",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "b708d2176f54fd59a32a07a91e1758cf00ae3a35756d28e9144caa132674d9c6",
+      "paths": [
+        "kernel/loader.cpp",
+        "scripts/test-host.sh",
+        "scripts/test_host_wrapper.py",
+        "tests/host/loaderdyldscantest.cpp"
+      ]
+    },
+    "3084": {
+      "head": "a33b2174f6de6f91e8f6c3567fd43301efb3e5cf",
+      "original_base": "2ab86195aef763ba3857a4fb9de28423821d7c7b",
+      "authors": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>",
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "signoffs": [
+        "FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+      ],
+      "patch_sha256": "4c6485e71fef126032630371a7ed67b1b25a40761fc6b08878819a0bcd21afac",
+      "paths": [
+        "kernel/ipc.cpp",
+        "tests/host/msgtest.cpp"
+      ]
+    }
+  }
+}
