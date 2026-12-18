@@ -135,8 +135,9 @@ try:
             for enabled in [False, True]:
                 path = OUT / (n + ('-enabled.log' if enabled else '-disabled.log'))
                 with path.open('w') as log:
-                    run(binary, int(n == '3072'), int(enabled), stdout=log, stderr=sp.STDOUT,
+                    result = run(binary, int(n == '3072'), int(enabled), stdout=sp.PIPE, stderr=log,
                         env=dict(os.environ, IDROID_QA_CARSON='1' if enabled else '0'))
+                path.with_suffix('.stdout').write_bytes(result.stdout)
                 rows = samples(path)
                 assert (len(rows) >= 2) if enabled else not rows
                 if enabled:
@@ -151,8 +152,9 @@ try:
                 'kernel/shm.cpp', 'kernel/counter.cpp', 'kernel/log.cpp', '-o', binary)
             path = OUT / (n + '-registry.log')
             with path.open('w') as log:
-                run(binary, int(n == '3091'), stdout=log, stderr=sp.STDOUT,
+                result = run(binary, int(n == '3091'), stdout=sp.PIPE, stderr=log,
                     env=dict(os.environ, IDROID_QA_CARSON='1'))
+            path.with_suffix('.stdout').write_bytes(result.stdout)
             rows = samples(path)
             assert rows[0]['kind'] == 'begin' and rows[-1]['kind'] == 'sample'
             assert rows[-1]['counts'][32] == 1 and rows[-1]['counts'][36] > 0
