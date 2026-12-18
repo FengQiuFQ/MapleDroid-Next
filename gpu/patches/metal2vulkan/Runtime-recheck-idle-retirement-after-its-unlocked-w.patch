@@ -38,10 +38,10 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  1 file changed, 345 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..d83991a57f0d6fa1951e3f4b215ca295ced0a112 100644
+index c78ce4ab392ed214a0bbfa060ed580b8d3ee048d..3a1ac02278adf2a58e0a27dcd840652f38293456 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -3202,7 +3202,7 @@
+@@ -3207,7 +3207,7 @@ pub(crate) fn run(core: Arc<Core>) {
          let step;
          (state, step) = idle_step(&core, state, pass, &mut held);
          let mut wake = match step {
@@ -50,7 +50,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..d83991a57f0d6fa1951e3f4b215ca295
              Idle::Wake(wake) => wake,
          };
          if binding {
-@@ -3348,6 +3348,9 @@
+@@ -3353,6 +3353,9 @@ enum Idle {
      /// It freed one thing: a preprocess region, a parameter ring block, an idle allocation or a
      /// staging region.
      Freed,
@@ -60,7 +60,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..d83991a57f0d6fa1951e3f4b215ca295
      /// It freed nothing: the next is due at this wake, or nothing it weighs is idle (no part).
      Wake(Wake),
  }
-@@ -3402,7 +3405,7 @@
+@@ -3407,7 +3410,7 @@ fn idle_step<'a>(
      let mut gone = None;
      for class in MemoryClass::ALL {
          let due = match pool.rule(&state, class, pass) {
@@ -69,7 +69,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..d83991a57f0d6fa1951e3f4b215ca295
                  let Some((since, mut wait)) =
                      (state.find(class, memory)).map(|a| (a.idle_since, a.wait))
                  else {
-@@ -3433,6 +3436,14 @@
+@@ -3438,6 +3441,14 @@ fn idle_step<'a>(
                      // dropped: a later idle time, whose own wait stays and the next pass weighs.
                      Some(_) | None => continue,
                  }
@@ -84,7 +84,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..d83991a57f0d6fa1951e3f4b215ca295
                  gone = (state.take_out(class, memory)).map(|allocation| (allocation, cause));
                  pool.settle(&mut state, class);
                  break;
-@@ -3539,8 +3550,9 @@
+@@ -3544,8 +3555,9 @@ fn free_idle_inline(core: &Core) {
      loop {
          let step;
          (state, step) = idle_step(core, state, Pass::Short, &mut held);
@@ -96,7 +96,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..d83991a57f0d6fa1951e3f4b215ca295
          }
      }
  }
-@@ -4737,3 +4749,332 @@
+@@ -4743,3 +4755,332 @@ pub(crate) fn free_all(core: &mut Core) {
          free_allocation(core, allocation);
      }
  }

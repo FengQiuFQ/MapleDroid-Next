@@ -81,4 +81,5 @@ Raster-order-groups-unordered-where-a-small-floor-ho.patch
 Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
 BGRA10_XR-blends-the-shader-s-way-where-dual-source-.patch
 Refresh-shader-API-and-runtime-records-for-small-flo.patch
+Support-linear-padded-ten-bit-photo-planes-at-textur.patch
 Runtime-recheck-idle-retirement-after-its-unlocked-w.patch
