@@ -36,7 +36,7 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
  3 files changed, 87 insertions(+), 10 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 0c4d7b17662cea34ef756c080a9acb4edf1decfd..033c192308fdb80e9ffc83b0b5d59e33a81bc01b 100644
+index 0eea6d73a4af2982ccd0324fc30cb350288725a8..c3124a0c06d585cb8001e2c931ad16b9345b988c 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -735,9 +735,9 @@
@@ -133,10 +133,10 @@ index 73749f556ceac13bc4194d4198d185324d20b969..046321e19fe7f932c204491bd955394c
  
  class RgfxCommitOrder {
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index ff863adbfdf84218ae271d15e187117780330aec..2e5c1ffb525ac4ceab74ed305a472e5f4e50a961 100644
+index 15a7d03fa04495b90648e81a4d55bf9abea5a97a..663ee6af94e4d9745b42bf5069e47a0775353554 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -21863,6 +21863,21 @@
+@@ -21891,6 +21891,21 @@
  		      b3.named == sorted({{a.rgfxObjId, a2.seqno}, {c.rgfxObjId, c1.seqno}}));
  		CHECK(!commit(apart).order);
  
@@ -158,7 +158,7 @@ index ff863adbfdf84218ae271d15e187117780330aec..2e5c1ffb525ac4ceab74ed305a472e5f
  		// Without a timeline or a producer slot, the upload must wait on the CPU.
  		const bool previous = rgfxIOSurfaceOrderEnabled();
  		rgfxIOSurfaceSetOrder(false);
-@@ -21890,6 +21905,41 @@
+@@ -21918,6 +21933,41 @@
  	drainRing(control);
  }
  
@@ -200,7 +200,7 @@ index ff863adbfdf84218ae271d15e187117780330aec..2e5c1ffb525ac4ceab74ed305a472e5f
  // Two queues posting at once never name each other's buffers both ways: a post reads the other
  // queue's latest before its buffer goes on its ring and raises its own after, so where one waits
  // for the other, the other was on its ring before the read, and its own read came before this
-@@ -26073,6 +26123,7 @@
+@@ -26101,6 +26151,7 @@
  		test_iosurface_held_buffer_names_at_scheduling();
  		test_plain_signals_noted_where_the_host_ran_them();
  		test_commit_order();
