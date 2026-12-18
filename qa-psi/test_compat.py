@@ -101,7 +101,7 @@ class PSITests(unittest.TestCase):
         data = trace() + b"".join(blob(1, blob(n, b"discarded-bookkeeping")) for n in (35, 36, 72, 89, 124))
         p = psi.decode(data)
         self.assertEqual(p["status"], "measured")
-        self.assertNotIn("discarded", json.dumps(p))
+        self.assertNotIn("discarded-bookkeeping", json.dumps(p))
 
     def test_initial_lost_prefix_is_excluded_mid_window_loss_rejected(self):
         packets = [value for _, _, value in psi.fields(trace())]

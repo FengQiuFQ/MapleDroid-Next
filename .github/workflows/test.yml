@@ -27,6 +27,7 @@ jobs:
           set -o pipefail
           python3 -B -m unittest discover -s qa-psi -p test_compat.py -v 2>&1 | tee compat-test.log
       - name: Real PSI config and protobuf stream on the Linux cloud runner
+        if: always()
         run: python3 -B qa-psi/cloud_perfetto.py
       - uses: actions/upload-artifact@v7
         if: always()
