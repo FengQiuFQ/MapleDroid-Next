@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Mon, 14 Dec 2026 15:51:59 +0000
+Subject: [PATCH] Runtime: bound render area for loaded output with memoryless
+ scratch
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The compositor loads and stores its first colour but starts the others at zero for in-place reads. Accept the caller's bounded draw hint when those colours are render-only memoryless DontCare scratch. Keep the initial discard, the zero clears within the bounds and all stores and loads across restarts.
+
+Only take this exception for a single layer and sample, with no resolves, depth/stencil, planes, stand-ins, YCbCr or visibility buffer. The wire scan rejects unbounded draws and late store or resolve updates. Exercise the guard, restart loads and fallbacks on device.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 50 ++++++++++++--
+ .../src/render_encoder.rs                     |  7 +-
+ .../src/tests/memoryless.rs                   | 65 +++++++++++++++++++
+ 3 files changed, 115 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 8fffa33a72419dafc3f1da14d303c4573d6ac81b..08d3c30b5ce47dc34fd8e1e922304cd43dd2aed3 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -468,9 +468,10 @@ pub struct RenderPassDescriptor {
+     pub sample_positions: Vec<crate::SamplePosition>,
+     /// No Metal counterpart: optional Vulkan `renderArea` hint (`[x, y, width, height]`) when the
+     /// caller knows every draw in the pass is clipped within this rectangle. Applied only when
+-    /// load/store semantics preserve pixels outside the rectangle (every color attachment loads,
+-    /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
+-    /// stand-in copies). `None` renders the full pass reach.
++    /// load/store semantics preserve required pixels outside the rectangle (colors load, except
++    /// for render-only memoryless scratch with both actions `DontCare` beside a loaded output;
++    /// depth/stencil loads or has `StoreAction::DontCare`; no resolves, YCbCr or stand-in copies).
++    /// The caller must not override scratch stores later. `None` renders the full pass reach.
+     pub render_area_hint: Option<[u32; 4]>,
+ }
+ 
+@@ -1051,6 +1052,42 @@ impl Pass {
+         }
+     }
+ 
++    /// The compositor loads its output but clears scratch colours to zero for in-place reads.
++    /// Only drawn pixels can read those colours. Keep the clears and all interrupted stores
++    /// inside the same draw bounds on every begin; no scratch texel escapes the encoder.
++    fn bounded_scratch(&self, d: &RenderPassDescriptor) -> bool {
++        if self.colors.len() < 2
++            || self.samples != vk::SampleCountFlags::TYPE_1
++            || self.layers != 1
++            || self.resolving
++            || !self.planes.is_empty()
++            || self.depth.is_some()
++            || self.stencil.is_some()
++            || d.visibility_result_buffer.is_some()
++        {
++            return false;
++        }
++        for (i, color) in self.colors.iter().enumerate() {
++            let Some(t) = color else { return false };
++            let a = &d.color_attachments[i];
++            if t.stand_in.is_some() || t.ycbcr.is_some() || a.resolve_texture.is_some() {
++                return false;
++            }
++            if i == 0 {
++                if a.load_action != LoadAction::Load || a.store_action != StoreAction::Store {
++                    return false;
++                }
++            } else if a.load_action != LoadAction::DontCare
++                || a.store_action != StoreAction::DontCare
++                || t.texture.descriptor().storage_mode != crate::StorageMode::Memoryless
++                || t.texture.descriptor().usage != crate::TextureUsage::RENDER_TARGET
++            {
++                return false;
++            }
++        }
++        true
++    }
++
+     /// Checks `d` on the device of `core`.
+     ///
+     /// Err: [`Refusal::OtherDevice`] for another device's texture or visibility result buffer;
+@@ -1447,7 +1484,10 @@ impl Pass {
+                 height: pass.reach[1],
+             },
+         };
+-        if let Some([hx, hy, hw, hh]) = d.render_area_hint {
++        if let Some([hx, hy, hw, hh]) = d
++            .render_area_hint
++            .filter(|&[x, y, w, h]| x != 0 || y != 0 || w < pass.reach[0] || h < pass.reach[1])
++        {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+             if safe {
+@@ -1486,7 +1526,7 @@ impl Pass {
+                     }
+                 }
+             }
+-            if safe && has_target {
++            if (safe && has_target) || pass.bounded_scratch(d) {
+                 let x0 = hx.min(pass.reach[0]);
+                 let y0 = hy.min(pass.reach[1]);
+                 let x1 = hx.saturating_add(hw).min(pass.reach[0]);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 43cffdd73bbc5784d8ec2c454c7bc905c87b9a1b..06c26e327f047a63ee85390ff5223cb61102c621 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1330,12 +1330,15 @@ fn begin(
+     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+         .filter(|t| t.moves())
+         .map(|t| {
+-            let old = if full_area
+-                && t.ycbcr.is_none()
++            // A narrowed colour clear is possible only for Pass::bounded_scratch. Nothing
++            // outside the draw bounds needs preserving on these memoryless attachments.
++            let old = if t.ycbcr.is_none()
+                 && t.attachment.aspects == vk::ImageAspectFlags::COLOR
+                 && t.load == vk::AttachmentLoadOp::CLEAR
+                 && pass.reach == t.attachment.extent
+                 && !t.attachment.volume
++                && (full_area
++                    || t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless)
+             {
+                 vk::ImageLayout::UNDEFINED
+             } else {
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 758113935406dfb114de3858730e2f931bf27fd1..c587f5fd69e3bce9c7a747222d740f180952ee7d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -44,6 +44,71 @@ mod on_device {
+         d
+     }
+ 
++    /// Only the persistent target must keep pixels outside the draw bounds. Scratch still
++    /// starts at zero inside them and a restart must load, not clear, its previous draws.
++    #[test]
++    fn render_area_hint_with_memoryless_scratch() {
++        use crate::{LoadAction, RenderPassDescriptor, StoreAction};
++        use ash::vk;
++
++        each_device("scratch render area", |name, _, device| {
++            let make = |mode, usage| {
++                let mut d = target(mode, 1);
++                d.width = 128;
++                d.height = 96;
++                d.usage = usage;
++                device.new_texture_for_views(&d).unwrap()
++            };
++            let rt = TextureUsage::RENDER_TARGET;
++            let mut d = RenderPassDescriptor::default();
++            d.color_attachments[0].texture = Some(make(StorageMode::Private, rt));
++            d.color_attachments[0].load_action = LoadAction::Load;
++            for c in &mut d.color_attachments[1..=2] {
++                c.texture = Some(make(StorageMode::Memoryless, rt));
++                c.store_action = StoreAction::DontCare;
++            }
++            let area = |d: &RenderPassDescriptor| {
++                let pass = crate::pass::Pass::check(&device, d).unwrap();
++                let r = pass.render_area;
++                assert_eq!(pass.reach, [128, 96]);
++                [
++                    r.offset.x as u32,
++                    r.offset.y as u32,
++                    r.extent.width,
++                    r.extent.height,
++                ]
++            };
++            let full = [0, 0, 128, 96];
++            assert_eq!(area(&d), full);
++            let hint = [36, 40, 20, 24];
++            d.render_area_hint = Some(hint);
++            assert_eq!(area(&d), hint, "{name}");
++            let pass = crate::pass::Pass::check(&device, &d).unwrap();
++            for t in pass.colors[1..].iter().flatten() {
++                assert!(t.info(false).load_op == vk::AttachmentLoadOp::CLEAR);
++                assert!(t.info(true).load_op == vk::AttachmentLoadOp::LOAD);
++            }
++            for store in [StoreAction::Store, StoreAction::Unknown] {
++                let mut other = d.clone();
++                other.color_attachments[2].store_action = store;
++                assert_eq!(area(&other), full);
++            }
++            let mut clear = d.clone();
++            clear.color_attachments[0].load_action = LoadAction::Clear;
++            assert_eq!(area(&clear), full);
++            let mut resolve = d.clone();
++            resolve.color_attachments[1].resolve_texture = Some(make(StorageMode::Private, rt));
++            assert_eq!(area(&resolve), full);
++            for texture in [
++                make(StorageMode::Private, rt),
++                make(StorageMode::Memoryless, rt | TextureUsage::SHADER_READ),
++            ] {
++                d.color_attachments[1].texture = Some(texture);
++                assert_eq!(area(&d), full);
++            }
++        });
++    }
++
+     /// Two reads of a memoryless tag, then fold its value into the persistent output.
+     /// The second draw repeats the first with no state changes even across a restart.
+     #[test]
