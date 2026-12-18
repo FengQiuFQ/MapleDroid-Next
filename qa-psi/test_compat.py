@@ -97,6 +97,12 @@ class PSITests(unittest.TestCase):
         self.assertNotIn("uid", json.dumps(p))
         self.assertNotIn("trace_uuid", json.dumps(p))
 
+    def test_service_resync_schema_provenance_are_not_other_sources(self):
+        data = trace() + b"".join(blob(1, blob(n, b"discarded-bookkeeping")) for n in (35, 36, 72, 89, 124))
+        p = psi.decode(data)
+        self.assertEqual(p["status"], "measured")
+        self.assertNotIn("discarded", json.dumps(p))
+
     def test_only_one_psi_data_source_and_no_other_poller(self):
         self.assertEqual(psi.CONFIG.count(b"name:"), 1)
         self.assertIn(b'"linux.sys_stats"', psi.CONFIG)

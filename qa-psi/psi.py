@@ -99,14 +99,15 @@ def decode(data):
     if len(data) > MAX_BYTES:
         raise PSIError("trace_limit")
     rows, sequences = [], set()
-    # Only numeric transport metadata and the service's own stats/UUID are allowed.
+    # The service also emits resync/schema/provenance bookkeeping independently
+    # of data sources. These contain no sampled process/events in this session.
     # They are discarded, never exported. All event/process/system-info sources fail closed.
     numeric = {3, 8, 10, 13, 42, 58, 79, 87}
     for number, wire, value in fields(data):
         if (number, wire) != (1, 2):
             raise PSIError("trace_envelope")
         p = unique(value)
-        if any(k not in numeric | {7, 35, 89} or w != (0 if k in numeric else 2)
+        if any(k not in numeric | {7, 35, 36, 72, 89, 124} or w != (0 if k in numeric else 2)
                for k, (w, _) in p.items()):
             raise PSIError("unexpected_trace_source")
         if p.get(42, (0, 0))[1] or p.get(13, (0, 0))[1] & ~1:

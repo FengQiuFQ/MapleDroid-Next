@@ -31,20 +31,35 @@ class Client(ready.Client):
             process = subprocess.Popen([self.args.adb, "-s", self.args.serial, *command],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             chunks = queue.Queue(maxsize=16)
+            cancelled = threading.Event()
+            def send(part):
+                while not cancelled.is_set():
+                    try:
+                        chunks.put(part, timeout=0.05)
+                        return
+                    except queue.Full:
+                        pass
             def reader():
                 try:
-                    while True:
+                    while not cancelled.is_set():
                         part = process.stdout.read1(16384)
-                        chunks.put(part)
+                        send(part)
                         if not part:
                             break
                 except (OSError, ValueError):
-                    chunks.put(None)
+                    send(None)
+                finally:
+                    process.stdout.close()
             def writer():
                 try:
-                    process.stdin.write(data or b""); process.stdin.close()
+                    process.stdin.write(data or b"")
                 except (OSError, ValueError):
                     pass
+                finally:
+                    try:
+                        process.stdin.close()
+                    except (OSError, ValueError):
+                        pass
             threading.Thread(target=reader, daemon=True).start()
             threading.Thread(target=writer, daemon=True).start()
             output, eof = bytearray(), False
@@ -70,6 +85,8 @@ class Client(ready.Client):
         except OSError:
             raise Invalid("adb_transport") from None
         finally:
+            if process is not None:
+                cancelled.set()
             if process is not None and process.poll() is None:
                 try:
                     process.kill(); process.wait(timeout=0.5)

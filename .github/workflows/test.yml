@@ -26,6 +26,8 @@ jobs:
         run: |
           set -o pipefail
           python3 -B -m unittest discover -s qa-psi -p test_compat.py -v 2>&1 | tee compat-test.log
+      - name: Real PSI config and protobuf stream on the Linux cloud runner
+        run: python3 -B qa-psi/cloud_perfetto.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -33,5 +35,6 @@ jobs:
           path: |
             ready2-test.log
             compat-test.log
+            cloud-perfetto.json
           if-no-files-found: error
           retention-days: 14

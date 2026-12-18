@@ -25,10 +25,15 @@ SDK 公共签名清单、上述官方参考页面的快照与哈希已保存在 
   本配置只开启 PSI 读取/输出。没有给其他 poller 配置周期，不启用其他数据源，也不保存原始 trace。
 - [TracePacket](https://github.com/google/perfetto/blob/471fda1b2d195c8577a04de7cb68c93e0a960b56/protos/perfetto/trace/trace_packet.proto)：缺省时间域为 BOOTTIME；
   字段可随版本变化，因此本工具保守拒绝未知 payload，结果按 missing/null 记录。
+- tracing_service_impl.cc 的内置同步标记、静态扩展 schema 和本次 buffer 来源元数据不受前四个关闭项统一控制；
+  本工具明确识别为协议开销，直接丢弃。Android 15/16 的配置还没有 disable_extension_descriptors 字段，
+  因此没有把此较新字段写进文本配置，避免旧版 textproto 在配置解析阶段就退出。
+  没有为兼容而放开任何事件/进程/系统信息数据源。
 
 采集只反映全机 CPU/IO/内存 PSI，未含任何其他 UID 的进程或内容信息。
 身份/焦点/温控继续沿用 ready-2 的公开 package/dumpsys 数字或布尔输出；owned guest 的核哈希和存活校验是原有生命周期控制。
 PSI 不能替代 app UID CPU，也不能归因于某个 guest 或单个 GPU 作业。
 
 source 清单见 research/sources.json、sources-extra.json、sources-pinned.json；首次下载的 main 与固定提交文件哈希一致。
+内置元数据、公开 prebuilt 和兼容字段证据另见 sources-transport.json、sources-builtins.json；Linux prebuilt 只在 Actions 使用。
 研究资料未提交到 QA 分支，避免复制无关大文件。QA 分支只发布原创工具、测试与说明，不含设备日志或固件。

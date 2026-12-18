@@ -11,7 +11,7 @@
 2. `psi.py` 只启用 `linux.sys_stats` 的 `psi_period_ms: 1000`，12 秒自动结束、64 KiB 缓冲。
    禁用系统信息、配置回显、时钟快照和服务事件；无 ftrace、进程、日志、meminfo、vmstat 等来源。
    上游该开关会输出 CPU/IO/内存的 SOME/FULL，全部是全机累计 PSI，不能细选仅内存。
-   解析器拒绝非 PSI 事件/统计，丢弃传输 UID/PID、服务统计和随机 UUID，只保存 PSI 数值。
+   解析器拒绝非 PSI 事件/统计，丢弃传输 UID/PID、服务统计、随机 UUID、同步标记及静态 schema/本次 buffer 来源元数据，只保存 PSI 数值。
 3. 用 BOOTTIME 样本起点选出相差 9.75–10.25 秒、最接近 10 秒的一对，计算
    `delta_ns = end.total_ns - start.total_ns` 与 `stall_percent = 100 * delta_ns / elapsed_ns`。
    保存真实 `actual_elapsed_ms` 及两端采集跨度。不把主机命令耗时当 PSI 时长；不把增量叫 avg10。
@@ -50,5 +50,6 @@ Perfetto 自身 12 秒自动终止，远端 timeout 16 秒，主机每命令不�
 读取阻塞不加入主线程。清理使用独立预算且忽略 STOP，未知进程和 owner 不符保留并标 cleanup_pending，
 不会按名字/UID 盲杀，不影响其他组 stage。删除范围仅本轮已核 owner 的目录和确切桥接文件。
 
-只用 GitHub Actions 执行 `test_compat.py` 与原 ready-2 测试，无 Android/GPU/kernel/APK 新构建。
+只用 GitHub Actions 执行 `test_compat.py` 与原 ready-2 测试；另用固定哈希的公开 Linux tracebox 59.1
+核验真实配置/PSI 流，只存数值回执。这不是 Android 权限验证。无 Android/GPU/kernel/APK 新构建。
 版本与接口证据见 RESEARCH.md，实际同头回执见 REPORT.md/completion.json。
