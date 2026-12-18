@@ -1,0 +1,198 @@
+--- a/gpu/host/gpu-host.cpp
++++ b/gpu/host/gpu-host.cpp
+@@ -97,6 +97,7 @@
+ #include "RgfxUserClientABI.hpp"
+ 
+ #include "gpu_link.h"
++#include "carson_probe.hpp"
+ 
+ #include "display_events.hpp"
+ #include "display_out.hpp"
+@@ -1084,6 +1085,7 @@
+           const auto* record = const_cast<const uint8_t*>(rec);
+           std::vector<uint8_t> bytes;
+           RgfxComplete complete;
++          carson::add(carson::ControlRecords);
+           const bool plain = h.type == RGFX_EVT_COMPLETE && h.size == sizeof complete;
+           if (plain) {
+             memcpy(&complete, record, sizeof complete);
+@@ -1091,6 +1093,9 @@
+           } else if (h.type == kPresentCopied && h.size >= sizeof h) {
+             memcpy(&h.seqno, record + offsetof(RgfxMsgHeader, seqno), sizeof h.seqno);
+           } else if (h.type != RGFX_MSG_PAD && h.size >= sizeof h) {
++            carson::add(carson::OwnedSnapshots);
++            if (h.size <= kLifecycleReplyMax) carson::add(carson::ShortSnapshots);
++            if (bytes.capacity() < h.size) carson::add(carson::SnapshotGrowth);
+             bytes.assign(record, record + h.size);
+             memcpy(&h.seqno, bytes.data() + offsetof(RgfxMsgHeader, seqno), sizeof h.seqno);
+           }
+@@ -1100,6 +1105,9 @@
+           if (h.type == kPresentCopied) {
+             {
+               std::lock_guard<std::mutex> hold(present_lock_);
++              carson::add(carson::CopyNotices);
++              carson::add(carson::PendingAtNotice, copies_.size());
++              if (copies_.size() > 1) carson::add(carson::MultiWaiterNotices);
+               auto pending = copies_.find(h.seqno);
+               if (pending != copies_.end()) {
+                 pending->second = CopyState::kDrawn;
+@@ -1127,7 +1135,11 @@
+       std::vector<std::string> deferred_logs;
+       {
+         std::lock_guard<std::mutex> hold(lock_);
++        carson::add(carson::OwnerPasses);
+         for (auto& [id, c] : clients_) {
++          carson::add(carson::ClientsVisited);
++          if (c->queues.empty()) carson::add(carson::EmptyClientVisits);
++          carson::add(carson::QueuesVisited, c->queues.size());
+           bool client_woke = false;
+           for (Queue& q : c->queues) {
+             volatile uint8_t* complete = region_ + q.create.complete_offset;
+@@ -1383,8 +1395,10 @@
+     else
+       return false;
+     if (size <= skip) return false;
++    carson::add(carson::HashCalls);
+     uint64_t h = 1469598103934665603ull;
+     auto mix = [&h](const uint8_t* p, size_t n) {
++      carson::add(carson::HashedBytes, n);
+       for (size_t i = 0; i < n; ++i) {
+         h ^= p[i];
+         h *= 1099511628211ull;
+@@ -1654,6 +1668,9 @@
+       std::lock_guard<std::mutex> hold(lock_);
+       if (c.closed) return kIOReturnNotOpen;
+       c.calls++;
++      carson::add(carson::Admissions);
++      carson::admission_empty = refused_pipelines_.empty();
++      if (carson::admission_empty) carson::add(carson::EmptyCacheAdmissions);
+     }
+     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+     int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
+@@ -2004,6 +2021,10 @@
+         // fresh seqno and the current pipeline's obj_id, without posting it for translation
+         // again. Entries expire after kRefusalCacheTtl so a transient refusal (e.g. sampler
+         // index exhaustion) can recover once capacity returns.
++        if (!defer_asked && pipeline) {
++          carson::add(carson::SyncPipelineEligible);
++          if (carson::admission_empty) carson::add(carson::EmptySyncPipelineEligible);
++        }
+         uint64_t refusal_key = 0;
+         if (!defer_asked && pipeline &&
+             pipeline_refusal_key(type, struct_in, size, &refusal_key)) {
+@@ -2969,6 +2990,7 @@
+   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
+   // is gone.
+   bool still_runs(uint64_t queue, uint64_t seqno) {
++    carson::add(carson::WriterQueries);
+     // QueueCreate admits only IDs in the owning context's range.
+     const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+     for (auto& [id, c] : clients_) {
+@@ -3690,14 +3712,18 @@
+ 
+   // The control ring's answer `seqno`, where it is a present's (the service thread).
+   bool present_answered(uint64_t seqno, uint32_t status) {
++    carson::add(carson::PresentAnswerCalls);
+     // Conservative bounds only: the map remains authoritative on a possible hit.
+     if (!present_posting_.load(std::memory_order_seq_cst) &&
+         (seqno < pending_present_first_.load(std::memory_order_seq_cst) ||
+-         seqno > pending_present_last_.load(std::memory_order_seq_cst)))
++         seqno > pending_present_last_.load(std::memory_order_seq_cst))) {
++      carson::add(carson::PresentBypass);
+       return false;
++    }
+     std::lock_guard<std::mutex> hold(present_lock_);
++    carson::add(carson::PresentLockAcquired);
+     auto it = presents_.find(seqno);
+-    if (it == presents_.end()) return false;
++    if (it == presents_.end()) { carson::add(carson::PresentMiss); return false; }
+     if (status == RGFX_STATUS_OK) {
+       refused_surface_ = 0;
+     } else {
+--- /dev/null
++++ b/gpu/host/carson_probe.hpp
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++// QA only. No object IDs, pixels, descriptors, media names or content digests.
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace carson {
++enum Counter {
++  TransferEntry, ComposerEntry, ScalerCopy, Nv12Bgra, Eligible3072, NeonCompleted,
++  FormatFallback, SizeFallback, RectFallback, TransformFallback, OverlayFallback, BaseFallback,
++  ControlRecords, OwnedSnapshots, ShortSnapshots, SnapshotGrowth,
++  PresentAnswerCalls, PresentLockAcquired, PresentMiss, PresentBypass,
++  CopyNotices, PendingAtNotice, MultiWaiterNotices,
++  OwnerPasses, ClientsVisited, EmptyClientVisits, QueuesVisited, WriterQueries,
++  HashCalls, HashedBytes, Admissions, EmptyCacheAdmissions,
++  RegistryLoads, RegistryBytes, RegistryGrowth, RegistrySavedObjects, RegistryLoadNs,
++  CopyNs, SyncPipelineEligible, EmptySyncPipelineEligible, Count
++};
++
++inline uint64_t now_ns() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++struct Probe {
++  std::array<uint64_t, Count> counts{};
++  uint64_t began = 0, reported = 0;
++  int owner = 0;
++  bool enabled = false;
++
++  void emit(const char* kind, uint64_t now) {
++    char line[1536];
++    int used = snprintf(line, sizeof line, "carson schema=1 pid=%d tid=%ld kind=%s elapsed_ns=%llu c=",
++                        owner, syscall(SYS_gettid), kind,
++                        static_cast<unsigned long long>(now - began));
++    for (uint64_t value : counts)
++      used += snprintf(line + used, sizeof line - used, "%llu,", static_cast<unsigned long long>(value));
++#if defined(CARSON_KERNEL)
++    idroid::logf("%s", line);
++#else
++    // One Host process; a thread's Linux ID is transient scheduling metadata only.
++    fprintf(stderr, "gpu-host: %s\n", line);
++#endif
++    reported = now;
++  }
++
++  bool ready() {
++    const int pid = getpid();
++    if (owner != pid) {
++      owner = pid;
++      counts = {};
++      const char* flag = getenv("IDROID_QA_CARSON");
++      enabled = flag && strcmp(flag, "1") == 0;
++      began = reported = enabled ? now_ns() : 0;
++      if (enabled) emit("begin", began);
++    }
++    return enabled;
++  }
++};
++
++inline thread_local Probe probe;
++inline thread_local bool admission_empty = false;
++inline void add(Counter key, uint64_t n = 1) {
++  if (!probe.ready()) return;
++  probe.counts[key] += n;
++  const uint64_t now = now_ns();
++  if (now - probe.reported >= 1000000000ull) probe.emit("sample", now);
++}
++
++// Timing only brackets copy work, not the caller's earlier surface/event waits.
++struct Timer {
++  Counter counter;
++  uint64_t began;
++  explicit Timer(Counter c) : counter(c), began(probe.ready() ? now_ns() : 0) {}
++  ~Timer() { if (began) add(counter, now_ns() - began); }
++};
++}  // namespace carson

@@ -1,0 +1,173 @@
+--- a/kernel/scaler.cpp
++++ b/kernel/scaler.cpp
+@@ -15,6 +15,8 @@
+ #include <vector>
+ 
+ #include "log.h"
++#define CARSON_KERNEL
++#include "carson_probe.hpp"
+ #include "signals.h"
+ 
+ namespace idroid::scaler {
+@@ -584,6 +586,20 @@
+           Box to, uint32_t transform, bool over) {
+   const Image s = image_of(sp, sbase), d = image_of(dp, dbase);
+   const Csc k = csc_for(s, d);
++  carson::Timer qa_timer(carson::CopyNs);
++  carson::add(carson::ScalerCopy);
++  if (s.f.kind != Kind::kYuv8 || dp.pixel_format != fourcc("BGRA")) carson::add(carson::FormatFallback);
++  else {
++    carson::add(carson::Nv12Bgra);
++    if (s.w < 8 || (s.w % 2) || (s.h % 2) || s.w != d.w || s.h != d.h)
++      carson::add(carson::SizeFallback);
++    else if (from.x || from.y || from.w != s.w || from.h != s.h || to.x || to.y ||
++             to.w != dp.width || to.h != dp.height) carson::add(carson::RectFallback);
++    else if (transform) carson::add(carson::TransformFallback);
++    else if (over) carson::add(carson::OverlayFallback);
++    else if (sbase == dbase) carson::add(carson::BaseFallback);
++    else carson::add(carson::Eligible3072);
++  }
+   // The source point (in the source's luma or only plane's pixels) under the destination's
+   // point (X, Y): its place in the destination rectangle (0..1 each way), the transform undone,
+   // in the source rectangle. Affine, so three points give it.
+@@ -697,6 +713,7 @@
+   const uint64_t t0 = log_on(Log::kMissing) ? now_us() : 0;
+   iosurface::cpu_reads(s.id);
+   iosurface::cpu_writes(d.id);
++  carson::add(carson::TransferEntry);
+   copy(s.p, s.base, from, d.p, d.base, to, transform);
+   ILOG(kMissing, "scaler: %ux%u %s [%g %g %g %g] -> %ux%u %s [%u %u %u %u] transform %u: %llu us",
+        unsigned(s.p.width), unsigned(s.p.height), code(s.p.pixel_format).s, from.x, from.y, from.w, from.h,
+--- a/kernel/iokit.cpp
++++ b/kernel/iokit.cpp
+@@ -42,6 +42,8 @@
+ #include "ipc.h"
+ #include "lock.h"
+ #include "log.h"
++#define CARSON_KERNEL
++#include "carson_probe.hpp"
+ #include "object_list.h"
+ #include "path.h"
+ #include "proc.h"
+@@ -232,7 +234,7 @@
+     *end = key & 0x80000000u;
+     size_t padded = (len + 3) & ~3u;
+     size_t my_index = objs_.size();
+-    if (save_objects_) objs_.emplace_back();
++    if (save_objects_) { carson::add(carson::RegistrySavedObjects); objs_.emplace_back(); }
+     switch (type) {
+       case 0x01000000: case 0x02000000: case 0x03000000: {
+         v->t = type == 0x01000000 ? Value::kDict : type == 0x02000000 ? Value::kArray : Value::kSet;
+@@ -1158,6 +1160,8 @@
+     g_nodes[0].planes = 3;
+     return;
+   }
++  carson::add(carson::RegistryLoads);
++  carson::Timer qa_load_timer(carson::RegistryLoadNs);
+   std::vector<uint8_t> buf;
+   uint8_t tmp[65536];
+   ssize_t r;
+@@ -1169,6 +1173,8 @@
+       if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > r && st.st_size <= (4 << 20))
+         buf.reserve(st.st_size);
+     }
++    carson::add(carson::RegistryBytes, r);
++    if (buf.capacity() < buf.size() + r) carson::add(carson::RegistryGrowth);
+     buf.insert(buf.end(), tmp, tmp + r);
+   }
+   close(fd);
+@@ -1830,6 +1836,7 @@
+         // The bottom layer lies on black (the target is one of a swap some frames back: what
+         // it showed there is gone); those above it over what is below.
+         if (first) black_around(t, to);
++        carson::add(carson::ComposerEntry);
+         scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first);
+         first = false;
+       }
+--- /dev/null
++++ b/kernel/carson_probe.hpp
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++// QA only. No object IDs, pixels, descriptors, media names or content digests.
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace carson {
++enum Counter {
++  TransferEntry, ComposerEntry, ScalerCopy, Nv12Bgra, Eligible3072, NeonCompleted,
++  FormatFallback, SizeFallback, RectFallback, TransformFallback, OverlayFallback, BaseFallback,
++  ControlRecords, OwnedSnapshots, ShortSnapshots, SnapshotGrowth,
++  PresentAnswerCalls, PresentLockAcquired, PresentMiss, PresentBypass,
++  CopyNotices, PendingAtNotice, MultiWaiterNotices,
++  OwnerPasses, ClientsVisited, EmptyClientVisits, QueuesVisited, WriterQueries,
++  HashCalls, HashedBytes, Admissions, EmptyCacheAdmissions,
++  RegistryLoads, RegistryBytes, RegistryGrowth, RegistrySavedObjects, RegistryLoadNs,
++  CopyNs, SyncPipelineEligible, EmptySyncPipelineEligible, Count
++};
++
++inline uint64_t now_ns() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++struct Probe {
++  std::array<uint64_t, Count> counts{};
++  uint64_t began = 0, reported = 0;
++  int owner = 0;
++  bool enabled = false;
++
++  void emit(const char* kind, uint64_t now) {
++    char line[1536];
++    int used = snprintf(line, sizeof line, "carson schema=1 pid=%d tid=%ld kind=%s elapsed_ns=%llu c=",
++                        owner, syscall(SYS_gettid), kind,
++                        static_cast<unsigned long long>(now - began));
++    for (uint64_t value : counts)
++      used += snprintf(line + used, sizeof line - used, "%llu,", static_cast<unsigned long long>(value));
++#if defined(CARSON_KERNEL)
++    idroid::logf("%s", line);
++#else
++    // One Host process; a thread's Linux ID is transient scheduling metadata only.
++    fprintf(stderr, "gpu-host: %s\n", line);
++#endif
++    reported = now;
++  }
++
++  bool ready() {
++    const int pid = getpid();
++    if (owner != pid) {
++      owner = pid;
++      counts = {};
++      const char* flag = getenv("IDROID_QA_CARSON");
++      enabled = flag && strcmp(flag, "1") == 0;
++      began = reported = enabled ? now_ns() : 0;
++      if (enabled) emit("begin", began);
++    }
++    return enabled;
++  }
++};
++
++inline thread_local Probe probe;
++inline thread_local bool admission_empty = false;
++inline void add(Counter key, uint64_t n = 1) {
++  if (!probe.ready()) return;
++  probe.counts[key] += n;
++  const uint64_t now = now_ns();
++  if (now - probe.reported >= 1000000000ull) probe.emit("sample", now);
++}
++
++// Timing only brackets copy work, not the caller's earlier surface/event waits.
++struct Timer {
++  Counter counter;
++  uint64_t began;
++  explicit Timer(Counter c) : counter(c), began(probe.ready() ? now_ns() : 0) {}
++  ~Timer() { if (began) add(counter, now_ns() - began); }
++};
++}  // namespace carson

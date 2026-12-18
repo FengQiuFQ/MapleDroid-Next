@@ -1,0 +1,38 @@
+[
+  {
+    "sha": "7c4d6b3bb4670dec39fe7ec4d94210c12157fa9a",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:13:33Z"
+    },
+    "message": "gpu-host: recycle owned short replies through the batched service\n\nAdapt the empty-buffer ownership cycle from the downstream #64 to the\ncurrent batched completion service. Retain one scratch buffer no larger\nthan the existing 128-byte lifecycle output cap. Snapshot the record\nbefore returning its ring slot, exchange storage only through the locked\nwaiter map, and retain the full answer for seed/deferred/refusal/cache\nprocessing before reclaiming storage and applying the original limit.\n\nUse the already connection-owned output for Submit's answer, donating\nonly empty bounded capacity before publication. No caller/ring pointer\nsurvives dispatch or cancellation. Keep current batching, per-waiter\nnotifications, shared/deferred answers, disconnect and present handling.\n\nPadding/notices and Present already avoid payload allocations on main\nvia #2776; those source changes are deliberately not repeated. The\nsingle-post optimization is already upstream #2579, not this change.\n\nSource: FengQiuFQ/MapleDroid-Next#64\nSource-commit: 7f05607dfdc678fbafb48accc9a8365161e6385a\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "de27a14bb3a870efed688fb1edf4b4730271ec54",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:28:31Z"
+    },
+    "message": "test: count byte-vector allocations without replacing global new\n\nGCC 13 -O1 -Werror=mismatched-new-delete diagnoses the global new/free fixture override in upstream job 154514920193. Count only payload-vector allocations through a standard forwarding allocator instead. Preserve the actual extracted storage operations, allocation/ownership assertions, missing-reclamation negative control, all compiler warnings and production code.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "4e191a280d93ef4e6e3733169be11be74be81988",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:40:42Z"
+    },
+    "message": "gpu-host: release oversized present scratch at every drain boundary\n\nAn oversized non-plain COMPLETE consumed by present_answered bypasses\nthe owned-reply batch, so its scratch capacity escaped batch reclamation.\nEnforce the existing 128-byte retained bound at every flush, including\npresent-only drains. Add the exact consumed-present fixture and a\nmissing-bound negative control; preserve the counting allocator and\nall previous positive/negative ownership and allocation checks.\n\nAddresses the remaining substantive review on tiann/iDroid#3150.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "b64512c939a540cd1791a21d8742ccb11a7621d0",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:46:22Z"
+    },
+    "message": "test: keep extracted scratch reclamation in its own statement block\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

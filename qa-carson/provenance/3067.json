@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "ad6b1e41ac63115f8a646b53d613f40ba9574aea",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T15:15:58Z"
+    },
+    "message": "gpu-host: skip refusal-key work when its cache is empty\n\nSnapshot empty-cache admission under the already-held client mutex. Hash lazily on an eligible synchronous failure; retain current deferred/shared exclusions, refusal TTL, key invalidation and recovery semantics.\n\nSource: FengQiuFQ/MapleDroid-Next#129 (c29374e2d742ff59a1f214eeafa97347e5079e4f)\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

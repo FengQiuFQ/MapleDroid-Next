@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "ec62c93bcf9a3446a06aa946b0d2e7166783d4c7",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-15T17:33:42Z"
+    },
+    "message": "iokit: avoid redundant work on first registry load\n\nDecode generated registry trees without copying every subtree into the\nreference table. On a reference, restart the original decoder at byte zero;\nother malformed inputs do not trigger the replay. Runtime matching retains\nits existing decoder and object numbering.\n\nAfter a full first input chunk, use a bounded regular-file size hint for\nreserve only. Reads still determine length; small/short/nonregular/error\ninputs preserve the original path. Carry the referenced-dictionary subprocess\nand multi-chunk fixture without changing registry services or initialization.\n\nCombine the adjacent first-load changes from Next #110 and #126 to avoid\noverlapping load/test patches. Preserve upstream's later services and locks.\n\nSource: https://github.com/FengQiuFQ/MapleDroid-Next/pull/110\nOriginal: 069fb07114d85f24e32973cbff78a74833e53eab\nInput buffer: 9c8d7012c9412da5cde703a08b6f1761b5c2afda\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

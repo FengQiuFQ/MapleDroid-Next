@@ -1,0 +1,230 @@
+{
+  "3072": {
+    "pr": 3072,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "kernel/scaler.cpp",
+        "old": "aacef0d334302a0be4188d3713a88eea40ac7090",
+        "new": "98cf80a5da126075219ad4e92ab520ae01d603db",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/scalertest.cpp",
+        "old": "e286073d97cdb2c6e6097d58a491e7ccafc30929",
+        "new": "83701d96ad65ea779d2e466d450a4a52826ced99",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "kernel/scaler.cpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": true
+      },
+      {
+        "path": "tests/host/scalertest.cpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": true
+      }
+    ],
+    "patch_sha256": "094fffa2ca4527b4c3eb0debd923b09c6b9076ae3fd632db9738250711be31e8"
+  },
+  "3108": {
+    "pr": 3108,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "old": "c0196456da7f1c83f44bc54ae8630b9b876dc310",
+        "new": "85c6890b39e8c5b3fd89ad6a7317fdaf0490a441",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/test_present_completion.py",
+        "old": null,
+        "new": "f48a1c3201a2485fe2e7685702000d29aeff7d66",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "exact_hunks_apply": false,
+        "detail": "hunk match count 0:   std::atomic<uint64_t> presents_not_drawn_{0};\n  FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints\n  enum class CopyState : uint8_t { kPending, kDrawn, kRefused };\n  std::mut"
+      },
+      {
+        "path": "tests/host/test_present_completion.py",
+        "same_as_proposed": false,
+        "exact_hunks_apply": false
+      }
+    ],
+    "patch_sha256": "59a558c1917342c8f14c7b508259b7ce71e56b538462e1a70b65f4c00fe7db4b"
+  },
+  "3156": {
+    "pr": 3156,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "old": "c0196456da7f1c83f44bc54ae8630b9b876dc310",
+        "new": "7c235f1d2d785ab102cf1346945ff651e9b9823e",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/test_gpu_present_waiters.py",
+        "old": null,
+        "new": "7f52018907908fa4539904e0d95401d3d5abcbec",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "exact_hunks_apply": false,
+        "detail": "hunk match count 0:     // while the layer is hidden that drops it.\n    display_out_->note_presented();\n    const uint64_t seqno = stage.posted(post_present(surface));\n    auto pending = copies_.emplace(seqno, CopyState::kPending).first;\n  "
+      },
+      {
+        "path": "tests/host/test_gpu_present_waiters.py",
+        "same_as_proposed": false,
+        "exact_hunks_apply": false
+      }
+    ],
+    "patch_sha256": "666de52e3f61f9430a290fd9153cdd1bf310ab34254c9fedc3953f6cecddb0d5"
+  },
+  "3126": {
+    "pr": 3126,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "old": "c0196456da7f1c83f44bc54ae8630b9b876dc310",
+        "new": "69f353647c7e7b43f15cbdc667b5cc84533ba398",
+        "reversible": true
+      },
+      {
+        "path": "gpu/host/queue_owners.hpp",
+        "old": null,
+        "new": "6624d96d28a7abf53ea52a5864dce81933884845",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/queueownerstest.cpp",
+        "old": null,
+        "new": "96f9cb2c3c936f6cda7f143cd07b652f67e5ee7d",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/test_gpu_queue_owners.py",
+        "old": null,
+        "new": "30ddf199631c9800f4ffd7016fd096c7e5f06597",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "exact_hunks_apply": false,
+        "detail": "hunk match count 0: \n#include \"gpu_link.h\"\n\n#include \"display_out.hpp\"\n#include \"frame_hint.hpp\"\n#include \"frame_trace.hpp\"\n"
+      },
+      {
+        "path": "gpu/host/queue_owners.hpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": false
+      },
+      {
+        "path": "tests/host/queueownerstest.cpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": false
+      },
+      {
+        "path": "tests/host/test_gpu_queue_owners.py",
+        "same_as_proposed": false,
+        "exact_hunks_apply": false
+      }
+    ],
+    "patch_sha256": "60bce83f8499f62aa8fa96ea0fb8b0af772f38e7423907abe516d08c2bc43d44"
+  },
+  "3150": {
+    "pr": 3150,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "old": "c0196456da7f1c83f44bc54ae8630b9b876dc310",
+        "new": "b88eb67d550f53ef2b7faf0e2907c039af2363ee",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/test_gpu_control_reply_storage.py",
+        "old": null,
+        "new": "3d13e41d734d83309f810203faeb67567d9d1e47",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": true
+      },
+      {
+        "path": "tests/host/test_gpu_control_reply_storage.py",
+        "same_as_proposed": false,
+        "exact_hunks_apply": false
+      }
+    ],
+    "patch_sha256": "e85cc46934e32e773dcd6e2c13c9c0246059dc72a7e3ac288f5cf842a60da4ce"
+  },
+  "3067": {
+    "pr": 3067,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "old": "c0196456da7f1c83f44bc54ae8630b9b876dc310",
+        "new": "22d9dfbbb68a3ac6b94c100a42a4556394083927",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "gpu/host/gpu-host.cpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": true
+      }
+    ],
+    "patch_sha256": "72b6f8c96862f15aac9bc51062dc9caf68d008da92f2e27ee5f400f6b3c148d2"
+  },
+  "3091": {
+    "pr": 3091,
+    "base": "72d455fa2989066a81b62ea94349eeaeaab1c8dd",
+    "files": [
+      {
+        "path": "kernel/iokit.cpp",
+        "old": "b490354bcfbcbc4c8aa3f551775428d0331f6429",
+        "new": "3f8c500ae648aae505cbc53cf65b1d16d85192f6",
+        "reversible": true
+      },
+      {
+        "path": "tests/host/iokittest.cpp",
+        "old": "1b04b7b66c6b3fba337b80ad6fd8e0ebbfd35a57",
+        "new": "9df892d6413cc67976fe4a4b7db98a4e8f051fe0",
+        "reversible": true
+      }
+    ],
+    "current_main_checks": [
+      {
+        "path": "kernel/iokit.cpp",
+        "same_as_proposed": false,
+        "exact_hunks_apply": true
+      },
+      {
+        "path": "tests/host/iokittest.cpp",
+        "exact_hunks_apply": false,
+        "detail": "hunk match count 0:     return 2;\n  }\n\n  shm::init();\n  iokit::init();\n  iokit::init_panel_power();\n  path::set_root(root);\n\n  // The registry loads once per process. Check the camera's class chain on\n  // separate boots, including a GPU av"
+      }
+    ],
+    "patch_sha256": "ffd35dd45d8d7fbff64186c3d435caddc280f21a6d8f3a726e393df4ddbdfb97"
+  }
+}

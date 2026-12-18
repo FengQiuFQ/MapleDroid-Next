@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "8ef0857339fe6d72400c742fc5b868b59edaac4e",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T15:13:39Z"
+    },
+    "message": "scaler: vectorize full-size NV12 preview conversion on arm64\n\nPort the independently authored Next change 772a0e184134f19f683c9d7f57fa4690c3f44641\nby FengQiuFQ onto current upstream. Preserve #2585/#2743 matching-plane copy\nand enlargement, #2777 horizontal conversion, the generic sampler, matrix,\nworker pool and all surface ownership.\n\nOnly full-frame even-sized 8-bit 420v/420f to same-size BGRA without crop,\ntransform, overlay or shared base uses the eight-pixel ARM64 path. Preserve\nboth chroma interpolation truncations, fixed-point coefficients, saturation\nand partial vector edges. Compare complete padded HD and SD output buffers\nagainst the opaque scalar overlay path for both ranges.\n\nThis is a conversion optimization, not a black-preview repair, capture-to-\ndisplay latency or frame-rate claim. Validation is GitHub Actions only;\nno local compilation, executable regression or device operation is performed.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

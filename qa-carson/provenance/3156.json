@@ -1,0 +1,38 @@
+[
+  {
+    "sha": "fb8077836e3f8ae9a074e018b3d235bc5f7d0742",
+    "author": {
+      "name": "bywanfeng",
+      "email": "242951496+bywanfeng@users.noreply.github.com",
+      "date": "2026-12-17T17:26:55Z"
+    },
+    "message": "gpu-host: notify only the present waiting on a copied sequence\n\nCarry the remaining per-present waiter part of original Next #1. Main\nalready has #1806's per-control-reply notifications; do not repeat it.\nKeep each CopyState and CV in its stable map node and signal under the\nsame mutex used by timeout/erasure. A copied notice or refused COMPLETE\nnotifies only the matching present. Preserve the current control flush,\nstack-only Present COMPLETE, 50 ms present bound and reporting paths.\n\nNo wire, queue order, priority or image-quality changes. The test extracts\nthe actual waiter/copy/refusal blocks and uses missing-target isolation as\na negative control; device throughput/latency remains unmeasured.\n\nSource: FengQiuFQ/MapleDroid-Next#1\nSource-commit: 019a864be54f46ba5192e48e164d392cf427f384\nSigned-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "5f22da08ddc0eea63c2b742b2ccefb227448c7c4",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:44:08Z"
+    },
+    "message": "test: identify present notification targets and pending COMPLETE state\n\nRecord each fixture CV sequence, assert exact copy/refusal targets, and deliver successful COMPLETE while that copy waiter is still registered. Add wrong-sequence and premature-COMPLETE negative controls alongside the existing broadcast case. Addresses both substantive regression gaps in tiann/iDroid#3156; production remains unchanged.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "254545997247dc05ce44226902ff10435d7dfdea",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:46:22Z"
+    },
+    "message": "test: mutate only the actual present COMPLETE handler\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "04a69eb63017bdfb2baab4123a9165dc8cdcfcac",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T17:50:57Z"
+    },
+    "message": "test: diagnose premature copy-waiter erasure without a race\n\nThe intentionally wrong COMPLETE mutant can wake and erase its entry before the checking thread reacquires present_lock_. Use find and one named short-circuit assertion so both premature erasure and incorrect state give the expected negative-control result. Production unchanged; addresses the newest tiann/iDroid#3156 fixture review.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

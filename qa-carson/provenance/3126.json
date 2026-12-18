@@ -1,0 +1,29 @@
+[
+  {
+    "sha": "caba9aef3dc102cae7f54bf50fdec156296477db",
+    "author": {
+      "name": "bywanfeng",
+      "email": "242951496+bywanfeng@users.noreply.github.com",
+      "date": "2026-12-17T15:32:07Z"
+    },
+    "message": "gpu-host: index live queue owners and preserve registration rollback\n\nCarry the combined owner iteration/writer lookup from Next #70. Both\nviews publish only after the queue vector allocation succeeds, preserve\nclient order and are unlinked on the last removal before client teardown.\nKeep current directed client wakes, deferred logs and queue broadcasts.\nThe existing fault-injection/lifecycle test is carried unchanged.\n\nSource: FengQiuFQ/MapleDroid-Next#70 (23fbd3eec2554d09f257f4260cb50b21ed5182a4)\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "419dd7c7332b6eeebd88626c6ada0470da2b3145",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T15:59:04Z"
+    },
+    "message": "gpu-host: retain the queue-owner source contributor certification\n\nThe preceding attributed port preserves bywanfeng as its author. Carry\nforward the original DCO recorded on both source commits, without\nrewriting that port or describing this as a new third-party approval.\n\nSource: FengQiuFQ/MapleDroid-Next#70\nSource-commit: 1e80fa227e498edb9bee8304e4743d005059e4a1\nSource-commit: 23fbd3eec2554d09f257f4260cb50b21ed5182a4\nSigned-off-by: bywanfeng <242951496+bywanfeng@users.noreply.github.com>\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  },
+  {
+    "sha": "f9d91f4c535da84caa82bd9229c5074535ddcfdc",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T16:00:05Z"
+    },
+    "message": "test: keep the queue-owner CI wrapper in canonical LF form\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

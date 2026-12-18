@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "935e9ed9d885eadfa72130f33f50e374504723dd",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com",
+      "date": "2026-12-17T15:26:06Z"
+    },
+    "message": "gpu-host: skip the present mutex for unrelated control completions\n\nPort conservative present-sequence bounds and the publication flag from\nNext #271. Keep the current plain CopyState map and global copy CV, and\nadapt only those fixture fields to current main. Preserve authoritative\nlookup on a possible hit, early completion, refusal and late-copy rules.\n\nSource: FengQiuFQ/MapleDroid-Next#271 (de40cf8db94281666964a25ba5ef8b48a2b6630d)\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>"
+  }
+]

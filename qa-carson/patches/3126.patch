@@ -1,0 +1,453 @@
+--- a/gpu/host/gpu-host.cpp
++++ b/gpu/host/gpu-host.cpp
+@@ -98,6 +98,7 @@
+ 
+ #include "gpu_link.h"
+ 
++#include "queue_owners.hpp"
+ #include "display_events.hpp"
+ #include "display_out.hpp"
+ #include "frame_hint.hpp"
+@@ -1127,7 +1128,7 @@
+       std::vector<std::string> deferred_logs;
+       {
+         std::lock_guard<std::mutex> hold(lock_);
+-        for (auto& [id, c] : clients_) {
++        for (Client* c : queue_owners_) {
+           bool client_woke = false;
+           for (Queue& q : c->queues) {
+             volatile uint8_t* complete = region_ + q.create.complete_offset;
+@@ -1516,7 +1517,10 @@
+       std::lock_guard<std::mutex> hold(lock_);
+       queues.swap(c.queues);
+       blocks.swap(c.blocks);
+-      if (!queues.empty()) queue_waiters_.removed();
++      if (!queues.empty()) {
++        queue_owners_.removed(c);
++        queue_waiters_.removed();
++      }
+       had = c.has_context;
+     }
+     if (!had) return;
+@@ -1639,6 +1643,7 @@
+                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
+       if (it == c.queues.end()) return false;
+       c.queues.erase(it);
++      queue_owners_.removed(c);
+       queue_waiters_.removed();
+     }
+     RgfxObjectDestroy destroy = {};
+@@ -1863,6 +1868,7 @@
+           });
+           if (rm != c.queues.end()) {
+             c.queues.erase(rm, c.queues.end());
++            queue_owners_.removed(c);
+             queue_waiters_.removed();
+           }
+         }
+@@ -1920,7 +1926,7 @@
+           Queue q;
+           q.create = open;
+           q.last_producer = load64(region_ + open.complete_offset + kProducer);
+-          c.queues.push_back(q);
++          if (!queue_owners_.add(c, q)) return kIOReturnNoMemory;
+         }
+         std::vector<uint8_t> reply;
+         post(granted ? bytes_of(message) : bytes_of(open), RGFX_EVT_COMPLETE, &reply);
+@@ -1931,6 +1937,7 @@
+                                  [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
+           if (it != c.queues.end()) {
+             c.queues.erase(it);
++            queue_owners_.removed(c);
+             queue_waiters_.removed();
+           }
+         } else {
+@@ -2969,14 +2976,7 @@
+   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
+   // is gone.
+   bool still_runs(uint64_t queue, uint64_t seqno) {
+-    // QueueCreate admits only IDs in the owning context's range.
+-    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+-    for (auto& [id, c] : clients_) {
+-      if (c->context != context) continue;
+-      for (const Queue& q : c->queues)
+-        if (q.create.obj_id == queue) return q.completed < seqno;
+-    }
+-    return false;
++    return queue_owners_.still_runs(queue >> RGFX_CONTEXT_OBJ_ID_SHIFT, queue, seqno);
+   }
+ 
+   // A read-only IOSurface view can reach the compositor before another context's
+@@ -3802,6 +3802,7 @@
+   static constexpr auto kRefusalCacheTtl = std::chrono::seconds(30);
+   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
+   std::map<uint64_t, std::unique_ptr<Client>> clients_;
++  QueueOwners<Client, kRgfxContextUnits> queue_owners_;
+   uint64_t client_ids_ = 0;
+   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
+   uint32_t context_units_ = kRgfxContextOldSpanUnits;
+--- /dev/null
++++ b/gpu/host/queue_owners.hpp
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include <new>
++#include <tuple>
++
++namespace idroid {
++
++// Host::lock_ protects the queues and both views. A Client's address, id and context
++// are stable while it owns queues. Never retain a pointer into its moving queue vector.
++template <class Client, std::size_t Capacity>
++class QueueOwners {
++ public:
++  // Preserve clients_ order on interrupts, including when an older client gets
++  // its first queue late. Neither hot path allocates or visits queue-less clients.
++  auto begin() const { return clients_.begin(); }
++  auto end() const { return begin() + size_; }
++
++  // Check both indexes before changing the client. The queue vector is the
++  // only allocation and its elements are trivially copyable. Once it succeeds,
++  // publishing both pointers cannot fail.
++  template <class Queue>
++  [[nodiscard]] bool add(Client& c, const Queue& q) {
++    const bool first = c.queues.empty();
++    if ((first && size_ == Capacity) || c.queues.size() == c.queues.max_size()) return false;
++    try {
++      c.queues.push_back(q);
++    } catch (const std::bad_alloc&) {
++      return false;
++    }
++    if (first) {
++      insert(clients_, c, by_id);
++      insert(contexts_, c, by_context);
++      ++size_;
++    }
++    return true;
++  }
++
++  void removed(Client& c) {
++    if (!c.queues.empty()) return;
++    erase(clients_, c, by_id);
++    erase(contexts_, c, by_context);
++    --size_;
++  }
++
++  bool still_runs(uint32_t context, uint64_t queue, uint64_t seqno) const {
++    // Context numbers wrap. Keep the original first-match order even when
++    // several clients have the same context or a queue create is still pending.
++    auto it = contexts_.begin();
++    const auto last = it + size_;
++    if (size_ > 1)
++      it = std::lower_bound(it, last, context,
++                            [](const Client* c, uint32_t key) { return c->context < key; });
++    for (; it != last && (*it)->context == context; ++it)
++      for (const auto& q : (*it)->queues)
++        if (q.create.obj_id == queue) return q.completed < seqno;
++    return false;
++  }
++
++ private:
++  using Index = std::array<Client*, Capacity>;
++
++  template <class Less>
++  void insert(Index& index, Client& c, Less less) {
++    auto last = index.begin() + size_;
++    auto pos = std::lower_bound(index.begin(), last, &c, less);
++    std::move_backward(pos, last, last + 1);
++    *pos = &c;
++  }
++
++  template <class Less>
++  void erase(Index& index, Client& c, Less less) {
++    auto last = index.begin() + size_;
++    auto pos = std::lower_bound(index.begin(), last, &c, less);
++    assert(pos != last && *pos == &c);
++    std::move(pos + 1, last, pos);
++    *(last - 1) = nullptr;
++  }
++
++  static bool by_id(const Client* a, const Client* b) { return a->id < b->id; }
++
++  static bool by_context(const Client* a, const Client* b) {
++    return std::tie(a->context, a->id) < std::tie(b->context, b->id);
++  }
++
++  Index clients_{}, contexts_{};
++  std::size_t size_ = 0;
++};
++
++}  // namespace idroid
+--- /dev/null
++++ b/tests/host/queueownerstest.cpp
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Run with --bench for three ABBA rounds of 100,000 operations per batch.
++// Active means a client holds a queue, even if the queue is idle.
++#include "../../gpu/host/queue_owners.hpp"
++
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <random>
++#include <vector>
++
++namespace {
++
++struct Queue {
++  struct { uint64_t obj_id; } create;
++  uint64_t completed;
++};
++
++struct Client {
++  uint64_t id;
++  uint32_t context;
++  std::vector<Queue> queues;
++};
++
++struct State {
++  std::map<uint64_t, std::unique_ptr<Client>> clients;
++  idroid::QueueOwners<Client, 1024> owners;
++
++  Client& open(uint64_t id, uint32_t context) {
++    auto& c = clients[id];
++    if (!c) c = std::make_unique<Client>(Client{id, context, {}});
++    return *c;
++  }
++
++  void add(Client& c, uint64_t local, uint64_t completed) {
++    if (!owners.add(c, Queue{{(uint64_t{c.context} << 40) | local}, completed})) std::abort();
++  }
++
++  // Original Host::still_runs at 9d8a3f3.
++  bool scan(uint64_t queue, uint64_t seqno) const {
++    for (const auto& entry : clients) {
++      const auto& c = entry.second;
++      if (c->context != queue >> 40) continue;
++      for (const auto& q : c->queues)
++        if (q.create.obj_id == queue) return q.completed < seqno;
++    }
++    return false;
++  }
++
++  void check() const {
++    auto current = owners.begin();
++    for (const auto& entry : clients) {
++      const auto& c = entry.second;
++      if (c->queues.empty()) continue;
++      assert(current != owners.end() && *current == c.get());
++      ++current;
++      for (const auto& q : c->queues) {
++        const auto id = q.create.obj_id;
++        for (auto seq : {q.completed, q.completed + 1})
++          assert(owners.still_runs(c->context, id, seq) == scan(id, seq));
++      }
++    }
++    assert(current == owners.end());
++  }
++};
++
++void failure() {
++  auto check = [](bool ok) { if (!ok) std::abort(); };
++  struct Queues : std::vector<Queue> {
++    bool fail = false;
++    void push_back(const Queue& q) {
++      if (fail) throw std::bad_alloc();
++      std::vector<Queue>::push_back(q);
++    }
++  };
++  struct Owner {
++    uint64_t id;
++    uint32_t context;
++    Queues queues;
++  } a{3, 1, {}}, b{2, 2, {}}, c{1, 3, {}};
++  idroid::QueueOwners<Owner, 2> owners;
++  const Queue q{{42}, 1};
++  check(owners.add(a, q));
++  b.queues.fail = true;
++  check(!owners.add(b, q));
++  check(b.queues.empty() && !owners.still_runs(2, 42, 2));
++  check(owners.end() - owners.begin() == 1 && *owners.begin() == &a);
++  check(owners.still_runs(1, 42, 2));
++
++  b.queues.fail = false;
++  check(owners.add(b, q));
++  check(!owners.add(c, q) && c.queues.empty());
++  check(!owners.still_runs(3, 42, 2));
++  b.queues.fail = true;
++  check(!owners.add(b, q) && b.queues.size() == 1);
++  check(owners.still_runs(2, 42, 2));
++  check(owners.add(a, q));  // an existing client needs no new index slot
++  b.queues.clear();
++  owners.removed(b);
++  check(owners.add(c, q));
++  check(*owners.begin() == &c && owners.still_runs(3, 42, 2));
++  check(!owners.still_runs(2, 42, 2) && owners.still_runs(1, 42, 2));
++}
++
++void lifecycle() {
++  State s;
++  assert(!s.owners.still_runs(1, uint64_t{1} << 40, 1));
++  std::mt19937 random(12345);
++  for (unsigned step = 0; step < 12000; ++step) {
++    // Frequent wrap, out-of-order first use, duplicate creates and address reuse.
++    auto& c = s.open(random() % 24, 1 + random() % 7);
++    const auto op = random() % 8;
++    if (c.queues.empty() || op < 3) {
++      s.add(c, random() % 5, random());
++    } else if (op == 3) {
++      ++c.queues[random() % c.queues.size()].completed;
++    } else if (op < 6) {
++      // Destroy or failed QueueCreate. The device could have completed work
++      // before replying to the create, so the new queue is already visible.
++      c.queues.erase(c.queues.begin() + random() % c.queues.size());
++      s.owners.removed(c);
++    } else if (op == 6) {
++      // A block release can take several queues at once.
++      auto end = std::remove_if(c.queues.begin(), c.queues.end(),
++                                [](const Queue& q) { return q.create.obj_id % 2; });
++      if (end != c.queues.end()) {
++        c.queues.erase(end, c.queues.end());
++        s.owners.removed(c);
++      }
++    } else {
++      std::vector<Queue> detached;
++      detached.swap(c.queues);
++      s.owners.removed(c);
++      const auto id = c.id;
++      s.clients.erase(id);
++    }
++    s.check();
++    const uint64_t id = (uint64_t{random() % 9} << 40) | (random() % 6);
++    assert(s.owners.still_runs(id >> 40, id, 1) == s.scan(id, 1));
++  }
++}
++
++// Isolate the client walk and writer lookup. No driver or wait time is included.
++template <bool Indexed>
++uint64_t walk(const State& s) {
++  uint64_t sum = 0;
++  auto visit = [&](const Client& c) {
++    for (const auto& q : c.queues) sum += static_cast<const volatile Queue&>(q).completed;
++  };
++  if constexpr (Indexed) {
++    for (auto* c : s.owners) visit(*c);
++  } else {
++    for (const auto& entry : s.clients) visit(*entry.second);
++  }
++  return sum;
++}
++
++// Include the cost paid when a client loses its last queue and gets one back.
++// Reuse capacity on both sides. The two indexes never change on ordinary submits.
++template <bool Indexed>
++__attribute__((noinline)) uint64_t churn(State& s, Client& c) {
++  auto q = c.queues.back();
++  c.queues.pop_back();
++  if constexpr (Indexed) s.owners.removed(c);
++  if constexpr (Indexed) {
++    if (!s.owners.add(c, q)) std::abort();
++  } else {
++    c.queues.push_back(q);
++  }
++  return c.queues.back().completed;
++}
++
++enum Work { kWalk, kLookup, kChurn };
++
++template <bool Indexed, Work work>
++double batch(State& s, unsigned active, unsigned stride, uint64_t& result) {
++  using namespace std::chrono;
++  constexpr unsigned count = 100000;
++  uint64_t sum = 0;
++  auto& middle = *s.clients.at(1 + s.clients.size() / 2);
++  auto start = steady_clock::now();
++  for (unsigned i = 0; i < count; ++i) {
++    if constexpr (work == kChurn) {
++      sum += churn<Indexed>(s, middle);
++    } else if constexpr (work == kLookup) {
++      const uint32_t context = (1 + i % active) * stride;
++      const auto id = (uint64_t{context} << 40) | 1;
++      sum += Indexed ? s.owners.still_runs(context, id, i) : s.scan(id, i);
++    } else {
++      sum += walk<Indexed>(s);
++    }
++  }
++  result = sum;
++  return duration<double, std::nano>(steady_clock::now() - start).count() / count;
++}
++
++template <Work work>
++void bench(unsigned total, unsigned active) {
++  State s;
++  for (unsigned id = 1; id <= total; ++id) {
++    auto& c = s.open(id, id);
++    if (id % (total / active) == 0) s.add(c, 1, id);
++  }
++  std::vector<double> a, b;
++  for (int repeat = 0; repeat < 3; ++repeat) {
++    uint64_t old, next;
++    a.push_back(batch<false, work>(s, active, total / active, old));
++    b.push_back(batch<true, work>(s, active, total / active, next));
++    assert(old == next);
++    b.push_back(batch<true, work>(s, active, total / active, next));
++    a.push_back(batch<false, work>(s, active, total / active, old));
++    assert(old == next);
++  }
++  s.check();
++  std::sort(a.begin(), a.end());
++  std::sort(b.begin(), b.end());
++  std::printf("%s %u/%u active, median / slowest ns: %.2f / %.2f -> %.2f / %.2f\n",
++              work == kLookup ? "lookup" : work == kWalk ? "walk" : "churn", active, total,
++              (a[2] + a[3]) / 2, a.back(), (b[2] + b[3]) / 2, b.back());
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  failure();
++  lifecycle();
++  if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
++    for (unsigned total : {1u, 8u, 64u}) {
++      for (unsigned active : {1u, 8u, 64u}) {
++        if (active > total) continue;
++        bench<kWalk>(total, active);
++        bench<kLookup>(total, active);
++        if (active == total) bench<kChurn>(total, active);
++      }
++    }
++  }
++}
+--- /dev/null
++++ b/tests/host/test_gpu_queue_owners.py
+@@ -0,0 +1,20 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Existing allocation-failure and queue-owner lifecycle fixture."""
++from pathlib import Path
++import os
++import subprocess
++import tempfile
++import unittest
++ROOT = Path(__file__).resolve().parents[2]
++class QueueOwnersTest(unittest.TestCase):
++    def test_existing_queue_owner_fixture(self):
++        with tempfile.TemporaryDirectory() as temporary:
++            for name in ('queueownerstest',):
++                with self.subTest(name=name):
++                    output = str(Path(temporary) / name)
++                    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-UNDEBUG',
++                                    '-pthread', str(ROOT / 'tests/host' / (name + '.cpp')),
++                                    '-o', output], check=True, timeout=90)
++                    subprocess.run([output], check=True, timeout=30)
++if __name__ == '__main__':
++    unittest.main()
