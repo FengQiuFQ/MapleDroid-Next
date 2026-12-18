@@ -32,7 +32,8 @@
     "changed_paths": [
       "crates/metal2vulkan-runtime/src/memory.rs",
       "crates/metal2vulkan-runtime/src/tests/memory.rs"
-    ]
+    ],
+    "synthetic_gpu_cfg_filter": "test(idle_selection_preserves_stamp_ties_and_reserve)"
   },
   "P091": {
     "pr": 3041,
@@ -48,7 +49,8 @@
     "filter": "test(tests::memory)",
     "changed_paths": [
       "crates/metal2vulkan-runtime/src/memory.rs"
-    ]
+    ],
+    "synthetic_gpu_cfg_filter": "test(whole_takes_skip_partial_units)"
   },
   "P092": {
     "pr": 3045,
@@ -64,7 +66,8 @@
     "filter": "test(tests::memory)",
     "changed_paths": [
       "crates/metal2vulkan-runtime/src/memory.rs"
-    ]
+    ],
+    "synthetic_gpu_cfg_filter": "test(idle_long_bound_tracks_reuse_and_retirement)"
   },
   "P093": {
     "pr": 3098,
@@ -77,7 +80,7 @@
     },
     "message": "Runtime: keep the first free span inline\n\nA fresh unit or long pool allocation starts with a single free span. A whole take immediately consumes it. Delay the host vector until the first split and keep that storage for subsequent fragments. Preserve first fit and the pool lifetime.\n\nRefs #5\n\nPort only the Ranges representation from Next #199. Omit context edits belonging to the unmerged long-place and concurrent-placement patches. Keep first fit, alignment, joining, overflow and lifetime unchanged; retain split storage once allocated.\n\nNo local build or regression execution. Historical source evidence is\nreported separately; current-head checks are left to upstream CI.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3098\n",
     "crate": "metal2vulkan-runtime",
-    "filter": "test(tests::places)",
+    "filter": "test(tests::places) | test(whole_ranges_need_no_heap_slots)",
     "changed_paths": [
       "crates/metal2vulkan-runtime/src/places.rs"
     ]
@@ -86,7 +89,7 @@
     "pr": 3111,
     "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
     "group": "memory",
-    "patch_sha256": "ab3d9f395fdd21521475c3882ac8ce4888af01e89f15d710a1f0b93b74cdf7dd",
+    "patch_sha256": "936a54c837715c3476261308121383ffbc969d746caab42bbb5fc867931836e8",
     "author": {
       "name": "枫秋秋秋秋秋",
       "email": "cnmsgkqing@hotmail.com"
@@ -96,7 +99,8 @@
     "filter": "test(tests::memory)",
     "changed_paths": [
       "crates/metal2vulkan-runtime/src/memory.rs"
-    ]
+    ],
+    "synthetic_gpu_cfg_filter": "test(whole_takes_need_enough_idle_bytes_in_their_class)"
   },
   "P099": {
     "pr": 3024,
@@ -239,7 +243,7 @@
     "pr": 3099,
     "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
     "group": "render",
-    "patch_sha256": "0824673086246eaefddeb1e9e3d63b216562d34c6150b695aaa50621a130ac53",
+    "patch_sha256": "dbc15092f3e8661df13c62ef7ef9c61e42f4f977f9a1c0932c565c3869b2839b",
     "author": {
       "name": "枫秋秋秋秋秋",
       "email": "cnmsgkqing@hotmail.com"

@@ -52,6 +52,12 @@ for key in GROUPS[GROUP]:
   if p['exit']:continue
   cmd=['cargo','nextest','run','-p',m['crate'],'--all-features','--lib','-E',m['filter'],'--status-level','all','--failure-output','immediate','--no-fail-fast']
   p=run(cmd,d/'tests.log');row['phases']['tests']=p
+  if p['exit']==0 and m.get('synthetic_gpu_cfg_filter'):
+   # These named pool tests use synthetic handles and never open Vulkan. This is not device execution.
+   env=dict(BASE_ENV,RUSTFLAGS='-Dwarnings --cfg m2v_gpu',CARGO_TARGET_DIR=str(SRC/'target/gpucfg'))
+   cmd=['cargo','nextest','run','-p',m['crate'],'--all-features','--lib','-E',m['synthetic_gpu_cfg_filter'],'--status-level','all','--failure-output','immediate']
+   p=run(cmd,d/'synthetic-rules.log',env);row['phases']['synthetic_rules']=p
+   row['synthetic_gpu_cfg_tests']='executed only named fake-handle pool tests; no device or Vulkan loader opened'
   row['status']='passed_scoped_checks' if p['exit']==0 else 'failed_tests'
  except BaseException as e:
   row['exception']=repr(e);(d/'exception.txt').write_text(traceback.format_exc(),encoding='utf-8')

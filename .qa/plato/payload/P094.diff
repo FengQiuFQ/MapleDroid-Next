@@ -1,5 +1,5 @@
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 47c43bf4fd91200ff451c74783d715f0f18846af..9d4a2715754d72b799e313f6036a8215e1ec978c 100644
+index 47c43bf4fd91200ff451c74783d715f0f18846af..819127aff068398e487ad01b04793988e8cfaca9 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -2302,6 +2302,37 @@ impl Pool {
@@ -18,7 +18,7 @@ index 47c43bf4fd91200ff451c74783d715f0f18846af..9d4a2715754d72b799e313f6036a8215
 +                memory: vk::DeviceMemory::from_raw(id.0),
 +                buffer: vk::Buffer::from_raw(id.0),
 +                address: id.0 * len,
-+                len: len,
++                len,
 +                mapping: None,
 +                device_local: true,
 +                spilled: false,

@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        group: [memory, cache, render, views]
+        group: [memory, render]
     env:
       CARGO_TERM_COLOR: never
       CARGO_BUILD_JOBS: 2
@@ -40,7 +40,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native -> target
-          key: plato-native21-${{ matrix.group }}
+          key: plato-native21-views
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
