@@ -34,7 +34,9 @@ jobs:
           if [ ! -d "$ANDROID_HOME/ndk/$NDK_VER" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" >/dev/null
           fi
-          gh api repos/tiann/iDroid/releases/assets/899113329 -H 'Accept: application/octet-stream' > "$CARSON_OFFICIAL"
+          gh api repos/tiann/iDroid/actions/artifacts/17189389927/zip > "$RUNNER_TEMP/carson-official.zip"
+          echo '7405cbf3769cba47ebf58f0e74c279f26ea5ad725dafdc44c639ada298062113  '"$RUNNER_TEMP/carson-official.zip" | sha256sum -c
+          unzip -p "$RUNNER_TEMP/carson-official.zip" iDroid-72d455f.apk > "$CARSON_OFFICIAL"
           echo '0035e4c9396bb48604e0f329a33d8783d2924b83cd2a6f3bd7b74e94de13d449  '"$CARSON_OFFICIAL" | sha256sum -c
       - name: Five independent source regressions, production objects and linked Android hosts
         run: |
