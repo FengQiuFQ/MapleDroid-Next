@@ -11,7 +11,7 @@ jobs:
     env:
       CARSON_SRC: ${{ github.workspace }}/product
       CARSON_OUT: ${{ github.workspace }}/carson-output/gpu
-      CARSON_OFFICIAL: ${{ runner.temp }}/official.apk
+      CARSON_OFFICIAL: ${{ github.workspace }}/carson-official.apk
       NDK_VER: 29.0.14206865
     steps:
       - uses: actions/checkout@v7
