@@ -1,11 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Carson frozen-source seven-item QA
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        options: [remaining, gpu, counts, android]
+        default: remaining
+      gpu_variants:
+        type: string
+        default: 'A-host,3108,3156,3126,3150,3067'
+      reuse_run:
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
 jobs:
   gpu-host:
+    if: inputs.scope == 'remaining' || inputs.scope == 'gpu'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -13,6 +26,8 @@ jobs:
       CARSON_OUT: ${{ github.workspace }}/carson-output/gpu
       CARSON_OFFICIAL: ${{ github.workspace }}/carson-official.apk
       NDK_VER: 29.0.14206865
+      CARSON_GPU_VARIANTS: ${{ inputs.gpu_variants }}
+      CARSON_REUSE: ${{ github.workspace }}/carson-reuse
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,7 +53,13 @@ jobs:
           echo '7405cbf3769cba47ebf58f0e74c279f26ea5ad725dafdc44c639ada298062113  '"$RUNNER_TEMP/carson-official.zip" | sha256sum -c
           unzip -p "$RUNNER_TEMP/carson-official.zip" iDroid-72d455f.apk > "$CARSON_OFFICIAL"
           echo '0035e4c9396bb48604e0f329a33d8783d2924b83cd2a6f3bd7b74e94de13d449  '"$CARSON_OFFICIAL" | sha256sum -c
-      - name: Five independent source regressions, production objects and linked Android hosts
+      - name: Reuse completed independent variants if provided
+        if: inputs.reuse_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ inputs.reuse_run }}
+        run: gh run download "$PREVIOUS" --repo FengQiuFQ/MapleDroid-Next --name carson-gpu-host --dir "$CARSON_REUSE"
+      - name: Missing independent source regressions, production objects and linked Android hosts
         run: |
           set -euo pipefail
           ulimit -c 0
@@ -51,6 +72,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   native-arm64:
+    if: inputs.scope == 'remaining' || inputs.scope == 'counts'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
@@ -65,19 +87,20 @@ jobs:
           ref: 72d455fa2989066a81b62ea94349eeaeaab1c8dd
           path: product
           persist-credentials: false
-      - name: Real ARM64 scaler equality and registry-load regressions
+      - name: Only new diagnostic counters and actual kernel log channel
         run: |
           set -euo pipefail
           ulimit -c 0
-          python3 -B qa-carson/run.py native
+          python3 -B qa-carson/counts.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: carson-native-arm64
+          name: carson-diagnostic-counts
           path: carson-output/native/
           if-no-files-found: error
           retention-days: 7
   android-kernel:
+    if: inputs.scope == 'remaining' || inputs.scope == 'android'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:

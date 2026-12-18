@@ -86,48 +86,79 @@ try:
             libdir.mkdir()
             lib = libdir / 'libreims_vgpu.so'
             lib.write_bytes(z.read('lib/arm64-v8a/libreims_vgpu.so'))
-        for n in ['A-host', '3108', '3156', '3126', '3150', '3067']:
-            apply(n)
-            rec = {'patch': n, 'scoped_tests': []}
-            test = {'3108': 'test_present_completion.py', '3156': 'test_gpu_present_waiters.py',
-                    '3126': 'test_gpu_queue_owners.py', '3150': 'test_gpu_control_reply_storage.py'}
-            if n in test:
-                env = dict(os.environ, DISPLAY_PRESENT_RVG=str(rvg),
-                           DISPLAY_PRESENT_BASELINE=str(QA / 'base-gpu-host.cpp'),
-                           CONTROL_REPLY_SANITIZERS='1')
-                run_logged(n + '-source-fixture', ['python3', '-B', 'tests/host/' + test[n]], env=env)
-                rec['scoped_tests'].append(test[n])
-            if n == '3126':
-                run('c++', '-std=c++17', '-O1', '-g', '-UNDEBUG', '-pthread', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                    'tests/host/queueownerstest.cpp', '-o', OUT / 'queueowners-sanitized')
-                run_logged(n + '-lifecycle', [OUT / 'queueowners-sanitized'])
-                rec['scoped_tests'].append('queueownerstest-ASan-UBSan')
-            if n == '3067':
-                run_logged(n + '-source-fixture', ['python3', '-B', QA / 'refusal.py',
-                           QA / 'base-gpu-host.cpp', SRC / 'gpu/host/gpu-host.cpp', rvg, OUT / 'refusal'])
-                rec['scoped_tests'].append('refusal-source-replay-ASan-UBSan')
-            # Compile the uninstrumented actual production TU before the optional QA overlay.
-            obj = OUT / ('gpu-host-' + n + '.o')
-            run(cxx, *common, '-c', 'gpu/host/gpu-host.cpp', '-o', obj)
-            rec['production_object_sha256'] = hashfile(obj)
-            patch(n, diag=True)
-            for f in DIAG[n]: assert blob(f['path']) == f['new']
-            binary = OUT / ('libgpuhost-' + n + '.so')
-            run(cxx, *common, 'gpu/host/gpu-host.cpp', '-o', binary, '-L', libdir, '-lreims_vgpu',
-                '-lmediandk', '-lnativewindow', '-landroid', '-static-libstdc++',
-                '-Wl,-z,max-page-size=16384', "-Wl,-rpath,$ORIGIN/../lib:$ORIGIN")
-            run(tool / 'llvm-strip', binary)
-            elf = output(tool / 'llvm-readelf', '-lW', '-dW', binary)
-            (OUT / (n + '-elf.txt')).write_text(elf + '\n')
-            loads = [line for line in elf.splitlines() if line.strip().startswith('LOAD')]
-            assert loads and all(int(line.split()[-1], 16) >= 16384 for line in loads)
-            rec.update(binary=binary.name, sha256=hashfile(binary), aligned_16k=True,
-                       qa_counts_default='off', companion_library_sha256=hashfile(lib))
-            patch(n, reverse=True, diag=True)
-            restore(n)
-            results['variants'][n] = rec
-            print('COMPLETE', n, json.dumps(rec), flush=True)
+        variants = ['A-host', '3108', '3156', '3126', '3150', '3067']
+        selected = os.environ.get('CARSON_GPU_VARIANTS', ','.join(variants)).split(',')
+        assert set(selected) <= set(variants) and selected
+        reuse = Path(os.environ.get('CARSON_REUSE', OUT / 'no-reuse'))
+        previous = json.loads((reuse / 'result.json').read_text()) if (reuse / 'result.json').exists() else {}
+        for n in variants:
+            inputs = [(QA / 'base-gpu-host.cpp').read_bytes(), (QA / 'diagnostics' / (n + '.patch')).read_bytes()]
+            if not n.startswith('A-'): inputs.append((QA / 'patches' / (n + '.patch')).read_bytes())
+            if n == '3067': inputs.append((QA / 'refusal.py').read_bytes())
+            fingerprint = hashlib.sha256(b'\0'.join(inputs)).hexdigest()
+            prior = previous.get('variants', {}).get(n)
+            if prior and prior.get('complete') and prior.get('input_fingerprint') == fingerprint:
+                for p in reuse.iterdir():
+                    if p.is_file() and p.name != 'result.json' and not (OUT / p.name).exists():
+                        shutil.copyfile(p, OUT / p.name)
+                assert hashfile(OUT / prior['binary']) == prior['sha256']
+                rec = dict(prior, reused_from=previous['qa_sha'])
+                results['variants'][n] = rec
+                print('REUSED', n, rec['reused_from'], flush=True)
+                continue
+            if n not in selected:
+                continue
+            rec = {'patch': n, 'scoped_tests': [], 'input_fingerprint': fingerprint}
+            diagnostic = False
+            try:
+                apply(n)
+                test = {'3108': 'test_present_completion.py', '3156': 'test_gpu_present_waiters.py',
+                        '3126': 'test_gpu_queue_owners.py', '3150': 'test_gpu_control_reply_storage.py'}
+                if n in test:
+                    env = dict(os.environ, DISPLAY_PRESENT_RVG=str(rvg),
+                               DISPLAY_PRESENT_BASELINE=str(QA / 'base-gpu-host.cpp'),
+                               CONTROL_REPLY_SANITIZERS='1')
+                    run_logged(n + '-source-fixture', ['python3', '-B', 'tests/host/' + test[n]], env=env)
+                    rec['scoped_tests'].append(test[n])
+                if n == '3126':
+                    run('c++', '-std=c++17', '-O1', '-g', '-UNDEBUG', '-pthread', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                        'tests/host/queueownerstest.cpp', '-o', OUT / 'queueowners-sanitized')
+                    run_logged(n + '-lifecycle', [OUT / 'queueowners-sanitized'])
+                    rec['scoped_tests'].append('queueownerstest-ASan-UBSan')
+                if n == '3067':
+                    run_logged(n + '-source-fixture', ['python3', '-B', QA / 'refusal.py',
+                               QA / 'base-gpu-host.cpp', SRC / 'gpu/host/gpu-host.cpp', rvg, OUT / 'refusal'])
+                    rec['scoped_tests'].append('refusal-source-replay-ASan-UBSan')
+                obj = OUT / ('gpu-host-' + n + '.o')
+                run(cxx, *common, '-c', 'gpu/host/gpu-host.cpp', '-o', obj)
+                rec['production_object_sha256'] = hashfile(obj)
+                patch(n, diag=True)
+                diagnostic = True
+                for f in DIAG[n]: assert blob(f['path']) == f['new']
+                binary = OUT / ('libgpuhost-' + n + '.so')
+                run(cxx, *common, 'gpu/host/gpu-host.cpp', '-o', binary, '-L', libdir, '-lreims_vgpu',
+                    '-lmediandk', '-lnativewindow', '-landroid', '-static-libstdc++',
+                    '-Wl,-z,max-page-size=16384', "-Wl,-rpath,$ORIGIN/../lib:$ORIGIN")
+                run(tool / 'llvm-strip', binary)
+                elf = output(tool / 'llvm-readelf', '-lW', '-dW', binary)
+                (OUT / (n + '-elf.txt')).write_text(elf + '\n')
+                loads = [line for line in elf.splitlines() if line.strip().startswith('LOAD')]
+                assert loads and all(int(line.split()[-1], 16) >= 16384 for line in loads)
+                rec.update(binary=binary.name, sha256=hashfile(binary), aligned_16k=True,
+                           qa_counts_default='off', companion_library_sha256=hashfile(lib), complete=True)
+            except Exception as exc:
+                rec['complete'] = False
+                rec['error'] = str(exc)
+                print('VARIANT FAILED', n, rec['error'], flush=True)
+            finally:
+                if diagnostic: patch(n, reverse=True, diag=True)
+                restore(n)
+                results['variants'][n] = rec
+                (OUT / 'result.json').write_text(json.dumps(results, indent=2) + '\n')
+                print('FINISHED', n, json.dumps(rec), flush=True)
+        assert set(results['variants']) >= set(selected)
+        assert all(r.get('complete') for r in results['variants'].values()), results['variants']
     elif mode == 'native':
         flags = ['-std=gnu++20', '-O1', '-g', '-UNDEBUG', '-fno-exceptions', '-fno-rtti', '-pthread',
                  '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections']
