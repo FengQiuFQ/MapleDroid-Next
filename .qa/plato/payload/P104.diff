@@ -1,0 +1,92 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index de510dea36c9a8a07bbae6fc7abb51ff3e094f29..859ca5a76752d07050484c1f5fd0926420e775ec 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3347,20 +3347,22 @@ impl RenderCompiled {
+         // A pass's own positions: the locations are dynamic state, so the ones given here, each
+         // sample at the pixel's centre, are ignored, and the structure is valid all the same (the
+         // pass's count is one of the device's `sampleLocationSampleCounts`, `crate::positions`).
+-        let centre = vk::SampleLocationEXT { x: 0.5, y: 0.5 };
+-        let centres = vec![centre; fixed.samples.as_raw() as usize];
+-        let mut locations = vk::PipelineSampleLocationsStateCreateInfoEXT::default()
+-            .sample_locations_enable(true)
+-            .sample_locations_info(
+-                vk::SampleLocationsInfoEXT::default()
+-                    .sample_locations_per_pixel(fixed.samples)
+-                    .sample_location_grid_size(vk::Extent2D {
+-                        width: 1,
+-                        height: 1,
+-                    })
+-                    .sample_locations(&centres),
+-            );
++        let centres;
++        let mut locations;
+         if raster.positions {
++            let centre = vk::SampleLocationEXT { x: 0.5, y: 0.5 };
++            centres = vec![centre; fixed.samples.as_raw() as usize];
++            locations = vk::PipelineSampleLocationsStateCreateInfoEXT::default()
++                .sample_locations_enable(true)
++                .sample_locations_info(
++                    vk::SampleLocationsInfoEXT::default()
++                        .sample_locations_per_pixel(fixed.samples)
++                        .sample_location_grid_size(vk::Extent2D {
++                            width: 1,
++                            height: 1,
++                        })
++                        .sample_locations(&centres),
++                );
+             multisample = multisample.push_next(&mut locations);
+         }
+         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+@@ -3386,28 +3388,29 @@ impl RenderCompiled {
+         // Where device creation enabled the attachment feedback loop, its enable: each draw sets
+         // the colour aspect where it reads an attachment through the loop, none elsewhere
+         // (`crate::render_encoder`), so a pipeline takes no create flag of the loop's.
+-        let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(assembled))
+-            .chain(
+-                fixed
+-                    .discard
+-                    .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
+-            )
+-            .chain(
+-                core.feedback_loop
+-                    .then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
+-            )
+-            .chain(
+-                raster
+-                    .positions
+-                    .then_some(vk::DynamicState::SAMPLE_LOCATIONS_EXT),
+-            )
+-            .chain(
+-                fixed
+-                    .strides
+-                    .then_some(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE),
+-            )
+-            .collect();
+-        let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
++        const OPTIONAL: usize = 4;
++        let extra: [_; OPTIONAL] = [
++            fixed
++                .discard
++                .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
++            core.feedback_loop
++                .then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
++            raster
++                .positions
++                .then_some(vk::DynamicState::SAMPLE_LOCATIONS_EXT),
++            fixed
++                .strides
++                .then_some(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE),
++        ];
++        let mut states = [vk::DynamicState::default(); DYNAMIC.len() + OPTIONAL];
++        let mut used = 0;
++        let base = DYNAMIC.iter().copied().filter(assembled);
++        for state in base.chain(extra.into_iter().flatten()) {
++            states[used] = state;
++            used += 1;
++        }
++        let dynamic_states =
++            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states[..used]);
+         let mut rendering = vk::PipelineRenderingCreateInfo::default()
+             .color_attachment_formats(&fixed.colors)
+             .depth_attachment_format(fixed.depth)

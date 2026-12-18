@@ -1,0 +1,29 @@
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index de510dea36c9a8a07bbae6fc7abb51ff3e094f29..11478f6e1d798bc3341ab366bc4a67b70c332125 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2598,8 +2598,9 @@ impl RenderCompiled {
+                 return Ok((None, None));
+             }
+             let passes = &core.render_passes;
+-            let pass = passes.compat(core, &fixed.form(), true)?;
+-            let bare_pass = passes.compat(core, &fixed.form(), false)?;
++            let form = fixed.form();
++            let pass = passes.compat(core, &form, true)?;
++            let bare_pass = passes.compat(core, &form, false)?;
+             let twin = words.is_some();
+             let modules = match (draws.inputs, bare) {
+                 (false, _) => None,
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 63a0e92c99e07d265ba02e9058c96f02053e7e8d..9c3128b2e671f959f792ca5b48e7daddaebbba4b 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -543,7 +543,7 @@ impl RenderPasses {
+     ) -> Result<Arc<Object>, Error> {
+         let mut compat = lock(&self.compat);
+         if let Some(held) = (compat.iter())
+-            .find(|c| c.form == *form && c.inputs == inputs)
++            .find(|c| c.inputs == inputs && c.form == *form)
+             .and_then(|c| c.object.upgrade())
+         {
+             return Ok(held);

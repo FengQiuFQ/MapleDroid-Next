@@ -1,0 +1,343 @@
+{
+  "P081": {
+    "pr": 3040,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "memory",
+    "patch_sha256": "813a71711029e5c07715d156fe9490d81e825b06996753f4a13a31805fb000b1",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "runtime: skip range storage for exclusive texture blocks\n\nA request longer than a unit fills an allocation of the rounded size, including on a pool hit. Its base is zero and the block leaves the texture set with its only place. Neither scanning existing blocks nor allocating a list of holes can find a second place in it.\n\nTake that block without the initial set lock and register it directly. Keep the existing release path, pool policy, spill handling, allocation limits and gauges. Test live isolation, rounded reuse, a failed take and empty range storage. Race matching long takes and returns in two waves; check distinct live memory and reuse before expiry.\n\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: 1d3fe0171694169afb47a672cd4da2f04a5c6f84 (FengQiuFQ/MapleDroid-Next#40)\nUpstream-Status: Pending\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3040\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::places)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/places.rs",
+      "crates/metal2vulkan-runtime/src/tests/labels.rs",
+      "crates/metal2vulkan-runtime/src/tests/places.rs"
+    ]
+  },
+  "P090": {
+    "pr": 3096,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "memory",
+    "patch_sha256": "766bfdd37cbd4ff21fea3055fa236e446dcfbaefa35869b57500598f4a5d4f4b",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: measure and select oldest idle allocations without sorting\n\nUse the existing eligibility and reserve rule as an iterator. The age gauge\nneeds its minimum time, and retirement needs the oldest stamp. Sort only\nwhen minimum stamps tie and the old unstable sort determines the identity.\nPreserve the current quiet/held-class reserve behavior and every cap,\nretirement priority, wait and expiry rule.\n\nOriginal-source: FengQiuFQ/MapleDroid-Next#133 #137 #210\nCombine #133/#137 oldest-idle metrics with #210 oldest-victim selection so both use one aging iterator. Preserve current main's quiet-class reserve condition. The tie regression uses the existing 31-unit synthetic fixture rather than duplicating #168's size-aware stock helper. No budget or retirement rule change.\n\nNo local build or regression execution. Historical source evidence is\nreported separately; current-head checks are left to upstream CI.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3096\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::memory)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/memory.rs",
+      "crates/metal2vulkan-runtime/src/tests/memory.rs"
+    ]
+  },
+  "P091": {
+    "pr": 3041,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "memory",
+    "patch_sha256": "f12496624610940a4d2eeaf2a9d77619f6798eb893cb93c630df68268ce7ab9c",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: skip partial units for whole block requests\n\nOnly idle allocations of the same rounded length can serve a unit or longer take. Filter before first fit, preserving the order for smaller takes. Exercise both classes with synthetic handles and check reuse after the last block returns.\n\nAdapted from 8a0c327b (MapleDroid-Next #147) to the new pool.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3041\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::memory)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/memory.rs"
+    ]
+  },
+  "P092": {
+    "pr": 3045,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "memory",
+    "patch_sha256": "cb61128905d859f5afb583e09a3c1a84c01b61d45486c7a19751d827ca948a1a",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: skip the idle long scan below the class bound\n\nShare::idle already bounds the sum of idle long allocations under the pool lock. Keep the exact long-only sum and victim selection above the limit. Exercise repeated 23.125 MiB and 16 MiB takes, the reserve and spilled retirement on a device-free pool.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3045\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::memory)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/memory.rs"
+    ]
+  },
+  "P093": {
+    "pr": 3098,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "memory",
+    "patch_sha256": "5e9d7c09925fea6544a5686cf4c576ab9dc9b509713d4aa64e05b37f29752624",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: keep the first free span inline\n\nA fresh unit or long pool allocation starts with a single free span. A whole take immediately consumes it. Delay the host vector until the first split and keep that storage for subsequent fragments. Preserve first fit and the pool lifetime.\n\nRefs #5\n\nPort only the Ranges representation from Next #199. Omit context edits belonging to the unmerged long-place and concurrent-placement patches. Keep first fit, alignment, joining, overflow and lifetime unchanged; retain split storage once allocated.\n\nNo local build or regression execution. Historical source evidence is\nreported separately; current-head checks are left to upstream CI.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3098\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::places)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/places.rs"
+    ]
+  },
+  "P094": {
+    "pr": 3111,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "memory",
+    "patch_sha256": "ab3d9f395fdd21521475c3882ac8ce4888af01e89f15d710a1f0b93b74cdf7dd",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: skip impossible whole allocation scans\n\nCheck the class idle bytes under the existing lock in State::fit. The first lookup and the texture retry both need a wholly idle allocation for requests of one unit or more. Keep the ordinary search for small ranges and for exact fits after a return.\n\nRefs #5\n\nPort only the same-lock State::fit whole-request idle-byte guard and its test from Next #203. Omit the deletion of the separate unmerged #191 retry guard. Current Allocation::serves already makes whole requests require an equal-sized idle allocation in practice; smaller requests retain live-unit holes. Use a uniquely named test-only stock fixture helper.\n\nNo local build or regression execution. Historical source evidence is\nreported separately; current-head checks are left to upstream CI.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3111\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::memory)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/memory.rs"
+    ]
+  },
+  "P099": {
+    "pr": 3024,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "cache",
+    "patch_sha256": "1759c2ee18c43c9c22f3ce16a998a403d186a09ae88dfad3d4c9fed98047bcd9",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Runtime: read record-sized cache hits without a heap buffer\n\nStore already knows the file length before it reads. Keep one record\nworth of bytes local to the lookup, initialized only for a fitting\nfile. A larger lowering still gets its exact-sized vector. A caller\nthat needs an owned file keeps the vector directly.\n\nUnlike the earlier per-store scratch experiment, this retains no\nstorage and introduces no lock. Keep the length check, exact read,\ndecode and promotion order. Check nested lookups, the length boundary,\ntrailing data, truncation and owned reads.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: 0a990c21865813a145f9aa27b06ac865026314c5 (FengQiuFQ/MapleDroid-Next#60)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3024\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(cache::)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/cache.rs",
+      "crates/metal2vulkan-runtime/src/tests/cache.rs"
+    ]
+  },
+  "P102": {
+    "pr": 3060,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "cache",
+    "patch_sha256": "5fff065829d14677bbf8b9af54b50c3ac7b237552b0caf56aaae7955ad17c485",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Runtime: build record and translation names in one allocation\n\nBuild the directory and the full lowercase hexadecimal key together.\nThis avoids a formatted string per byte on every remaining disk\nlookup. Keep the existing filenames and test all byte values.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: da1fbfa47d62fb2289613f20c92b5941cea56624 (FengQiuFQ/MapleDroid-Next#120)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3060\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(cache::)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/cache.rs",
+      "crates/metal2vulkan-runtime/src/tests/cache.rs"
+    ]
+  },
+  "P103": {
+    "pr": 3062,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "cache",
+    "patch_sha256": "83d4c905d8d28c9e1ae8f2e5e06d9f2da39527e0a091381641385be722be0375",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Cache: stream digest leaves without allocating an artifact chunk\n\nEven a single scalar used to reserve a 64 KiB chunk. Feed the same\nlittle-endian encoding to the digest directly, grouping long integer\nsequences in blocks of 32. Leave artifact streaming bounded, and\ncompute the digest before returning the pipeline as before.\n\nAn absent option and an empty sequence always have the zero node.\nSkip their hash setup, and stop testing a leaf for zero after its\nfirst nonzero piece. Continue hashing every byte. Check split leaves,\nempty values and integer tails against single-item encodings.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: da1fbfa47d62fb2289613f20c92b5941cea56624 (FengQiuFQ/MapleDroid-Next#120)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3062\n",
+    "crate": "metal2vulkan",
+    "filter": "test(cache::) | test(tests::cache) | test(tests::digest)",
+    "changed_paths": [
+      "crates/metal2vulkan/src/cache/codec.rs",
+      "crates/metal2vulkan/src/cache/codec/tests.rs",
+      "crates/metal2vulkan/src/cache/digest.rs"
+    ]
+  },
+  "P105": {
+    "pr": 3064,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "cache",
+    "patch_sha256": "1dbf208fd51ebb0b61749ea9caf23c737e7402efa2065976cf57cedd2d44d723",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Runtime: skip generation zero on first cache misses\n\nThe first store generation has no old directory. Stop before building the g0 path or opening it. Check the exact open count before and after rollover.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: 9e66202ecdc6c3444e1b3fd03d9e0a7ede0c0432 (FengQiuFQ/MapleDroid-Next#136)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3064\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(cache::)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/cache.rs",
+      "crates/metal2vulkan-runtime/src/tests/cache.rs"
+    ]
+  },
+  "P107": {
+    "pr": 3071,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "cache",
+    "patch_sha256": "4515dd8a6256bb4b7c520546aaad878fc8f9755e34b4fa369a7a974c473f368f",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Cache: order struct digest fields at compile time\n\nThe names and their ordering in each codec_struct! are known at\ncompile time. Write each child node into its canonical slot instead\nof sorting names and moving nodes on every content digest. Keep the\ndeclaration order for encoding and decoding, and keep the general\nsorter for dynamic callers and enum variants.\n\nCheck prefixes and all zero-field combinations against the runtime\nsorter. No artifact, hash definition or cache key version changes.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: b5b9766238cfc0ff62eced5e16e1dc722cb0badd (FengQiuFQ/MapleDroid-Next#169)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3071\n",
+    "crate": "metal2vulkan",
+    "filter": "test(cache::) | test(tests::cache) | test(tests::digest)",
+    "changed_paths": [
+      "crates/metal2vulkan/src/cache/codec.rs",
+      "crates/metal2vulkan/src/cache/codec/tests.rs",
+      "crates/metal2vulkan/src/cache/digest.rs"
+    ]
+  },
+  "P082": {
+    "pr": 3052,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "render",
+    "patch_sha256": "76db83c0bde865c3b9817e84a1a0e2b10f0b162c4a3ff5deae14a375b152668a",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: reuse the vertex lowering for a bare fragment\n\nOn a device without the attachment feedback loop, a render content\nreading an input attachment may need a second fragment for passes\nwithout inputs. On a record miss we lower the vertex twice: once\nfor the original pipeline and again for this companion. Even with\na cached translation the second lookup opens and decodes it again.\n\nIn the same base-content creation, try the just-lowered vertex if\nthe complete function compile key agrees after applying the runtime\ninputs. Keep deriving the companion's keys, lowering its fragment,\nlinking both forms and reporting errors at the original calls. Do\nnot retain a new entry, share devices or change the recorded path.\n\nCount lowerings in the existing fetch test while checking the same\ntexels: one vertex and two fragments without the loop, two stages\nwith it.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\niDroid: 1b014ca4ac303f57fe080f67fe794dfc68d5eda9 (FengQiuFQ/MapleDroid-Next#41)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3052\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::render_pass) | test(tests::content_memo)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/render.rs",
+      "crates/metal2vulkan-runtime/src/tests/fetch.rs"
+    ]
+  },
+  "P104": {
+    "pr": 3063,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "render",
+    "patch_sha256": "686ed25c76d5950ba552d509706b6fe155b4aa312b752028b75de9ccf387bab0",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Runtime: avoid heap scratch for default render pipeline state\n\nfinish_pipeline uses the default raster state for both forms. Only prepare sample centres when the sample-location structure is actually chained. Build dynamic states in a bounded local array, preserving state order and the mesh exclusions.\n\nKeep the backing storage alive until the driver returns. Pipeline creation, error handling, scheduling and cache use are unchanged.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: eddfe9d0303169e01e89dd6709f46d297198dc26 (FengQiuFQ/MapleDroid-Next#137)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3063\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::render_pass)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/render.rs"
+    ]
+  },
+  "P106": {
+    "pr": 3068,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "render",
+    "patch_sha256": "87cb9ca63b826388c6af78ff7b225bb2b9ce69528f6756be0a08895991f1fd15",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Runtime: share the render pass format key between pipeline forms\n\nBuild the owned format vector once per non-feedback content. Match the input form bit before comparing the attachment key. Keep both compatibility lookups in order and keep a separate cache entry and weak reference per form.\n\nAgainst Next #145 at 187f186e. A 13-call warm fixture with one color makes 13 fewer allocations and skips 13 key comparisons. No device timing claim.\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: 8ba87d16667019b4196dcbab583378b16e1d263c (FengQiuFQ/MapleDroid-Next#149)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\nKeep upstream-specific layout and error contracts; see the independent QA evidence.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3068\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::render_pass)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/render.rs",
+      "crates/metal2vulkan-runtime/src/render_pass.rs"
+    ]
+  },
+  "P109": {
+    "pr": 3099,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "render",
+    "patch_sha256": "0824673086246eaefddeb1e9e3d63b216562d34c6150b695aaa50621a130ac53",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "runtime: reuse the render pass lookup key on restart\n\nKeep lazy restart creation via OnceLock. After the begin, framebuffer\nand optional discard lookups, change the temporary key to its restart\nloads. Retain it only for a different restart shape. No new Vulkan\nobject is created until an actual restart. Preserve resolve loads.\n\nExercise separate cached keys, holes, a second plane, the unchanged\ncase and an idempotent restart.\n\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nAdapt the optional final-store key to the current DiscardMask and allow_discard\nAPI. Keep that key's original loads before reusing the restart key.\n\nUpstream-Status: Pending\niDroid: 1616547030de9a8d48827bd61a33d000481088b3 (FengQiuFQ/MapleDroid-Next#115)\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\nKeep upstream-specific layout and error contracts; see the independent QA evidence.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3099\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::render_pass)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/render_pass.rs",
+      "crates/metal2vulkan-runtime/src/tests/render_pass.rs"
+    ]
+  },
+  "P110": {
+    "pr": 3082,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "render",
+    "patch_sha256": "380d8f60afe05c350be1b7992542ed3f637ae84bc1ec2648b05db805a708fdf7",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "runtime: size pass colour storage to the attached slots\n\nReserve through the last active slot, including holes. A one-colour\npass previously reserved four large Targets. Append the second\nplanes in the same Metal order using the same format predicate\nwithout collecting formats and Vulkan indices to throw them away.\nKeep each plane paired with its original attachment descriptor.\n\nTest the single-colour capacity and a two-plane target after a hole.\nOn two desktop GPUs a warm 1170x2532 MSAA pass with depth/stencil\nand a resolve used two Rust allocation requests (424 bytes) during\nPass::check instead of three (1004 bytes). Readbacks matched at\n2x and 4x with zero through three interruptions.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\niDroid: 54f51b1846ebd83d3c7ef20603170156530eaf9c (FengQiuFQ/MapleDroid-Next#45)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\nKeep upstream-specific layout and error contracts; see the independent QA evidence.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3082\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::pass)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/pass.rs",
+      "crates/metal2vulkan-runtime/src/tests/labels.rs",
+      "crates/metal2vulkan-runtime/src/tests/pass.rs"
+    ]
+  },
+  "P010": {
+    "pr": 3017,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "views",
+    "patch_sha256": "0db692a85558971346855c920e308bff4910d49d06c969fdcc7aa8296af0ca4e",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: share identical pooled image views\n\nWhen a pooled image needs both a sampled and a storage view of the same\ncolour range, usage, format and type, use one identity view for both\ndescriptor elements. Keep ownership explicit so deferred retirement\ndestroys exactly the views created. Cube storage still uses a 2D array,\nand swizzled writes keep their descriptor refusal.\n\nPort the original change to iDroid's current metal2vulkan series. Resolve\nthe storage handle through Image for descriptor placement and the newer\nconverted YCbCr plane store, without changing the latter's filtering,\nlayout or level-run ownership. Drawable and surface views remain owned\nseparately. No texture-view or bound-element sharing is included.\n\nCarry the original per-device create-count regression. Add a CPU-only\nownership test for shared versus independently created views, including\nidentical raw handle values. Neither test was executed for this port;\ncurrent-head execution is left to CI. Original validation is recorded in\nFengQiuFQ/MapleDroid-Next#113.\n\nSource-commit: 31316bf4e8b7629ca17e6381aa787852b2f05832 (local metal2vulkan)\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\nKeep upstream-specific layout and error contracts; see the independent QA evidence.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3017\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(pooled_view_ownership)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/tests/labels.rs",
+      "crates/metal2vulkan-runtime/src/tests/make_parts.rs",
+      "crates/metal2vulkan-runtime/src/texture.rs"
+    ]
+  },
+  "P084": {
+    "pr": 3104,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "views",
+    "patch_sha256": "e051e89367cac809b774894b849e9ff6d1f0c95a3d322fb760111e13155ace6f",
+    "author": {
+      "name": "枫秋秋秋秋秋",
+      "email": "cnmsgkqing@hotmail.com"
+    },
+    "message": "Runtime: keep image creation rollback handles inline\n\nA make creates at most one sampled and one storage view. Hold the\ntwo handles directly instead of allocating a temporary vector on\nthe first successful view. Record a shared view only once, and\nrecord the sampled view before the fallible storage call. Keep the\nsame destruction order on failure and the same ownership on success.\n\nExercise storage-only creation alongside the existing sampled,\nshared and distinct cube view cases.\n\nPort the inline Made rollback handles from Next #139 to main without copying #113 ownership. The pooled-only context is absent from main and excluded. Move the same storage-only regression into the current existing make-parts test; preserve successful and failed cleanup order.\n\nNo local build or regression execution. Historical source evidence is\nreported separately; current-head checks are left to upstream CI.\n\nUpstream-Status: Pending\nSigned-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3104\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::sampled_view) | test(pooled_view_ownership) | test(tests::places)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/tests/make_parts.rs",
+      "crates/metal2vulkan-runtime/src/texture.rs"
+    ]
+  },
+  "P096": {
+    "pr": 3025,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "views",
+    "patch_sha256": "c6a5bf0cc6d6ad9e4d5141a515b40989e49dc8b55774ddf7939fdc5509618ebe",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Runtime: classify texture attachment aliases in one walk\n\nVisit the targets once for each texture inspected in attachment_reads.\nKeep the first direct match and distinguish other planes sharing its\nhazard from additional direct targets. Continue to reject any stand-in\nor YCbCr plane whose value is only stored at pass end.\n\nThe lazy own-input preflight still checks uniqueness before an upgrade.\nOnly reuse a proven unique target in the regular read check. Do not retain\naliases across draws or alter any ordering or MSAA state.\n\nPort the original Next #98 runtime change unchanged to the current source.\nCarry its target-walk budget into the existing current blended readback\nregression without changing that regression's pixel or barrier assertions.\nOnly bound walks for feedback-loop or in-place reads; shadow-copy traversal\nis outside that budget. Keep the full pixel comparison unconditional.\n\nHistorical checks are recorded in Next #98; no build or regression was\nexecuted locally for this port. Current-head verification is left to CI.\n\nOriginal-source: FengQiuFQ/MapleDroid-Next#98\nSource-commit: 89e8eda (local metal2vulkan)\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\nKeep upstream-specific layout and error contracts; see the independent QA evidence.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3025\n",
+    "crate": "metal2vulkan-runtime",
+    "filter": "test(tests::render_pass)",
+    "changed_paths": [
+      "crates/metal2vulkan-runtime/src/render_encoder.rs",
+      "crates/metal2vulkan-runtime/src/tests/in_place_reads.rs"
+    ]
+  },
+  "P100": {
+    "pr": 3029,
+    "base": "2868a1c5a469ece9941a7c93ea940999e08739cd",
+    "group": "views",
+    "patch_sha256": "1709c0537aca9b82557d74206588d899a389f733ef4a905b0d2f4cbb243288a5",
+    "author": {
+      "name": "FengQiuFQ",
+      "email": "251616687+FengQiuFQ@users.noreply.github.com"
+    },
+    "message": "Link: patch shared shader words from resolved relocation values\n\nReuse the complete assignment vector on a relocation miss to fill the\nfinal Arc directly. Keep the checked serializer path, including the\noriginal error order when a symbol is missing. Leave the slot intact\non error. A hit continues to return the previously shared words.\n\nCount resolver calls on a real module on misses and hits. Check a\nmalformed offset, a later missing symbol and repeated failures.\n\nPort of 73163c2724231b2a9c87762e06046e7452609447 to 88dec0fc4.\nRefs #6\n\nUpstream-Status: Pending\nSigned-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>\niDroid: 0da5734f326d5b3582b9455a06c5ff40dff0e190 (FengQiuFQ/MapleDroid-Next#99)\n\nNative-source port: steelbrain/metal2vulkan 2868a1c5a469ece9941a7c93ea940999e08739cd.\n\nOriginal-iDroid-PR: https://github.com/tiann/iDroid/pull/3029\n",
+    "crate": "metal2vulkan",
+    "filter": "test(relocated_once)",
+    "changed_paths": [
+      "crates/metal2vulkan/src/pipeline/relocate.rs",
+      "crates/metal2vulkan/src/spirv/serialize/mod.rs",
+      "crates/metal2vulkan/src/tests/relocated_once.rs"
+    ]
+  }
+}
