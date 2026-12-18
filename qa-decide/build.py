@@ -64,7 +64,7 @@ elif sys.argv[1]=='native':
   fixture.write_text(s);shutil.copy2(fixture,OUT/(arm+'-loaderwordstest.cpp'))
   exe=OUT/(arm+'-loader-test');do('c++',*flags,fixture,'kernel/log.cpp','-o',exe)
   for enabled in ['0','1']:
-   with (OUT/(arm+'-'+enabled+'.log')).open('wb') as f:do(exe,stdout=f,stderr=sp.STDOUT,env=dict(os.environ,IDROID_QA_WORDSPAN=enabled),timeout=30)
+   with (OUT/(arm+'-'+enabled+'.log')).open('ab') as f:do(exe,stdout=f,stderr=sp.STDOUT,env=dict(os.environ,IDROID_QA_WORDSPAN=enabled),timeout=30)
    text=(OUT/(arm+'-'+enabled+'.log')).read_text();rows=[l for l in text.splitlines() if l.startswith('qa.wordspan ')]
    assert len(rows)==(1 if enabled=='1' else 0)
   restore()
