@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Wegener exact-head GPU mail export
+on:
+  push:
+    branches: ['qa/wegener-recheck8-export']
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"pr": 3085, "repo": "metal2vulkan", "sha": "8226822a114a4db4ed3aa365c92841a20ef129ca"}, {"pr": 3015, "repo": "reims-vgpu", "sha": "9635b2931ed4f0c33d06caa1cb7f95f10cd61206"}, {"pr": 3020, "repo": "reims-vgpu", "sha": "20724f853b58c8dd2a22e1d69f2d42626571946d"}]
+    env:
+      IDROID_GPU_PATCH_REPOS: ${{ matrix.repo }}
+      IDROID_GPU_SRC: ${{ runner.temp }}/sources
+      EXPORT_PR: ${{ matrix.pr }}
+      EXPORT_SHA: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: FengQiuFQ/MapleDroid-Next
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - name: Confirm exact source and preserve input patch identities
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPORT_SHA"
+          mkdir -p "$RUNNER_TEMP/export"
+          git ls-files -s gpu/sources.lock gpu/patches > "$RUNNER_TEMP/export/source-blobs.txt"
+          cp gpu/sources.lock "$RUNNER_TEMP/export/sources.lock"
+      - name: Apply complete source series with original project script
+        shell: bash
+        run: |
+          set +e
+          scripts/gpu-sources.sh '${{ matrix.repo }}' > "$RUNNER_TEMP/export/apply.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/export/apply.log"
+          if [ "$result" -ne 0 ]; then
+            grep -F 'does not read as it is written' "$RUNNER_TEMP/export/apply.log"
+          fi
+          src="$IDROID_GPU_SRC/${{ matrix.repo }}"
+          test ! -d "$src/.git/rebase-apply"
+          test ! -d "$src/.git/rebase-merge"
+          git -C "$src" diff --quiet
+          git -C "$src" diff --cached --quiet
+          git -C "$src" log --format=fuller refs/idroid/base..HEAD > "$RUNNER_TEMP/export/applied-commits.txt"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,subprocess
+          repo='${{ matrix.repo }}'
+          expected=sum(1 for x in Path('gpu/patches',repo,'series').read_text().splitlines() if x.strip() and not x.lstrip().startswith('#'))
+          actual=int(subprocess.check_output(['git','-C',os.environ['IDROID_GPU_SRC']+'/'+repo,'rev-list','--count','refs/idroid/base..HEAD']))
+          assert actual==expected,(actual,expected)
+          PY
+      - name: Canonical save and exact round-trip
+        run: |
+          scripts/gpu-sources.sh save '${{ matrix.repo }}'
+          scripts/gpu-sources.sh '${{ matrix.repo }}'
+          scripts/test-gpu-patches.sh series
+      - name: Save emitted patch bytes and metadata
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib,json,os,shutil,subprocess
+          root=Path(os.environ['RUNNER_TEMP'])/'export'
+          paths=subprocess.check_output(['git','diff','--name-only']).decode().splitlines()
+          allowed={3085:['gpu/patches/metal2vulkan/runtime-keep-earlier-image-releases-ahead-of-later-w.patch'],3015:['gpu/patches/reims-vgpu/bundle-fail-disabled-viewport-transforms-before-subm.patch','gpu/patches/reims-vgpu/test-distinguish-the-supported-viewport-transform-fr.patch'],3020:['gpu/patches/reims-vgpu/test-preserve-alpha-reference-bits-without-enabling-.patch']}[int(os.environ['EXPORT_PR'])]
+          manifest={'pr':int(os.environ['EXPORT_PR']),'source_sha':os.environ['EXPORT_SHA'],'changed':paths,'allowed':allowed,'files':[]}
+          for name in paths:
+              data=Path(name).read_bytes();dest=root/'files'/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data)
+              manifest['files'].append({'path':name,'sha256':hashlib.sha256(data).hexdigest(),'blob':hashlib.sha1(('blob '+str(len(data))+chr(0)).encode()+data).hexdigest()})
+          (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+chr(10))
+          (root/'generated.diff').write_bytes(subprocess.check_output(['git','diff','--binary']))
+          assert set(paths)<=set(allowed),paths
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: exact-export-${{ matrix.pr }}
+          path: ${{ runner.temp }}/export
