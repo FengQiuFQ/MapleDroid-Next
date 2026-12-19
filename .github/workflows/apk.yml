@@ -61,11 +61,6 @@ env:
   XCODE_VERSION: "27.2"
 
 jobs:
-  store-components:
-    uses: ./.github/workflows/store-components.yml
-    with:
-      package_for_apk: true
-
   ios-kept:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -146,11 +141,10 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: [ios-kept, ios, store-components]
+    needs: [ios-kept, ios]
     # ios skipped is the kept parts found; without this a skipped need skips this.
     if: >-
       !cancelled() && needs.ios-kept.result == 'success'
-      && needs.store-components.result == 'success'
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -261,8 +255,8 @@ jobs:
           sed -i 's/android:label="iDroid"/android:label="Maple Next"/' app/AndroidManifest.xml
           git ls-files -z -- 'app/*.java' 'app/*.xml' tests/android/GpuDriverTest.java |
             xargs -0 sed -i 's/dev\.idroid\.panel/dev.maple.framelab/g'
-          echo "VERSION_NAME=Maple-Next-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
-          echo "VERSION_CODE=350" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=Maple-Next-Final-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=351" >> "$GITHUB_ENV"
 
       - name: ikernel
         run: scripts/build.sh
@@ -290,11 +284,6 @@ jobs:
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: store-public-source-kit
-          path: build/store-source-kit
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -369,7 +358,7 @@ jobs:
             NAME="MapleDroid-Next-QA-${GITHUB_SHA:0:8}-temporary-key"
             BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
             "$BT/aapt2" dump badging build/apk/idroid.apk > build/badging
-            grep -F "package: name='dev.maple.framelab' versionCode='350' versionName='$VERSION_NAME'" build/badging
+            grep -F "package: name='dev.maple.framelab' versionCode='351' versionName='$VERSION_NAME'" build/badging
             grep -F "native-code: 'arm64-v8a'" build/badging
             "$BT/apksigner" verify --print-certs build/apk/idroid.apk > build/certs
             grep 'certificate SHA-256 digest:' build/certs

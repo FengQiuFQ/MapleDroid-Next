@@ -295,7 +295,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
         if (UpdateCheck.isNext(this)) {
-            row(g, "Maple-iDroid-Next", getString(R.string.settings_version, version()),
+            row(g, "Maple Next", getString(R.string.settings_version, version()),
                     v -> UpdateCheck.open(this, UpdateCheck.NEXT));
         } else {
             updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
@@ -1467,7 +1467,7 @@ public final class SettingsActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
         head.addView(icon, new LinearLayout.LayoutParams(dp(88), dp(88)));
-        TextView name = label(head, "iDroid", 24, WHITE);
+        TextView name = label(head, "Maple Next", 24, WHITE);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setPadding(0, dp(10), 0, 0);
         name.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -1478,7 +1478,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
         if (UpdateCheck.isNext(this)) {
-            row(g, getString(R.string.about_source), "Maple-iDroid-Next", v -> UpdateCheck.open(this, UpdateCheck.NEXT));
+            row(g, getString(R.string.about_source), "Maple Next", v -> UpdateCheck.open(this, UpdateCheck.NEXT));
         } else {
             row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
             row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
@@ -1642,7 +1642,7 @@ public final class SettingsActivity extends Activity {
     /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
-        s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
+        s.append("- Maple Next: ").append(UpdateCheck.currentVersion(c)).append('\n');
         s.append("- Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" (").append(Build.DEVICE).append(")\n");
         if (Build.VERSION.SDK_INT >= 31) s.append("- SoC: ").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');

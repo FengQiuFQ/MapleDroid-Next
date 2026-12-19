@@ -4,7 +4,7 @@
 # Builds the Android app (app/) into build/apk/idroid.apk with the SDK's command line
 # tools (no Gradle). The app carries ikernel (build/android/ikernel, scripts/build.sh) as
 # a native library: the one place in a package an app may execute a file from.
-# Debuggable, so that run-as can put the firmware into its data directory.
+# Public final build: no run-as debugging or optional account runtime.
 set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
@@ -41,7 +41,7 @@ APKSIGNER="$(tool "$BT/apksigner")"
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+"$BT/aapt2" link -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
 # d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
@@ -178,25 +178,6 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
-# The signed public SAP service and its actual HTTP consumer travel with the
-# APK. Keep the OneiOS-only FairPlay relay out of /usr/libexec: its selector
-# transport is not Next's Unix transport.
-STORE_KIT=build/store-source-kit
-if [ -d "$STORE_KIT" ]; then
-  mkdir -p "$O/assets/store-runtime/usr/libexec" "$O/assets/store-runtime/source"
-  for component in sapd-ios liboneios-appleid.dylib; do
-    test -s "$STORE_KIT/$component"
-    cp "$STORE_KIT/$component" "$O/assets/store-runtime/usr/libexec/"
-  done
-  for notice in manifest.json LICENSE.OneiOS COPYING.Unicorn LICENSE.BSD-2-Clause-Patent \
-                NOTICE.AppleID corresponding-source.tar.gz; do
-    test -s "$STORE_KIT/$notice"
-    cp "$STORE_KIT/$notice" "$O/assets/store-runtime/source/"
-  done
-  (cd "$O" && zip -q -r base.apk assets/store-runtime)
-else
-  echo "build-apk.sh: no public Store runtime kit"
-fi
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
