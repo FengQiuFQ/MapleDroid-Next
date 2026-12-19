@@ -179,3 +179,24 @@ checked against the actual installed-firmware runtime in Actions.
 `NONE` for explicit PS-unregistered; withdrawn/unknown sources return `ENODATA`.
 That raw path is distinct from native descriptor/context publication and cannot
 stand in for system-consumer or native UI acceptance.
+
+### Current-data subscription callbacks (follow-up to PR288)
+
+The delegate-proxy protocol can carry `currentDataServiceDescriptorChanged:`
+(public declaration: DevelopCubeLab/CellularInfo at9a8cf71b,
+`CoreTelephonyClientDataDelegateInternal.h`). Before sending, the producer
+checks this exact selector in the installed proxy protocol and requires the
+object-argument/void ABI. It sends only the current source lease's existing
+native descriptor, or nil after withdrawal. This conveys no SIM, carrier,
+attachment or signal observation and overrides no device capability.
+
+Registration seeds only the newly subscribed connection. It first expires an
+old lease, notifying pre-existing peers of loss, so a late subscriber never
+receives a stale descriptor. Changed leases deliver old/nil/new in order;
+unchanged heartbeats remain silent. The installed-firmware `ctpublish` checks
+real NSXPC callbacks to two peers, replay fences, reconnect and registration
+after expiry. It also requires the unmodified native client's no-argument
+context/descriptor and public network-info path to accept the publication;
+code compilation alone is not that acceptance. An exact prior-production
+receiver must fail the callback-only regression before the candidate is
+accepted. All native device UI surfaces remain separate release-window checks.

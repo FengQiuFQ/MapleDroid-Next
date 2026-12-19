@@ -538,6 +538,15 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 \
             -fobjc-arc -framework Foundation -framework CoreTelephony \
             tests/guest/ctreject.m -o build/guest/ctreject-before
+      - name: Current-data callback control with the previous production receiver
+        run: |
+          cp guest/cellular/native_service.m "$RUNNER_TEMP/ct-data-head.m"
+          trap 'cp "$RUNNER_TEMP/ct-data-head.m" guest/cellular/native_service.m' EXIT
+          git fetch --no-tags --depth=1 origin 15b1a2e3bac3d2f513f890c38624195a36a85274
+          git show 15b1a2e3bac3d2f513f890c38624195a36a85274:guest/cellular/native_service.m > guest/cellular/native_service.m
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 \
+            -fobjc-arc -framework Foundation -framework CoreTelephony \
+            tests/guest/ctpublish.m -o build/guest/ctpublish-data-before
       # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
       - name: ABI tests on XNU
         run: |
@@ -623,6 +632,16 @@ jobs:
         run: |
           IDROID_TEST_INSTALLED_ROOT="$IDROID_LOCAL_DIR/root" \
             tools/fwprep/with-apfs.sh test -count=1 -v -run '^TestInstalledCommCenterOwners$' .
+      - name: Old native receiver misses the real current-data callback
+        run: |
+          IDROID_PREPARE=only scripts/run.sh
+          rc=0
+          IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/ctpublish-data-before current-data-notifications \
+            > "$RUNNER_TEMP/ctpublish-data-before.log" 2>&1 || rc=$?
+          test "$rc" -ne 0
+          grep -Fx 'ctpublish failed: wait_for(delegate.currentSignal)' "$RUNNER_TEMP/ctpublish-data-before.log"
+          if grep -Fxq done "$RUNNER_TEMP/ctpublish-data-before.log"; then exit 1; fi
+          echo "ctpublish previous_receiver=current_data_notification_missing exit=$rc"
       - name: Guest tests
         run: |
           IDROID_PREPARE=only scripts/run.sh

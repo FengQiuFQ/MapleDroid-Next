@@ -135,6 +135,18 @@ static NSError *ct_error(int code) {
   return self;
 }
 
+- (void)currentDataSnapshotLocked:(id)proxy {
+  // This is only the selected source lease's routing descriptor, not a SIM,
+  // signal or attachment assertion. Validate the native callback's real ABI.
+  SEL selector = NSSelectorFromString(@"currentDataServiceDescriptorChanged:");
+  struct objc_method_description d = ct_method(
+      NSProtocolFromString(@"CoreTelephonyClientDelegateProxyInterface"), selector);
+  NSMethodSignature *abi = d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : nil;
+  if (abi.numberOfArguments == 3 && !strcmp(abi.methodReturnType, "v") &&
+      !strcmp([abi getArgumentTypeAtIndex:2], "@"))
+    ((void (*)(id, SEL, id))objc_msgSend)(proxy, selector, _descriptor);
+}
+
 - (void)notifyLocked {
   // These callbacks invalidate the consumer's cached subscription view. They
   // carry no claimed SIM status, carrier, signal or data-attachment values.
@@ -142,6 +154,7 @@ static NSError *ct_error(int code) {
     id proxy = [peer remoteObjectProxyWithErrorHandler:^(NSError *error) { (void)error; }];
     for (NSString *name in @[@"subscriptionInfoDidChange", @"activeSubscriptionsDidChange"])
       ((void (*)(id, SEL))objc_msgSend)(proxy, NSSelectorFromString(name));
+    [self currentDataSnapshotLocked:proxy];
   }
 }
 
@@ -341,8 +354,13 @@ static NSError *ct_error(int code) {
   IDCTConnection *peer = [(id)NSClassFromString(@"NSXPCConnection") currentConnection];
   dispatch_async(_queue, ^{
     if (!peer || ![self->_peers containsObject:peer]) { reply(ct_error(ENOTCONN)); return; }
+    // Retire an expired binding before adding the new subscriber: existing
+    // peers get the loss, while this peer gets exactly one current snapshot.
+    [self liveLocked];
     [self->_subscribers addObject:peer];
     reply(nil);
+    id proxy = [peer remoteObjectProxyWithErrorHandler:^(NSError *error) { (void)error; }];
+    [self currentDataSnapshotLocked:proxy];
   });
 }
 
