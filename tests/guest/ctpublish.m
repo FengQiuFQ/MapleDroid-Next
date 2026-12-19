@@ -156,9 +156,18 @@ static BOOL delayed_renewal(CTNativeTestService *owner, id proxy) {
   [owner updateSource:&timely];
   struct IDroidSubscription queued = timely;
   queued.sampled = idroid_line_now();
+  // A second clock read can equal the first. This case needs a newer sample;
+  // replaying the same timestamp with a different deadline must stay rejected.
+  for (unsigned i = 0; i < 1024 && queued.sampled <= timely.sampled; ++i)
+    queued.sampled = idroid_line_now();
+  CHECK(queued.sampled > timely.sampled);
   queued.expires = queued.sampled + 2 * NSEC_PER_SEC;
   usleep(250000);
   [owner expire];
+  CHECK(!read_value(proxy, 1, nil, &code) && code == ENODATA);
+  struct IDroidSubscription replay = queued;
+  replay.sampled = timely.sampled;
+  [owner updateSource:&replay];
   CHECK(!read_value(proxy, 1, nil, &code) && code == ENODATA);
   [owner updateSource:&queued];
   id replacement = read_value(proxy, 1, nil, &code);
