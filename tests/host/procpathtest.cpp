@@ -11,11 +11,13 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -215,6 +217,46 @@ int main() {
   check_str("image_of long canonical path untruncated", img_path, long_want.c_str());
   check("image_of long canonical path records inode", img.ino != 0);
 
+  // Concurrent container reassignment: every snapshot from proc::self_container() must be a
+  // complete published path (never a torn intermediate buffer).
+  {
+    const char* path_a =
+        "/private/var/mobile/Containers/Data/Application/11111111-1111-1111-1111-111111111111";
+    const char* path_b =
+        "/private/var/mobile/Containers/Data/Application/22222222-2222-2222-2222-222222222222";
+    check("set_container initial path_a", proc::set_container(0, path_a));
+    std::atomic<bool> stop{false};
+    std::atomic<int> torn{0};
+    std::thread writer([&] {
+      for (int i = 0; i < 20000; ++i) {
+        proc::set_container(0, (i & 1) ? path_b : path_a);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+    char snap[512];
+    int reads = 0;
+    while (!stop.load(std::memory_order_acquire) || reads < 1000) {
+      if (!proc::self_container(snap, sizeof snap) ||
+          (strcmp(snap, path_a) != 0 && strcmp(snap, path_b) != 0)) {
+        torn.fetch_add(1, std::memory_order_relaxed);
+      }
+      ++reads;
+    }
+    writer.join();
+    check("concurrent self_container snapshots never observe torn paths", torn.load() == 0);
+    check("clearing container resets has_container",
+          proc::set_container(0, "") && !proc::has_container() &&
+              !proc::self_container(snap, sizeof snap));
+
+    // Shared sandbox_bypass state reflects exec-time policy and stays independent of disk edits.
+    check("sandbox_bypass defaults false", !proc::sandbox_bypass_of_pid(100));
+    proc::set_sandbox_bypass(true);
+    check("sandbox_bypass reflects published true state", proc::sandbox_bypass_of_pid(100));
+    proc::set_sandbox_bypass(false);
+    check("sandbox_bypass reflects updated false state", !proc::sandbox_bypass_of_pid(100));
+    check("sandbox_bypass_of_pid returns false for unknown pid", !proc::sandbox_bypass_of_pid(99999));
+  }
+
   // 7. posix_spawn path resolution with PSFA_CHDIR and guest bounds checks.
   {
     char hpath[path::kMax] = {};
@@ -223,13 +265,15 @@ int main() {
 
     // _posix_spawnattr size, guest-range, and copy_in checks.
     uint8_t attr_buf[16] = {};
-    check("attr_size 0 ignores attr pointer", proc::read_spawn_attr(0x1000, 0, attr_buf) == 0);
+    uint32_t proc_type = 0x100;
+    check("attr_size 0 ignores attr pointer",
+          proc::read_spawn_attr(0x1000, 0, attr_buf, proc_type) == 0 && proc_type == 0);
     check("attr_size below 16 returns EINVAL",
-          proc::read_spawn_attr(vm::kGuestLo, 8, attr_buf) == darwin::EINVAL_);
+          proc::read_spawn_attr(vm::kGuestLo, 8, attr_buf, proc_type) == darwin::EINVAL_);
     check("null attr with nonzero size returns EFAULT",
-          proc::read_spawn_attr(0, 16, attr_buf) == darwin::EFAULT_);
+          proc::read_spawn_attr(0, 16, attr_buf, proc_type) == darwin::EFAULT_);
     check("out-of-guest attr returns EFAULT",
-          proc::read_spawn_attr(0x1000, 16, attr_buf) == darwin::EFAULT_);
+          proc::read_spawn_attr(0x1000, 16, attr_buf, proc_type) == darwin::EFAULT_);
 
     // Out-of-guest-range and malformed file_actions fail cleanly without dereferencing.
     check("out-of-guest fa returns EFAULT",
@@ -267,7 +311,11 @@ int main() {
 
       // PROT_NONE pages inside the guest address range fail with EFAULT rather than crashing.
       check("PROT_NONE attr returns EFAULT",
-            proc::read_spawn_attr(guard_addr, 16, attr_buf) == darwin::EFAULT_);
+            proc::read_spawn_attr(guard_addr, 16, attr_buf, proc_type) == darwin::EFAULT_);
+      check("short spawn attr does not read across the guard page",
+            proc::read_spawn_attr(guard_addr - 16, 16, attr_buf, proc_type) == 0 && proc_type == 0);
+      check("spawn type crossing the guard page returns EFAULT",
+            proc::read_spawn_attr(guard_addr - 38, 40, attr_buf, proc_type) == darwin::EFAULT_);
       check("PROT_NONE fa header returns EFAULT",
             proc::resolve_spawn_path("./Demo", guard_addr, 8 + 1040, hpath, spath) == darwin::EFAULT_);
       {
@@ -283,8 +331,15 @@ int main() {
       short want_flags = 0x40;
       memcpy(fa_bytes, &want_flags, 2);
       check("valid guest attr copies prefix",
-            proc::read_spawn_attr(fa_addr, 16, attr_buf) == 0 &&
+            proc::read_spawn_attr(fa_addr, 16, attr_buf, proc_type) == 0 &&
                 memcmp(attr_buf, &want_flags, 2) == 0);
+      uint32_t app_type = 0x1201;
+      memcpy(fa_bytes + 36, &app_type, sizeof app_type);
+      check("spawn attr masks psa_apptype and retains flags",
+            proc::read_spawn_attr(fa_addr, 40, attr_buf, proc_type) == 0 && proc_type == 0x200 &&
+                memcmp(attr_buf, &want_flags, 2) == 0);
+      check("an incomplete psa_apptype leaves the inherited type alone",
+            proc::read_spawn_attr(fa_addr, 39, attr_buf, proc_type) == 0 && proc_type == 0);
       auto set_hdr = [&](int count) {
         memset(fa_bytes, 0, vm::kPage);
         memcpy(fa_bytes, &count, 4);
