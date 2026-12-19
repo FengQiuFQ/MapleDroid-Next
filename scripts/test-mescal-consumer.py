@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS = ["session-error", "class-error", "session-success", "class-success", "empty",
              "http-503", "partial-error", "invalid-input", "unknown-type", "missing-promise",
              "bad-promise", "bad-session-abi", "bad-type-abi", "late-load", "music-role"]
+REENTRANT_SCENARIOS = ["reentrant-session-success", "class-reentrant-success",
+                       "reentrant-session-error", "class-reentrant-error"]
 CONTROLS = {"music-role": "REGRESSION Music has no mescal-only role",
             "session-error": "REGRESSION missing mutable Promise consumer",
             "class-error": "REGRESSION missing mutable Promise consumer",
@@ -117,7 +119,7 @@ def main():
             "-framework", "Foundation", "-framework", "Security", "-lz",
             f'-DONEIOS_APPLEID_SOURCE="{source / "OneiOSAppleID.mm"}"',
             ROOT / "tests/host/mescal-consumer.mm", "-o", binary)
-        selected = CONTROLS if name == "original" else SCENARIOS + TRACE_SCENARIOS
+        selected = CONTROLS if name == "original" else SCENARIOS + REENTRANT_SCENARIOS + TRACE_SCENARIOS
         for scenario in selected:
             proc = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=12)
             log = proc.stdout + proc.stderr
