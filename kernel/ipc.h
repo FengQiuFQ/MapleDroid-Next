@@ -256,7 +256,7 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t si
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
-// Inspect the current identity without changing any registration or posting readiness.
+// Current receive or port-set identity, or zero. Never changes or posts a hook.
 uint64_t ready_hook_key(uint32_t name);
 // Returns the watched port identity, including its generation (0 if the name is invalid).
 uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);

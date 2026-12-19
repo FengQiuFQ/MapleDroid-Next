@@ -1243,6 +1243,13 @@ int apply(int kq, const Kev& c) {
   // a replacement. Never retarget a queued activation: retire the old knote
   // and let the normal add install a fresh cookie and sample any queued message.
   while (i >= 0 && c.filter == EVFILT_MACHPORT && (c.flags & EV_ADD)) {
+    // Deleting the last knote during any unlock below can leave a workloop
+    // unheld and empty. Keep this index reserved through the repeated find.
+    struct Pin {
+      Kq& q;
+      explicit Pin(Kq& queue) : q(queue) { ++q.active_refs; }
+      ~Pin() { --q.active_refs; }
+    } pin(g_kqs[kq]);
     const uint64_t cookie = g_knotes[i].hook_cookie;
     temp_unlock();
     const uint64_t current = ipc::ready_hook_key(static_cast<uint32_t>(c.ident));
@@ -1915,7 +1922,7 @@ int reclaim_workloops() {
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used || q.workq || q.fd != -1 || i == g_workq_kq) continue;  // not a workloop
-    if (q.held || q.servicing || q.requested || q.owner || q.knote_head) continue;
+    if (q.held || q.servicing || q.requested || q.owner || q.knote_head || q.active_refs) continue;
     q.used = false;
     q.wl_id = 0;
     ++freed;

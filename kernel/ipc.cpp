@@ -4162,7 +4162,7 @@ void set_ready_batch_hook(ReadyBatchHook hook) { g_batch_hook.store(hook, std::m
 uint64_t ready_hook_key(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
-  return e && e->port != kDead ? port_key(e->port) : 0;
+  return e && e->port != kDead && (e->recv || e->pset) ? port_key(e->port) : 0;
 }
 
 uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
@@ -4171,7 +4171,9 @@ uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   {
     IpcHold h;
     Entry* e = entry(name);
-    if (!e || e->port == kDead) return 0;
+    // The receive right may have moved after a re-add sampled its identity.
+    // A send right alone must never replace another receiver's hook.
+    if (!e || e->port == kDead || (!e->recv && !e->pset)) return 0;
     key = port_key(e->port);
     g_hook.store(hook, std::memory_order_release);
     Port& p = g->ports[e->port];

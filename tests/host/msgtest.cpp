@@ -3391,6 +3391,8 @@ int main(int argc, char** argv) {
     check(send_right(carrier, q, 16 /*MOVE_RECEIVE*/) && ipc::port_type(q, &type) == 0 &&
               type == ipc::TYPE_SEND,
           "hook trip: the receive right leaves in a message");
+    check(!ipc::ready_hook_key(q) && !ipc::set_ready_hook(q, [](uint64_t) {}, 0xb0b1ULL),
+          "hook trip: a send-only name cannot replace the dormant hook");
     uint8_t rcv[128] = {};
     uint32_t osz = 0, back = 0;
     check(ipc::receive_into(carrier, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0 &&
