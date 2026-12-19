@@ -19,7 +19,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  2 files changed, 114 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index 4a100cdbd4672982c92783370a7ad64f96bab5e6..4176ddace361d6fe7ecaed1bb98d5c5a0561a0ad 100644
+index d4bc04b3718225cf9a3496cd881a814fcd50fcfc..e8b2c996ca1a0c5fc0348a9eb1b14c71c5c1a141 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 @@ -2849,6 +2849,73 @@ mod tests {
@@ -93,9 +93,9 @@ index 4a100cdbd4672982c92783370a7ad64f96bab5e6..4176ddace361d6fe7ecaed1bb98d5c5a
 +        }
 +    }
 +
-     /// Render encoders clear, load and store their pass's attachment, draw through a pipeline
-     /// state and a vertex buffer bound to them, and write their draws' visibility results; what
-     /// rt has no form of is counted as its piece, what Metal's validation stops as Metal's
+     /// The supported viewport-transform setting preserves the viewport already set. A disabled
+     /// transform remains a reported gap, not a successful state change or a failed command buffer.
+     #[test]
 diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
 index 8ebec6d1e1f501ee9f0d7092ae588092bd15903e..d3724827c18e9cfd299e8dd03867f41e39ad1aa6 100644
 --- a/crates/reims-vgpu/src/graphics/decode/render.rs
