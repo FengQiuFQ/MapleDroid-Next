@@ -239,6 +239,7 @@
     <string name="location_denied">허용 안 됨. 지도에서 내 위치를 사용하려면 여기를 탭한 후 권한 → 위치에서 iDroid 사용 중에만 허용하세요.</string>
     <string name="settings_camera">iPhone 카메라</string>
     <string name="settings_camera_detail">카메라가 필요 없으면 꺼서 메모리와 GPU 사용량을 줄이세요. iOS를 다음에 시작할 때 적용됩니다.</string>
+    <string name="bluetooth_permission_off">iOS에서 Bluetooth 기기를 찾으려면 Android의 iDroid 앱 권한에서 ‘근처 기기’를 허용한 다음 iOS에서 Bluetooth를 다시 켜세요.</string>
     <string name="camera_permission_off">Android의 iDroid 앱 설정에서 카메라 권한을 허용하세요.</string>
     <string name="camera_wide">초광각 우선 사용</string>
     <string name="camera_wide_detail">다음에 iPhone 후면 카메라를 열 때 가장 넓은 화각을 사용합니다. iOS 확대 표시에는 변화가 없습니다.</string>
@@ -247,11 +248,6 @@
     <string name="stop_on_remove">최근 앱에서 지우면 iOS 종료</string>
     <string name="stop_on_remove_detail">Android 최근 앱에서 iPhone을 지우면 세션이 종료되고 저장하지 않은 내용이 사라질 수 있습니다. 홈으로 이동하면 계속 실행됩니다.</string>
     <string name="settings_pip_off">Android에서 홈으로 갈 때 %1$s 화면을 백그라운드로 보내기</string>
-    <string name="settings_island">상단 컷아웃</string>
-    <string name="settings_island_off">끔</string>
-    <string name="settings_island_island">다이내믹 아일랜드</string>
-    <string name="settings_island_notch">노치</string>
-    <string name="settings_island_note">시각적 효과만: 패널 위에 노치 또는 Dynamic Island를 그립니다. 게스트의 안전 영역과 아일랜드 상호작용은 변경되지 않습니다.</string>
     <string name="settings_watch_charger">충전기에 올려 둔 시계</string>
     <string name="settings_watch_charger_on">이 휴대전화와 함께 충전하며, 가만히 두면 침대 머리맡 모드를 표시합니다</string>
     <string name="settings_watch_charger_off">손목에 착용한 상태로, 자체 배터리로 작동</string>

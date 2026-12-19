@@ -220,6 +220,7 @@
     <string name="settings_audio_effects_off">По умолчанию звук выводится с низкой задержкой, чтобы мелодия звонка и вибрация оставались синхронными.</string>
     <string name="settings_camera">Камера iPhone</string>
     <string name="settings_camera_detail">Выключите, чтобы снизить расход памяти и нагрузку на GPU, когда камера не нужна. Вступит в силу при следующем запуске iOS.</string>
+    <string name="bluetooth_permission_off">Чтобы находить устройства Bluetooth в iOS, в настройках Android разрешите iDroid доступ к устройствам поблизости, затем снова включите Bluetooth в iOS.</string>
     <string name="camera_permission_off">Разрешите доступ к камере в настройках приложения iDroid в Android.</string>
     <string name="camera_wide">Предпочитать сверхширокоугольную</string>
     <string name="camera_wide_detail">Использовать самый широкий угол при следующем открытии основной камеры iPhone. Подписи масштаба в iOS останутся прежними.</string>
@@ -228,11 +229,6 @@
     <string name="stop_on_remove">Выключать iOS при смахивании</string>
     <string name="stop_on_remove_detail">Смахивание iPhone из списка недавних приложений Android завершает этот сеанс. Несохранённые данные могут быть потеряны. Переход на главный экран оставляет систему работать.</string>
     <string name="settings_pip_off">Сворачивать %1$s в фон при переходе на главный экран Android</string>
-    <string name="settings_island">Вырез вверху экрана</string>
-    <string name="settings_island_off">Выкл.</string>
-    <string name="settings_island_island">Dynamic Island</string>
-    <string name="settings_island_notch">Вырез</string>
-    <string name="settings_island_note">Меняет только внешний вид: поверх панели отображается вырез или Dynamic Island. Безопасные области экрана в гостевой системе и взаимодействие с Dynamic Island не меняются.</string>
     <string name="settings_watch_charger">Apple Watch на зарядке</string>
     <string name="settings_watch_charger_on">Заряжается вместе с этим телефоном и показывает Ночной режим в покое</string>
     <string name="settings_watch_charger_off">На запястье, работает от батареи</string>

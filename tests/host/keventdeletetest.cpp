@@ -17,11 +17,19 @@ namespace darwin { int err(int e) { return e; } }
 namespace trap { bool icmp_poll_err_is_readable(int) { return false; } }
 namespace proc {
 int32_t self_pid() { return 1; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
+// The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).
+bool watch_proc(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
+void unwatch_proc(int32_t) {}
+void event_states(EventState*, int) {}
+void signal_posts_all(int32_t, uint32_t (&out)[32]) {
+  for (auto& n : out) n = 0;
+}
 }
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
@@ -29,6 +37,7 @@ void kevent_request(bool) {}
 }
 namespace ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
+uint64_t ready_hook_key(uint32_t) { return 1; }
 uint64_t set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
   ready(cookie);
   return 1;

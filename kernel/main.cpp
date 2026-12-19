@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -17,8 +18,12 @@
 #include "aks.h"
 #include "avc.h"
 #include "battery.h"
+#include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "device_id.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -54,9 +59,11 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--bluetooth-socket PATH] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "[--avc-decoder] [--hevc-decoder] "
+          "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
+          "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -103,6 +110,7 @@ int main(int argc, char** argv) {
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
+  bool island_fill = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -113,6 +121,8 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
+    else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
+    else if (!strcmp(argv[i], "--av1-decoder")) avc::requested |= avc::kAv1;
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -140,6 +150,12 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
+    else if (!strcmp(argv[i], "--dynamic-island") && i + 1 < argc) {
+      const char* how = argv[++i];
+      if (!strcmp(how, "always")) island_fill = true;
+      else if (strcmp(how, "activities")) usage();
+      iokit::g_dynamic_island = true;
+    }
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
       const char* path = argv[++i];
@@ -158,6 +174,7 @@ int main(int argc, char** argv) {
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
     }
+    else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
@@ -165,11 +182,31 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if ((!strcmp(argv[i], "--keyboard") || !strcmp(argv[i], "--mouse") || !strcmp(argv[i], "--gamepad")) &&
+             i + 6 < argc) {
+      bool mouse = !strcmp(argv[i], "--mouse"), pad = !strcmp(argv[i], "--gamepad");
+      unsigned slot = atoi(argv[i + 1]);
+      if (slot >= (pad ? hostlink::kGamepads : mouse ? hostlink::kMice : hostlink::kKeyboards)) usage();
+      auto& k = (pad ? hostlink::boot_gamepads : mouse ? hostlink::boot_mice : hostlink::boot_keyboards)[slot];
+      k.vendor = atoi(argv[i + 2]);
+      k.product = atoi(argv[i + 3]);
+      k.flags = atoi(argv[i + 4]);
+      snprintf(k.uuid, sizeof k.uuid, "%s", argv[i + 5]);
+      const char* name = argv[i + 6];
+      size_t length = strnlen(name, sizeof k.name - 1);
+      while (length && (name[length] & 0xc0) == 0x80) --length;
+      memcpy(k.name, name, length);
+      k.name[length] = 0;
+      i += 6;
+    }
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
-      // takes its display's beat from its default (60 a second) or from this variable of its
-      // render server's environment; its clients learn the rate from the server.
+      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
+      // Animation takes its display's beat from its default (60 a second) or from this
+      // variable of its render server's environment; its clients learn the rate from the
+      // server. Where the screen tells when each swap was on the glass, the beat keeps this
+      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
+      // frame info).
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {
@@ -178,6 +215,9 @@ int main(int argc, char** argv) {
         proc::g_panel_env = beat;
       }
     }
+    else if (!strcmp(argv[i], "--glass-lead") && i + 1 < argc) iokit::g_glass_lead_us = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--adaptive-phase")) iokit::g_adaptive_phase = true;
+    else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
@@ -210,6 +250,15 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (bluetooth::socket_path) {
+    // Keep the idle VM fallback for other roots or a developer's own transport.
+    const auto& model = identity::get();
+    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
+      bluetooth::socket_path = nullptr;
+    for (int j = 0; j < proc::g_nguest_env; ++j)
+      if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
+        bluetooth::socket_path = nullptr;
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -228,6 +277,10 @@ int main(int argc, char** argv) {
   if (!aks::init_master_key(path::root(), scratch)) {
     logf("ikernel: cannot initialize AppleKeyStore master key beside %s (errno %d)", path::root(), errno);
   }
+  // Load or generate the installation's persistent device identity once before the first fork
+  // so IOKit, gethostuuid(), and network interfaces all agree.
+  device_id::init();
+  if (!scratch) device_id::sync_mobilegestalt_cache(root);
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -241,11 +294,15 @@ int main(int argc, char** argv) {
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
     // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
-    // dropped when the display differs from the last boot's, recorded beside the root.
+    // dropped when the display, or whether it has a Dynamic Island (--dynamic-island, the
+    // device tree's shape of it), differs from the last boot's, recorded beside the root. The
+    // display is the one IOKit describes: --panel's where it is given.
     const auto& phone = identity::get();
+    const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
-             identity::display_scale());
+    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
+             iokit::g_dynamic_island ? " island" : "");
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');
@@ -268,6 +325,28 @@ int main(int argc, char** argv) {
         }
       }
     }
+    // An idle Dynamic Island is a CAGainMapLayer, whose black comes from the display's gain map,
+    // which iDroid's framebuffer does not carry: the pill is not there until a Live Activity
+    // fills it. SpringBoard's default SBAlwaysRenderSystemApertureFillOnGPU draws its fill into
+    // the frame (found by #1412). --dynamic-island always sets it as a managed preference, a
+    // file of its own that SpringBoard's preferences are left alone by, and removed otherwise.
+    const std::string managed = std::string(root) + "/Library/Managed Preferences";
+    const std::string fill = managed + "/mobile/com.apple.springboard.plist";
+    if (island_fill) {
+      mkdir(managed.c_str(), 0755);
+      mkdir((managed + "/mobile").c_str(), 0755);
+      if (FILE* f = fopen(fill.c_str(), "w")) {
+        fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+              "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+              "<plist version=\"1.0\"><dict>"
+              "<key>SBAlwaysRenderSystemApertureFillOnGPU</key><true/>"
+              "</dict></plist>\n", f);
+        fclose(f);
+      }
+    } else {
+      unlink(fill.c_str());
+    }
   }
   {
     // A boot starts with no POSIX shared memory objects.
@@ -285,9 +364,13 @@ int main(int argc, char** argv) {
   cpu_topo::init();
   shm::init();
   sandbox::init();
+  if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
+  // (not a --scratch run or a single program beside a running guest, whose volumes they are).
+  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
