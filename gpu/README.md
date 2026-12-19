@@ -164,13 +164,16 @@ scripts/build-gpu.sh lib bundle host shim
 
 For a phone or iPad, setup and boot try each driver at the normal floor first (unless
 `files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app next tries the system driver with
-`M2V_SMALL_FLOOR=1` and no `--adapt`: native Vulkan 1.3+ drivers that only lack
-`shaderOutputLayer` or 1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify
-for full GPU composition (capped at 60 Hz), while Vulkan 1.1/1.2 drivers fail the version
-check and fall through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`, which keeps
-`backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the same
-standard-gamut PNG snapshots in adapted mode as in services-only mode.
+and system build). If none qualifies, the system driver next tries `M2V_SMALL_FLOOR=1`
+without `--adapt`: native Vulkan 1.3+ drivers that only lack `shaderOutputLayer` or
+1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify for full GPU composition
+(capped at 60 Hz). When PanVK precedes the system driver in the attempt order (explicit
+PanVK, or a remembered PanVK winner), PanVK's `M2V_SMALL_FLOOR=1` attempt is promoted
+ahead of the system small floor and, on phones, ahead of the `--adapt` fallback, so such a
+choice reaches its full-GPU attempt (such as on ARM Mali-G78). A system driver that fails
+the unadapted small floor falls through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`,
+which keeps `backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the
+same standard-gamut PNG snapshots in adapted mode as in services-only mode.
 
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
@@ -202,6 +205,11 @@ none of this: the tests and the measurements below take the app's (`IDROID_TARGE
 What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation's
 precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
 render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+
+On iPhone and iPad, GPU composition uses `CA_VIBRANT_CLAMP_LIMIT=1` to keep
+vibrancy within the range of the 8-bit framebuffer. Core Animation applies
+the limit before blending the highlight over a pressed button. Clipping only
+at the final store can turn both the Back arrow and its background white.
 
 ## Display timing
 
@@ -581,6 +589,9 @@ the copy-form reference from about 73,662 differing pixels to zero.
   enables `VK_EXT_rasterization_order_attachment_access` where available. With this
   feature, iDroid skips per-draw barriers after the first load-to-read barrier.
 - Always order the load before the first in-place read with a `BY_REGION` barrier.
+  On ARM's proprietary Mali driver every pipeline of an ordered own-inputs subpass takes the
+  rasterization-order flag, so no later read needs a barrier after a draw that reads nothing
+  ([in-place attachment reads](../docs/gpu/in-place-attachment-reads.md)).
 - On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
   that also affects `VK_KHR_dynamic_rendering_local_read`.
@@ -596,8 +607,8 @@ compatible store ops (`VK_ATTACHMENT_STORE_OP_DONT_CARE` on uninterrupted end,
 or `VK_ATTACHMENT_STORE_OP_STORE` on interruption) after the draws. A barrier,
 feedback layout move, or copy that interrupts rendering flushes with the
 original stores before the next load. The initial zero clear, subpass ordering
-and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, stand-in or copy-out resolves,
-`StoreAndMultisampleResolve` and layered rendering keep their stores. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
+and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, source attachment stand-ins or YCbCr targets,
+`StoreAndMultisampleResolve` and layered rendering keep their stores (`MultisampleResolve` passes with stand-in or copy-out resolves still discard the `Memoryless` multisample source while keeping the resolved image's store). Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
 When the decoder can bound every draw by the union of its scissors, both
 dynamic rendering and render pass objects can clip a scratch colour clear to
@@ -682,20 +693,27 @@ coverage with instanced strips that read it in place: drawn whole, their instanc
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
 The restart is left out where the draw before, in the same rendering instance,
-was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
-the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
-line in the GPU host's log counts them.
+was itself a split draw that fetched all the colours this one fetches.
+The in-pass barrier orders the first piece just as it orders later pieces.
+The `reims-vgpu: passes over` line in the GPU host's log counts skipped
+restarts.
 
 After the first split, a 4 × 8 grid tracks the union of the scissors of
 intervening ordinary colour draws. A later split can skip the restart when
 it shares no grid cell with those draws. Their cells stay marked across
 disjoint splits. A possible overlap or an untracked draw requires a restart.
+The new split must also fetch only colours the preceding split fetched.
 Each piece still has its original in-pass barrier.
 
 An eligible fetch recorded whole, such as a single triangle, still restarts
 after an ordinary draw, even across a disjoint split. On the Adreno 750 the
 in-pass barrier alone does not always show it what that draw wrote.
+
+Both split and whole draws restart when they begin fetching another colour.
+For example, Core Animation fetches colour 0 to populate colour 1, then
+fetches both. On Adreno 750, the in-pass barrier alone can leave the first
+read of colour 1 stale, hiding the Back arrow in Settings.
+
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the
