@@ -45,6 +45,7 @@ uint64_t token;
 void (*on_peek)();
 bool message;
 uint64_t receiver_key = 1;
+bool lose_receive_on_install;
 
 void check(bool ok, const char* what) {
   if (!ok) {
@@ -175,6 +176,28 @@ void batch() {
   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
   check(!kevent::workq_pending(false), "batch drained");
 }
+// A rejected install must report an error and leave the slot free for a later add.
+void rejected_install() {
+  Batch result{};
+  Event watch{702, -8, 1, 0x400, 0, 0, 0, 0, {}};
+  lose_receive_on_install = true;
+  check(serve(702, kSelf, &watch, 1, result) == 1 && !lose_receive_on_install &&
+            (result.events[0].flags & 0x4000) && result.events[0].data == 2,
+        "lost receive right reports EV_ERROR and ENOENT");
+  watch.flags = 4;
+  check(serve(702, kSelf, &watch, 1, result, true) == 1 &&
+            (result.events[0].flags & 0x4000) && result.events[0].data == 2,
+        "failed add leaves no watch to enable");
+  watch.flags = 1;
+  message = true;
+  check(serve(702, kSelf, &watch, 1, result, true) == 1 &&
+            !(result.events[0].flags & 0x4000) && result.events[0].id == 702,
+        "fresh add after receive right returns observes the queued message");
+  watch.flags = 2;
+  message = false;
+  check(serve(702, kSelf, &watch, 1, result, true) == 0, "withdraw retried watch");
+}
+
 // The same numeric name can now belong to another receiver. A retained
 // knote must neither report it ready nor consume its queued message.
 void reused_receiver(bool consume) {
@@ -331,6 +354,10 @@ static void post(ReadyHook hook, uint64_t cookie) {
 }
 uint64_t ready_hook_key(uint32_t) { return receiver_key; }
 uint64_t set_ready_hook(uint32_t, ReadyHook hook, uint64_t cookie) {
+  if (lose_receive_on_install) {
+    lose_receive_on_install = false;
+    return 0;
+  }
   post(hook, cookie);
   return receiver_key;
 }
@@ -366,6 +393,7 @@ int main() {
   workq();
   batch();
   rearmed();
+  rejected_install();
   reused_receiver(false);
   reused_receiver(true);
   if (failures) return 1;

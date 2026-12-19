@@ -1313,6 +1313,12 @@ int apply(int kq, const Kev& c) {
           drop(i);
           return g_kqs[kq].fd == -2 ? d::EBADF_ : 0;
         }
+        if (!key) {
+          // The name may have lost its receive right while g_lock was released.
+          // No hook was installed. Leave no registration for EV_ENABLE to find.
+          detach_knote(i);
+          return d::ENOENT_;
+        }
         if (g_knotes[i].used && g_knotes[i].enabled && g_knotes[i].active) activate(i);
         break;
       }
