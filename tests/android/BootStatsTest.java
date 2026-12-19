@@ -52,10 +52,28 @@ public class BootStatsTest {
 
     public static void main(String[] args) {
         slowBoot();
+        if (!BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--avc-decoder", "--sileo", "--hevc-decoder", "--tweaks"))
+                .equals(java.util.Arrays.asList("--avc-decoder", "--hevc-decoder")))
+            throw new AssertionError("decoder flags cannot carry phone-only flags as values");
+        if (!BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--hevc-decoder", "--sileo", "--serial", "ABC"))
+                .equals(java.util.Arrays.asList("--hevc-decoder", "--serial", "ABC")))
+            throw new AssertionError("HEVC must not retain a phone flag as its value");
+        java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
+                "/bin/example", "--sileo"));
+        if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
+                "--gpu", "@host", "/bin/example", "--sileo")))
+            throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--root", "dir", "--gpu", "@host")))
             throw new AssertionError("GPU host");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
             throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--gpu", "@host")))
+            throw new AssertionError("GPU after package flag");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
+            throw new AssertionError("GPU after tweak flag");
         for (String[] command : new String[][]{
                 {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},

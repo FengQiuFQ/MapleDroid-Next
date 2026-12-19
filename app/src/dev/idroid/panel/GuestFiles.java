@@ -29,11 +29,15 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root, boolean enableCamera) {
+        install(c, root, enableCamera, false);
+    }
+
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
-            daemonJobs(c, root);
+            daemonJobs(c, root, false);
             timeZone(root, device);
             registry(c, root);
             return;
@@ -41,7 +45,7 @@ final class GuestFiles {
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root);
+            daemonJobs(c, root, false);
             registry(c, root);
             return;
         }
@@ -49,11 +53,24 @@ final class GuestFiles {
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
         copyCached(c, "assets/store-runtime/usr/libexec/", new File(root, "usr/libexec"));
-        if (daemonJobs(c, root)) AppleServicesEnabler.ensureEnabled(root);
+        // With the launch daemons of the bootstrap's packages where that setting is on: a
+        // boot without it (off, or a safe boot) runs none of them.
+        if (daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root))) AppleServicesEnabler.ensureEnabled(root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+        File downloads = SileoDownload.dir(root.getParentFile());
+        try {
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
+                    root, enableSileo, GuestFiles::setGuestMode);
+            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot prepare rootless bootstrap", e);
+            // Not to be tried again at every boot: Settings shows it off and downloads again.
+            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
+        }
     }
 
     private static void camera(Context c, File root) {
@@ -191,7 +208,7 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static boolean daemonJobs(Context c, File root) {
+    private static boolean daemonJobs(Context c, File root, boolean packages) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return false;
         try {
@@ -204,6 +221,7 @@ final class GuestFiles {
             ProcessBuilder job = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath());
             if (Device.current(c) == Device.PHONE && BluetoothLink.enabled(c) && BluetoothLink.allowed(c))
                 job.command().add("-bluetooth-name");
+            if (packages) job.command().add("-packages");
             Process p = job
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
@@ -252,6 +270,32 @@ final class GuestFiles {
             return false;
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Applies host owner-writable permissions while persisting restrictive guest modes (e.g. 0440
+     * read-only configuration files) in user.idroid.mode, matching kernel/darwin.cpp.
+     */
+    static void setGuestMode(File f, int mode, boolean directory) throws IOException {
+        int guestPerms = mode & 07777;
+        int hostPerms = (guestPerms & 0777) | (directory ? 0700 : 0600);
+        chmod(f, hostPerms);
+        try {
+            if (guestPerms != hostPerms) {
+                byte[] raw = new byte[] {
+                    (byte) (guestPerms & 0xff),
+                    (byte) ((guestPerms >> 8) & 0xff),
+                };
+                android.system.Os.setxattr(f.getPath(), "user.idroid.mode", raw, 0);
+            } else {
+                try {
+                    android.system.Os.removexattr(f.getPath(), "user.idroid.mode");
+                } catch (android.system.ErrnoException ignored) {
+                }
+            }
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("setxattr user.idroid.mode " + Integer.toOctalString(guestPerms) + " " + f, e);
         }
     }
 

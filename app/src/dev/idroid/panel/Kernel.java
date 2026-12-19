@@ -108,10 +108,16 @@ final class Kernel {
         stats = boot;
         File home = home(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
+        if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
-        HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        SafeModeNotice.forget(c);
+        try {
+            HomeReady.forget(c);  // retire the old boot's signals only after killAll
+        } catch (IOException e) {
+            return launchFailed(c, boot, "cannot prepare guest boot signals", e);
+        }
         OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
@@ -141,9 +147,31 @@ final class Kernel {
             cmd.add(WifiLink.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
-        boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
-                .getBoolean(CameraLink.ENABLED, true);
-        GuestFiles.install(c, new File(home, "root"), camera);
+        File root = new File(home, "root");
+        android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean sileo = !safe && device == Device.PHONE
+                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        if (!sileo) {
+            try {
+                SileoBootstrap.disablePackageJobs(new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"), root);
+            } catch (IOException e) {
+                return launchFailed(c, boot, "cannot disable rootless package jobs", e);
+            }
+        }
+        GuestFiles.install(c, root, camera, sileo);
+        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
+        try {
+            sileo = SileoBootstrap.syncBootPackageJobs(
+                    new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"), root, sileo);
+            tweaks = sileo && tweaks;
+            if (tweaks) SileoBootstrap.enableTweakDaemons(
+                    new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so"), root);
+        } catch (IOException e) {
+            return launchFailed(c, boot, "cannot prepare rootless package jobs", e);
+        }
+        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         syncAppliedSerial(home, bootSerial);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
@@ -476,7 +504,7 @@ final class Kernel {
         for (int i = 0; i + 1 < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if ("--no-qos-nice".equals(option)) continue;
+            if (BootStats.optionWidth(option) == 1) continue;
             String value = extra.get(i++);
             if ("--panel-socket".equals(option)) socket = value;
         }
@@ -488,6 +516,26 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    static synchronized boolean restartPhone(Context c, String session) {
+        if (shuttingDown || Device.current(c) != Device.PHONE || !hasFirmware(c)) return false;
+        if (Installer.busy()) return false;
+        final boolean[] restarted = {false};
+        new InstallJobs(home(c)).whileGuestIdle(() -> {
+            synchronized (bootLock) {
+                try {
+                    if (!RootlessRestart.current(new File(home(c), "root/private/var/idroid"), session)) return;
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot validate package reboot", e);
+                    return;
+                }
+                ++generation;
+            }
+            restartPhone(c);
+            restarted[0] = true;
+        });
+        return restarted[0];
     }
 
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
@@ -732,7 +780,7 @@ final class Kernel {
                 String v = extra.get(++i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (!"--no-qos-nice".equals(arg) && i + 1 < extra.size()) {
+            } else if (BootStats.optionWidth(arg) == 2 && i + 1 < extra.size()) {
                 i++;  // every other ikernel option takes one value
             }
         }

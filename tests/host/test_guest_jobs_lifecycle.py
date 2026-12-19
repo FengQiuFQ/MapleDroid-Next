@@ -191,11 +191,15 @@ def main():
     package = src / "dev/idroid/panel"
     package.mkdir(parents=True)
     source = args.source.read_text(encoding="utf-8")
-    daemon = re.search(r"private static (?:void|boolean) daemonJobs\(Context c, File root\)", source)
+    daemon = re.search(r"private static (?:void|boolean) daemonJobs\(Context c, File root(?:, boolean packages)?\)", source)
     if not daemon:
         raise AssertionError("production daemonJobs method not found")
-    methods = [method(source, "static void install(Context c, File root, boolean enableCamera)"),
+    install_sig = "static void install(Context c, File root, boolean enableCamera"
+    rootless = install_sig + ", boolean enableSileo)" in source
+    methods = [method(source, install_sig + (", boolean enableSileo)" if rootless else ")")),
                method(source, daemon.group())]
+    if rootless:
+        methods.append("static void install(Context c, File root, boolean enableCamera) { install(c, root, enableCamera, false); }")
     if "    static boolean awaitDaemonJob(" in source:
         methods.append(method(source, "static boolean awaitDaemonJob(Process p, int seconds, int stopMillis)"))
     wrapper = """package dev.idroid.panel;
@@ -212,6 +216,7 @@ final class GuestFiles {
     static void shallowFramebuffer(File root) {}
     static void camera(Context c, File root) {}
     static void chmod(File file, int mode) {}
+    static void setGuestMode(File file, int mode, boolean directory) {}
 """ + "\n".join(methods) + "\n}\n"
     fixtures = {
         "dev/idroid/panel/GuestFiles.java": wrapper,
@@ -266,6 +271,7 @@ final class ProcessBuilder {
     List<String> command() { return arguments; }
     ProcessBuilder redirectErrorStream(boolean merge) { return this; }
     ProcessBuilder redirectOutput(File file) { output = file; return this; }
+    ProcessBuilder redirectError(File file) { return this; }
     Process start() throws IOException {
         GuestJobsLifecycleTest.starts++;
         if (arguments.size() != 4 || !arguments.get(0).endsWith("libfwprep.so")
@@ -284,6 +290,8 @@ final class ProcessBuilder {
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     production = [PANEL / "BootWait.java", PANEL / "AppleServicesEnabler.java"]
+    if rootless:
+        production += [PANEL / "SileoBootstrap.java", PANEL / "SileoDownload.java"]
     tests = ROOT / "tests/host/GuestJobsLifecycleTest.java"
     sources = [*sorted(src.rglob("*.java")), *production, tests]
     classes = staging / "classes"

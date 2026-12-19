@@ -34,7 +34,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // On failure return a negative Darwin errno and retain the path for diagnostics.
 // When requested, select the automatic libraries once and publish that
 // decision with the image; the caller uses the same list for its stack.
-int record_exec_image(const char* guest_path, char* host_out, std::string* inject_libs = nullptr);
+int record_exec_image(const char* guest_path, char* host_out, std::string* inject_libs = nullptr,
+                      bool managed_tweak = false, uint8_t tweak_daemon_id = 0);
 
 // The location reader entitlement is cached only for this image.
 bool location_reader();
@@ -48,6 +49,10 @@ const char* spawn_home(const char* explicit_path, const char* const* envp);
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
+// so the safe-mode fallback notice can report which tweak to remove in Sileo.
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
+
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
@@ -71,6 +76,7 @@ struct ExecImage {
   int32_t host_pid;
   int32_t fd;
   bool auto_dyld_inject;  // selected for this image, not the current files at its path
+  bool managed_tweak_inject;  // the opt-in injector selected for this same image
 };
 // The guest path and the image of a process's executable (false: no such process).
 bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);
@@ -187,6 +193,8 @@ bool assumed_identity();
 extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
+extern bool g_sileo_enabled;  // read-only boot decision for the installer
+extern bool g_tweaks_enabled;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
@@ -206,6 +214,11 @@ bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
+bool tweak_injected(int32_t pid);
+// Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
+// into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
+void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

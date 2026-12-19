@@ -6,6 +6,7 @@ import android.content.Context;
 import android.os.FileObserver;
 
 import java.io.File;
+import java.io.IOException;
 
 /**
  * When iOS's Home Screen is up: the app installer's daemon in iOS (guest/installer) writes
@@ -15,6 +16,7 @@ import java.io.File;
  */
 final class HomeReady {
     private static final String NAME = "home-ready";
+    private static final String REBOOT_REQUEST = "reboot-request";
 
     private static File dir(Context c) {
         // Not /var/run: the boot makes that anew, and a watch on the one before sees nothing.
@@ -22,8 +24,9 @@ final class HomeReady {
     }
 
     /** A new system is about to boot: what the last one said goes. */
-    static void forget(Context c) {
+    static void forget(Context c) throws IOException {
         new File(dir(c), NAME).delete();
+        RootlessRestart.newBoot(dir(c));
     }
 
     /** Has the Home Screen of the system that runs been up for `ms`? */
@@ -37,8 +40,10 @@ final class HomeReady {
     private final PanelView panel;
     private final GuestShare share;
     private final Runnable onHomeReady;
+    private final android.app.Activity activity;
     private FileObserver observer;
     private long lastNotifiedStamp = -1L;
+    private boolean rebootInFlight;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
         this(c, panel, share, null);
@@ -49,6 +54,7 @@ final class HomeReady {
         this.panel = panel;
         this.share = share;
         this.onHomeReady = onHomeReady;
+        this.activity = c instanceof android.app.Activity ? (android.app.Activity) c : null;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -60,9 +66,15 @@ final class HomeReady {
             @Override
             public void onEvent(int event, String path) {
                 if (NAME.equals(path)) check();
+                else if (REBOOT_REQUEST.equals(path) && (event & FileObserver.MOVED_TO) != 0)
+                    checkRebootRequest();
+                else if (SafeModeNotice.NAME.equals(path)
+                        && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
+                    SafeModeNotice.checkAndShow(activity);
             }
         };
         observer.startWatching();
+        checkRebootRequest();
         check();
     }
 
@@ -72,12 +84,44 @@ final class HomeReady {
         observer = null;
     }
 
+    private synchronized void checkRebootRequest() {
+        if (observer == null || activity == null || rebootInFlight || Device.current(activity) != Device.PHONE) return;
+        final String session;
+        try {
+            session = RootlessRestart.claim(dir);
+        } catch (IOException e) {
+            android.util.Log.w("iDroid", "cannot claim package reboot", e);
+            return;
+        }
+        if (session == null) return;
+        rebootInFlight = true;
+        Context app = activity.getApplicationContext();
+        Installer.afterPending(() -> {
+            try {
+                // The guest receives an acceptance result before its boot ends.
+                android.os.SystemClock.sleep(250);
+                if (Kernel.restartPhone(app, session)) activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+                });
+            } finally {
+                synchronized (HomeReady.this) {
+                    rebootInFlight = false;
+                    // A busy guest keeps its durable claim. Retry without occupying
+                    // the Android import worker or interrupting another package.
+                    if (observer != null) activity.getWindow().getDecorView()
+                            .postDelayed(this::checkRebootRequest, 500);
+                }
+            }
+        });
+    }
+
     private synchronized void check() {
         if (observer == null) return;
         File f = new File(dir, NAME);
         boolean ready = f.exists();
         long stamp = ready ? f.lastModified() : 0L;
         panel.onReady(ready, stamp);
+        SafeModeNotice.checkAndShow(activity);
         if (ready) {
             share.start();
             if (stamp != lastNotifiedStamp) {

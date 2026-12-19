@@ -1,0 +1,296 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Rootless opt-in QA
+on:
+  pull_request:
+    paths:
+      - 'kernel/proc.cpp'
+      - 'kernel/path.cpp'
+      - 'app/src/dev/idroid/panel/RootlessRestart.java'
+      - 'app/src/dev/idroid/panel/HomeReady.java'
+      - 'app/src/dev/idroid/panel/Kernel.java'
+      - 'tests/host/RootlessRestartTest.java'
+      - 'tests/host/test_rootless_restart.py'
+      - 'tests/host/rootlessmetadatatest.cpp'
+      - 'kernel/proc.h'
+      - 'kernel/codesign.cpp'
+      - 'tests/host/execinjecttest.cpp'
+      - 'tests/host/rootlessexectest.cpp'
+      - 'app/src/dev/idroid/panel/Sileo*.java'
+      - 'app/src/dev/idroid/panel/SafeModeNotice.java'
+      - 'tests/android/test_safe_mode_notice.py'
+      - 'tools/fwprep/pkgjobs*.go'
+      - 'tools/fwprep/sileo*.go'
+      - 'tests/host/SileoDisableTest.java'
+      - 'tests/host/SileoPayloadTest.java'
+      - 'tests/host/SileoRefreshReviewTest.java'
+      - 'tests/host/test_rootless_refresh.py'
+      - 'guest/installer/**'
+      - 'tests/guest/installtxn.m'
+      - 'tests/host/test_rootless_service.py'
+      - 'tests/host/rootlessservice-main.inc'
+      - 'tests/host/test_rootless_activation.py'
+      - 'tests/host/SileoActivationTest.java'
+      - 'tests/host/test_rootless_off.py'
+      - '.github/workflows/rootless-qa.yml'
+permissions:
+  contents: read
+concurrency:
+  group: rootless-opt-in-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  exec:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Record source and compile the actual exec paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show -s --format='checkout %H%nparents %P' | tee "$RUNNER_TEMP/rootless-source.log"
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread -Wl,--gc-sections \
+            tests/host/rootlessexectest.cpp kernel/fairplay.cpp kernel/path.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+            -o "$RUNNER_TEMP/rootlessexectest"
+      - name: Default, opt-in, scripts, safe mode and real fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 30 "$RUNNER_TEMP/rootlessexectest" | tee "$RUNNER_TEMP/rootless-exec.log"
+      - name: Compiled behavior-specific negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp kernel/proc.cpp "$RUNNER_TEMP/rootless-proc.cpp"
+          cp kernel/codesign.cpp "$RUNNER_TEMP/rootless-codesign.cpp"
+          for control in fork status interpreter relative permission persona threadcwd actions; do
+            cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
+            cp "$RUNNER_TEMP/rootless-codesign.cpp" kernel/codesign.cpp
+            CONTROL="$control" python3 - <<'PY'
+          from pathlib import Path
+          import os
+          control = os.environ['CONTROL']
+          path = Path('kernel/codesign.cpp' if control == 'status' else 'kernel/proc.cpp')
+          source = path.read_text()
+          if control == 'fork':
+              old = '    p.tweak_injected = self().tweak_injected;\n    p.tweak_daemon = self().tweak_daemon;\n'
+              new = ''
+          elif control == 'status':
+              old = 'img.auto_dyld_inject || img.managed_tweak_inject ||'
+              new = 'img.auto_dyld_inject ||'
+          elif control == 'relative':
+              old = '  if (g_sileo_enabled) {\n    char host[path::kMax], canonical[path::kMax];'
+              new = '  if (false) {\n    char host[path::kMax], canonical[path::kMax];'
+          elif control == 'persona':
+              old = '  if (rootless_spawn && have_persona) return trap::Sys::fail(d::EPERM_);'
+              new = '  (void)rootless_spawn;'
+          elif control == 'actions':
+              old = '      file_actions = reinterpret_cast<uint64_t>(owned_actions.data());'
+              new = ''
+          elif control == 'threadcwd':
+              old = '  if (setexec && g_sileo_enabled) path::fork_child();'
+              new = ''
+          elif control == 'permission':
+              old = '    if (access(check_host, X_OK) != 0) return d::err(errno);'
+              new = '    if (access(check_host, R_OK) != 0) return d::err(errno);'
+          else:
+              old = "    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;"
+              new = "    if (true || n < 2 || hdr[0] != '#' || hdr[1] != '!') break;"
+          assert source.count(old) == 1
+          path.write_text(source.replace(old, new))
+          PY
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread -Wl,--gc-sections \
+              tests/host/rootlessexectest.cpp kernel/fairplay.cpp kernel/path.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp \
+              -o "$RUNNER_TEMP/rootless-$control"
+            if timeout 30 "$RUNNER_TEMP/rootless-$control" > "$RUNNER_TEMP/rootless-$control.log" 2>&1; then
+              cat "$RUNNER_TEMP/rootless-$control.log"
+              echo 'Negative control unexpectedly passed'
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/rootless-$control.log"
+            case "$control" in
+              fork) grep -q 'FAIL real fork retains managed injector and daemon crash identity' "$RUNNER_TEMP/rootless-$control.log" ;;
+              status) grep -q 'FAIL managed injection and STATUS are published before reset' "$RUNNER_TEMP/rootless-$control.log" ;;
+              interpreter) grep -q 'FAIL script maps interpreter inode' "$RUNNER_TEMP/rootless-$control.log" ;;
+              relative) grep -q 'FAIL relative image selects the same managed injector' "$RUNNER_TEMP/rootless-$control.log" ;;
+              permission) grep -q 'FAIL non-executable script interpreter is rejected' "$RUNNER_TEMP/rootless-$control.log" ;;
+              persona) grep -q 'FAIL rootless child exception retains caller credentials and creates no persona child' "$RUNNER_TEMP/rootless-$control.log" ;;
+              actions) grep -q 'FAIL owned file actions preserve admission when caller memory changes' "$RUNNER_TEMP/rootless-$control.log" ;;
+              threadcwd) grep -q 'FAIL SETEXEC consumes the thread cwd before relative CHDIR and interpreter entry' "$RUNNER_TEMP/rootless-$control.log" ;;
+            esac
+          done
+          cp "$RUNNER_TEMP/rootless-proc.cpp" kernel/proc.cpp
+          cp "$RUNNER_TEMP/rootless-codesign.cpp" kernel/codesign.cpp
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-exec-evidence
+          path: ${{ runner.temp }}/rootless-*.log
+  disabled-boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Compile the actual fwprep CLI and package regressions
+        run: |
+          tools/fwprep/with-apfs.sh test -count=1 -run 'Test(SyncPackage|Tweak|Sileo)' .
+          tools/fwprep/with-apfs.sh build -o "$RUNNER_TEMP/fwprep" .
+      - name: Compiled package inventory failure control
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tools/fwprep/pkgjobs.go "$RUNNER_TEMP/pkgjobs.go"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/fwprep/pkgjobs.go')
+          s = p.read_text()
+          old = '\t\t\treturn err // A failed inventory must not revoke the last known jobs.'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, '\t\t\t_ = err'))
+          PY
+          if tools/fwprep/with-apfs.sh test -count=1 -run '^TestSyncPackageInventoryFailure$' . > "$RUNNER_TEMP/rootless-inventory-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/rootless-inventory-before.log"
+            echo 'Inventory failure control unexpectedly passed'; exit 1
+          fi
+          cat "$RUNNER_TEMP/rootless-inventory-before.log"
+          grep -q 'inventory I/O failure must not acknowledge activation' "$RUNNER_TEMP/rootless-inventory-before.log"
+          cp "$RUNNER_TEMP/pkgjobs.go" tools/fwprep/pkgjobs.go
+      - name: Real disabled boot preflight, native jobs and user payload preservation
+        run: |
+          python3 -B tests/host/test_rootless_off.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off" | tee "$RUNNER_TEMP/rootless-off.log"
+      - name: Post-migration activation rejects stale jobs and filters
+        run: python3 -B tests/host/test_rootless_activation.py --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-activation"
+      - name: Verify real pinned Procursus and Sileo payload installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rootless-real/classes" "$RUNNER_TEMP/rootless-real/home"
+          javac --release 8 -Xlint:all -Xlint:-options -Werror -d "$RUNNER_TEMP/rootless-real/classes" \
+            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java \
+            tests/host/SileoPayloadTest.java
+          timeout 180 java -ea -cp "$RUNNER_TEMP/rootless-real/classes" dev.idroid.panel.SileoPayloadTest \
+            "$RUNNER_TEMP/fwprep" "$RUNNER_TEMP/rootless-real/home" | tee "$RUNNER_TEMP/rootless-real-payloads.log"
+      - name: Compiled unchecked-child-result negative control
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python3 -B tests/host/test_rootless_off.py --negative-control --fwprep "$RUNNER_TEMP/fwprep" --output "$RUNNER_TEMP/rootless-off-negative" > "$RUNNER_TEMP/rootless-off-negative.log" 2>&1; then
+            cat "$RUNNER_TEMP/rootless-off-negative.log"
+            echo 'The unchecked cleanup result unexpectedly stopped boot'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/rootless-off-negative.log"
+          grep -q 'AssertionError: failed cleanup allowed boot' "$RUNNER_TEMP/rootless-off-negative.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-disabled-boot
+          path: |
+            ${{ runner.temp }}/rootless-off*
+            ${{ runner.temp }}/rootless-real-payloads.log
+
+  refresh:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Exact pre-fix source for compiled negative controls
+        run: git fetch --no-tags --depth=1 origin 6dd92ebac6878d9c8e14bd0d325df637e8490551
+      - name: Production bootstrap staging, modes and cancelled single-flight downloads
+        run: python3 -B tests/host/test_rootless_refresh.py --output "$RUNNER_TEMP/rootless-refresh"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-refresh-evidence
+          path: ${{ runner.temp }}/rootless-refresh/*.log
+
+  service:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real package service sockets, child retries and activity leases
+        run: python3 -B tests/host/test_rootless_service.py --output "$RUNNER_TEMP/rootless-service"
+      - name: Real app ownership, rollback and registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx clang -fobjc-arc -fblocks tests/guest/installtxn.m -framework Foundation -o "$RUNNER_TEMP/rootless-installtxn"
+          "$RUNNER_TEMP/rootless-installtxn" 2>&1 | tee "$RUNNER_TEMP/rootless-installtxn.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-service-evidence
+          path: |
+            ${{ runner.temp }}/rootless-service/*.log
+            ${{ runner.temp }}/rootless-installtxn.log
+
+  restart:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real restart claim IO and production session guard
+        run: python3 -B tests/host/test_rootless_restart.py --output "$RUNNER_TEMP/rootless-restart"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-restart-evidence
+          path: ${{ runner.temp }}/rootless-restart/**/*.log
+
+  metadata:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real copy metadata and errno publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          compile() {
+            c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread -Wl,--gc-sections \
+              -Wl,--wrap=fsetxattr -Wl,--wrap=fchmod tests/host/rootlessmetadatatest.cpp kernel/fairplay.cpp \
+              kernel/path.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o "$RUNNER_TEMP/rootless-metadata"
+          }
+          compile
+          "$RUNNER_TEMP/rootless-metadata" | tee "$RUNNER_TEMP/rootless-metadata.log"
+          cp kernel/path.cpp "$RUNNER_TEMP/rootless-path.cpp"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/path.cpp')
+          s = p.read_text()
+          start = s.index('  if (!copy_err) {\n    // The setters return guest errno')
+          end = s.index('  if (close(out)', start)
+          old = '  if (!copy_err) {\n    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);\n    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);\n  }\n'
+          p.write_text(s[:start] + old + s[end:])
+          PY
+          compile
+          if "$RUNNER_TEMP/rootless-metadata" > "$RUNNER_TEMP/rootless-metadata-before.log" 2>&1; then
+            echo 'Metadata publication negative control unexpectedly passed'; exit 1
+          fi
+          cat "$RUNNER_TEMP/rootless-metadata-before.log"
+          grep -q 'FAIL failed metadata restoration must not publish a backup' "$RUNNER_TEMP/rootless-metadata-before.log"
+          cp "$RUNNER_TEMP/rootless-path.cpp" kernel/path.cpp
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-metadata-evidence
+          path: ${{ runner.temp }}/rootless-metadata*.log
+
+  notice:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Exact old notice source
+        run: git fetch --no-tags --depth=1 origin 6dd92ebac6878d9c8e14bd0d325df637e8490551
+      - name: Queued, destroyed, denied, replaced and new-boot notice delivery
+        run: python3 -B tests/android/test_safe_mode_notice.py --output "$RUNNER_TEMP/rootless-notice"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rootless-notice-evidence
+          path: ${{ runner.temp }}/rootless-notice/*.log
